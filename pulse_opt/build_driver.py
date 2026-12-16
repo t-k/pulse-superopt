@@ -514,6 +514,17 @@ def run_build_driver(
     cache = ProofCache(cache_dir or (Path.cwd() / ".pulse-opt-cache"))
     tc_fp = _toolchain_fingerprint(tc)
     fp_mode = "lhs-implied" if evidence == "lhs-implied" else "window"
+    if evidence == "user-asserted" and not target_specs:
+        raise ValueError(
+            "build --evidence user-asserted requires at least one explicit --target-fn "
+            "(refusing to silently apply window read assumptions to all auto-discovered functions)"
+        )
+    assumption_notice = (
+        f"PROVED UNDER USER-ASSERTED ASSUMPTION (footprint_mode={fp_mode}): "
+        "callers must guarantee the full fixed-width byte window is readable at every call site"
+        if evidence == "user-asserted"
+        else None
+    )
 
     c_indices, include_dirs, pp_flags, passthrough_only, has_compile_only, has_output_flag = _parse_compiler_argv(compiler_cmd)
 
@@ -794,6 +805,9 @@ def run_build_driver(
         "schema": REPORT_SCHEMA,
         "cpu": tc.cpu,
         "arch": tc.arch,
+        "evidence": evidence,
+        "footprint_mode": fp_mode,
+        "assumption_notice": assumption_notice,
         "objective": objective,
         "budget_sec": budget_sec,
         "cached_only": cached_only,

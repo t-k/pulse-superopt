@@ -603,9 +603,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(
-            f"pulse-opt build (cpu={report['cpu']}, budget={report['budget_sec']}s, "
-            f"cached_only={report['cached_only']}, rc={rc}, elapsed={report['elapsed_sec']}s)"
+            f"pulse-opt build (cpu={report['cpu']}, evidence={report['evidence']}, "
+            f"budget={report['budget_sec']}s, cached_only={report['cached_only']}, "
+            f"rc={rc}, elapsed={report['elapsed_sec']}s)"
         )
+        if report.get("assumption_notice"):
+            print(f"  [ASSUMPTION] {report['assumption_notice']}")
         for d in report["decisions"]:
             print(f"  {d['fn_name']}: {d['status']} cand={d['candidate']} insns={d['insn_delta']:+d} bytes={d['bytes_delta']:+d}")
     return rc

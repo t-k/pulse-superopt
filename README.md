@@ -71,7 +71,7 @@ flowchart TD
 
 All numbers below are from formally verified (`Equal (checked+replayed)`) optimizations:
 
-| Kernel / Workload | Target CPU | Speedup (M5 Max 4KB) | Instructions | Code Size (`code_bytes`) | Proof Class |
+| Kernel / Workload | Target CPU | Speedup (4KB) | Instructions | Code Size (`code_bytes`) | Proof Class |
 |---|---|---:|---:|---:|---|
 | `pulsetok` `ptok_simd_first_non_ascii16 != 16` | Apple M5 Max | **+8.32% WIN** | 6 -> 5 | 24 B -> 20 B (-16.7%) | Class U (Use-site fusion) |
 | `any_non_ascii16` (NEON -> SWAR) | Apple M5 Max | **+20.80% WIN** | 9 -> 5 | 36 B -> 20 B (-44.4%) | Class U (Use-site fusion) |
@@ -176,7 +176,7 @@ pulse-opt suggest my_kernels.h --fn my_scalar_scan \
 
 ```sh
 make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make test    # doctor + PICT (8 models) + TLA+ TLC + all 13 test suites
+make test    # doctor + PICT (8 models) + TLA+ TLC + all 14 test suites
 make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
 

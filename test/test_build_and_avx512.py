@@ -143,12 +143,14 @@ def main() -> int:
             elif prof == "perf_stdio":
                 prof_args = ["--profile", str(prof_perf)]
 
+            tgt_args = ["--target-fn", "app_scan_ascii16", "--target-fn", "app_scan_json16"]
             if mode == "cached_only":
                 # Pre-populate cache first so valid/tampered conditions can be tested deterministically
                 subprocess.run(
                     [
                         sys.executable, str(BIN), "build",
                         "--budget", "25s", "--evidence", "user-asserted",
+                        *tgt_args,
                         "--cpu", cpu, "--objective", obj,
                         "--cache-dir", str(row_cache), "--json",
                         "--", *cc_row,
@@ -169,6 +171,7 @@ def main() -> int:
                     [
                         sys.executable, str(BIN), "build",
                         "--cached-only", "--evidence", "user-asserted",
+                        *tgt_args,
                         "--cpu", cpu, "--objective", obj,
                         "--cache-dir", str(row_cache), *prof_args, "--json",
                         "--", *cc_row,
@@ -177,6 +180,7 @@ def main() -> int:
                 )
                 d = json.loads(r.stdout)
                 assert d["compiler_rc"] == 0 and out_obj.is_file()
+                assert d["evidence"] == "user-asserted" and d["assumption_notice"]
                 if cache_cond == "valid_bundle":
                     assert all(x["status"] == "cache_hit_applied" for x in d["decisions"]), f"row {idx}: {d['decisions']}"
                 else:
@@ -186,6 +190,7 @@ def main() -> int:
                     [
                         sys.executable, str(BIN), "build",
                         "--budget", "0s", "--evidence", "user-asserted",
+                        *tgt_args,
                         "--cpu", cpu, "--objective", obj,
                         "--cache-dir", str(row_cache), *prof_args, "--json",
                         "--", *cc_row,
@@ -199,6 +204,7 @@ def main() -> int:
                     [
                         sys.executable, str(BIN), "build",
                         "--budget", "25s", "--evidence", "user-asserted",
+                        *tgt_args,
                         "--cpu", cpu, "--objective", obj,
                         "--cache-dir", str(row_cache), *prof_args, "--json",
                         "--", *cc_row,
@@ -224,6 +230,7 @@ def main() -> int:
             [
                 sys.executable, str(BIN), "build",
                 "--budget", "25s", "--evidence", "user-asserted",
+                "--target-fn", "app_scan_ascii16", "--target-fn", "app_scan_json16",
                 "--objective", "pareto", "--cache-dir", str(host_cache), "--json",
                 "--", *cc_host,
             ],
@@ -241,6 +248,7 @@ def main() -> int:
             [
                 sys.executable, str(BIN), "build",
                 "--cached-only", "--evidence", "user-asserted",
+                "--target-fn", "app_scan_ascii16", "--target-fn", "app_scan_json16",
                 "--objective", "pareto", "--cache-dir", str(host_cache), "--json",
                 "--", *cc_macro,
             ],
@@ -248,6 +256,17 @@ def main() -> int:
         )
         m_data = json.loads(r_mac.stdout)
         assert all(x["status"] == "cache_miss_skipped" for x in m_data["decisions"]), f"-D did not invalidate cache: {m_data['decisions']}"
+
+        # 3b. MF-2 guard: `--evidence user-asserted` without `--target-fn` MUST be rejected (exit 4)
+        r_no_tgt = subprocess.run(
+            [
+                sys.executable, str(BIN), "build",
+                "--budget", "5s", "--evidence", "user-asserted",
+                "--cache-dir", str(host_cache), "--", *cc_host,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_no_tgt.returncode == 4 and "--target-fn" in r_no_tgt.stderr, f"MF-2 guard failed: rc={r_no_tgt.returncode} {r_no_tgt.stderr}"
 
         # 4. `-E` passthrough preserves stdout, and symlink --cache-dir rejected
         r_pp = subprocess.run(
@@ -342,7 +361,30 @@ def main() -> int:
         assert parsed["hw_counters"]["pinned_cpu"] == 4
         print("OK   perf_linux/hw_tsv : perf_linux.h host compile+run & Linux perf_event_open #HW parser verified")
 
-    print("PASS test_build_and_avx512: all 12 PICT rows + cache IR binding + pareto + -D/-E + Zen 5 AVX-512 + perf_linux verified")
+        # 7. MF-1 regression: end-to-end `pulse-opt bench` compile + run + perf_record.json generation
+        bnc_out = tmp / "bnc_suggest"
+        subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest",
+                str(REPO / "benchmarks" / "spike" / "spike_kernels.h"),
+                "--fn", "baseline_first_non_ascii16", "--use-site", "ne16",
+                "--out", str(bnc_out), "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        r_bnc = subprocess.run(
+            [
+                sys.executable, str(BIN), "bench", str(bnc_out),
+                "--blocks", "15", "--len", "256", "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        bnc_data = json.loads(r_bnc.stdout)
+        assert (bnc_out / "perf_record.json").is_file()
+        assert len(bnc_data["candidates"]) >= 1 and len(bnc_data["candidates"][0]["scenarios"]) == 2
+        print("OK   bench/end_to_end  : pulse-opt bench compiled, executed, and wrote perf_record.json")
+
+    print("PASS test_build_and_avx512: all 12 PICT rows + cache IR binding + pareto + -D/-E + MF-1/MF-2 + Zen 5 AVX-512 + perf_linux verified")
     return 0
 
 

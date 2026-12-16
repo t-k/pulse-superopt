@@ -5,6 +5,13 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-16
+
+### Fixed
+- **`pulse-opt bench` driver compilation** (`pulse_opt/bench.py`): removed a duplicated `perf_event_open` summary block accidentally placed inside the `MISMATCH` branch before `iters` was declared, and parameterized the benchmark scan stride (`step_bytes`) from `result.json` `n_bytes` (16/32/64B).
+- **`pulse-opt build --evidence user-asserted` safety guard** (`pulse_opt/build_driver.py`, `pulse_opt/cli.py`): refuse `--evidence user-asserted` unless at least one explicit `--target-fn` is provided (preventing silent window-read assumptions on auto-discovered functions), and always record/print `evidence`, `footprint_mode`, and `assumption_notice` in reports and stdout.
+- Documentation alignment in `README.md` (benchmark table header and test suite count).
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
@@ -39,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Statistical hardware confirmation** (`bench --confirm`): ABBA/BAAB interleaved benchmarking with bootstrap CI and Linux `perf_event_open` hardware counter support (`pulse_opt/data/perf_linux.h`).
 - **R1 directional refinement miter** (`refine`): `PEquiv.Refine.fst`-aligned QF\_BV miter (`unsat` checkable with standalone `z3 -smt2`).
 
+[0.2.1]: https://github.com/t-k/pulse-superopt/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/t-k/pulse-superopt/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/t-k/pulse-superopt/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/t-k/pulse-superopt/releases/tag/v0.1.0

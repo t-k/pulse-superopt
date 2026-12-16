@@ -167,6 +167,40 @@ def main() -> int:
     test_build_driver_pure_helpers()
     test_k2_and_bench_helpers()
     test_r1_parser_fail_closed()
+    # 7. Bench DRIVER_TEMPLATE syntax check (catches undeclared vars / bad C template formatting)
+    import shutil
+    import subprocess as _sp
+    import tempfile as _tf
+    from pulse_opt.bench import DRIVER_TEMPLATE
+
+    clang_bin = None
+    for cand_c in ("/opt/homebrew/opt/llvm/bin/clang", "/usr/bin/clang", shutil.which("clang")):
+        if not cand_c or not Path(cand_c).is_file():
+            continue
+        chk = _sp.run([cand_c, "--version"], capture_output=True, text=True, check=False)
+        if chk.returncode == 0:
+            clang_bin = cand_c
+            break
+    if clang_bin:
+        with _tf.TemporaryDirectory(prefix="popt-drv-syn-") as d_tmp:
+            perf_inc = REPO / "pulse_opt" / "data"
+            for step_b in (16, 64):
+                stub_c = Path(d_tmp) / f"drv_{step_b}.c"
+                stub_c.write_text(
+                    "#include <stdint.h>\n"
+                    "static inline uint32_t dummy_lhs(const uint8_t *p) { return p[0] >= 0x80U; }\n"
+                    "static inline uint32_t pulse_opt_cand(const uint8_t *p) { return p[0] >= 0x80U; }\n"
+                    + DRIVER_TEMPLATE.format(lhs_expr="dummy_lhs(p)", safe_byte=0x41, hit_byte=0x80, step_bytes=step_b),
+                    encoding="utf-8",
+                )
+                r_syn = _sp.run(
+                    [clang_bin, "-fsyntax-only", f"-I{perf_inc}", str(stub_c)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert r_syn.returncode == 0, f"DRIVER_TEMPLATE syntax error (step={step_b}): {r_syn.stderr}{r_syn.stdout}"
+
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0
 

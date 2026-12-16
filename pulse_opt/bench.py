@@ -61,11 +61,11 @@ static inline uint32_t popt_rhs_pred(const uint8_t *p) {{
 __attribute__((noinline))
 static size_t scan_lhs(const uint8_t *buf, size_t len) {{
   size_t pos = 0;
-  while (pos + 16U <= len) {{
+  while (pos + {step_bytes}U <= len) {{
     if (popt_lhs_pred(buf + pos)) {{
       return pos;
     }}
-    pos += 16U;
+    pos += {step_bytes}U;
   }}
   return pos;
 }}
@@ -73,11 +73,11 @@ static size_t scan_lhs(const uint8_t *buf, size_t len) {{
 __attribute__((noinline))
 static size_t scan_rhs(const uint8_t *buf, size_t len) {{
   size_t pos = 0;
-  while (pos + 16U <= len) {{
+  while (pos + {step_bytes}U <= len) {{
     if (popt_rhs_pred(buf + pos)) {{
       return pos;
     }}
-    pos += 16U;
+    pos += {step_bytes}U;
   }}
   return pos;
 }}
@@ -139,25 +139,8 @@ int main(int argc, char **argv) {{
 
   if (scan_lhs(buf, buf_len) != scan_rhs(buf, buf_len)) {{
     fprintf(stderr, "MISMATCH between lhs and rhs\\n");
-    /* Optional Linux perf_event_open hardware counter summary pass */
-  popt_hw_sample_t hw_lhs, hw_rhs;
-  popt_perf_start(&perf_ctx);
-  time_batch(scan_lhs, buf, buf_len, iters);
-  popt_perf_stop(&perf_ctx, &hw_lhs);
-  popt_perf_start(&perf_ctx);
-  time_batch(scan_rhs, buf, buf_len, iters);
-  popt_perf_stop(&perf_ctx, &hw_rhs);
-  if (hw_lhs.available && hw_rhs.available) {{
-    printf("#HW\\tlhs_cyc=%llu\\tlhs_ins=%llu\\tlhs_brm=%llu\\tlhs_cm=%llu\\trhs_cyc=%llu\\trhs_ins=%llu\\trhs_brm=%llu\\trhs_cm=%llu\\tpin=%d\\n",
-           (unsigned long long)hw_lhs.cycles, (unsigned long long)hw_lhs.instructions,
-           (unsigned long long)hw_lhs.branch_misses, (unsigned long long)hw_lhs.cache_misses,
-           (unsigned long long)hw_rhs.cycles, (unsigned long long)hw_rhs.instructions,
-           (unsigned long long)hw_rhs.branch_misses, (unsigned long long)hw_rhs.cache_misses,
-           perf_ctx.pinned_cpu);
-  }}
-  popt_perf_close(&perf_ctx);
-
-  free(raw);
+    popt_perf_close(&perf_ctx);
+    free(raw);
     return 4;
   }}
 
@@ -336,6 +319,9 @@ def confirm_bench_dir(
     lhs_expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
     safe_byte, hit_byte = _pick_probe_bytes(source, fn_name, use_site, tc)
 
+    step_bytes = int(result.get("n_bytes", 16))
+    if step_bytes not in (16, 32, 64):
+        step_bytes = 16
     records = []
     for idx, cand in enumerate(result.get("verified_candidates", [])):
         patch_raw = cand.get("patch_file")
@@ -357,7 +343,12 @@ def confirm_bench_dir(
             drv_c = tmp / "driver.c"
             drv_bin = tmp / "driver"
             drv_c.write_text(
-                DRIVER_TEMPLATE.format(lhs_expr=lhs_expr, safe_byte=safe_byte, hit_byte=hit_byte),
+                DRIVER_TEMPLATE.format(
+                    lhs_expr=lhs_expr,
+                    safe_byte=safe_byte,
+                    hit_byte=hit_byte,
+                    step_bytes=step_bytes,
+                ),
                 encoding="utf-8",
             )
             perf_inc = tc.repo_root / "benchmarks"
