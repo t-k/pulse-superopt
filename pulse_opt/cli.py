@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from .bench import confirm_bench_dir
+from .build_driver import parse_duration, run_build_driver
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
 from .egraph import EGraph, expr_vars, parse_expr
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
@@ -150,7 +151,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             assert k2_rules is not None
             raw_cands = instantiate_k2_candidates(k2_rules, tc.arch, kind, hit_set, fn_name="pulse_opt_cand")
         else:
-            raw_cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch)
+            raw_cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu)
 
         seen_mc = {lhs.machine_code_sha256}
         ranked: list[tuple[tuple[int, int, int], object, object, dict]] = []
@@ -551,6 +552,46 @@ def cmd_k2_learn(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_build(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    cmd = list(args.compiler_cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("error: pulse-opt build requires a compiler command after '--'", file=sys.stderr)
+        return 4
+    try:
+        budget_sec = parse_duration(args.budget)
+        rc, report = run_build_driver(
+            compiler_cmd=cmd,
+            tc=tc,
+            budget_sec=budget_sec,
+            cached_only=args.cached_only,
+            require_proof=args.require_proof,
+            objective=args.objective,
+            evidence=args.evidence,
+            cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+            profile_path=Path(args.profile) if args.profile else None,
+            target_specs=args.target_fn,
+            report_path=Path(args.report) if args.report else None,
+            passthrough_io=not args.json,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"pulse-opt build (cpu={report['cpu']}, budget={report['budget_sec']}s, "
+            f"cached_only={report['cached_only']}, rc={rc}, elapsed={report['elapsed_sec']}s)"
+        )
+        for d in report["decisions"]:
+            print(f"  {d['fn_name']}: {d['status']} cand={d['candidate']} insns={d['insn_delta']:+d} bytes={d['bytes_delta']:+d}")
+    return rc
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -653,6 +694,23 @@ def main(argv: list[str] | None = None) -> int:
     p_bnc.add_argument("--cpu", default=None)
     p_bnc.add_argument("--json", action="store_true")
 
+    p_bld = sub.add_parser(
+        "build",
+        help="Drop-in verified superoptimization build wrapper (--budget, --cached-only, --profile, --cpu, --objective)",
+    )
+    p_bld.add_argument("--budget", default="10s", help="Optimization time budget (e.g. 10s, 5m, 8h)")
+    p_bld.add_argument("--cached-only", action="store_true", help="Only replay & apply previously proved cache entries (no SAT solver)")
+    p_bld.add_argument("--require-proof", dest="require_proof", action="store_true", default=True, help="Require solver-free F* LRAT replay before applying")
+    p_bld.add_argument("--profile", default=None, help="Hot-function profile (JSON or `perf report --stdio`)")
+    p_bld.add_argument("--cpu", default=None, help="Target CPU microarchitecture (e.g. apple-m5, znver5)")
+    p_bld.add_argument("--objective", default="latency", choices=["latency", "size", "pareto"])
+    p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted"])
+    p_bld.add_argument("--cache-dir", default=None, help="Persistent proof cache directory (default: .pulse-opt-cache)")
+    p_bld.add_argument("--target-fn", action="append", default=[], help="Optional target function name (or fn:use_site)")
+    p_bld.add_argument("--report", default=None, help="Optional path to write popt-build-report-v1 JSON")
+    p_bld.add_argument("--json", action="store_true")
+    p_bld.add_argument("compiler_cmd", nargs=argparse.REMAINDER, help="Wrapped compiler command after '--'")
+
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
         return cmd_inspect(args)
@@ -670,6 +728,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_cegis(args)
     if args.cmd == "bench":
         return cmd_bench(args)
+    if args.cmd == "build":
+        return cmd_build(args)
     return cmd_replay(args)
 
 

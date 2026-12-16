@@ -21,17 +21,20 @@ from .toolchain import Toolchain
 PERF_SCHEMA = "popt-perf-v1"
 
 DRIVER_TEMPLATE = """\
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
+#include "perf_linux.h"
 
 static volatile uint64_t g_sink = 0;
 
 static inline uint64_t now_ns(void) {{
-  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  return popt_now_ns();
 }}
 
 __attribute__((noinline))
@@ -117,7 +120,11 @@ int main(int argc, char **argv) {{
     else if (strcmp(argv[i], "--mixed") == 0) mixed = 1;
   }}
 
+#if defined(__APPLE__)
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+  popt_perf_ctx_t perf_ctx;
+  popt_perf_init(&perf_ctx);
 
   uint8_t *raw = (uint8_t *)malloc(buf_len + 64U);
   if (!raw) return 3;
@@ -132,7 +139,25 @@ int main(int argc, char **argv) {{
 
   if (scan_lhs(buf, buf_len) != scan_rhs(buf, buf_len)) {{
     fprintf(stderr, "MISMATCH between lhs and rhs\\n");
-    free(raw);
+    /* Optional Linux perf_event_open hardware counter summary pass */
+  popt_hw_sample_t hw_lhs, hw_rhs;
+  popt_perf_start(&perf_ctx);
+  time_batch(scan_lhs, buf, buf_len, iters);
+  popt_perf_stop(&perf_ctx, &hw_lhs);
+  popt_perf_start(&perf_ctx);
+  time_batch(scan_rhs, buf, buf_len, iters);
+  popt_perf_stop(&perf_ctx, &hw_rhs);
+  if (hw_lhs.available && hw_rhs.available) {{
+    printf("#HW\\tlhs_cyc=%llu\\tlhs_ins=%llu\\tlhs_brm=%llu\\tlhs_cm=%llu\\trhs_cyc=%llu\\trhs_ins=%llu\\trhs_brm=%llu\\trhs_cm=%llu\\tpin=%d\\n",
+           (unsigned long long)hw_lhs.cycles, (unsigned long long)hw_lhs.instructions,
+           (unsigned long long)hw_lhs.branch_misses, (unsigned long long)hw_lhs.cache_misses,
+           (unsigned long long)hw_rhs.cycles, (unsigned long long)hw_rhs.instructions,
+           (unsigned long long)hw_rhs.branch_misses, (unsigned long long)hw_rhs.cache_misses,
+           perf_ctx.pinned_cpu);
+  }}
+  popt_perf_close(&perf_ctx);
+
+  free(raw);
     return 4;
   }}
 
@@ -167,6 +192,24 @@ int main(int argc, char **argv) {{
            (unsigned long long)lhs_ns, (unsigned long long)rhs_ns);
   }}
 
+  /* Optional Linux perf_event_open hardware counter summary pass */
+  popt_hw_sample_t hw_lhs, hw_rhs;
+  popt_perf_start(&perf_ctx);
+  time_batch(scan_lhs, buf, buf_len, iters);
+  popt_perf_stop(&perf_ctx, &hw_lhs);
+  popt_perf_start(&perf_ctx);
+  time_batch(scan_rhs, buf, buf_len, iters);
+  popt_perf_stop(&perf_ctx, &hw_rhs);
+  if (hw_lhs.available && hw_rhs.available) {{
+    printf("#HW\\tlhs_cyc=%llu\\tlhs_ins=%llu\\tlhs_brm=%llu\\tlhs_cm=%llu\\trhs_cyc=%llu\\trhs_ins=%llu\\trhs_brm=%llu\\trhs_cm=%llu\\tpin=%d\\n",
+           (unsigned long long)hw_lhs.cycles, (unsigned long long)hw_lhs.instructions,
+           (unsigned long long)hw_lhs.branch_misses, (unsigned long long)hw_lhs.cache_misses,
+           (unsigned long long)hw_rhs.cycles, (unsigned long long)hw_rhs.instructions,
+           (unsigned long long)hw_rhs.branch_misses, (unsigned long long)hw_rhs.cache_misses,
+           perf_ctx.pinned_cpu);
+  }}
+  popt_perf_close(&perf_ctx);
+
   free(raw);
   return 0;
 }}
@@ -175,7 +218,32 @@ int main(int argc, char **argv) {{
 
 def _analyze_tsv(tsv: str, seed: int) -> dict:
     rows = []
+    hw_counters: dict[str, int | float] | None = None
     for line in tsv.strip().splitlines()[1:]:
+        if line.startswith("#HW\t"):
+            kv = {}
+            for tok in line.split("\t")[1:]:
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    kv[k] = int(v)
+            if "lhs_cyc" in kv and "rhs_cyc" in kv:
+                lhs_ipc = round(kv["lhs_ins"] / kv["lhs_cyc"], 3) if kv["lhs_cyc"] > 0 else 0.0
+                rhs_ipc = round(kv["rhs_ins"] / kv["rhs_cyc"], 3) if kv["rhs_cyc"] > 0 else 0.0
+                hw_counters = {
+                    "counter_source": "linux_perf_event_open",
+                    "lhs_cycles": kv["lhs_cyc"],
+                    "lhs_instructions": kv["lhs_ins"],
+                    "lhs_branch_misses": kv["lhs_brm"],
+                    "lhs_cache_misses": kv["lhs_cm"],
+                    "lhs_ipc": lhs_ipc,
+                    "rhs_cycles": kv["rhs_cyc"],
+                    "rhs_instructions": kv["rhs_ins"],
+                    "rhs_branch_misses": kv["rhs_brm"],
+                    "rhs_cache_misses": kv["rhs_cm"],
+                    "rhs_ipc": rhs_ipc,
+                    "pinned_cpu": kv.get("pin", -1),
+                }
+            continue
         p = line.split("\t")
         if len(p) >= 5:
             rows.append(
@@ -208,14 +276,18 @@ def _analyze_tsv(tsv: str, seed: int) -> dict:
     ci_lo = (math.exp(boots[50]) - 1.0) * 100.0
     ci_hi = (math.exp(boots[1950]) - 1.0) * 100.0
     status = "WIN" if (pt >= 3.0 and ci_lo >= 1.0) else "NO_WIN"
-    return {
+    res_dict = {
         "status": status,
         "speedup_pct": round(pt, 2),
         "ci95_lo_pct": round(ci_lo, 2),
         "ci95_hi_pct": round(ci_hi, 2),
         "drop_rate": round(drop_rate, 4),
         "kept_blocks": len(kept),
+        "counter_source": hw_counters["counter_source"] if hw_counters else "monotonic_timer",
     }
+    if hw_counters:
+        res_dict["hw_counters"] = hw_counters
+    return res_dict
 
 
 def _pick_probe_bytes(source: Path, fn_name: str, use_site: str, tc: Toolchain) -> tuple[int, int]:
@@ -292,6 +364,7 @@ def confirm_bench_dir(
                 tc.clang_base_flags()
                 + [
                     f"-I{source.parent}",
+                    f"-I{tc.repo_root / 'benchmarks'}",
                     "-include",
                     str(source),
                     "-include",

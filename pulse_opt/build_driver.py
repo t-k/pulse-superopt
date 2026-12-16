@@ -1,0 +1,828 @@
+"""Drop-in `pulse-opt build` driver with budget control, profile prioritization, and persistent proof cache.
+
+Security & soundness invariants:
+- Original user source files are NEVER modified in place; verified patches are applied into
+  a private temporary copy with `#line 1 "<orig>"` and `-iquote <orig_dir>` (and explicit
+  `-o <stem>.o` when `-c` is used without `-o`) so include resolution, `__FILE__`, and output
+  object names match the original compiler invocation.
+- Preprocessor flags (`-D`, `-U`, `-I`, `-iquote`, `-include`) are forwarded to proof
+  compilation AND bound into the cache key via preprocessed source hash (`clang -E`).
+- Every cached entry used under `--require-proof` (default True) is cryptographically bound
+  to BOTH the current LHS IR and the cached candidate C IR: the driver derives the bundle
+  path strictly from the cache key, replays the bundle solver-free, and verifies that
+  `sha256(lhs.ll) == sha256(bundle/a.ll)`, `sha256(rhs.ll) == sha256(bundle/b.ll)`, and
+  `manifest.footprint` matches the requested evidence mode.
+- `--cached-only` never invokes any SAT solver or synthesizer.
+- Cache directory & report output reject symlinks (`O_NOFOLLOW` / ancestor checks) and use
+  `fcntl.flock` + atomic replace.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
+from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
+from .ir_pipeline import (
+    USE_SITE_EXPRESSIONS,
+    KernelArtifact,
+    compare_artifacts,
+    compile_kernel,
+    validate_c_identifier,
+)
+from .k2_store import pareto_frontier
+from .toolchain import Toolchain
+
+CACHE_SCHEMA = "popt-proof-cache-v1"
+REPORT_SCHEMA = "popt-build-report-v1"
+
+# Compiler flags that consume the next argv token (so a following `.c` filename is NOT a source input)
+_FLAGS_WITH_ARG = frozenset({
+    "-o", "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros",
+    "-D", "-U", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-x", "-Xclang", "-mllvm",
+})
+_PASSTHROUGH_ONLY_FLAGS = frozenset({"-E", "-M", "-MM", "-fsyntax-only"})
+
+
+def parse_duration(spec: str) -> float:
+    """Parse duration string such as '500ms', '10s', '5m', '2h' into seconds."""
+    s = spec.strip().lower()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(ms|s|m|h)?", s)
+    if not m:
+        raise ValueError(f"invalid duration: {spec!r} (expected e.g. 10s, 5m, 2h, 500ms)")
+    val = float(m.group(1))
+    unit = m.group(2) or "s"
+    if val < 0:
+        raise ValueError(f"duration must be non-negative: {spec!r}")
+    mult = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}[unit]
+    return val * mult
+
+
+def parse_profile(path: Path) -> dict[str, float]:
+    """Parse hot-function weights from JSON (`{"functions": {"fn": w}}`) or `perf report --stdio`."""
+    _check_no_symlinks_in_path(path)
+    raw = path.read_text(encoding="utf-8")
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        data = json.loads(stripped)
+        if not isinstance(data, dict):
+            raise ValueError("profile JSON must be an object")
+        fns = data.get("functions", data)
+        if not isinstance(fns, dict):
+            raise ValueError("profile JSON 'functions' must be an object")
+        out: dict[str, float] = {}
+        for k, v in fns.items():
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[k] = float(v)
+        return out
+
+    out = {}
+    for line in raw.splitlines():
+        m = re.match(r"^\s*(\d+(?:\.\d+)?)%\s+\S+\s+\S+\s+\[\.\]\s+([A-Za-z_][A-Za-z0-9_]*)", line)
+        if m:
+            pct = float(m.group(1))
+            fn = m.group(2)
+            out[fn] = max(out.get(fn, 0.0), pct)
+    return out
+
+
+def _mask_c_comments_and_strings(src: str) -> str:
+    """Replace C comments and string/char literal bodies with spaces (preserving exact indices)."""
+    out = list(src)
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n and src[i] != "\n":
+                out[i] = " "
+                i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] != "\n":
+                    out[i] = " "
+                i += 1
+            if i + 1 < n:
+                out[i] = " "
+                out[i + 1] = " "
+                i += 2
+            else:
+                break
+        elif ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                elif src[i] == quote:
+                    i += 1
+                    break
+                else:
+                    if src[i] != "\n":
+                        out[i] = " "
+                    i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def discover_ptr16_functions(src_text: str) -> list[str]:
+    """Discover 32-bit/bool C functions taking `(const uint8_t *...)` (ignoring comments/strings and 64-bit `size_t`)."""
+    masked = _mask_c_comments_and_strings(src_text)
+    pattern = re.compile(
+        r"(?:static\s+inline|static|extern)?\s*(?:int|uint32_t|bool)\s+"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*const\s+uint8_t\s*\*\s*[A-Za-z_][A-Za-z0-9_]*\s*\)\s*\{"
+    )
+    found: list[str] = []
+    for m in pattern.finditer(masked):
+        fn = m.group(1)
+        if fn not in found:
+            found.append(fn)
+    return found
+
+
+def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) -> str:
+    """Replace the unique definition of `fn_name` using comment/string-masked C lexing.
+
+    Refuses to patch (raises ValueError) if 0 or >1 definitions exist (e.g. `#ifdef` duplicates).
+    """
+    masked = _mask_c_comments_and_strings(src_text)
+    sig_re = re.compile(
+        rf"((?:static\s+inline|static|extern)?\s*(?:int|uint32_t|bool)\s+{re.escape(fn_name)}\s*\([^)]*\)\s*)\{{"
+    )
+    matches = list(sig_re.finditer(masked))
+    if len(matches) != 1:
+        raise ValueError(f"expected unique definition of {fn_name!r}, found {len(matches)}")
+    m = matches[0]
+    open_brace = m.end() - 1
+    depth = 0
+    end_idx = -1
+    for i in range(open_brace, len(masked)):
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_idx = i + 1
+                break
+    if end_idx < 0:
+        raise ValueError(f"unbalanced braces in definition of {fn_name!r}")
+
+    c_open = new_body_fn_c.find("{")
+    c_close = new_body_fn_c.rfind("}")
+    if c_open < 0 or c_close <= c_open:
+        raise ValueError("malformed candidate C function body")
+    cand_body = new_body_fn_c[c_open : c_close + 1]
+
+    prefix = ""
+    for hdr in ("<arm_neon.h>", "<emmintrin.h>", "<immintrin.h>", "<string.h>"):
+        inc = f"#include {hdr}"
+        if inc in new_body_fn_c and inc not in masked:
+            prefix += inc + "\n"
+
+    sig_head = src_text[m.start(1) : m.end(1)]
+    pm = re.search(r"const\s+uint8_t\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)", sig_head)
+    if pm and pm.group(1) != "p":
+        orig_param = pm.group(1)
+        cand_body = re.sub(r"\bp\b", orig_param, cand_body)
+
+    return prefix + src_text[:open_brace] + cand_body + src_text[end_idx:]
+
+
+def _toolchain_fingerprint(tc: Toolchain) -> str:
+    h = hashlib.sha256()
+    h.update(f"{tc.cpu}:{tc.arch}:{tc.clang}".encode("utf-8"))
+    for rel in ("build/pequiv", "build/pair-checker"):
+        p = tc.pulse_equiv_root / rel
+        if p.is_file():
+            h.update(hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()[:16]
+
+
+def _open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
+    return os.open(str(path), flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+
+
+class ProofCache:
+    """Persistent, flock-protected, symlink-safe proof cache storing verified candidate C + pequiv bundles."""
+
+    def __init__(self, cache_dir: Path) -> None:
+        _check_no_symlinks_in_path(cache_dir)
+        self.root = cache_dir
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.index_path = self.root / "index.json"
+        self.lock_path = self.root / ".lock"
+        self.bundles_dir = self.root / "bundles"
+        if self.bundles_dir.is_symlink():
+            raise ValueError(f"refusing symlink bundles dir: {self.bundles_dir}")
+        self.bundles_dir.mkdir(exist_ok=True)
+        if self.lock_path.is_symlink():
+            raise ValueError(f"refusing symlink lock file: {self.lock_path}")
+
+    @staticmethod
+    def make_key(
+        pp_sha256: str,
+        fn_name: str,
+        use_site: str,
+        cpu: str,
+        objective: str,
+        evidence: str,
+        tc_fp: str,
+    ) -> str:
+        raw = f"{pp_sha256}|{fn_name}|{use_site}|{cpu}|{objective}|{evidence}|{tc_fp}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def bundle_path_for_key(self, key: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{24}", key):
+            raise ValueError(f"invalid cache key: {key!r}")
+        return self.bundles_dir / key
+
+    def _read_index_unlocked(self) -> dict:
+        if not self.index_path.exists():
+            return {"schema": CACHE_SCHEMA, "entries": {}}
+        fd = _open_nofollow(self.index_path, os.O_RDONLY)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or data.get("schema") != CACHE_SCHEMA or not isinstance(data.get("entries"), dict):
+            raise ValueError("corrupted proof cache index")
+        return data
+
+    def _write_index_unlocked(self, data: dict) -> None:
+        fd, tmp_name = tempfile.mkstemp(prefix=".index.", suffix=".tmp", dir=str(self.root))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, sort_keys=True)
+            os.replace(tmp_name, self.index_path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+
+    def lookup(self, key: str) -> dict | None:
+        fd = _open_nofollow(self.lock_path, os.O_CREAT | os.O_RDWR)
+        with os.fdopen(fd, "r+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+            try:
+                idx = self._read_index_unlocked()
+                entry = idx["entries"].get(key)
+                return dict(entry) if isinstance(entry, dict) else None
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def store(self, key: str, entry: dict, staged_bundle: Path) -> Path:
+        target_bundle = self.bundle_path_for_key(key)
+        fd = _open_nofollow(self.lock_path, os.O_CREAT | os.O_RDWR)
+        with os.fdopen(fd, "r+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                published = publish_bundle_dir(staged_bundle, target_bundle, force=True)
+                idx = self._read_index_unlocked()
+                stored = dict(entry)
+                stored["cache_key"] = key
+                idx["entries"][key] = stored
+                self._write_index_unlocked(idx)
+                return published
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _canonical_ir_sha256(ll_path: Path) -> str:
+    """Hash LLVM IR ignoring only temp-path header lines (`; ModuleID =` and `source_filename =`)."""
+    lines = [
+        line
+        for line in ll_path.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("; ModuleID = ") and not line.startswith("source_filename = ")
+    ]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def _replay_and_bind_bundle(
+    bundle_dir: Path,
+    lhs_ll_path: Path,
+    rhs_ll_path: Path,
+    expected_fp_mode: str,
+    tc: Toolchain,
+    timeout: int = 15,
+) -> bool:
+    """Replay bundle solver-free AND cryptographically bind (lhs.ll, rhs.ll, footprint) to bundle."""
+    if not bundle_dir.is_dir() or bundle_dir.is_symlink():
+        return False
+    manifest_p = bundle_dir / "manifest.json"
+    a_ll_p = bundle_dir / "a.ll"
+    b_ll_p = bundle_dir / "b.ll"
+    if not (manifest_p.is_file() and a_ll_p.is_file() and b_ll_p.is_file()):
+        return False
+    if manifest_p.is_symlink() or a_ll_p.is_symlink() or b_ll_p.is_symlink():
+        return False
+
+    # 1. Verify current LHS IR and candidate RHS IR match bundle a.ll / b.ll (modulo temp-dir header lines)
+    if _canonical_ir_sha256(lhs_ll_path) != _canonical_ir_sha256(a_ll_p):
+        return False
+    if _canonical_ir_sha256(rhs_ll_path) != _canonical_ir_sha256(b_ll_p):
+        return False
+
+    # 2. Verify manifest footprint mode matches requested evidence mode
+    try:
+        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+        if manifest.get("footprint") != expected_fp_mode:
+            return False
+    except Exception:
+        return False
+
+    # 3. Replay F* LRAT proof completely solver-free
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    env_nosolver = dict(os.environ)
+    env_nosolver["PATH"] = "/usr/bin:/bin"
+    res = _run_bounded(
+        [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(bundle_dir)],
+        timeout=timeout,
+        env=env_nosolver,
+    )
+    return (not res.timed_out) and res.returncode == 0 and ("verdict: Equal (replayed)" in res.stdout)
+
+
+@dataclass(frozen=True)
+class BuildDecision:
+    fn_name: str
+    use_site: str
+    status: str  # "cache_hit_applied", "synthesized_applied", "verified_not_patched", "cache_miss_skipped", "budget_exhausted", "no_winner"
+    candidate: str | None
+    insn_delta: int
+    bytes_delta: int
+    bundle_dir: str | None
+
+
+def _prove_and_stage_candidate(
+    lhs_art: KernelArtifact,
+    rhs_art: KernelArtifact,
+    fp_mode: str,
+    tc: Toolchain,
+    staged_bundle: Path,
+    timeout: int = 20,
+) -> tuple[bool, str]:
+    """Prove LHS vs candidate via F* Footprint + PulseEquiv LRAT and replay solver-free."""
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    p_res = _run_bounded(
+        [
+            sys.executable,
+            str(bundle_tool),
+            "--root",
+            str(tc.pulse_equiv_root),
+            "prove-pair",
+            "--a",
+            str(lhs_art.ll_path),
+            lhs_art.wrapper_symbol,
+            "--b",
+            str(rhs_art.ll_path),
+            rhs_art.wrapper_symbol,
+            "--bytes",
+            "16",
+            "--fuel",
+            "64",
+            "--footprint",
+            fp_mode,
+            "--emit-bundle",
+            str(staged_bundle),
+        ],
+        timeout=timeout,
+    )
+    if p_res.timed_out:
+        return False, "proof timeout"
+    out = (p_res.stdout + "\n" + p_res.stderr).strip()
+    if p_res.returncode == 0 and "verdict: Equal (checked)" in out:
+        if _replay_and_bind_bundle(staged_bundle, Path(lhs_art.ll_path), Path(rhs_art.ll_path), fp_mode, tc):
+            return True, "Equal (checked+replayed)"
+        return False, "replay failed"
+    return False, out.splitlines()[-1] if out else f"exit={p_res.returncode}"
+
+
+def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]], list[Path], list[str], bool, bool, bool]:
+    """Extract C source inputs, include dirs, preprocessor flags, passthrough flag, -c flag, and -o presence."""
+    c_indices: list[tuple[int, Path]] = []
+    include_dirs: list[Path] = []
+    pp_flags: list[str] = []
+    passthrough_only = False
+    has_compile_only = False
+    has_output_flag = False
+
+    i = 1
+    while i < len(compiler_cmd):
+        tok = compiler_cmd[i]
+        if tok in _PASSTHROUGH_ONLY_FLAGS:
+            passthrough_only = True
+            i += 1
+            continue
+        if tok == "-c":
+            has_compile_only = True
+            i += 1
+            continue
+        if tok == "-o":
+            has_output_flag = True
+            i += 2
+            continue
+        if tok.startswith("-o") and len(tok) > 2:
+            has_output_flag = True
+            i += 1
+            continue
+        if tok in ("-I", "-iquote", "-isystem") and i + 1 < len(compiler_cmd):
+            val = compiler_cmd[i + 1]
+            if tok == "-I":
+                include_dirs.append(Path(val).resolve())
+            else:
+                pp_flags.extend([tok, val])
+            i += 2
+            continue
+        if tok.startswith("-I") and len(tok) > 2:
+            include_dirs.append(Path(tok[2:]).resolve())
+            i += 1
+            continue
+        if tok in ("-D", "-U", "-include") and i + 1 < len(compiler_cmd):
+            pp_flags.extend([tok, compiler_cmd[i + 1]])
+            i += 2
+            continue
+        if tok.startswith(("-D", "-U")) and len(tok) > 2:
+            pp_flags.append(tok)
+            i += 1
+            continue
+        if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
+            i += 2
+            continue
+        if not tok.startswith("-") and tok.endswith(".c"):
+            p = Path(tok)
+            if p.is_file():
+                c_indices.append((i, p.resolve()))
+        i += 1
+
+    return c_indices, include_dirs, pp_flags, passthrough_only, has_compile_only, has_output_flag
+
+
+def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain) -> str:
+    """Hash the preprocessed translation unit (binds headers + `-D`/`-U` into the cache key)."""
+    cmd = [str(tc.clang)]
+    if tc.sdk_path:
+        cmd.extend(["-isysroot", tc.sdk_path])
+    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", str(src_path)])
+    res = _run_bounded(cmd, timeout=15)
+    if res.returncode == 0 and not res.timed_out:
+        return hashlib.sha256(res.stdout.encode("utf-8")).hexdigest()
+    # Fallback to raw source + pp_flags hash
+    h = hashlib.sha256(src_path.read_bytes())
+    h.update("\0".join(pp_flags).encode("utf-8"))
+    return h.hexdigest()
+
+
+def run_build_driver(
+    compiler_cmd: list[str],
+    tc: Toolchain,
+    *,
+    budget_sec: float = 10.0,
+    cached_only: bool = False,
+    require_proof: bool = True,
+    objective: str = "latency",
+    evidence: str = "lhs-implied",
+    cache_dir: Path | None = None,
+    profile_path: Path | None = None,
+    target_specs: list[str] | None = None,
+    report_path: Path | None = None,
+    passthrough_io: bool = True,
+) -> tuple[int, dict]:
+    """Run drop-in verified superoptimization build wrapping `compiler_cmd`."""
+    if not compiler_cmd:
+        raise ValueError("compiler command cannot be empty")
+    if report_path is not None:
+        _check_no_symlinks_in_path(report_path)
+
+    weights = parse_profile(profile_path) if profile_path else {}
+    cache = ProofCache(cache_dir or (Path.cwd() / ".pulse-opt-cache"))
+    tc_fp = _toolchain_fingerprint(tc)
+    fp_mode = "lhs-implied" if evidence == "lhs-implied" else "window"
+
+    c_indices, include_dirs, pp_flags, passthrough_only, has_compile_only, has_output_flag = _parse_compiler_argv(compiler_cmd)
+
+    explicit_targets: list[tuple[str, str]] = []
+    for spec in target_specs or []:
+        if ":" in spec:
+            fn, us = spec.split(":", 1)
+        else:
+            fn, us = spec, "none"
+        validate_c_identifier(fn, "target-fn")
+        if us not in USE_SITE_EXPRESSIONS:
+            raise ValueError(f"invalid use-site {us!r} in --target-fn")
+        explicit_targets.append((fn, us))
+
+    start_t = time.monotonic()
+    deadline = start_t + budget_sec
+    decisions: list[BuildDecision] = []
+    patched_cmd = list(compiler_cmd)
+
+    with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
+        tmp = Path(tmp_str)
+        if not passthrough_only:
+            for arg_idx, src_path in c_indices:
+                src_text = src_path.read_text(encoding="utf-8")
+                pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tc)
+                if explicit_targets:
+                    targets = list(explicit_targets)
+                else:
+                    targets = [(fn, "none") for fn in discover_ptr16_functions(src_text)]
+                targets.sort(key=lambda t: weights.get(t[0], 0.0), reverse=True)
+
+                cur_text = src_text
+                modified = False
+                eff_includes = [src_path.parent] + include_dirs
+
+                for fn_name, use_site in targets:
+                    fn_tmp = tmp / f"work_{arg_idx}_{fn_name}"
+                    fn_tmp.mkdir(parents=True, exist_ok=True)
+                    shadow_src = re.sub(
+                        rf"(static\s+(?:inline\s+)?)(?=(?:int|uint32_t|bool)\s+{re.escape(fn_name)}\s*\()",
+                        r"static __attribute__((always_inline)) inline ",
+                        src_text,
+                        count=1,
+                    )
+                    src_shadow = fn_tmp / f"shadow_{src_path.name}"
+                    escaped_orig_s = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
+                    src_shadow.write_text(
+                        f'#define main _popt_shadowed_main\n#line 1 "{escaped_orig_s}"\n' + shadow_src + "\n#undef main\n",
+                        encoding="utf-8",
+                    )
+
+                    cache_key = cache.make_key(pp_sha, fn_name, use_site, tc.cpu, objective, evidence, tc_fp)
+                    cached = cache.lookup(cache_key)
+                    if cached is not None:
+                        b_dir = cache.bundle_path_for_key(cache_key)
+                        proof_ok = True
+                        if require_proof:
+                            try:
+                                lhs_art = compile_kernel(
+                                    source_path=src_shadow,
+                                    fn_name=fn_name,
+                                    use_site=use_site,
+                                    out_dir=fn_tmp / "cache_lhs",
+                                    toolchain=tc,
+                                    include_dirs=eff_includes,
+                                    wrapper_sym="pulse_opt_target",
+                                    extra_flags=pp_flags,
+                                )
+                                c_hdr = fn_tmp / "cache_rhs.h"
+                                c_hdr.write_text(str(cached.get("c_code", "")), encoding="utf-8")
+                                rhs_art = compile_kernel(
+                                    source_path=c_hdr,
+                                    fn_name="pulse_opt_cand",
+                                    use_site="none",
+                                    out_dir=fn_tmp / "cache_rhs",
+                                    toolchain=tc,
+                                    wrapper_sym="pulse_opt_target",
+                                )
+                                proof_ok = _replay_and_bind_bundle(
+                                    b_dir,
+                                    Path(lhs_art.ll_path),
+                                    Path(rhs_art.ll_path),
+                                    fp_mode,
+                                    tc,
+                                )
+                            except Exception:
+                                proof_ok = False
+                        if proof_ok:
+                            if use_site == "none":
+                                try:
+                                    cur_text = _replace_c_function_body(cur_text, fn_name, cached["c_code"])
+                                    modified = True
+                                    status = "cache_hit_applied"
+                                except ValueError:
+                                    status = "verified_not_patched"
+                            else:
+                                status = "verified_not_patched"
+                            decisions.append(
+                                BuildDecision(
+                                    fn_name=fn_name,
+                                    use_site=use_site,
+                                    status=status,
+                                    candidate=cached["candidate"],
+                                    insn_delta=int(cached["insn_delta"]),
+                                    bytes_delta=int(cached["bytes_delta"]),
+                                    bundle_dir=str(b_dir),
+                                )
+                            )
+                            continue
+
+                    if cached_only:
+                        decisions.append(BuildDecision(fn_name, use_site, "cache_miss_skipped", None, 0, 0, None))
+                        continue
+
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.5:
+                        decisions.append(BuildDecision(fn_name, use_site, "budget_exhausted", None, 0, 0, None))
+                        continue
+
+                    try:
+                        lhs_art = compile_kernel(
+                            source_path=src_shadow,
+                            fn_name=fn_name,
+                            use_site=use_site,
+                            out_dir=fn_tmp / "lhs",
+                            toolchain=tc,
+                            include_dirs=eff_includes,
+                            wrapper_sym="pulse_opt_target",
+                            extra_flags=pp_flags,
+                        )
+                        kind, hit_set = extract_byte_truth_table(
+                            src_shadow, fn_name, use_site, tc, include_dirs=eff_includes, extra_flags=pp_flags
+                        )
+                    except Exception:
+                        decisions.append(BuildDecision(fn_name, use_site, "no_winner", None, 0, 0, None))
+                        continue
+
+                    cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu)
+                    shortlist: list[tuple[CandidateSpec, KernelArtifact, dict]] = []
+                    for c_idx, cand in enumerate(cands):
+                        c_hdr = fn_tmp / f"cand_{c_idx}_{cand.name}.h"
+                        c_hdr.write_text(cand.c_code, encoding="utf-8")
+                        try:
+                            rhs_art = compile_kernel(
+                                source_path=c_hdr,
+                                fn_name="pulse_opt_cand",
+                                use_site="none",
+                                out_dir=fn_tmp / f"rhs_{c_idx}",
+                                toolchain=tc,
+                                wrapper_sym="pulse_opt_target",
+                            )
+                        except Exception:
+                            continue
+                        cmp = compare_artifacts(lhs_art, rhs_art)
+                        if cmp["backend_undo"]:
+                            continue
+                        if cmp["insn_delta"] < 0 or cmp["code_bytes_delta"] < 0 or cmp["vec_gpr_xfer_delta"] < 0:
+                            shortlist.append((cand, rhs_art, cmp))
+
+                    shortlist.sort(key=lambda x: (x[2]["insn_delta"], x[2]["code_bytes_delta"], x[2]["vec_gpr_xfer_delta"]))
+
+                    verified_rows: list[dict] = []
+                    for cand, rhs_art, cmp in shortlist[:4]:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.5:
+                            break
+                        staged = fn_tmp / f"bundle_{cand.name}"
+                        ok, _verdict = _prove_and_stage_candidate(
+                            lhs_art,
+                            rhs_art,
+                            fp_mode,
+                            tc,
+                            staged,
+                            timeout=max(1, int(min(20.0, rem))),
+                        )
+                        if ok:
+                            verified_rows.append(
+                                {
+                                    "name": cand.name,
+                                    "cand": cand,
+                                    "staged": staged,
+                                    "comparison": cmp,
+                                    "features": {
+                                        "insn_count": rhs_art.features.insn_count,
+                                        "code_bytes": rhs_art.features.code_bytes,
+                                        "vec_gpr_xfers": rhs_art.features.vec_gpr_xfers,
+                                        "branch_count": rhs_art.features.branch_count,
+                                    },
+                                }
+                            )
+
+                    if not verified_rows:
+                        decisions.append(BuildDecision(fn_name, use_site, "no_winner", None, 0, 0, None))
+                        continue
+
+                    if objective == "size":
+                        verified_rows.sort(key=lambda r: (r["features"]["code_bytes"], r["features"]["insn_count"]))
+                        win = verified_rows[0]
+                    elif objective == "pareto":
+                        pairs = [
+                            (
+                                (r["features"]["insn_count"], r["features"]["code_bytes"], r["features"]["vec_gpr_xfers"]),
+                                r,
+                            )
+                            for r in verified_rows
+                        ]
+                        win = pareto_frontier(pairs)[0][1]
+                    else:
+                        verified_rows.sort(
+                            key=lambda r: (r["features"]["insn_count"], r["features"]["vec_gpr_xfers"], r["features"]["code_bytes"])
+                        )
+                        win = verified_rows[0]
+
+                    w_cand: CandidateSpec = win["cand"]
+                    w_staged: Path = win["staged"]
+                    insn_delta = int(win["comparison"]["insn_delta"])
+                    bytes_delta = int(win["comparison"]["code_bytes_delta"])
+
+                    published = cache.store(
+                        cache_key,
+                        {
+                            "fn_name": fn_name,
+                            "use_site": use_site,
+                            "cpu": tc.cpu,
+                            "objective": objective,
+                            "evidence": evidence,
+                            "candidate": w_cand.name,
+                            "c_code": w_cand.c_code,
+                            "insn_delta": insn_delta,
+                            "bytes_delta": bytes_delta,
+                        },
+                        w_staged,
+                    )
+                    if use_site == "none":
+                        try:
+                            cur_text = _replace_c_function_body(cur_text, fn_name, w_cand.c_code)
+                            modified = True
+                            status = "synthesized_applied"
+                        except ValueError:
+                            status = "verified_not_patched"
+                    else:
+                        status = "verified_not_patched"
+                    decisions.append(
+                        BuildDecision(
+                            fn_name=fn_name,
+                            use_site=use_site,
+                            status=status,
+                            candidate=w_cand.name,
+                            insn_delta=insn_delta,
+                            bytes_delta=bytes_delta,
+                            bundle_dir=str(published),
+                        )
+                    )
+
+                if modified:
+                    patched_src = tmp / f"patched_{arg_idx}_{src_path.name}"
+                    # Preserve __FILE__ and relative quote-includes from original source directory
+                    escaped_orig = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
+                    patched_src.write_text(f'#line 1 "{escaped_orig}"\n' + cur_text, encoding="utf-8")
+                    patched_cmd[arg_idx] = str(patched_src)
+                    patched_cmd.insert(1, f"-iquote{src_path.parent}")
+                    # If `-c` without `-o`, preserve default `<stem>.o` output filename
+                    if has_compile_only and not has_output_flag and len(c_indices) == 1:
+                        patched_cmd.extend(["-o", f"{src_path.stem}.o"])
+
+        # Execute the wrapped user compiler command without arbitrary short timeout
+        if passthrough_io:
+            c_proc = subprocess.run(patched_cmd, check=False)
+            c_rc = c_proc.returncode
+            c_stderr = ""
+        else:
+            c_proc = subprocess.run(patched_cmd, capture_output=True, text=True, check=False)
+            c_rc = c_proc.returncode
+            c_stderr = c_proc.stderr.strip()[:500]
+
+    elapsed = round(time.monotonic() - start_t, 3)
+    report = {
+        "schema": REPORT_SCHEMA,
+        "cpu": tc.cpu,
+        "arch": tc.arch,
+        "objective": objective,
+        "budget_sec": budget_sec,
+        "cached_only": cached_only,
+        "require_proof": require_proof,
+        "elapsed_sec": elapsed,
+        "compiler_rc": c_rc,
+        "compiler_stderr": c_stderr,
+        "decisions": [
+            {
+                "fn_name": d.fn_name,
+                "use_site": d.use_site,
+                "status": d.status,
+                "candidate": d.candidate,
+                "insn_delta": d.insn_delta,
+                "bytes_delta": d.bytes_delta,
+                "bundle_dir": d.bundle_dir,
+            }
+            for d in decisions
+        ],
+    }
+    if report_path is not None:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_rep = tempfile.mkstemp(prefix=f".{report_path.name}.", suffix=".tmp", dir=str(report_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(report, fh, indent=2)
+            os.replace(tmp_rep, report_path)
+        except BaseException:
+            Path(tmp_rep).unlink(missing_ok=True)
+            raise
+
+    return c_rc, report

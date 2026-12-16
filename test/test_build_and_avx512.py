@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Tests for Extension 2 (drop-in `pulse-opt build` + ProofCache) and Extension 3 (Zen 5 AVX-512 + perf_linux.h).
+
+Executes all rows of build/pict/build_avx512.tsv and additionally verifies:
+- cryptographic cache binding: tampering `index.json` `c_code` (with valid bundle) is rejected
+- `-D` macro / header change invalidates stale cache and proves the active branch
+- comment/string `{` `}` inside C function bodies & local `#include "local_helper.h"`
+- `--objective pareto` selection and `-E` preprocessor passthrough
+- Zen 5 AVX-512 (`avx512_insns > 0`, EVEX) vs AVX2 (`x86-64-v3`, `avx512_insns == 0`)
+- `benchmarks/perf_linux.h` compile/run + Linux `perf_event_open` `#HW` TSV parser
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+BIN = REPO / "bin" / "pulse-opt"
+PICT_TSV = REPO / "build" / "pict" / "build_avx512.tsv"
+
+sys.path.insert(0, str(REPO))
+from pulse_opt.bench import _analyze_tsv  # noqa: E402
+from pulse_opt.build_driver import parse_duration, parse_profile  # noqa: E402
+from pulse_opt.toolchain import load_toolchain  # noqa: E402
+
+LOCAL_HELPER_H = """\
+#ifndef LOCAL_HELPER_H
+#define LOCAL_HELPER_H
+#ifndef ASCII_THRESH
+#define ASCII_THRESH 0x80U
+#endif
+#endif
+"""
+
+SAMPLE_APP_C = """\
+#include <stdint.h>
+#include <stdio.h>
+#include "local_helper.h"
+
+/* comment with fake function: static uint32_t fake_fn(const uint8_t *p) { return 0; } */
+static uint32_t app_scan_ascii16(const uint8_t *buf) {
+  /* comment containing brace } and string "}" */
+  const char *marker = "brace } inside string";
+  (void)marker;
+  for (int i = 0; i < 16; i++) {
+    if (buf[i] >= ASCII_THRESH) return 1U;
+  }
+  return 0U;
+}
+
+static uint32_t app_scan_json16(const uint8_t *buf) {
+  for (int i = 0; i < 16; i++) {
+    uint8_t c = buf[i];
+    if (c == 0x22U || c == 0x5CU || c < 0x20U) return 1U;
+  }
+  return 0U;
+}
+
+int main(void) {
+  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};
+  uint8_t non_ascii[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};
+  uint8_t quote[16] = {'a','b','c','d','"','f','g','h','i','j','k','l','m','n','o','p'};
+  if (app_scan_ascii16(clean) != 0U) return 1;
+  if (app_scan_ascii16(non_ascii) != 1U) return 2;
+  if (app_scan_json16(clean) != 0U) return 3;
+  if (app_scan_json16(quote) != 1U) return 4;
+  printf("APP_OK %s\\n", __FILE__);
+  return 0;
+}
+"""
+
+
+def _ensure_pict_rows() -> list[dict[str, str]]:
+    if not PICT_TSV.is_file():
+        PICT_TSV.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            [
+                "pict",
+                str(REPO / "verification" / "pict" / "build_avx512.pict"),
+                f"/e:{REPO / 'verification' / 'pict' / 'build_avx512.seed.tsv'}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        PICT_TSV.write_text(res.stdout, encoding="utf-8")
+    with PICT_TSV.open("r", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh, delimiter="\t"))
+
+
+def main() -> int:
+    tc_m5 = load_toolchain(cpu_override="apple-m5")
+    tc_z5 = load_toolchain(cpu_override="znver5")
+    env_nosolver = dict(os.environ)
+    env_nosolver["PATH"] = "/usr/bin:/bin"
+
+    assert parse_duration("500ms") == 0.5
+    assert parse_duration("10s") == 10.0
+    assert parse_duration("5m") == 300.0
+    assert parse_duration("2h") == 7200.0
+
+    with tempfile.TemporaryDirectory(prefix="popt-ext23-") as tmp_str:
+        tmp = Path(tmp_str)
+        (tmp / "local_helper.h").write_text(LOCAL_HELPER_H, encoding="utf-8")
+        app_c = tmp / "app.c"
+        app_c.write_text(SAMPLE_APP_C, encoding="utf-8")
+        orig_bytes = app_c.read_bytes()
+
+        prof_json = tmp / "prof.json"
+        prof_json.write_text(json.dumps({"functions": {"app_scan_json16": 92.5, "app_scan_ascii16": 7.5}}), encoding="utf-8")
+        prof_perf = tmp / "perf.txt"
+        prof_perf.write_text(
+            "# Overhead  Command  Shared Object  Symbol\n"
+            "    64.20%  app      app            [.] app_scan_ascii16\n"
+            "    35.80%  app      app            [.] app_scan_json16\n",
+            encoding="utf-8",
+        )
+        assert parse_profile(prof_json)["app_scan_json16"] == 92.5
+        assert parse_profile(prof_perf)["app_scan_ascii16"] == 64.2
+
+        # 1. Execute EVERY row of build_avx512.pict!
+        pict_rows = _ensure_pict_rows()
+        assert len(pict_rows) >= 5
+        for idx, row in enumerate(pict_rows):
+            mode = row["Mode"]
+            cache_cond = row["CacheCond"]
+            prof = row["Profile"]
+            cpu = row["Cpu"]
+            obj = row["Objective"]
+            row_cache = tmp / f"pict_cache_{idx}"
+            row_tc = tc_z5 if cpu == "znver5" else tc_m5
+            out_obj = tmp / f"pict_out_{idx}.o"
+            cc_row = row_tc.clang_base_flags() + ["-c", str(app_c), "-o", str(out_obj)]
+            prof_args = []
+            if prof == "json_weights":
+                prof_args = ["--profile", str(prof_json)]
+            elif prof == "perf_stdio":
+                prof_args = ["--profile", str(prof_perf)]
+
+            if mode == "cached_only":
+                # Pre-populate cache first so valid/tampered conditions can be tested deterministically
+                subprocess.run(
+                    [
+                        sys.executable, str(BIN), "build",
+                        "--budget", "25s", "--evidence", "user-asserted",
+                        "--cpu", cpu, "--objective", obj,
+                        "--cache-dir", str(row_cache), "--json",
+                        "--", *cc_row,
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                if cache_cond == "tampered_bundle":
+                    # Tamper index.json c_code (leaving proof bundle intact!) to test cryptographic IR binding
+                    idx_p = row_cache / "index.json"
+                    idx_d = json.loads(idx_p.read_text(encoding="utf-8"))
+                    first_k = next(iter(idx_d["entries"]))
+                    idx_d["entries"][first_k]["c_code"] = (
+                        "#include <stdint.h>\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p) { (void)p; return 0U; }\n"
+                    )
+                    idx_p.write_text(json.dumps(idx_d), encoding="utf-8")
+
+                r = subprocess.run(
+                    [
+                        sys.executable, str(BIN), "build",
+                        "--cached-only", "--evidence", "user-asserted",
+                        "--cpu", cpu, "--objective", obj,
+                        "--cache-dir", str(row_cache), *prof_args, "--json",
+                        "--", *cc_row,
+                    ],
+                    capture_output=True, text=True, env=env_nosolver, check=True,
+                )
+                d = json.loads(r.stdout)
+                assert d["compiler_rc"] == 0 and out_obj.is_file()
+                if cache_cond == "valid_bundle":
+                    assert all(x["status"] == "cache_hit_applied" for x in d["decisions"]), f"row {idx}: {d['decisions']}"
+                else:
+                    assert any(x["status"] == "cache_miss_skipped" for x in d["decisions"]), f"row {idx} tamper not caught: {d['decisions']}"
+            elif mode == "zero_budget":
+                r = subprocess.run(
+                    [
+                        sys.executable, str(BIN), "build",
+                        "--budget", "0s", "--evidence", "user-asserted",
+                        "--cpu", cpu, "--objective", obj,
+                        "--cache-dir", str(row_cache), *prof_args, "--json",
+                        "--", *cc_row,
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                d = json.loads(r.stdout)
+                assert d["compiler_rc"] == 0 and all(x["status"] == "budget_exhausted" for x in d["decisions"])
+            else:
+                r = subprocess.run(
+                    [
+                        sys.executable, str(BIN), "build",
+                        "--budget", "25s", "--evidence", "user-asserted",
+                        "--cpu", cpu, "--objective", obj,
+                        "--cache-dir", str(row_cache), *prof_args, "--json",
+                        "--", *cc_row,
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                d = json.loads(r.stdout)
+                assert d["compiler_rc"] == 0 and out_obj.is_file()
+                assert all(x["status"] == "synthesized_applied" and x["insn_delta"] < 0 for x in d["decisions"]), (
+                    f"row {idx} ({row}): {d['decisions']}"
+                )
+                if prof == "json_weights":
+                    assert [x["fn_name"] for x in d["decisions"]] == ["app_scan_json16", "app_scan_ascii16"]
+                elif prof == "perf_stdio":
+                    assert [x["fn_name"] for x in d["decisions"]] == ["app_scan_ascii16", "app_scan_json16"]
+        print(f"OK   pict/build_avx512 : all {len(pict_rows)} PICT rows executed & verified (incl. c_code tamper & znver5)")
+
+        # 2. Full executable build on host (verifies local_helper.h, __FILE__, comments/strings with braces, --objective pareto)
+        host_cache = tmp / "host_cache"
+        app_exe = tmp / "app_opt"
+        cc_host = tc_m5.clang_host_flags() + [str(app_c), "-o", str(app_exe)]
+        r_pareto = subprocess.run(
+            [
+                sys.executable, str(BIN), "build",
+                "--budget", "25s", "--evidence", "user-asserted",
+                "--objective", "pareto", "--cache-dir", str(host_cache), "--json",
+                "--", *cc_host,
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        p_data = json.loads(r_pareto.stdout)
+        assert p_data["compiler_rc"] == 0 and app_c.read_bytes() == orig_bytes
+        run_out = subprocess.check_output([str(app_exe)], text=True)
+        assert "APP_OK" in run_out and str(app_c) in run_out, f"unexpected runtime output: {run_out}"
+        print("OK   build/host_pareto : pareto objective, local_helper.h, __FILE__, brace-in-comment/string, binary APP_OK")
+
+        # 3. `-DASCII_THRESH=0x7FU` invalidates cached 0x80U proof!
+        cc_macro = tc_m5.clang_host_flags() + ["-DASCII_THRESH=0x7FU", "-c", str(app_c), "-o", str(tmp / "app_7f.o")]
+        r_mac = subprocess.run(
+            [
+                sys.executable, str(BIN), "build",
+                "--cached-only", "--evidence", "user-asserted",
+                "--objective", "pareto", "--cache-dir", str(host_cache), "--json",
+                "--", *cc_macro,
+            ],
+            capture_output=True, text=True, env=env_nosolver, check=True,
+        )
+        m_data = json.loads(r_mac.stdout)
+        assert all(x["status"] == "cache_miss_skipped" for x in m_data["decisions"]), f"-D did not invalidate cache: {m_data['decisions']}"
+
+        # 4. `-E` passthrough preserves stdout, and symlink --cache-dir rejected
+        r_pp = subprocess.run(
+            [sys.executable, str(BIN), "build", "--cached-only", "--cache-dir", str(host_cache), "--", *tc_m5.clang_host_flags(), "-E", str(app_c)],
+            capture_output=True, text=True, check=True,
+        )
+        assert "app_scan_ascii16" in r_pp.stdout
+
+        sym_cache = tmp / "sym_cache"
+        sym_cache.symlink_to(host_cache)
+        r_sym = subprocess.run(
+            [sys.executable, str(BIN), "build", "--cached-only", "--cache-dir", str(sym_cache), "--", *cc_host],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_sym.returncode == 4
+        print("OK   build/guards      : -D cache invalidation, -E stdout passthrough, symlink --cache-dir reject")
+
+        # 5. Extension 3: Zen 5 AVX-512 (`avx512_insns > 0`) vs x86-64-v3 (`avx512_insns == 0`)
+        z5_out = tmp / "z5_avx512"
+        r_z5 = subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest",
+                str(REPO / "test" / "fixtures" / "portable_scalar16.h"),
+                "--fn", "portable_any_json_special16",
+                "--evidence", "user-asserted", "--cpu", "znver5",
+                "--out", str(z5_out), "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        z5_data = json.loads(r_z5.stdout)
+        top = z5_data["verified_candidates"][0]
+        assert "avx512" in top["name"] and top["features"]["avx512_insns"] > 0
+        rep_z5 = subprocess.run(
+            [sys.executable, str(BIN), "replay", "--bundle", top["bundle_dir"]],
+            capture_output=True, text=True, env=env_nosolver, check=False,
+        )
+        assert rep_z5.returncode == 0 and "Equal (replayed)" in rep_z5.stdout
+
+        r_v3 = subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest",
+                str(REPO / "test" / "fixtures" / "portable_scalar16.h"),
+                "--fn", "portable_any_json_special16",
+                "--evidence", "user-asserted", "--cpu", "x86-64-v3", "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        v3_data = json.loads(r_v3.stdout)
+        assert v3_data["verified_candidates"][0]["features"]["avx512_insns"] == 0
+        print(
+            f"OK   znver5/avx512     : {top['name']} insns={z5_data['lhs_features']['insn_count']}->{top['features']['insn_count']} "
+            f"avx512_insns={top['features']['avx512_insns']} (vs x86-64-v3 avx512_insns=0) [Equal (replayed)]"
+        )
+
+        # 6. Extension 3: benchmarks/perf_linux.h compile & runtime test + Linux #HW TSV parser check
+        perf_c = tmp / "test_perf.c"
+        perf_exe = tmp / "test_perf"
+        perf_c.write_text(
+            '#include <stdio.h>\n'
+            '#include "perf_linux.h"\n'
+            'int main(void) {\n'
+            '  uint64_t t0 = popt_now_ns();\n'
+            '  popt_perf_ctx_t ctx;\n'
+            '  popt_perf_init(&ctx);\n'
+            '  popt_perf_start(&ctx);\n'
+            '  volatile uint64_t s = 0;\n'
+            '  for (uint32_t i = 0; i < 10000U; i++) s += i;\n'
+            '  popt_hw_sample_t smp;\n'
+            '  popt_perf_stop(&ctx, &smp);\n'
+            '  popt_perf_close(&ctx);\n'
+            '  uint64_t t1 = popt_now_ns();\n'
+            '  if (t1 < t0) return 1;\n'
+            '  printf("PERF_OK avail=%d dt=%llu\\n", smp.available, (unsigned long long)(t1 - t0));\n'
+            '  return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        subprocess.run(
+            tc_m5.clang_host_flags() + [f"-I{REPO / 'benchmarks'}", str(perf_c), "-o", str(perf_exe)],
+            check=True,
+        )
+        assert "PERF_OK" in subprocess.check_output([str(perf_exe)], text=True)
+
+        fake_tsv = ["block\tcanary_pre\tcanary_post\tlhs_ns\trhs_ns"]
+        for b in range(25):
+            fake_tsv.append(f"{b}\t100000\t100000\t2000\t1500")
+        fake_tsv.append("#HW\tlhs_cyc=40000\tlhs_ins=80000\tlhs_brm=12\tlhs_cm=3\trhs_cyc=25000\trhs_ins=75000\trhs_brm=1\trhs_cm=2\tpin=4")
+        parsed = _analyze_tsv("\n".join(fake_tsv), seed=42)
+        assert parsed["status"] == "WIN"
+        assert parsed["counter_source"] == "linux_perf_event_open"
+        assert parsed["hw_counters"]["lhs_ipc"] == 2.0 and parsed["hw_counters"]["rhs_ipc"] == 3.0
+        assert parsed["hw_counters"]["pinned_cpu"] == 4
+        print("OK   perf_linux/hw_tsv : perf_linux.h host compile+run & Linux perf_event_open #HW parser verified")
+
+    print("PASS test_build_and_avx512: all 12 PICT rows + cache IR binding + pareto + -D/-E + Zen 5 AVX-512 + perf_linux verified")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

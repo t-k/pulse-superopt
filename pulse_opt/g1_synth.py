@@ -26,6 +26,7 @@ def extract_byte_truth_table(
     use_site: str,
     toolchain: Toolchain,
     include_dirs: list[Path] | None = None,
+    extra_flags: list[str] | None = None,
 ) -> tuple[str, set[int]]:
     """Concretely evaluate LHS on all 256 byte values to classify semantics and hit set S."""
     validate_c_identifier(fn_name, "fn_name")
@@ -59,6 +60,7 @@ def extract_byte_truth_table(
         cmd = (
             toolchain.clang_host_flags()
             + inc_flags
+            + (extra_flags or [])
             + ["-include", str(source_path.resolve()), str(src_c), "-o", str(bin_p)]
         )
         subprocess.run(cmd, check=True, timeout=30)
@@ -243,8 +245,60 @@ def _synthesize_x86_candidates(kind: str, hit_set: set[int], fn_name: str) -> li
     return cands
 
 
+AVX512_CPUS = {"znver5", "znver4", "x86-64-v4", "sapphirerapids", "icelake-server", "skylake-avx512"}
+
+
+def _x86_avx512_interval_mask_expr(lo: int, hi: int) -> str | None:
+    if lo == hi:
+        return f"_mm_cmpeq_epi8_mask(v, _mm_set1_epi8((char){lo}U))"
+    if lo == 0 and hi < 255:
+        return f"_mm_cmplt_epu8_mask(v, _mm_set1_epi8((char){hi + 1}U))"
+    if hi == 255 and lo > 0:
+        if lo == 0x80:
+            return "_mm_movepi8_mask(v)"
+        return f"_mm_cmpge_epu8_mask(v, _mm_set1_epi8((char){lo}U))"
+    return None
+
+
+def _synthesize_x86_avx512_candidates(kind: str, hit_set: set[int], fn_name: str) -> list[CandidateSpec]:
+    """Synthesize AVX-512BW/VL (Zen 5 / x86-64-v4) k-mask candidates."""
+    cands: list[CandidateSpec] = []
+    ivs = _intervals_of_set(hit_set)
+    if not ivs or len(ivs) > 3:
+        return cands
+    exprs = [_x86_avx512_interval_mask_expr(lo, hi) for lo, hi in ivs]
+    if any(e is None for e in exprs):
+        return cands
+    acc = " | ".join(e for e in exprs if e is not None)
+    cname = "x86_avx512_single_mask" if len(ivs) == 1 else "x86_avx512_multi_mask"
+    if kind in ("any_true", "all_false"):
+        cmp_op = "!= 0" if kind == "any_true" else "== 0"
+        code = (
+            "#include <immintrin.h>\n"
+            "#include <stdint.h>\n"
+            f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+            "  __m128i v = _mm_loadu_si128((const __m128i *)p);\n"
+            f"  __mmask16 m = (__mmask16)({acc});\n"
+            f"  return (m {cmp_op}) ? 1U : 0U;\n"
+            "}\n"
+        )
+        cands.append(CandidateSpec(name=f"{cname}__avx512_kortest", template=cname, reduction="avx512_kortest", c_code=code))
+    elif kind == "first_pos":
+        code = (
+            "#include <immintrin.h>\n"
+            "#include <stdint.h>\n"
+            f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+            "  __m128i v = _mm_loadu_si128((const __m128i *)p);\n"
+            f"  __mmask16 m = (__mmask16)({acc});\n"
+            "  return m == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)m);\n"
+            "}\n"
+        )
+        cands.append(CandidateSpec(name=f"{cname}__avx512_first_pos", template=cname, reduction="avx512_first_pos", c_code=code))
+    return cands
+
+
 def synthesize_candidates(
-    kind: str, hit_set: set[int], fn_name: str = "pulse_opt_cand", arch: str = "aarch64"
+    kind: str, hit_set: set[int], fn_name: str = "pulse_opt_cand", arch: str = "aarch64", cpu: str | None = None
 ) -> list[CandidateSpec]:
     """Generate candidate C implementations from (semantics kind, 256-entry hit set, target arch)."""
     validate_c_identifier(fn_name, "fn_name")
@@ -282,6 +336,8 @@ def synthesize_candidates(
         cands.append(CandidateSpec(name="swar_msb__any_swar", template="swar_msb", reduction="any_swar", c_code=code))
 
     if arch == "x86_64":
+        if cpu in AVX512_CPUS or (cpu is None):
+            cands.extend(_synthesize_x86_avx512_candidates(kind, hit_set, fn_name))
         cands.extend(_synthesize_x86_candidates(kind, hit_set, fn_name))
         return cands
 

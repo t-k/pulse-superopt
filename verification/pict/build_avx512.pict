@@ -1,0 +1,10 @@
+# PICT model for drop-in `pulse-opt build` + Zen 5 AVX-512 & perf_linux
+Mode:      cold_synth, cached_only, zero_budget
+CacheCond: empty, valid_bundle, tampered_bundle
+Profile:   none, json_weights, perf_stdio
+Cpu:       apple-m5, znver5
+Objective: latency, size
+
+IF [Mode] = "cold_synth" THEN [CacheCond] = "empty";
+IF [Mode] = "zero_budget" THEN [CacheCond] = "empty";
+IF [Mode] = "cached_only" THEN [CacheCond] <> "empty";

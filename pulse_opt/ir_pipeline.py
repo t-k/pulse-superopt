@@ -26,6 +26,8 @@ X86_GPR_RE = re.compile(
     re.IGNORECASE,
 )
 X86_VEC_RE = re.compile(r"%?(?:xmm|ymm|zmm)(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
+X86_KMASK_RE = re.compile(r"%k[0-7]\b", re.IGNORECASE)
+X86_ZMM_RE = re.compile(r"%zmm(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
 BRANCH_OPS = {"b", "bl", "br", "blr", "cbz", "cbnz", "tbz", "tbnz", "jmp", "jmpq", "call", "callq"}
 
 
@@ -35,6 +37,7 @@ class AsmFeatures:
     vec_gpr_xfers: int
     branch_count: int
     code_bytes: int
+    avx512_insns: int = 0
 
 
 @dataclass(frozen=True)
@@ -125,6 +128,7 @@ def _extract_machine_fingerprint(
     total_code_bytes = 0
     vec_gpr = 0
     branches = 0
+    avx512_insns = 0
 
     for line in lines:
         sm = sym_pat.match(line)
@@ -175,6 +179,17 @@ def _extract_machine_fingerprint(
             reg_ops = re.sub(r"\([^)]*\)", "", operands)
             if X86_GPR_RE.search(reg_ops) and X86_VEC_RE.search(reg_ops):
                 vec_gpr += 1
+        elif op in ("kmovb", "kmovw", "kmovd", "kmovq"):
+            reg_ops = re.sub(r"\([^)]*\)", "", operands)
+            if X86_GPR_RE.search(reg_ops) and X86_KMASK_RE.search(reg_ops):
+                vec_gpr += 1
+        if (
+            raw_hex.startswith("62")
+            or X86_KMASK_RE.search(operands)
+            or X86_ZMM_RE.search(operands)
+            or op.startswith(("kmov", "kortest", "ktest", "kor", "kand", "kxor"))
+        ):
+            avx512_insns += 1
         if op in BRANCH_OPS or op.startswith("b.") or (op.startswith("j") and len(op) >= 2):
             branches += 1
 
@@ -194,6 +209,7 @@ def _extract_machine_fingerprint(
             vec_gpr_xfers=vec_gpr,
             branch_count=branches,
             code_bytes=total_code_bytes,
+            avx512_insns=avx512_insns,
         ),
         h.hexdigest(),
     )
@@ -208,6 +224,7 @@ def compile_kernel(
     include_dirs: list[Path] | None = None,
     sig: str = "ptr16",
     wrapper_sym: str = "pulse_opt_target",
+    extra_flags: list[str] | None = None,
 ) -> KernelArtifact:
     # Validate identifiers before creating any files.
     validate_c_identifier(fn_name, "fn_name")
@@ -229,7 +246,7 @@ def compile_kernel(
     for d in include_dirs or []:
         inc_flags.append(f"-I{d.resolve()}")
     # Pass target source via compiler argv (`-include`) instead of interpolating into C `#include`.
-    base = toolchain.clang_base_flags() + inc_flags + ["-include", str(src_resolved)]
+    base = toolchain.clang_base_flags() + inc_flags + (extra_flags or []) + ["-include", str(src_resolved)]
     subprocess.run(base + ["-S", "-emit-llvm", str(wrapper_c), "-o", str(ll_path)], check=True)
     subprocess.run(base + ["-S", str(wrapper_c), "-o", str(asm_path)], check=True)
     # Compile the exact emitted LLVM IR through the backend so IR and machine code stay bound.

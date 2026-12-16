@@ -1,0 +1,6 @@
+Mode	CacheCond	Profile	Cpu	Objective
+cold_synth	empty	json_weights	apple-m5	latency
+cold_synth	empty	perf_stdio	znver5	size
+cached_only	valid_bundle	none	apple-m5	latency
+cached_only	tampered_bundle	none	apple-m5	latency
+zero_budget	empty	none	apple-m5	latency

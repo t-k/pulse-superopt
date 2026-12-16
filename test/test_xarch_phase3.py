@@ -52,9 +52,10 @@ def main() -> int:
 
         assert len(m5_ascii["verified_candidates"]) >= 1
         assert len(z5_ascii["verified_candidates"]) >= 1
-        assert any(c["name"] == "x86_single_cmp__x86_movemask" for c in z5_ascii["verified_candidates"]), (
-            f"Expected x86 movemask on znver5, got: {z5_ascii['verified_candidates']}"
-        )
+        assert any(
+            c["name"] in ("x86_single_cmp__x86_movemask", "x86_avx512_single_mask__avx512_kortest")
+            for c in z5_ascii["verified_candidates"]
+        ), f"Expected x86 SIMD winner on znver5, got: {z5_ascii['verified_candidates']}"
         assert any(c["name"] == "single_cmp__any_umaxv" for c in m5_ascii["verified_candidates"]), (
             f"Expected NEON umaxv on apple-m5, got: {m5_ascii['verified_candidates']}"
         )
@@ -64,7 +65,10 @@ def main() -> int:
         z5_json = run_suggest("portable_any_json_special16", "znver5", tmp / "z5_json")
 
         assert m5_json["verified_candidates"][0]["name"] in ("multi_cmp_or__any_umaxv", "multi_cmp_or__any_shrn")
-        assert z5_json["verified_candidates"][0]["name"] == "x86_multi_cmp_or__x86_movemask"
+        assert z5_json["verified_candidates"][0]["name"] in (
+            "x86_multi_cmp_or__x86_movemask",
+            "x86_avx512_multi_mask__avx512_kortest",
+        )
 
         # Verify solver-free replay for both architectures' bundles
         for label, d in [("m5_ascii", m5_ascii), ("z5_ascii", z5_ascii), ("m5_json", m5_json), ("z5_json", z5_json)]:

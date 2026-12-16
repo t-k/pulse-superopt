@@ -43,6 +43,12 @@ PATH=/usr/bin:/bin ./bin/pulse-opt replay-span --bundle build/out_span/span_bund
 # 9. CEGIS loop with a pluggable local generator adapter (JSON stdin/stdout, F* LRAT-gated)
 ./bin/pulse-opt cegis --expr '((x & m) | (y & (~m)))' --params x,y,m \
   --generator './my_local_adapter.py' --max-rounds 4 --out build/out_cegis
+
+# 10. Drop-in verified superoptimization build wrapper (persistent ProofCache, budget, profile, Zen 5 AVX-512)
+./bin/pulse-opt build --budget 10s --profile perf.txt --cpu znver5 --objective pareto -- \
+  clang -O3 -march=znver5 app.c -o app
+PATH=/usr/bin:/bin ./bin/pulse-opt build --cached-only --require-proof -- \
+  clang -O3 -march=znver5 app.c -o app
 ```
 
 > **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered on concrete inputs, and gated by F*-extracted PulseEquiv LRAT proof + solver-free replay in an isolated staging directory before any bundle is published.
@@ -59,6 +65,6 @@ When a Proof-Guided Sanitizer v3 certificate (`pgs.cert.json`, optionally HMAC-S
 ## Verification & Testing
 
 ```sh
-make test   # doctor + PICT (6 models) + TLA+ TLC + all 10 test suites (Phase 0..4 + E-Graph/CEGIS)
+make test   # doctor + PICT (7 models) + TLA+ TLC + all 11 test suites (Phase 0..4 + Ext 1..3)
 make spike  # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
