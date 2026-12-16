@@ -1,16 +1,20 @@
-"""CLI entrypoint for pulse-opt."""
+"""CLI entrypoint for pulse-opt (`inspect`, `suggest`, `replay`)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel
 from .toolchain import load_toolchain
+
+RESULT_SCHEMA = "popt-result-v1"
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
@@ -76,6 +80,217 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_suggest(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    src_path = Path(args.source).resolve()
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    if not bundle_tool.is_file():
+        print(f"error: pequiv-bundle.py not found at {bundle_tool}", file=sys.stderr)
+        return 4
+
+    footprint_mode = "lhs-implied" if args.evidence == "lhs-implied" else "window"
+
+    with tempfile.TemporaryDirectory(prefix="pulse-opt-suggest-") as tmp_str:
+        tmp = Path(tmp_str)
+        lhs = compile_kernel(
+            source_path=src_path,
+            fn_name=args.fn,
+            use_site=args.use_site,
+            out_dir=tmp / "lhs",
+            toolchain=tc,
+            include_dirs=inc_dirs,
+            sig="ptr16",
+            wrapper_sym="pulse_opt_target",
+        )
+
+        kind, hit_set = extract_byte_truth_table(src_path, args.fn, args.use_site, tc, inc_dirs)
+        raw_cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand")
+
+        seen_mc = {lhs.machine_code_sha256}
+        ranked: list[tuple[tuple[int, int, int], object, object, dict]] = []
+        skipped_backend_undo = 0
+
+        for idx, cand in enumerate(raw_cands):
+            c_dir = tmp / f"cand_{idx:02d}"
+            c_dir.mkdir(parents=True, exist_ok=True)
+            c_hdr = c_dir / "cand.h"
+            c_hdr.write_text(cand.c_code, encoding="utf-8")
+            art = compile_kernel(
+                source_path=c_hdr,
+                fn_name="pulse_opt_cand",
+                use_site="none",
+                out_dir=c_dir / "build",
+                toolchain=tc,
+                include_dirs=inc_dirs,
+                sig="ptr16",
+                wrapper_sym="pulse_opt_target",
+            )
+            if art.machine_code_sha256 in seen_mc:
+                skipped_backend_undo += 1
+                continue
+            seen_mc.add(art.machine_code_sha256)
+            cmp = compare_artifacts(lhs, art)
+            # Only keep candidates that strictly improve static insns or vec_gpr_xfers or code_bytes.
+            if (
+                art.features.insn_count < lhs.features.insn_count
+                or art.features.vec_gpr_xfers < lhs.features.vec_gpr_xfers
+                or art.features.code_bytes < lhs.features.code_bytes
+            ):
+                key = (art.features.insn_count, art.features.vec_gpr_xfers, art.features.code_bytes)
+                ranked.append((key, cand, art, cmp))
+
+        ranked.sort(key=lambda item: item[0])
+
+        out_dir = Path(args.out) if args.out else None
+        if out_dir is not None:
+            if out_dir.is_symlink():
+                print(f"error: refusing to write to symlink: {out_dir}", file=sys.stderr)
+                return 4
+            out_dir = out_dir.parent.resolve() / out_dir.name
+            if out_dir.exists() and not args.force:
+                print(f"error: output directory already exists (use --force to replace): {out_dir}", file=sys.stderr)
+                return 4
+
+        # Stage all bundles, patches, and result.json in a private directory before publishing.
+        stage_dir = tmp / "out_stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        verified_winners: list[dict] = []
+
+        for rank_idx, (_, cand, art, cmp) in enumerate(ranked[: args.max_verify]):
+            b_rel = f"bundle_{rank_idx:02d}_{cand.name}"
+            b_dir = stage_dir / b_rel
+            prove_cmd = [
+                sys.executable,
+                str(bundle_tool),
+                "--root",
+                str(tc.pulse_equiv_root),
+                "prove-pair",
+                "--a",
+                str(lhs.ll_path),
+                "pulse_opt_target",
+                "--b",
+                str(art.ll_path),
+                "pulse_opt_target",
+                "--bytes",
+                "16",
+                "--fuel",
+                str(args.fuel),
+                "--footprint",
+                footprint_mode,
+                "--emit-bundle",
+                str(b_dir),
+            ]
+            p_res = subprocess.run(prove_cmd, capture_output=True, text=True, check=False)
+            if p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
+                continue
+
+            # Immediately self-verify solver-free replay before accepting.
+            r_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(bundle_tool),
+                    "--root",
+                    str(tc.pulse_equiv_root),
+                    "replay-pair",
+                    "--bundle",
+                    str(b_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
+                shutil.rmtree(b_dir, ignore_errors=True)
+                continue
+
+            patch_rel = f"candidate_{rank_idx:02d}_{cand.name}.h"
+            (stage_dir / patch_rel).write_text(cand.c_code, encoding="utf-8")
+
+            verified_winners.append(
+                {
+                    "name": cand.name,
+                    "template": cand.template,
+                    "reduction": cand.reduction,
+                    "features": art.to_dict(include_paths=False)["features"],
+                    "comparison": cmp,
+                    "bundle_dir": str(out_dir / b_rel) if out_dir else None,
+                    "patch_file": str(out_dir / patch_rel) if out_dir else None,
+                    "proof_verdict": "Equal (checked+replayed)",
+                }
+            )
+
+        result = {
+            "schema": RESULT_SCHEMA,
+            "compiler": str(tc.clang),
+            "cpu": tc.cpu,
+            "source": str(src_path),
+            "fn": args.fn,
+            "use_site": args.use_site,
+            "evidence": args.evidence,
+            "footprint_mode": footprint_mode,
+            "assumption_notice": (
+                "Proved under LHS-implied load footprint and 16-byte initialized input contract (R0)."
+                if args.evidence == "lhs-implied"
+                else "Proved under USER-ASSERTED 16-byte initialized read window assumption (R0)."
+            ),
+            "semantics_kind": kind,
+            "hit_set_size": len(hit_set),
+            "lhs_features": lhs.to_dict(include_paths=False)["features"],
+            "generated_candidates": len(raw_cands),
+            "skipped_backend_undo": skipped_backend_undo,
+            "verified_candidates": verified_winners,
+        }
+
+        if out_dir is not None:
+            (stage_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            pub_stage = Path(tempfile.mkdtemp(prefix=".tmp-popt-out-", dir=str(out_dir.parent)))
+            pub_stage.rmdir()
+            shutil.copytree(stage_dir, pub_stage)
+            try:
+                if out_dir.exists():
+                    if not args.force:
+                        raise FileExistsError(f"output directory already exists: {out_dir}")
+                    backup = Path(tempfile.mkdtemp(prefix=".old-popt-out-", dir=str(out_dir.parent)))
+                    backup.rmdir()
+                    out_dir.rename(backup)
+                    try:
+                        pub_stage.rename(out_dir)
+                    except Exception:
+                        backup.rename(out_dir)
+                        raise
+                    shutil.rmtree(backup, ignore_errors=True)
+                else:
+                    pub_stage.rename(out_dir)
+            except Exception:
+                shutil.rmtree(pub_stage, ignore_errors=True)
+                raise
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Target: {args.fn} (use_site={args.use_site}, cpu={tc.cpu}, kind={kind}, |S|={len(hit_set)})")
+        print(f"Contract: {result['assumption_notice']}")
+        lf = result["lhs_features"]
+        print(
+            f"LHS: insns={lf['insn_count']} vec_gpr_xfers={lf['vec_gpr_xfers']} code_bytes={lf['code_bytes']} "
+            f"(generated={len(raw_cands)}, backend_undo_skipped={skipped_backend_undo})"
+        )
+        if not verified_winners:
+            print("Result: no strictly improving verified candidates found.")
+        else:
+            for w in verified_winners:
+                wf = w["features"]
+                wc = w["comparison"]
+                print(
+                    f"  VERIFIED {w['name']}: insns={wf['insn_count']} ({wc['insn_delta']:+d}) "
+                    f"vec_gpr_xfers={wf['vec_gpr_xfers']} ({wc['vec_gpr_xfer_delta']:+d}) "
+                    f"code_bytes={wf['code_bytes']} ({wc['code_bytes_delta']:+d}) [{w['proof_verdict']}]"
+                )
+    return 0
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -105,12 +320,30 @@ def main(argv: list[str] | None = None) -> int:
     p_ins.add_argument("--rhs-use-site", default=None, choices=sorted(USE_SITE_EXPRESSIONS))
     p_ins.add_argument("--json", action="store_true")
 
+    p_sug = sub.add_parser(
+        "suggest",
+        help="Synthesize, filter, and formally prove candidate optimizations (executes trusted local probe binary)",
+    )
+    p_sug.add_argument("source", help="Path to C source or header containing the kernel")
+    p_sug.add_argument("--fn", required=True, help="Target function name")
+    p_sug.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
+    p_sug.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted"])
+    p_sug.add_argument("--cpu", default=None)
+    p_sug.add_argument("--fuel", type=int, default=64)
+    p_sug.add_argument("--max-verify", type=int, default=6)
+    p_sug.add_argument("-I", "--include", action="append", default=[])
+    p_sug.add_argument("--out", default=None, help="Optional directory to emit patches, bundles, and result.json")
+    p_sug.add_argument("--force", action="store_true", help="Overwrite existing --out directory")
+    p_sug.add_argument("--json", action="store_true")
+
     p_rep = sub.add_parser("replay", help="Replay a pequiv-bundle-v1 proof bundle without any SAT solver")
     p_rep.add_argument("--bundle", required=True)
 
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
         return cmd_inspect(args)
+    if args.cmd == "suggest":
+        return cmd_suggest(args)
     return cmd_replay(args)
 
 

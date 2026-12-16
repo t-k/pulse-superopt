@@ -20,11 +20,11 @@
     "binaries": {
       "pequiv": {
         "relpath": "build/pequiv",
-        "sha256": "bc45bd6fb06a0b639fbc4b5ce8dfd5384d1d92b40a3b2ff076a69b3199826e88"
+        "sha256": "0691d4034322245fef7f57798ea99231e12ce085fda9d69b169cf7b28768df7d"
       },
       "pair-checker": {
         "relpath": "build/pair-checker",
-        "sha256": "e2d1a6684e83a5e2e4dd806d9b15baaaaa4a1dd57047dd86a0fa109edcc4ba80"
+        "sha256": "625d86afdbf787383e899b21bd390b297f4461a785558b8aff0b1a14d467072f"
       }
     }
   },

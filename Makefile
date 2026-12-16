@@ -12,11 +12,15 @@ verify-formal:
 	mkdir -p build/pict build/tla
 	pict verification/pict/bundle_tamper.pict /e:verification/pict/bundle_tamper.seed.tsv > build/pict/bundle_tamper.tsv
 	pict-check verification/pict/bundle_tamper.pict verification/pict/bundle_tamper.seed.tsv build/pict/bundle_tamper.tsv
+	pict verification/pict/g1_synth.pict /e:verification/pict/g1_synth.seed.tsv > build/pict/g1_synth.tsv
+	pict-check verification/pict/g1_synth.pict verification/pict/g1_synth.seed.tsv build/pict/g1_synth.tsv
 	tla2tools -deadlock -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
 
 test: doctor verify-formal
 	$(PYTHON) test/test_bundle_replay.py
+	$(PYTHON) test/test_footprint.py
 	$(PYTHON) test/test_inspect.py
+	$(PYTHON) test/test_g1_suggest.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

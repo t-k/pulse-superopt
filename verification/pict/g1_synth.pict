@@ -1,0 +1,9 @@
+# PICT model for G1 byte-classifier synthesizer (Template x Reduction x UseSite x Evidence)
+TemplateFamily: single_cmp, multi_cmp_or, nibble_lut, swar_msb
+Reduction:      first_pos, any_umaxv, any_shrn, any_swar
+UseSite:        none, ne16, lt16, eq16
+Evidence:       lhs_implied, user_asserted
+
+IF [TemplateFamily] = "swar_msb" THEN [Reduction] = "any_swar";
+IF [Reduction] = "any_swar" THEN [TemplateFamily] = "swar_msb";
+IF [Reduction] = "first_pos" THEN [UseSite] = "none";

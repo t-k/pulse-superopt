@@ -1,0 +1,276 @@
+"""G1 synthesizer: 256-entry truth-table solver x reduction x use-site fusion for 16-byte kernels."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from .ir_pipeline import USE_SITE_EXPRESSIONS, validate_c_identifier
+from .toolchain import Toolchain
+
+
+@dataclass(frozen=True)
+class CandidateSpec:
+    name: str
+    template: str
+    reduction: str
+    c_code: str
+
+
+def extract_byte_truth_table(
+    source_path: Path,
+    fn_name: str,
+    use_site: str,
+    toolchain: Toolchain,
+    include_dirs: list[Path] | None = None,
+) -> tuple[str, set[int]]:
+    """Concretely evaluate LHS on all 256 byte values to classify semantics and hit set S."""
+    validate_c_identifier(fn_name, "fn_name")
+    if use_site not in USE_SITE_EXPRESSIONS:
+        raise ValueError(f"unsupported use_site: {use_site!r}")
+    expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
+
+    probe_c = (
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#include <string.h>\n"
+        f"static uint32_t probe_eval(const uint8_t *p) {{ return {expr}; }}\n"
+        "int main(void) {\n"
+        "  _Alignas(16) uint8_t buf[16];\n"
+        "  for (unsigned b = 0; b < 256U; b++) {\n"
+        "    memset(buf, (int)b, 16);\n"
+        "    printf(\"%u\\n\", probe_eval(buf));\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="popt-probe-") as tmp_str:
+        tmp = Path(tmp_str)
+        src_c = tmp / "probe.c"
+        bin_p = tmp / "probe"
+        src_c.write_text(probe_c, encoding="utf-8")
+
+        inc_flags = [f"-I{source_path.resolve().parent}"]
+        for d in include_dirs or []:
+            inc_flags.append(f"-I{d.resolve()}")
+        cmd = (
+            toolchain.clang_base_flags()
+            + inc_flags
+            + ["-include", str(source_path.resolve()), str(src_c), "-o", str(bin_p)]
+        )
+        subprocess.run(cmd, check=True, timeout=30)
+        out = subprocess.check_output([str(bin_p)], text=True, timeout=10)
+
+    vals = [int(x) for x in out.strip().splitlines()]
+    if len(vals) != 256:
+        raise RuntimeError(f"expected 256 truth-table entries, got {len(vals)}")
+
+    uniq = set(vals)
+    if use_site == "none":
+        if uniq <= {0, 16}:
+            # first-position kernel: 0 when all 16 bytes match, 16 when none match
+            hit_set = {b for b, v in enumerate(vals) if v == 0}
+            return "first_pos", hit_set
+        if uniq <= {0, 1}:
+            hit_set = {b for b, v in enumerate(vals) if v == 1}
+            return "any_true", hit_set
+        raise ValueError(f"unsupported return value set for use_site=none: {sorted(uniq)}")
+
+    if use_site in ("ne16", "lt16"):
+        if not (uniq <= {0, 1}):
+            raise ValueError(f"expected boolean outputs for {use_site}, got {sorted(uniq)}")
+        hit_set = {b for b, v in enumerate(vals) if v == 1}
+        return "any_true", hit_set
+
+    # use_site == "eq16": returns 1 when NO byte hits, 0 when any byte hits.
+    if not (uniq <= {0, 1}):
+        raise ValueError(f"expected boolean outputs for eq16, got {sorted(uniq)}")
+    hit_set = {b for b, v in enumerate(vals) if v == 0}
+    return "all_false", hit_set
+
+
+def _intervals_of_set(s: set[int]) -> list[tuple[int, int]]:
+    if not s:
+        return []
+    ordered = sorted(s)
+    intervals: list[tuple[int, int]] = []
+    lo = hi = ordered[0]
+    for b in ordered[1:]:
+        if b == hi + 1:
+            hi = b
+        else:
+            intervals.append((lo, hi))
+            lo = hi = b
+    intervals.append((lo, hi))
+    return intervals
+
+
+def _neon_interval_expr(lo: int, hi: int) -> str:
+    if lo == hi:
+        if lo == 0:
+            return "vceqzq_u8(v)"
+        return f"vceqq_u8(v, vdupq_n_u8({lo}U))"
+    if lo == 0 and hi < 255:
+        return f"vcltq_u8(v, vdupq_n_u8({hi + 1}U))"
+    if hi == 255 and lo > 0:
+        if lo == 0x80:
+            return "vcltq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8(0))"
+        return f"vcgeq_u8(v, vdupq_n_u8({lo}U))"
+    # Unsigned wrap-around range check: (uint8_t)(v - lo) <= (hi - lo)
+    span = hi - lo
+    return f"vcleq_u8(vsubq_u8(v, vdupq_n_u8({lo}U)), vdupq_n_u8({span}U))"
+
+
+def solve_single_cmp(hit_set: set[int]) -> str | None:
+    """Solve single-comparison NEON classifier (including affine shift/xor) over 256 bytes."""
+    if not hit_set or len(hit_set) == 256:
+        return None
+    ivs = _intervals_of_set(hit_set)
+    if len(ivs) == 1:
+        return _neon_interval_expr(ivs[0][0], ivs[0][1])
+    # Try wrapping interval [lo..255] U [0..hi] -> (v - lo) <= span
+    if len(ivs) == 2 and ivs[0][0] == 0 and ivs[1][1] == 255:
+        lo = ivs[1][0]
+        span = (255 - lo) + 1 + ivs[0][1]
+        return f"vcleq_u8(vsubq_u8(v, vdupq_n_u8({lo}U)), vdupq_n_u8({span}U))"
+    # Try XOR-shifted interval: (b ^ c) < k
+    k = len(hit_set)
+    for c in range(1, 256):
+        if all(((b ^ c) < k) == (b in hit_set) for b in range(256)):
+            return f"vcltq_u8(veorq_u8(v, vdupq_n_u8({c}U)), vdupq_n_u8({k}U))"
+    return None
+
+
+def solve_multi_cmp_or(hit_set: set[int], max_terms: int = 3) -> str | None:
+    """Decompose hit_set into up to `max_terms` NEON interval/equality comparisons combined with vorrq_u8."""
+    ivs = _intervals_of_set(hit_set)
+    if not ivs or len(ivs) > max_terms:
+        return None
+    exprs = [_neon_interval_expr(lo, hi) for lo, hi in ivs]
+    acc = exprs[0]
+    for e in exprs[1:]:
+        acc = f"vorrq_u8({acc}, {e})"
+    return acc
+
+
+def solve_nibble_cmeq_lut(hit_set: set[int]) -> tuple[list[int], str] | None:
+    """Solve single-TBL exact match `vceqq_u8(vqtbl1q_u8(lut, v & 0x0f), v)` when each low nibble has <=1 hit."""
+    if not hit_set or len(hit_set) > 16:
+        return None
+    # Each unused slot `lo` stores a byte whose low nibble != lo, so `lut[b & 0x0f] == b` is impossible.
+    lut = [lo ^ 1 for lo in range(16)]
+    seen = [False] * 16
+    for b in sorted(hit_set):
+        lo = b & 0x0F
+        if seen[lo]:
+            return None
+        seen[lo] = True
+        lut[lo] = b
+    # Verify exact 256-entry truth table match.
+    for b in range(256):
+        pred = lut[b & 0x0F] == b
+        if pred != (b in hit_set):
+            return None
+    vals = ", ".join(f"{x}U" for x in lut)
+    code = (
+        f"  static const uint8_t lut_data[16] = {{{vals}}};\n"
+        "  uint8x16_t lut = vld1q_u8(lut_data);\n"
+        "  uint8x16_t hits = vceqq_u8(vqtbl1q_u8(lut, vandq_u8(v, vdupq_n_u8(0x0FU))), v);\n"
+    )
+    return lut, code
+
+
+def synthesize_candidates(kind: str, hit_set: set[int], fn_name: str = "pulse_opt_cand") -> list[CandidateSpec]:
+    """Generate candidate C implementations from (semantics kind, 256-entry hit set)."""
+    validate_c_identifier(fn_name, "fn_name")
+    cands: list[CandidateSpec] = []
+    # 0. Constant-result candidates for empty / full hit sets
+    if not hit_set or len(hit_set) == 256:
+        if kind == "any_true":
+            val = "0U" if not hit_set else "1U"
+        elif kind == "all_false":
+            val = "1U" if not hit_set else "0U"
+        else:
+            val = "16U" if not hit_set else "0U"
+        code = (
+            "#include <stdint.h>\n"
+            f"static inline uint32_t {fn_name}(const uint8_t *p) {{ (void)p; return {val}; }}\n"
+        )
+        cands.append(CandidateSpec(name=f"const_{val}__const", template="const", reduction="const", c_code=code))
+        return cands
+
+    is_msb_only = hit_set == set(range(0x80, 0x100))
+
+    # 1. Pure GPR SWAR for MSB-only presence checks (eliminates NEON->GPR transfer and ctz)
+    if is_msb_only and kind in ("any_true", "all_false"):
+        cmp_op = "!= 0ULL" if kind == "any_true" else "== 0ULL"
+        code = (
+            "#include <stdint.h>\n"
+            "#include <string.h>\n"
+            f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+            "  uint64_t a, b;\n"
+            "  memcpy(&a, p, 8);\n"
+            "  memcpy(&b, p + 8, 8);\n"
+            f"  return (((a | b) & 0x8080808080808080ULL) {cmp_op}) ? 1U : 0U;\n"
+            "}\n"
+        )
+        cands.append(CandidateSpec(name="swar_msb__any_swar", template="swar_msb", reduction="any_swar", c_code=code))
+
+    # Collect lane-classifier snippets (each defines `uint8x16_t hits`)
+    classifiers: list[tuple[str, str]] = []
+    single = solve_single_cmp(hit_set)
+    if single is not None:
+        classifiers.append(("single_cmp", f"  uint8x16_t hits = {single};\n"))
+    multi = solve_multi_cmp_or(hit_set, max_terms=3)
+    if multi is not None and multi != single:
+        classifiers.append(("multi_cmp_or", f"  uint8x16_t hits = {multi};\n"))
+    lut_res = solve_nibble_cmeq_lut(hit_set)
+    if lut_res is not None:
+        classifiers.append(("nibble_lut", lut_res[1]))
+
+    # Pair each lane classifier with reductions appropriate for `kind`
+    for cname, cbody in classifiers:
+        if kind in ("any_true", "all_false"):
+            cmp32 = "!= 0U" if kind == "any_true" else "== 0U"
+            cmp64 = "!= 0ULL" if kind == "any_true" else "== 0ULL"
+            umaxv_code = (
+                "#include <arm_neon.h>\n"
+                "#include <stdint.h>\n"
+                f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+                "  uint8x16_t v = vld1q_u8(p);\n"
+                f"{cbody}"
+                f"  return vmaxvq_u32(vreinterpretq_u32_u8(hits)) {cmp32} ? 1U : 0U;\n"
+                "}\n"
+            )
+            cands.append(CandidateSpec(name=f"{cname}__any_umaxv", template=cname, reduction="any_umaxv", c_code=umaxv_code))
+
+            shrn_code = (
+                "#include <arm_neon.h>\n"
+                "#include <stdint.h>\n"
+                f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+                "  uint8x16_t v = vld1q_u8(p);\n"
+                f"{cbody}"
+                "  uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);\n"
+                "  uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);\n"
+                f"  return mask {cmp64} ? 1U : 0U;\n"
+                "}\n"
+            )
+            cands.append(CandidateSpec(name=f"{cname}__any_shrn", template=cname, reduction="any_shrn", c_code=shrn_code))
+        elif kind == "first_pos":
+            fpos_code = (
+                "#include <arm_neon.h>\n"
+                "#include <stdint.h>\n"
+                f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+                "  uint8x16_t v = vld1q_u8(p);\n"
+                f"{cbody}"
+                "  uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);\n"
+                "  uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);\n"
+                "  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);\n"
+                "}\n"
+            )
+            cands.append(CandidateSpec(name=f"{cname}__first_pos", template=cname, reduction="first_pos", c_code=fpos_code))
+
+    return cands

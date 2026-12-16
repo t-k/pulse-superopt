@@ -56,7 +56,7 @@ class KernelArtifact:
 
 
 def validate_c_identifier(name: str, label: str) -> str:
-    if not C_IDENT_RE.match(name):
+    if not C_IDENT_RE.fullmatch(name):
         raise ValueError(f"invalid C identifier for {label}: {name!r}")
     return name
 
