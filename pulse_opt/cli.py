@@ -34,7 +34,8 @@ from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .reprove import reprove_bundle
-from .span_opt import suggest_span_loop
+from .span_opt import suggest_span_index, suggest_span_loop, suggest_span_transform
+from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
 from .toolchain import load_toolchain
 
 RESULT_SCHEMA = "popt-result-v1"
@@ -692,6 +693,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             width_bytes=args.bytes,
             pgs_cert=Path(args.pgs_cert) if args.pgs_cert else None,
             pgs_key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
+            emit_pgs_derived_cert_path=Path(args.emit_pgs_derived_cert) if args.emit_pgs_derived_cert else None,
             cache_dir=Path(args.cache_dir) if args.cache_dir else None,
             profile_path=Path(args.profile) if args.profile else None,
             target_specs=args.target_fn,
@@ -926,6 +928,97 @@ def cmd_prove_mutant(args: argparse.Namespace) -> int:
     return 0 if res["classification"] in ("equivalent", "non_equivalent") else 2
 
 
+def cmd_suggest_span_index(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        res = suggest_span_index(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            tc=tc,
+            width_bytes=args.bytes,
+            out_dir=Path(args.out) if args.out else None,
+            include_dirs=inc_dirs,
+            force=args.force,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Span-Index: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, |S|={res['hit_set_size']})")
+        for w in res["verified_candidates"]:
+            print(f"  VERIFIED {w['name']}: block insns={w['block_lhs_insns']}->{w['block_rhs_insns']} [{w['proof_verdict']}]")
+    return 0
+
+
+def cmd_suggest_span_transform(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        res = suggest_span_transform(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            tc=tc,
+            width_bytes=args.bytes,
+            out_dir=Path(args.out) if args.out else None,
+            include_dirs=inc_dirs,
+            force=args.force,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Span-Transform: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, kind={res.get('transform_kind')})")
+        for w in res["verified_candidates"]:
+            print(f"  VERIFIED {w['name']}: [{w['block_proof_verdict']}]")
+    return 0
+
+
+def cmd_ternlog(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    params = [p.strip() for p in args.params.split(",") if p.strip()]
+    try:
+        res = synthesize_ternlog(
+            expr_str=args.expr,
+            params=params,
+            tc=tc,
+            out_dir=Path(args.out) if args.out else None,
+            force=args.force,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"pulse-opt ternlog: imm8={res['imm8_hex']} neon={res['neon_template']} proved={res['neon_proved']}")
+    return 0
+
+
+def cmd_narrow_div(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    try:
+        res = synthesize_and_prove_narrow_div(
+            divisor=args.divisor,
+            max_val=args.max_val,
+            tc=tc,
+            out_dir=Path(args.out) if args.out else None,
+            force=args.force,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"pulse-opt narrow-div (x <= {args.max_val}): x / {args.divisor} => {res['c_expr']} [{res['proof_verdict']}]")
+    return 0
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -1066,6 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "pal-derived"])
     p_bld.add_argument("--pgs-cert", default=None, help="PGS v3 certificate path for --evidence pal-derived")
     p_bld.add_argument("--pgs-key-file", default=None, help="Optional HMAC-SHA256 key file for --pgs-cert")
+    p_bld.add_argument("--emit-pgs-derived-cert", default=None, help="Emit popt-pgs-bridge-v1 chained certificate JSON for downstream pgs-cc")
     p_bld.add_argument("--cache-dir", default=None, help="Persistent proof cache directory (default: .pulse-opt-cache)")
     p_bld.add_argument("--target-fn", action="append", default=[], help="Optional target function name (or fn:use_site)")
     p_bld.add_argument("--report", default=None, help="Optional path to write popt-build-report-v1 JSON")
@@ -1145,6 +1239,54 @@ def main(argv: list[str] | None = None) -> int:
     p_pm.add_argument("--force", action="store_true")
     p_pm.add_argument("--json", action="store_true")
 
+    p_si = sub.add_parser(
+        "suggest-span-index",
+        help="Synthesize arbitrary-length `size_t fn(const uint8_t *p, size_t len)` index scan with F* LRAT block proof",
+    )
+    p_si.add_argument("source", help="Path to C source or header")
+    p_si.add_argument("--fn", required=True)
+    p_si.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64])
+    p_si.add_argument("--cpu", default=None)
+    p_si.add_argument("-I", "--include", action="append", default=[])
+    p_si.add_argument("--out", default=None)
+    p_si.add_argument("--force", action="store_true")
+    p_si.add_argument("--json", action="store_true")
+
+    p_st = sub.add_parser(
+        "suggest-span-transform",
+        help="Synthesize arbitrary-length `void fn(const uint8_t *in, uint8_t *out, size_t len)` transform with F* LRAT block proof",
+    )
+    p_st.add_argument("source", help="Path to C source or header")
+    p_st.add_argument("--fn", required=True)
+    p_st.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64])
+    p_st.add_argument("--cpu", default=None)
+    p_st.add_argument("-I", "--include", action="append", default=[])
+    p_st.add_argument("--out", default=None)
+    p_st.add_argument("--force", action="store_true")
+    p_st.add_argument("--json", action="store_true")
+
+    p_tl = sub.add_parser(
+        "ternlog",
+        help="Synthesize 3-input Boolean expression to Zen 5 vpternlogd imm8 and F* LRAT-proved NEON vbsl/xor3",
+    )
+    p_tl.add_argument("--expr", required=True, help="3-variable bitwise expression (e.g. '((a & b) ^ ((~a) & c))')")
+    p_tl.add_argument("--params", required=True, help="3 comma-separated variable names (e.g. 'a,b,c')")
+    p_tl.add_argument("--cpu", default=None)
+    p_tl.add_argument("--out", default=None)
+    p_tl.add_argument("--force", action="store_true")
+    p_tl.add_argument("--json", action="store_true")
+
+    p_nd = sub.add_parser(
+        "narrow-div",
+        help="Synthesize & F* LRAT-prove narrow-domain unsigned division `x / D => (x * M) >> S` under `x <= max_val`",
+    )
+    p_nd.add_argument("--divisor", type=int, required=True)
+    p_nd.add_argument("--max-val", type=int, default=65535)
+    p_nd.add_argument("--cpu", default=None)
+    p_nd.add_argument("--out", default=None)
+    p_nd.add_argument("--force", action="store_true")
+    p_nd.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
         return cmd_inspect(args)
@@ -1154,6 +1296,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_suggest_transform(args)
     if args.cmd == "suggest-span":
         return cmd_suggest_span(args)
+    if args.cmd == "suggest-span-index":
+        return cmd_suggest_span_index(args)
+    if args.cmd == "suggest-span-transform":
+        return cmd_suggest_span_transform(args)
     if args.cmd == "replay-span":
         return cmd_replay_span(args)
     if args.cmd == "k2-learn":
@@ -1178,6 +1324,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_multiversion(args)
     if args.cmd == "prove-mutant":
         return cmd_prove_mutant(args)
+    if args.cmd == "ternlog":
+        return cmd_ternlog(args)
+    if args.cmd == "narrow-div":
+        return cmd_narrow_div(args)
     return cmd_replay(args)
 
 

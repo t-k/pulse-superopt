@@ -363,13 +363,13 @@ def _x86_avx512_wide_interval_mask_expr(lo: int, hi: int, prefix: str) -> str:
 def _synthesize_wide_candidates(
     kind: str, hit_set: set[int], fn_name: str, arch: str, cpu: str | None, width_bytes: int
 ) -> list[CandidateSpec]:
-    """Synthesize 32-byte and 64-byte SIMD/SWAR candidates (AArch64 NEON 2x/4x & Zen 5 YMM/ZMM)."""
-    if kind not in ("any_true", "all_false"):
+    """Synthesize 32-byte and 64-byte SIMD/SWAR candidates (any_true, all_false, and first_pos)."""
+    if kind not in ("any_true", "all_false", "first_pos"):
         return []
     cands: list[CandidateSpec] = []
     is_msb_only = hit_set == set(range(0x80, 0x100))
 
-    if is_msb_only:
+    if is_msb_only and kind in ("any_true", "all_false"):
         n_words = width_bytes // 8
         cmp_op = "!= 0ULL" if kind == "any_true" else "== 0ULL"
         loads = "\n".join(f"  uint64_t w{i}; memcpy(&w{i}, p + {i * 8}, 8);" for i in range(n_words))
@@ -390,22 +390,30 @@ def _synthesize_wide_candidates(
             if width_bytes == 32:
                 prefix, vtype, mtype, load_fn, zero_lit = "_mm256", "__m256i", "__mmask32", "_mm256_loadu_si256((const __m256i *)p)", "0U"
                 tag = "avx512_ymm32"
+                ctz_expr = "m == 0U ? 32U : (uint32_t)__builtin_ctz((unsigned int)m)"
             else:
                 prefix, vtype, mtype, load_fn, zero_lit = "_mm512", "__m512i", "__mmask64", "_mm512_loadu_si512((const void *)p)", "0ULL"
                 tag = "avx512_zmm64"
+                ctz_expr = "m == 0ULL ? 64U : (uint32_t)__builtin_ctzll((unsigned long long)m)"
             exprs = [_x86_avx512_wide_interval_mask_expr(lo, hi, prefix) for lo, hi in ivs]
             acc = " | ".join(exprs)
-            cmp_op = f"!= {zero_lit}" if kind == "any_true" else f"== {zero_lit}"
+            if kind == "first_pos":
+                ret_line = f"  return {ctz_expr};"
+                red_name = "avx512_first_pos"
+            else:
+                cmp_op = f"!= {zero_lit}" if kind == "any_true" else f"== {zero_lit}"
+                ret_line = f"  return (m {cmp_op}) ? 1U : 0U;"
+                red_name = "avx512_kortest"
             code = (
                 "#include <immintrin.h>\n"
                 "#include <stdint.h>\n"
                 f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
                 f"  {vtype} v = {load_fn};\n"
                 f"  {mtype} m = ({mtype})({acc});\n"
-                f"  return (m {cmp_op}) ? 1U : 0U;\n"
+                f"{ret_line}\n"
                 "}\n"
             )
-            cands.append(CandidateSpec(name=f"{tag}__kortest", template=tag, reduction="avx512_kortest", c_code=code))
+            cands.append(CandidateSpec(name=f"{tag}__{red_name}", template=tag, reduction=red_name, c_code=code))
 
         # Pure AVX2 (no AVX-512 required, gated to AVX2-capable CPUs) for 32-byte width
         if width_bytes == 32 and (cpu in AVX2_CPUS or cpu is None) and ivs and len(ivs) <= 4:
@@ -413,17 +421,23 @@ def _synthesize_wide_candidates(
             acc2 = avx2_exprs[0]
             for e2 in avx2_exprs[1:]:
                 acc2 = f"_mm256_or_si256({acc2}, {e2})"
-            cmp_op2 = "!= 0" if kind == "any_true" else "== 0"
+            if kind == "first_pos":
+                ret_line2 = "  uint32_t m = (uint32_t)_mm256_movemask_epi8(hits);\n  return m == 0U ? 32U : (uint32_t)__builtin_ctz(m);"
+                red2 = "x86_first_pos"
+            else:
+                cmp_op2 = "!= 0" if kind == "any_true" else "== 0"
+                ret_line2 = f"  return (_mm256_movemask_epi8(hits) {cmp_op2}) ? 1U : 0U;"
+                red2 = "x86_movemask"
             code2 = (
                 "#include <immintrin.h>\n"
                 "#include <stdint.h>\n"
                 f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
                 "  __m256i v = _mm256_loadu_si256((const __m256i *)p);\n"
                 f"  __m256i hits = {acc2};\n"
-                f"  return (_mm256_movemask_epi8(hits) {cmp_op2}) ? 1U : 0U;\n"
+                f"{ret_line2}\n"
                 "}\n"
             )
-            cands.append(CandidateSpec(name="x86_avx2_ymm32__movemask", template="x86_avx2_ymm32", reduction="x86_movemask", c_code=code2))
+            cands.append(CandidateSpec(name=f"x86_avx2_ymm32__{red2}", template="x86_avx2_ymm32", reduction=red2, c_code=code2))
         return cands
 
     if arch == "aarch64":
@@ -432,6 +446,26 @@ def _synthesize_wide_candidates(
         multi = solve_multi_cmp_or(hit_set, max_terms=3)
         cls_expr = single or multi
         if cls_expr is not None:
+            if kind == "first_pos":
+                lines = []
+                for idx in range(n_vecs):
+                    v_expr = re.sub(r"\bv\b", f"v{idx}", cls_expr)
+                    lines.append(f"  uint8x16_t v{idx} = vld1q_u8(p + {idx * 16});")
+                    lines.append(f"  uint8x16_t h{idx} = {v_expr};")
+                    lines.append(f"  uint64_t m{idx} = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(h{idx}), 4)), 0);")
+                lines.append(f"  uint32_t res = {width_bytes}U;")
+                for idx in range(n_vecs - 1, -1, -1):
+                    lines.append(f"  res = (m{idx} != 0ULL) ? ({idx * 16}U + (uint32_t)(__builtin_ctzll(m{idx}) >> 2)) : res;")
+                lines.append("  return res;")
+                code = (
+                    "#include <arm_neon.h>\n"
+                    "#include <stdint.h>\n"
+                    f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+                    + "\n".join(lines)
+                    + "\n}\n"
+                )
+                cands.append(CandidateSpec(name=f"neon{width_bytes}_multi__first_pos", template=f"neon{width_bytes}", reduction="first_pos", c_code=code))
+                return cands
             cmp32 = "!= 0U" if kind == "any_true" else "== 0U"
             lines = []
             for idx in range(n_vecs):

@@ -370,3 +370,288 @@ def suggest_span_loop(
                 raise
 
     return result
+
+
+def suggest_span_index(
+    source_path: Path,
+    fn_name: str,
+    tc: Toolchain,
+    *,
+    width_bytes: int = 16,
+    out_dir: Path | None = None,
+    include_dirs: list[Path] | None = None,
+    force: bool = False,
+) -> dict:
+    """Synthesize arbitrary-length `size_t fn(const uint8_t *p, size_t len)` index scan (memchr/strcspn).
+
+    Formally proves the fixed-width `first_pos` SIMD block (16/32/64B) via F* LRAT + solver-free replay
+    and wraps it in a main+1B-tail arbitrary-length loop.
+    """
+    import os as _os
+    from .cegis_plug import _run_bounded, publish_bundle_dir
+    from .ir_pipeline import compile_kernel
+
+    if width_bytes not in (16, 32, 64):
+        raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
+    validate_c_identifier(fn_name, "fn_name")
+    src_resolved = source_path.resolve()
+    if out_dir is not None:
+        if out_dir.is_symlink():
+            raise ValueError(f"refusing symlink out_dir: {out_dir}")
+        out_dir = out_dir.parent.resolve() / out_dir.name
+        if out_dir.exists() and not force:
+            raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
+
+    probe_c = (
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+        "int main(void) {\n"
+        "  uint8_t b = 0;\n"
+        f"  if ({fn_name}(&b, 0) != 0U) return 2;\n"
+        "  for (unsigned x = 0; x < 256U; x++) {\n"
+        "    b = (uint8_t)x;\n"
+        f"    size_t r = {fn_name}(&b, 1);\n"
+        "    if (r != 0U && r != 1U) return 3;\n"
+        '    printf("%zu\\n", r);\n'
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+    )
+    inc_flags = [f"-I{src_resolved.parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+    with tempfile.TemporaryDirectory(prefix="popt-span-idx-") as tmp_str:
+        tmp = Path(tmp_str)
+        (tmp / "probe.c").write_text(probe_c, encoding="utf-8")
+        r_cc = _run_bounded(
+            tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(tmp / "probe.c"), "-o", str(tmp / "probe")],
+            timeout=20,
+        )
+        if r_cc.timed_out or r_cc.returncode != 0:
+            raise RuntimeError(f"span-index probe compile failed: {r_cc.stderr.strip()[:200]}")
+        r_run = _run_bounded([str(tmp / "probe")], timeout=10)
+        if r_run.timed_out or r_run.returncode != 0:
+            raise RuntimeError(f"span-index probe failed (rc={r_run.returncode})")
+        vals = [int(x) for x in r_run.stdout.strip().splitlines()]
+        if len(vals) != 256:
+            raise RuntimeError(f"expected 256 probe values, got {len(vals)}")
+        hit_set = {b for b, v in enumerate(vals) if v == 0}
+
+        tail_cond = _build_scalar_byte_cond(hit_set)
+        ref_block_h = tmp / "ref_block.h"
+        ref_block_h.write_text(
+            "#include <stdint.h>\n"
+            f"static inline uint32_t ref_first_pos(const uint8_t *p) {{\n"
+            f"  uint32_t res = {width_bytes}U;\n"
+            f"  for (int i = {width_bytes - 1}; i >= 0; i--) {{\n"
+            "    uint8_t b = p[i];\n"
+            f"    if ({tail_cond}) res = (uint32_t)i;\n"
+            "  }\n"
+            "  return res;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        lhs_blk = compile_kernel(
+            ref_block_h,
+            "ref_first_pos",
+            "none",
+            tmp / "lhs_blk",
+            tc,
+            wrapper_sym="pulse_opt_target",
+            extra_flags=["-fno-vectorize", "-fno-slp-vectorize"],
+        )
+
+        raw_cands = synthesize_candidates("first_pos", hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu, width_bytes=width_bytes)
+        bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+        env_ns = dict(_os.environ)
+        env_ns["PATH"] = "/usr/bin:/bin"
+        fuel = max(128, width_bytes * 16)
+
+        stage = tmp / "stage"
+        stage.mkdir(parents=True, exist_ok=True)
+        verified: list[dict] = []
+        for idx, cand in enumerate(raw_cands):
+            c_hdr = tmp / f"cand_{idx}.h"
+            c_hdr.write_text(cand.c_code, encoding="utf-8")
+            try:
+                rhs_blk = compile_kernel(c_hdr, "pulse_opt_cand", "none", tmp / f"rhs_{idx}", tc, wrapper_sym="pulse_opt_target")
+            except Exception:
+                continue
+            b_rel = f"block_bundle_{idx:02d}_{cand.name}"
+            b_stage = stage / b_rel
+            p_res = _run_bounded(
+                [
+                    sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root),
+                    "prove-pair", "--a", str(lhs_blk.ll_path), "pulse_opt_target",
+                    "--b", str(rhs_blk.ll_path), "pulse_opt_target",
+                    "--bytes", str(width_bytes), "--fuel", str(fuel), "--footprint", "window",
+                    "--emit-bundle", str(b_stage),
+                ],
+                timeout=60,
+            )
+            if p_res.timed_out or p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
+                continue
+            r_res = _run_bounded(
+                [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(b_stage)],
+                env=env_ns, timeout=30,
+            )
+            if r_res.timed_out or r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
+                continue
+
+            span_c = (
+                "#include <stddef.h>\n#include <stdint.h>\n"
+                f"{cand.c_code}\n"
+                f"static inline size_t pulse_opt_span_index(const uint8_t *p, size_t len) {{\n"
+                "  size_t pos = 0U;\n"
+                f"  while (len - pos >= {width_bytes}U) {{\n"
+                "    uint32_t idx = pulse_opt_cand(p + pos);\n"
+                f"    if (idx < {width_bytes}U) return pos + (size_t)idx;\n"
+                f"    pos += {width_bytes}U;\n"
+                "  }\n"
+                "  while (pos < len) {\n"
+                "    uint8_t b = p[pos];\n"
+                f"    if ({tail_cond}) return pos;\n"
+                "    pos++;\n"
+                "  }\n"
+                "  return len;\n"
+                "}\n"
+            )
+            patch_rel = f"span_index_{idx:02d}_{cand.name}.h"
+            (stage / patch_rel).write_text(span_c, encoding="utf-8")
+            verified.append(
+                {
+                    "name": cand.name,
+                    "width_bytes": width_bytes,
+                    "block_lhs_insns": lhs_blk.features.insn_count,
+                    "block_rhs_insns": rhs_blk.features.insn_count,
+                    "avx512_insns": rhs_blk.features.avx512_insns,
+                    "proof_verdict": f"Block Equal (F* LRAT checked+replayed, {width_bytes}B main + 1B tail)",
+                    "bundle_dir": str(out_dir / b_rel) if out_dir else None,
+                    "patch_file": str(out_dir / patch_rel) if out_dir else None,
+                }
+            )
+            break
+
+        result = {
+            "schema": "popt-span-index-v1",
+            "cpu": tc.cpu,
+            "arch": tc.arch,
+            "width_bytes": width_bytes,
+            "source": str(src_resolved),
+            "fn": fn_name,
+            "hit_set_size": len(hit_set),
+            "verified_candidates": verified,
+        }
+        if out_dir is not None:
+            (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            publish_bundle_dir(stage, out_dir, force=force)
+        return result
+
+
+def suggest_span_transform(
+    source_path: Path,
+    fn_name: str,
+    tc: Toolchain,
+    *,
+    width_bytes: int = 16,
+    out_dir: Path | None = None,
+    include_dirs: list[Path] | None = None,
+    force: bool = False,
+) -> dict:
+    """Synthesize arbitrary-length `void fn(const uint8_t *restrict in, uint8_t *restrict out, size_t len)` transform."""
+    from .cegis_plug import _run_bounded, publish_bundle_dir
+    from .outbuf_opt import classify_byte_transform, suggest_transform
+
+    if width_bytes not in (16, 32, 64):
+        raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
+    validate_c_identifier(fn_name, "fn_name")
+    src_resolved = source_path.resolve()
+    if out_dir is not None:
+        if out_dir.is_symlink():
+            raise ValueError(f"refusing symlink out_dir: {out_dir}")
+        out_dir = out_dir.parent.resolve() / out_dir.name
+        if out_dir.exists() and not force:
+            raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
+
+    probe_c = (
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+        "int main(void) {\n"
+        "  for (unsigned x = 0; x < 256U; x++) {\n"
+        "    uint8_t inb = (uint8_t)x, outb = 0;\n"
+        f"    {fn_name}(&inb, &outb, 1U);\n"
+        '    printf("%u\\n", (unsigned)outb);\n'
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+    )
+    inc_flags = [f"-I{src_resolved.parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+    with tempfile.TemporaryDirectory(prefix="popt-span-xf-") as tmp_str:
+        tmp = Path(tmp_str)
+        (tmp / "probe.c").write_text(probe_c, encoding="utf-8")
+        r_cc = _run_bounded(
+            tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(tmp / "probe.c"), "-o", str(tmp / "probe")],
+            timeout=20,
+        )
+        if r_cc.timed_out or r_cc.returncode != 0:
+            raise RuntimeError(f"span-transform probe compile failed: {r_cc.stderr.strip()[:200]}")
+        r_run = _run_bounded([str(tmp / "probe")], timeout=10)
+        if r_run.timed_out or r_run.returncode != 0:
+            raise RuntimeError(f"span-transform probe failed (rc={r_run.returncode})")
+        table = [int(x) for x in r_run.stdout.strip().splitlines()]
+        spec = classify_byte_transform(table)
+        if spec is None:
+            return {"schema": "popt-span-transform-v1", "fn": fn_name, "width_bytes": width_bytes, "verified_candidates": []}
+
+        blk_h = tmp / "blk_wrap.h"
+        blk_h.write_text(
+            f'#include "{src_resolved}"\n'
+            f"static inline void _popt_blk_xform(const uint8_t *in, uint8_t *out) {{ {fn_name}(in, out, {width_bytes}U); }}\n",
+            encoding="utf-8",
+        )
+        stage = tmp / "stage"
+        blk_out = stage / "block_proof"
+        blk_res = suggest_transform(blk_h, "_popt_blk_xform", width_bytes, tc, include_dirs=include_dirs, out_dir=blk_out, force=True)
+
+        verified: list[dict] = []
+        for idx, cand in enumerate(blk_res.get("verified_candidates", [])):
+            cand_code = str(cand["c_code"])
+            span_c = (
+                "#include <stddef.h>\n#include <stdint.h>\n"
+                f"{cand_code}\n"
+                f"/* Contract: disjoint restrict in/out buffers of `len` bytes */\n"
+                f"static inline void pulse_opt_span_transform(const uint8_t *restrict in, uint8_t *restrict out, size_t len) {{\n"
+                "  size_t pos = 0U;\n"
+                f"  while (len - pos >= {width_bytes}U) {{\n"
+                "    pulse_opt_cand(in + pos, out + pos);\n"
+                f"    pos += {width_bytes}U;\n"
+                "  }\n"
+                "  if (pos < len) {\n"
+                f"    {fn_name}(in + pos, out + pos, len - pos);\n"
+                "  }\n"
+                "}\n"
+            )
+            patch_rel = f"span_transform_{idx:02d}_{cand['name']}.h"
+            (stage / patch_rel).write_text(span_c, encoding="utf-8")
+            verified.append(
+                {
+                    "name": cand["name"],
+                    "transform_kind": spec.kind,
+                    "width_bytes": width_bytes,
+                    "block_proof_verdict": cand["proof_verdict"],
+                    "bundle_dir": str(out_dir / "block_proof" / Path(cand["bundle_dir"]).name) if (out_dir and cand.get("bundle_dir")) else None,
+                    "patch_file": str(out_dir / patch_rel) if out_dir else None,
+                }
+            )
+            break
+
+        result = {
+            "schema": "popt-span-transform-v1",
+            "cpu": tc.cpu,
+            "arch": tc.arch,
+            "width_bytes": width_bytes,
+            "source": str(src_resolved),
+            "fn": fn_name,
+            "transform_kind": spec.kind,
+            "verified_candidates": verified,
+        }
+        if out_dir is not None:
+            (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            publish_bundle_dir(stage, out_dir, force=force)
+        return result

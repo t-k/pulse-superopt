@@ -42,7 +42,8 @@ from .ir_pipeline import (
     validate_c_identifier,
 )
 from .k2_store import pareto_frontier
-from .pal_contract import PalContractError, load_pal_contract
+from .pal_contract import PalContract, PalContractError, load_pal_contract
+from .pgs_bridge import emit_pgs_derived_cert
 from .toolchain import Toolchain
 
 CACHE_SCHEMA = "popt-proof-cache-v1"
@@ -633,6 +634,7 @@ def run_build_driver(
     width_bytes: int = 16,
     pgs_cert: Path | None = None,
     pgs_key_file: Path | None = None,
+    emit_pgs_derived_cert_path: Path | None = None,
     cache_dir: Path | None = None,
     profile_path: Path | None = None,
     target_specs: list[str] | None = None,
@@ -644,6 +646,8 @@ def run_build_driver(
         raise ValueError("compiler command cannot be empty")
     if width_bytes not in (16, 32, 64):
         raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
+    if emit_pgs_derived_cert_path is not None:
+        _check_no_symlinks_in_path(emit_pgs_derived_cert_path)
     if report_path is not None:
         _check_no_symlinks_in_path(report_path)
 
@@ -681,6 +685,7 @@ def run_build_driver(
     start_t = time.monotonic()
     deadline = start_t + budget_sec
     decisions: list[BuildDecision] = []
+    verified_pal_contracts: dict[str, PalContract] = {}
     patched_cmd = list(compiler_cmd)
 
     with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
@@ -706,13 +711,14 @@ def run_build_driver(
                 for fn_name, use_site in targets:
                     if evidence == "pal-derived" and pgs_cert is not None:
                         try:
-                            load_pal_contract(
+                            contract = load_pal_contract(
                                 cert_path=pgs_cert,
                                 source_path=src_path,
                                 fn_name=fn_name,
                                 required_window_bytes=width_bytes,
                                 key_file=pgs_key_file,
                             )
+                            verified_pal_contracts[fn_name] = contract
                         except PalContractError:
                             decisions.append(BuildDecision(fn_name, use_site, "pal_contract_rejected", None, 0, 0, None))
                             continue
@@ -1053,6 +1059,10 @@ def run_build_driver(
             for d in decisions
         ],
     }
+    if emit_pgs_derived_cert_path is not None and evidence == "pal-derived":
+        derived_cert = emit_pgs_derived_cert(emit_pgs_derived_cert_path, verified_pal_contracts, report["decisions"])
+        report["pgs_derived_cert"] = str(emit_pgs_derived_cert_path)
+        report["pgs_derived_functions"] = len(derived_cert["derived_functions"])
     if report_path is not None:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_rep = tempfile.mkstemp(prefix=f".{report_path.name}.", suffix=".tmp", dir=str(report_path.parent))

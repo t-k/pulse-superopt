@@ -44,6 +44,9 @@ class K2Rule:
     avg_insn_delta: int
     samples: int = 1
     total_insn_delta: int | None = None
+    confirmed_speedup_pct: float | None = None
+    rhs_ipc: float | None = None
+    perf_status: str | None = None
 
     def __post_init__(self) -> None:
         if self.total_insn_delta is None:
@@ -157,6 +160,9 @@ def _validate_rule_dict(item: object) -> K2Rule:
         avg_insn_delta=delta,
         samples=samples,
         total_insn_delta=total_delta,
+        confirmed_speedup_pct=float(item["confirmed_speedup_pct"]) if item.get("confirmed_speedup_pct") is not None else None,
+        rhs_ipc=float(item["rhs_ipc"]) if item.get("rhs_ipc") is not None else None,
+        perf_status=str(item["perf_status"]) if item.get("perf_status") is not None else None,
     )
 
 
@@ -447,6 +453,27 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
         hit_size = data.get("hit_set_size", -1)
         hclass = "msb_only" if hit_size == 128 else "interval_le_3"
 
+    # Optionally ingest sibling `perf_record.json` (PMU / ABBA-BAAB hardware confirmation feedback)
+    perf_by_name: dict[str, tuple[float | None, float | None, str | None]] = {}
+    perf_p = result_json_path.parent / "perf_record.json"
+    if perf_p.is_file() and not perf_p.is_symlink():
+        try:
+            pdata = json.loads(_read_regular_nofollow_path(perf_p).decode("utf-8"))
+            if isinstance(pdata, dict) and pdata.get("schema") == "popt-perf-v1":
+                for c in pdata.get("candidates", []):
+                    cname = c.get("name")
+                    scens = c.get("scenarios", [])
+                    if isinstance(cname, str) and scens:
+                        best_sc = max(scens, key=lambda s: float(s.get("speedup_pct", -1e9)))
+                        hw = best_sc.get("hw_counters") or {}
+                        perf_by_name[cname] = (
+                            float(best_sc.get("speedup_pct")) if best_sc.get("speedup_pct") is not None else None,
+                            float(hw.get("rhs_ipc")) if hw.get("rhs_ipc") is not None else None,
+                            str(best_sc.get("status")) if best_sc.get("status") is not None else None,
+                        )
+        except Exception:
+            pass
+
     if store_path.is_symlink():
         raise ValueError(f"refusing symlink K2 store: {store_path}")
     store_path.parent.mkdir(parents=True, exist_ok=True)
@@ -476,6 +503,15 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
                     new_samples = 1
                     new_total = delta
                     avg_delta = delta
+                cand_name = w.get("name")
+                spd, ipc, pstat = perf_by_name.get(cand_name, (None, None, None)) if isinstance(cand_name, str) else (None, None, None)
+                if prev is not None:
+                    if spd is None:
+                        spd = prev.confirmed_speedup_pct
+                    if ipc is None:
+                        ipc = prev.rhs_ipc
+                    if pstat is None:
+                        pstat = prev.perf_status
                 rule = K2Rule(
                     rule_id=rid,
                     arch=arch,
@@ -487,6 +523,9 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
                     avg_insn_delta=avg_delta,
                     samples=new_samples,
                     total_insn_delta=new_total,
+                    confirmed_speedup_pct=spd,
+                    rhs_ipc=ipc,
+                    perf_status=pstat,
                 )
                 existing[rid] = rule
                 added.append(rule)
@@ -505,17 +544,26 @@ def instantiate_k2_candidates(
 ) -> list[CandidateSpec]:
     """Instantiate only candidates authorized by matching K2 rules (for `--k2-only` transfer)."""
     hclass = classify_hit_set(hit_set)
-    allowed_pairs = {
-        (r.template, r.reduction)
+    matched_rules = {
+        (r.template, r.reduction): r
         for r in rules
         if r.arch == arch
         and r.semantics_kind == kind
         and (r.hit_set_class == hclass or (hclass == "msb_only" and r.hit_set_class == "interval_le_3"))
     }
-    if not allowed_pairs:
+    if not matched_rules:
         return []
     all_cands = synthesize_candidates(kind, hit_set, fn_name=fn_name, arch=arch)
-    return [c for c in all_cands if (c.template, c.reduction) in allowed_pairs]
+    selected = [c for c in all_cands if (c.template, c.reduction) in matched_rules]
+    # Rank hardware-confirmed WIN rules with higher measured speedup first, then by avg_insn_delta
+    def _rank_key(c: CandidateSpec) -> tuple[int, float, int]:
+        r = matched_rules[(c.template, c.reduction)]
+        is_win = 0 if r.perf_status == "WIN" else 1
+        spd = -(r.confirmed_speedup_pct if r.confirmed_speedup_pct is not None else -1e9)
+        return (is_win, spd, r.avg_insn_delta)
+
+    selected.sort(key=_rank_key)
+    return selected
 
 
 def minimize_scalar_preconditions(
