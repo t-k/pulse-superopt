@@ -1,0 +1,5 @@
+# PICT model for Phase 4 K2 cross-project transfer & multi-objective Pareto selection
+Objective:  latency, size, uops, pareto
+K2Mode:     full_search, k2_only_hit, k2_only_miss
+TargetCPU:  apple-m5, znver5
+PrecondSet: minimal, redundant_extra

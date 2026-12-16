@@ -13,6 +13,7 @@ from pathlib import Path
 from .bench import confirm_bench_dir
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel
+from .k2_store import classify_hit_set, instantiate_k2_candidates, learn_rules_from_result, load_k2_store, pareto_frontier
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .span_opt import suggest_span_loop
 from .toolchain import load_toolchain
@@ -114,6 +115,20 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     else:
         footprint_mode = "window"
 
+    if args.k2_only and not args.k2_store:
+        print("error: --k2-only requires --k2-store <path>", file=sys.stderr)
+        return 4
+    if args.k2_store and not args.k2_only:
+        print("error: --k2-store currently requires --k2-only", file=sys.stderr)
+        return 4
+    k2_rules = None
+    if args.k2_only:
+        try:
+            k2_rules = load_k2_store(Path(args.k2_store), require_exists=True)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 4
+
     with tempfile.TemporaryDirectory(prefix="pulse-opt-suggest-") as tmp_str:
         tmp = Path(tmp_str)
         lhs = compile_kernel(
@@ -128,7 +143,12 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         )
 
         kind, hit_set = extract_byte_truth_table(src_path, args.fn, args.use_site, tc, inc_dirs)
-        raw_cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch)
+        hit_set_class = classify_hit_set(hit_set)
+        if args.k2_only:
+            assert k2_rules is not None
+            raw_cands = instantiate_k2_candidates(k2_rules, tc.arch, kind, hit_set, fn_name="pulse_opt_cand")
+        else:
+            raw_cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch)
 
         seen_mc = {lhs.machine_code_sha256}
         ranked: list[tuple[tuple[int, int, int], object, object, dict]] = []
@@ -160,7 +180,12 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 or art.features.vec_gpr_xfers < lhs.features.vec_gpr_xfers
                 or art.features.code_bytes < lhs.features.code_bytes
             ):
-                key = (art.features.insn_count, art.features.vec_gpr_xfers, art.features.code_bytes)
+                if args.objective == "size":
+                    key = (art.features.code_bytes, art.features.insn_count, art.features.vec_gpr_xfers)
+                elif args.objective == "uops":
+                    key = (art.features.vec_gpr_xfers, art.features.insn_count, art.features.code_bytes)
+                else:
+                    key = (art.features.insn_count, art.features.vec_gpr_xfers, art.features.code_bytes)
                 ranked.append((key, cand, art, cmp))
 
         ranked.sort(key=lambda item: item[0])
@@ -243,10 +268,27 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 }
             )
 
+        # Compute Pareto frontier over PROVED & REPLAYED winners (never prune before verification).
+        if args.objective == "pareto" and verified_winners:
+            p_in = [
+                (
+                    (
+                        w["features"]["insn_count"],
+                        w["features"]["vec_gpr_xfers"],
+                        w["features"]["code_bytes"],
+                    ),
+                    w,
+                )
+                for w in verified_winners
+            ]
+            verified_winners = [payload for _, payload in pareto_frontier(p_in)]  # type: ignore[misc]
+
         result = {
             "schema": RESULT_SCHEMA,
             "compiler": str(tc.clang),
             "cpu": tc.cpu,
+            "objective": args.objective,
+            "k2_only": args.k2_only,
             "source": str(src_path),
             "fn": args.fn,
             "use_site": args.use_site,
@@ -265,6 +307,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             ),
             "semantics_kind": kind,
             "hit_set_size": len(hit_set),
+            "hit_set_class": hit_set_class,
             "lhs_features": lhs.to_dict(include_paths=False)["features"],
             "generated_candidates": len(raw_cands),
             "skipped_backend_undo": skipped_backend_undo,
@@ -384,6 +427,22 @@ def cmd_replay_span(args: argparse.Namespace) -> int:
     return res.returncode
 
 
+def cmd_k2_learn(args: argparse.Namespace) -> int:
+    res_path = Path(args.dir) / "result.json" if Path(args.dir).is_dir() else Path(args.dir)
+    try:
+        added = learn_rules_from_result(res_path, Path(args.store))
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps({"learned": [r.to_dict() for r in added]}, indent=2))
+    else:
+        print(f"K2 store updated ({args.store}): learned {len(added)} rule(s)")
+        for r in added:
+            print(f"  + {r.rule_id} (origin={r.origin_fn}, insn_delta={r.avg_insn_delta:+d})")
+    return 0
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -424,6 +483,9 @@ def main(argv: list[str] | None = None) -> int:
     p_sug.add_argument("--pgs-cert", default=None, help="Path to PGS v3 certificate JSON (required for pal-derived)")
     p_sug.add_argument("--pgs-key-file", default=None, help="Optional HMAC-SHA256 key file to authenticate PGS cert")
     p_sug.add_argument("--cpu", default=None)
+    p_sug.add_argument("--objective", default="latency", choices=["latency", "size", "uops", "pareto"])
+    p_sug.add_argument("--k2-store", default=None, help="Path to K2 cross-project rule store JSON")
+    p_sug.add_argument("--k2-only", action="store_true", help="Only instantiate candidates matched by K2 store")
     p_sug.add_argument("--fuel", type=int, default=64)
     p_sug.add_argument("--max-verify", type=int, default=6)
     p_sug.add_argument("-I", "--include", action="append", default=[])
@@ -450,6 +512,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rspan = sub.add_parser("replay-span", help="Replay a pequiv-span-bundle-v1 without any SAT solver")
     p_rspan.add_argument("--bundle", required=True)
 
+    p_k2 = sub.add_parser("k2-learn", help="Extract generalized K2 rules from verified suggest output")
+    p_k2.add_argument("dir", help="suggest output directory or result.json")
+    p_k2.add_argument("--store", required=True, help="Path to K2 rule store JSON")
+    p_k2.add_argument("--json", action="store_true")
+
     p_bnc = sub.add_parser("bench", help="Run independent hardware confirmation benchmarks for suggest output")
     p_bnc.add_argument("dir", help="Output directory produced by `pulse-opt suggest --out`")
     p_bnc.add_argument("--confirm", action="store_true", help="Run full confirmation protocol (35+ blocks)")
@@ -467,6 +534,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_suggest_span(args)
     if args.cmd == "replay-span":
         return cmd_replay_span(args)
+    if args.cmd == "k2-learn":
+        return cmd_k2_learn(args)
     if args.cmd == "bench":
         return cmd_bench(args)
     return cmd_replay(args)

@@ -1,0 +1,7 @@
+Objective	K2Mode	TargetCPU	PrecondSet
+latency	full_search	apple-m5	minimal
+latency	k2_only_hit	apple-m5	minimal
+size	k2_only_hit	znver5	minimal
+pareto	full_search	apple-m5	minimal
+uops	k2_only_hit	apple-m5	redundant_extra
+latency	k2_only_miss	apple-m5	minimal
