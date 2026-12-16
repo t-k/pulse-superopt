@@ -84,6 +84,8 @@ All numbers below are from formally verified (`Equal (checked+replayed)`) optimi
 | `scalar_swapcase16` (Scalar -> NEON / AVX-512) | M5 Max / Ryzen 9950X | Output-buffer transform | 238->16 / 214->13 | — | F\* LRAT (`multi_range_add`) |
 | `scalar_any_lower32` (Scalar -> Pure AVX2 32B) | x86-64-v3 (`avx512=0`) | Pure AVX2 YMM32 | 134 -> 13 | — | F\* LRAT (`vpmovmskb`) |
 | `scalar_is_pure_ascii` (arbitrary length 16B/32B) | M5 Max / x86-64-v3 | Span loop | Scalar -> SWAR/SIMD | — | F\* Span (`len < 2^63`) |
+| `fuse-scans` 3-scan (`ascii`+`quote`+`newline`, 16B) | Apple M5 Max | Single-pass NEON | 193 -> 30 (-84.5%) | 772 B -> 120 B | F\* LRAT (3 projections) |
+| `fuse-scans` 2-scan (`ascii`+`quote`, 64B) | AMD Ryzen 9 9950X (`znver5`) | Single-pass AVX-512 | 267 -> 14 (-94.8%) | — | F\* LRAT (2 projections) |
 
 ---
 
@@ -174,7 +176,14 @@ pulse-opt suggest-span-transform my_xform.h --fn tolower_span --bytes 16 --cpu a
 pulse-opt ternlog --expr '((a & b) | ((~a) & c))' --params a,b,c --cpu apple-m5
 pulse-opt narrow-div --divisor 10 --max-val 65535
 
-# 13. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete)
+# 13. Final-artifact Translation Validation, runtime-guarded optimization, multi-scan fusion, & cache maintenance
+pulse-opt build --validate-tu --evidence user-asserted --target-fn scan_ascii16 -- clang -O3 -fno-strict-aliasing app.c -o app
+pulse-opt tv-validate --orig orig.c --patched patched.c --fn scan_ascii16 --flag -O3 --flag -fno-strict-aliasing
+pulse-opt guarded-opt --divisor 10 --max-val 65535 --fn-name div10_fast --out build/out_guarded
+pulse-opt fuse-scans my_scans.h --fns any_non_ascii16,any_quote16,any_newline16 --bytes 16 --evidence user-asserted --out build/out_fused
+pulse-opt maintain --cache-dir .pulse-opt-cache --apply --prune-retired
+
+# 14. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete)
 pulse-opt refine --a signed_vs_wrap.c signed_add2 --b signed_vs_wrap.c wrap_add2 --out build/r1_cert
 z3 -smt2 build/r1_cert/miter.smt2   # prints `unsat` and exits 0
 ```
@@ -196,7 +205,7 @@ pulse-opt suggest my_kernels.h --fn my_scalar_scan \
 
 ```sh
 make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make test    # doctor + PICT (8 models) + TLA+ TLC + all 21 test suites
+make test    # doctor + PICT (8 models) + TLA+ TLC + all 22 test suites
 make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
 

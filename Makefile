@@ -50,6 +50,7 @@ test: doctor verify-formal
 	$(PYTHON) test/test_v03_k2_rewrite.py
 	$(PYTHON) test/test_v04_carbon_features.py
 	$(PYTHON) test/test_v04_carbon_part2.py
+	$(PYTHON) test/test_v05_astra_features.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

@@ -16,7 +16,9 @@ from .build_driver import parse_duration, run_build_driver
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
 from .checker_setup import setup_checkers
 from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
+from .fuse_scans import fuse_byte_scans
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
+from .guarded_opt import synthesize_guarded_opt
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel, validate_c_identifier
 from .k2_store import (
     _prove_conditional_expr_pair,
@@ -28,6 +30,7 @@ from .k2_store import (
     pareto_frontier,
     prove_and_store_rewrite_rule,
 )
+from .maintain import maintain_cache
 from .multiversion import synthesize_multiversion
 from .mutant_prove import prove_mutant_pair
 from .outbuf_opt import suggest_transform
@@ -37,6 +40,7 @@ from .reprove import reprove_bundle
 from .span_opt import suggest_span_index, suggest_span_loop, suggest_span_transform
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
 from .toolchain import load_toolchain
+from .tv_validate import validate_tu_patch
 
 RESULT_SCHEMA = "popt-result-v1"
 
@@ -692,6 +696,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             require_proof=args.require_proof,
             require_perf=args.require_perf,
             perf_policy=args.perf_policy,
+            validate_tu=args.validate_tu,
             objective=args.objective,
             evidence=args.evidence,
             width_bytes=args.bytes,
@@ -1023,6 +1028,130 @@ def cmd_narrow_div(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tv_validate(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    fns = [f.strip() for f in args.fn.split(",") if f.strip()]
+    compiler_cmd = [str(tc.clang)] + list(args.flag) + [args.orig]
+    try:
+        res = validate_tu_patch(
+            orig_src=Path(args.orig),
+            patched_src=Path(args.patched),
+            fn_names=fns,
+            compiler_cmd=compiler_cmd,
+            tc=tc,
+            width_bytes=args.bytes,
+            fp_mode=args.footprint,
+            out_dir=Path(args.out) if args.out else None,
+            output_artifact=Path(args.artifact) if args.artifact else None,
+            force=args.force,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"pulse-opt tv-validate (verified={res['verified']}, unchanged_preserved={res.get('unchanged_symbols_preserved')}):"
+        )
+        for fn_r in res.get("functions", []):
+            print(f"  {fn_r['fn_name']} ({fn_r['ir_symbol']}): {fn_r['verdict']}")
+    return 0 if res.get("verified") else 2
+
+
+def cmd_guarded_opt(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    params = [p.strip() for p in args.params.split(",") if p.strip()] if args.params else None
+    try:
+        res = synthesize_guarded_opt(
+            orig_expr=args.expr,
+            fast_expr=args.fast_expr,
+            guard_expr=args.guard,
+            params=params,
+            width=args.width,
+            divisor=args.divisor,
+            max_val=args.max_val,
+            fn_name=args.fn_name,
+            tc=tc,
+            out_dir=Path(args.out) if args.out else None,
+            force=args.force,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        cm = res["cost_model"]
+        print(
+            f"pulse-opt guarded-opt ({res['fn_name']}, verified={res['verified']}): "
+            f"if ({res['guard_expr']}) {res['fast_expr']} else {res['orig_expr']} [{res['proof_verdict']}]"
+        )
+        print(
+            f"  insns: orig={cm['orig_insns']} fast={cm['fast_insns']} guarded={cm['guarded_insns']} "
+            f"break_even={cm['break_even_hit_rate']}"
+        )
+    return 0 if res.get("verified") else 2
+
+
+def cmd_fuse_scans(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    fns = [f.strip() for f in args.fns.split(",") if f.strip()]
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        res = fuse_byte_scans(
+            source_path=Path(args.source),
+            fn_names=fns,
+            tc=tc,
+            width_bytes=args.bytes,
+            evidence=args.evidence,
+            fused_name=args.fused_name,
+            include_dirs=inc_dirs,
+            out_dir=Path(args.out) if args.out else None,
+            force=args.force,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"pulse-opt fuse-scans ({res['variant']}, verified={res['verified']}): "
+            f"insns={res['separate_total_insns']}->{res['fused_insns']} ({res['insn_delta']:+d}), "
+            f"bytes={res['separate_total_bytes']}->{res['fused_bytes']} ({res['bytes_delta']:+d})"
+        )
+        for p in res["projections"]:
+            print(f"  bit {p['bit_index']} ({p['fn_name']}): {p['proof_verdict']}")
+    return 0 if res.get("verified") else 2
+
+
+def cmd_maintain(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    try:
+        res = maintain_cache(
+            cache_dir=Path(args.cache_dir),
+            tc=tc,
+            compdb_path=Path(args.compdb) if args.compdb else None,
+            apply_reprove=args.apply,
+            prune_retired=args.prune_retired,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        s = res["summary"]
+        print(
+            f"pulse-opt maintain ({res['cache_dir']}, cpu={res['cpu']}): "
+            f"KEEP={s['KEEP']} REPROVE={s['REPROVE']} RETIRE={s['RETIRE']} RESEARCH={s['RESEARCH']} INVALID={s['INVALID']}"
+        )
+        for e in res["entries"]:
+            print(f"  [{e['status']:8s}] {e['fn_name']} ({e['candidate']}): {e['reason']}")
+    return 0 if res["summary"]["INVALID"] == 0 else 2
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -1165,6 +1294,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=["reject-regression", "non-inferior", "win"],
         help="Acceptance policy for --require-perf (default: reject-regression)",
     )
+    p_bld.add_argument(
+        "--validate-tu",
+        action="store_true",
+        help="Run post-patch Translation Validation on the full TU under exact user compiler flags",
+    )
     p_bld.add_argument("--objective", default="latency", choices=["latency", "size", "pareto"])
     p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "pal-derived"])
     p_bld.add_argument("--pgs-cert", default=None, help="PGS v3 certificate path for --evidence pal-derived")
@@ -1297,6 +1431,65 @@ def main(argv: list[str] | None = None) -> int:
     p_nd.add_argument("--force", action="store_true")
     p_nd.add_argument("--json", action="store_true")
 
+    p_tv = sub.add_parser(
+        "tv-validate",
+        help="Final-artifact Translation Validation comparing original vs patched TU IR under exact compiler flags",
+    )
+    p_tv.add_argument("--orig", required=True, help="Original C source file")
+    p_tv.add_argument("--patched", required=True, help="Patched C source file")
+    p_tv.add_argument("--fn", required=True, help="Comma-separated target function name(s)")
+    p_tv.add_argument("--bytes", type=int, default=16, help="Pointer window bytes (0 for scalar)")
+    p_tv.add_argument("--footprint", default="lhs-implied", choices=["lhs-implied", "window"])
+    p_tv.add_argument("--flag", action="append", default=[], help="Compiler flag forwarded verbatim (repeatable, e.g. -O3 -funsigned-char)")
+    p_tv.add_argument("--artifact", default=None, help="Optional final compiled object/binary path to SHA-256 bind")
+    p_tv.add_argument("--cpu", default=None)
+    p_tv.add_argument("--out", default=None)
+    p_tv.add_argument("--force", action="store_true")
+    p_tv.add_argument("--json", action="store_true")
+
+    p_go = sub.add_parser(
+        "guarded-opt",
+        help="Synthesize & unconditionally F* LRAT-prove runtime-guarded fast path `if (guard) fast else orig`",
+    )
+    p_go.add_argument("--expr", default=None, help="Original bitvector expression")
+    p_go.add_argument("--fast-expr", default=None, help="Fast-path bitvector expression valid under --guard")
+    p_go.add_argument("--guard", default=None, help="Runtime guard predicate (e.g. 'x <= 255')")
+    p_go.add_argument("--params", default=None, help="Comma-separated parameter names (e.g. 'x')")
+    p_go.add_argument("--width", type=int, default=32, choices=[32, 64])
+    p_go.add_argument("--divisor", type=int, default=None, help="Shortcut: synthesize guarded narrow-div for x / D")
+    p_go.add_argument("--max-val", type=int, default=65535, help="Fast-path upper bound for --divisor")
+    p_go.add_argument("--fn-name", default="popt_guarded", help="Generated C function name")
+    p_go.add_argument("--cpu", default=None)
+    p_go.add_argument("--out", default=None)
+    p_go.add_argument("--force", action="store_true")
+    p_go.add_argument("--json", action="store_true")
+
+    p_fs = sub.add_parser(
+        "fuse-scans",
+        help="Fuse 2..4 read-only byte-scan predicates into a single-pass SIMD kernel with F* LRAT projection proofs",
+    )
+    p_fs.add_argument("source", help="Path to C source or header")
+    p_fs.add_argument("--fns", required=True, help="Comma-separated 2..4 byte-scan function names")
+    p_fs.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64])
+    p_fs.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted"])
+    p_fs.add_argument("--fused-name", default="popt_fused_scan")
+    p_fs.add_argument("-I", "--include", action="append", default=[])
+    p_fs.add_argument("--cpu", default=None)
+    p_fs.add_argument("--out", default=None)
+    p_fs.add_argument("--force", action="store_true")
+    p_fs.add_argument("--json", action="store_true")
+
+    p_mt = sub.add_parser(
+        "maintain",
+        help="Audit persistent ProofCache against current compiler/checker (KEEP / REPROVE / RETIRE / RESEARCH / INVALID)",
+    )
+    p_mt.add_argument("--cache-dir", default=".pulse-opt-cache", help="ProofCache directory")
+    p_mt.add_argument("--compdb", default=None, help="Optional compile_commands.json path")
+    p_mt.add_argument("--apply", action="store_true", help="Atomically update bundles classified as REPROVE")
+    p_mt.add_argument("--prune-retired", action="store_true", help="Move RETIRE entries out of active index into retired/")
+    p_mt.add_argument("--cpu", default=None)
+    p_mt.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
         return cmd_inspect(args)
@@ -1338,6 +1531,14 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_ternlog(args)
     if args.cmd == "narrow-div":
         return cmd_narrow_div(args)
+    if args.cmd == "tv-validate":
+        return cmd_tv_validate(args)
+    if args.cmd == "guarded-opt":
+        return cmd_guarded_opt(args)
+    if args.cmd == "fuse-scans":
+        return cmd_fuse_scans(args)
+    if args.cmd == "maintain":
+        return cmd_maintain(args)
     return cmd_replay(args)
 
 

@@ -45,6 +45,7 @@ from .k2_store import pareto_frontier
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .pgs_bridge import emit_pgs_derived_cert
 from .toolchain import Toolchain
+from .tv_validate import validate_tu_patch
 
 CACHE_SCHEMA = "popt-proof-cache-v1"
 REPORT_SCHEMA = "popt-build-report-v1"
@@ -670,6 +671,7 @@ def run_build_driver(
     require_proof: bool = True,
     require_perf: bool = False,
     perf_policy: str = "reject-regression",
+    validate_tu: bool = False,
     objective: str = "latency",
     evidence: str = "lhs-implied",
     width_bytes: int = 16,
@@ -727,6 +729,7 @@ def run_build_driver(
     deadline = start_t + budget_sec
     decisions: list[BuildDecision] = []
     verified_pal_contracts: dict[tuple[str, str], PalContract] = {}
+    tv_reports: list[dict] = []
     patched_cmd = list(compiler_cmd)
 
     with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
@@ -747,6 +750,8 @@ def run_build_driver(
 
                 cur_text = src_text
                 modified = False
+                patched_body_fns: list[str] = []
+                patched_use_site_fns: list[str] = []
                 eff_includes = [src_path.parent] + include_dirs
 
                 for fn_name, use_site in targets:
@@ -851,8 +856,10 @@ def run_build_driver(
                             try:
                                 if use_site == "none":
                                     cur_text = _replace_c_function_body(cur_text, fn_name, cached["c_code"])
+                                    patched_body_fns.append(fn_name)
                                 else:
                                     cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, cached["c_code"])
+                                    patched_use_site_fns.append(f"{fn_name}:{use_site}")
                                 modified = True
                                 status = "cache_hit_applied"
                             except ValueError:
@@ -1039,8 +1046,10 @@ def run_build_driver(
                     try:
                         if use_site == "none":
                             cur_text = _replace_c_function_body(cur_text, fn_name, w_cand.c_code)
+                            patched_body_fns.append(fn_name)
                         else:
                             cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, w_cand.c_code)
+                            patched_use_site_fns.append(f"{fn_name}:{use_site}")
                         modified = True
                         status = "synthesized_applied"
                     except ValueError:
@@ -1063,13 +1072,61 @@ def run_build_driver(
                     # Preserve __FILE__ and relative quote-includes from original source directory
                     escaped_orig = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
                     patched_src.write_text(f'#line 1 "{escaped_orig}"\n' + cur_text, encoding="utf-8")
-                    patched_cmd[arg_idx] = str(patched_src)
-                    iq = f"-iquote{src_path.parent}"
-                    if iq not in extra_iquotes:
-                        extra_iquotes.append(iq)
-                    # If `-c` without `-o`, preserve default `<stem>.o` output filename
-                    if has_compile_only and not has_output_flag and len(c_indices) == 1:
-                        patched_cmd.extend(["-o", f"{src_path.stem}.o"])
+                    tv_ok = True
+                    if validate_tu:
+                        if patched_use_site_fns:
+                            # Fail closed: use-site call-site rewrites modify caller bodies that require
+                            # explicit caller-level TV; refuse to silently bypass TU validation.
+                            tv_reports.append(
+                                {
+                                    "schema": "popt-tv-report-v1",
+                                    "verified": False,
+                                    "error": "use_site_tv_unsupported_fail_closed",
+                                    "patched_use_site_fns": list(patched_use_site_fns),
+                                }
+                            )
+                            tv_ok = False
+                        elif patched_body_fns:
+                            tv_rep = validate_tu_patch(
+                                orig_src=src_path,
+                                patched_src=patched_src,
+                                fn_names=patched_body_fns,
+                                compiler_cmd=compiler_cmd,
+                                tc=tc,
+                                width_bytes=width_bytes,
+                                fp_mode=fp_mode,
+                            )
+                            tv_reports.append(tv_rep)
+                            tv_ok = bool(tv_rep.get("verified"))
+                        else:
+                            tv_ok = False
+                    if tv_ok:
+                        patched_cmd[arg_idx] = str(patched_src)
+                        iq = f"-iquote{src_path.parent}"
+                        if iq not in extra_iquotes:
+                            extra_iquotes.append(iq)
+                        # If `-c` without `-o`, preserve default `<stem>.o` output filename
+                        if has_compile_only and not has_output_flag and len(c_indices) == 1:
+                            patched_cmd.extend(["-o", f"{src_path.stem}.o"])
+                    else:
+                        # Fail closed: downgrade any *_applied decisions for this TU to tv_rejected
+                        # so neither build reports nor derived PGS certificates claim unvalidated patches.
+                        src_resolved = str(src_path.resolve())
+                        decisions = [
+                            BuildDecision(
+                                fn_name=d.fn_name,
+                                use_site=d.use_site,
+                                status="tv_rejected",
+                                candidate=d.candidate,
+                                insn_delta=d.insn_delta,
+                                bytes_delta=d.bytes_delta,
+                                bundle_dir=d.bundle_dir,
+                                source_path=d.source_path,
+                            )
+                            if (d.source_path == src_resolved and d.status in ("cache_hit_applied", "synthesized_applied"))
+                            else d
+                            for d in decisions
+                        ]
 
             if extra_iquotes:
                 patched_cmd[1:1] = extra_iquotes
@@ -1084,6 +1141,22 @@ def run_build_driver(
             c_rc = c_proc.returncode
             c_stderr = c_proc.stderr.strip()[:500]
 
+    # Record SHA-256 of the final compiled artifact if determinable and present
+    output_artifact_path: Path | None = None
+    output_sha256: str | None = None
+    if c_rc == 0:
+        for idx_tok, tok in enumerate(patched_cmd):
+            if tok == "-o" and idx_tok + 1 < len(patched_cmd):
+                output_artifact_path = Path(patched_cmd[idx_tok + 1])
+                break
+            if tok.startswith("-o") and len(tok) > 2:
+                output_artifact_path = Path(tok[2:])
+                break
+        if output_artifact_path is None and has_compile_only and len(c_indices) == 1:
+            output_artifact_path = Path(f"{c_indices[0][1].stem}.o")
+        if output_artifact_path is not None and output_artifact_path.is_file() and not output_artifact_path.is_symlink():
+            output_sha256 = hashlib.sha256(output_artifact_path.read_bytes()).hexdigest()
+
     elapsed = round(time.monotonic() - start_t, 3)
     report = {
         "schema": REPORT_SCHEMA,
@@ -1096,6 +1169,11 @@ def run_build_driver(
         "budget_sec": budget_sec,
         "cached_only": cached_only,
         "require_proof": require_proof,
+        "validate_tu": validate_tu,
+        "tv_verified": all(bool(r.get("verified")) for r in tv_reports) if tv_reports else None,
+        "tv_reports": tv_reports,
+        "output_artifact": str(output_artifact_path) if output_artifact_path else None,
+        "output_sha256": output_sha256,
         "elapsed_sec": elapsed,
         "compiler_rc": c_rc,
         "compiler_stderr": c_stderr,

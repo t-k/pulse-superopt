@@ -5,6 +5,21 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-16
+
+### Added
+- **Final-Artifact Translation Validation (`pulse_opt/tv_validate.py`, `pulse-opt tv-validate`, `pulse-opt build --validate-tu`)**:
+  - Compiles both the original and patched translation units under the exact normalized user compiler flags (without silently disabling strict aliasing), proves function-level IR equivalence via F\* LRAT + solver-free replay, verifies that non-target functions and module-level globals are unchanged, and records `output_sha256` in `popt-build-report-v1`.
+  - Fail-closed fallback: if TU validation fails (including unsupported use-site-only rewrites), reverts to the unpatched source and downgrades build decisions to `tv_rejected` so derived PGS certificates never claim unvalidated patches.
+- **Runtime-Guarded Conditional Optimization (`pulse_opt/guarded_opt.py`, `pulse-opt guarded-opt`)**:
+  - Synthesizes `if (guard) return fast; else return orig;` for explicit bitvector expressions or narrow-division shortcuts (`--divisor D --max-val M`) and proves **unconditional full-domain equivalence** via F\* LRAT + solver-free replay.
+  - Reports static instruction/byte costs and expected cost across hit rates (0%–100%) with break-even hit rate, rejecting undeclared variables and unsound guards.
+- **Proved Multi-Scan Fusion (`pulse_opt/fuse_scans.py`, `pulse-opt fuse-scans`)**:
+  - Fuses 2–4 read-only byte-scan predicates on the same buffer into a single-pass shared-load SIMD kernel (AArch64 NEON, x86-64 SSE2/AVX2/AVX-512) returning a packed bitmask (`193 -> 30` insns on M5 Max 3-scan 16B; `267 -> 14` insns on Zen 5 2-scan 64B).
+  - Independently proves every projection `((fused(p) >> i) & 1U) == (scan_i(p) != 0U)` via F\* LRAT + solver-free replay, and emits an overflow-safe arbitrary-length `_span` wrapper with a scalar tail loop.
+- **Compiler-Upgrade Optimization Maintenance (`pulse_opt/maintain.py`, `pulse-opt maintain`)**:
+  - Audits persistent `ProofCache` entries against the current Clang/PulseEquiv toolchain, verifying stored `c_code` IR binding and classifying every entry as `KEEP`, `REPROVE` (with atomic `--apply`), `RETIRE` (Backend-Undo / non-improving, with safe `--prune-retired` archival), `RESEARCH`, or `INVALID`.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

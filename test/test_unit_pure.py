@@ -247,6 +247,33 @@ def main() -> int:
     except ValueError as exc:
         assert "overlap" in str(exc).lower()
 
+    # v0.5 pure-Python unit checks: TV flag normalization, guard parsing, scan interval decomposition
+    from pulse_opt.fuse_scans import _decompose_intervals
+    from pulse_opt.guarded_opt import _parse_guard_to_c
+    from pulse_opt.tv_validate import extract_ir_build_flags
+
+    tv_flags = extract_ir_build_flags(
+        ["clang", "-O3", "-funsigned-char", "-std=c11", "-DDEBUG=1", "-I", "/inc", "-c", "app.c", "-o", "app.o"]
+    )
+    assert "-O3" in tv_flags and "-funsigned-char" in tv_flags and "-std=c11" in tv_flags
+    assert "-c" not in tv_flags and "-o" not in tv_flags and "app.o" not in tv_flags and "app.c" not in tv_flags
+
+    assert _decompose_intervals({10, 11, 12, 34, 0x80, 0x81}) == [(10, 12), (34, 34), (0x80, 0x81)]
+    g_c = _parse_guard_to_c("(x >> 1) <= 255 && y != 0", 32, ["x", "y"], {"x": "_p0", "y": "_p1"})
+    assert "<=" in g_c and "!=" in g_c and "&&" in g_c
+    # Undeclared variable `_p0` must be rejected
+    try:
+        _parse_guard_to_c("_p0 <= 255", 32, ["x"], {"x": "_p0"})
+        raise AssertionError("expected undeclared variable rejection")
+    except ValueError as exc:
+        assert "undeclared" in str(exc).lower()
+    # Trailing empty guard clause must be rejected
+    try:
+        _parse_guard_to_c("x <= 255 && ", 32, ["x"], {"x": "_p0"})
+        raise AssertionError("expected empty guard clause rejection")
+    except ValueError:
+        pass
+
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0
 
