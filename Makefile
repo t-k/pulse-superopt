@@ -20,6 +20,8 @@ verify-formal:
 	pict-check verification/pict/xarch_refine.pict verification/pict/xarch_refine.seed.tsv build/pict/xarch_refine.tsv
 	pict verification/pict/k2_pareto.pict /e:verification/pict/k2_pareto.seed.tsv > build/pict/k2_pareto.tsv
 	pict-check verification/pict/k2_pareto.pict verification/pict/k2_pareto.seed.tsv build/pict/k2_pareto.tsv
+	pict verification/pict/egraph_cegis.pict /e:verification/pict/egraph_cegis.seed.tsv > build/pict/egraph_cegis.tsv
+	pict-check verification/pict/egraph_cegis.pict verification/pict/egraph_cegis.seed.tsv build/pict/egraph_cegis.tsv
 	tla2tools -deadlock -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
 
 test: doctor verify-formal
@@ -32,6 +34,7 @@ test: doctor verify-formal
 	$(PYTHON) test/test_span_phase2.py
 	$(PYTHON) test/test_xarch_phase3.py
 	$(PYTHON) test/test_k2_phase4.py
+	$(PYTHON) test/test_egraph_cegis.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

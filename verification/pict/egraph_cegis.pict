@@ -1,0 +1,8 @@
+# PICT model for E-Graph saturation & CEGIS pluggable generator
+Engine:   egraph, cegis
+Width:    32, 64
+RuleKind: demorgan, distributive, bitwise_arith, rotate_fusion, cegis_cex_recovery
+Outcome:  verified_lrat, rejected_cex
+
+IF [Engine] = "egraph" THEN [RuleKind] <> "cegis_cex_recovery" AND [Outcome] = "verified_lrat";
+IF [Engine] = "cegis" THEN [RuleKind] = "cegis_cex_recovery";

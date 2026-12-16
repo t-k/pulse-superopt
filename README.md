@@ -36,7 +36,16 @@ PATH=/usr/bin:/bin ./bin/pulse-opt replay-span --bundle build/out_span/span_bund
 ./bin/pulse-opt k2-learn build/out_u1 --store build/k2.json
 ./bin/pulse-opt suggest unseen_project.h --fn unseen_scan --evidence user-asserted \
   --k2-store build/k2.json --k2-only --objective size --out build/out_k2
+
+# 8. E-Graph equality saturation for 32/64-bit bitvector & hash expressions (F* LRAT-proved)
+./bin/pulse-opt egraph --expr '((x | y) - (x & y))' --width 32 --out build/out_eg
+
+# 9. CEGIS loop with a pluggable local generator adapter (JSON stdin/stdout, F* LRAT-gated)
+./bin/pulse-opt cegis --expr '((x & m) | (y & (~m)))' --params x,y,m \
+  --generator './my_local_adapter.py' --max-rounds 4 --out build/out_cegis
 ```
+
+> **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered on concrete inputs, and gated by F*-extracted PulseEquiv LRAT proof + solver-free replay in an isolated staging directory before any bundle is published.
 
 ### PAL / Proof-Guided Optimization (`--evidence pal-derived`)
 
@@ -50,6 +59,6 @@ When a Proof-Guided Sanitizer v3 certificate (`pgs.cert.json`, optionally HMAC-S
 ## Verification & Testing
 
 ```sh
-make test   # doctor + PICT (5 models) + TLA+ TLC + all 9 test suites (Phase 0..4)
+make test   # doctor + PICT (6 models) + TLA+ TLC + all 10 test suites (Phase 0..4 + E-Graph/CEGIS)
 make spike  # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```

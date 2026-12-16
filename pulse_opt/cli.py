@@ -11,6 +11,8 @@ import tempfile
 from pathlib import Path
 
 from .bench import confirm_bench_dir
+from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
+from .egraph import EGraph, expr_vars, parse_expr
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel
 from .k2_store import classify_hit_set, instantiate_k2_candidates, learn_rules_from_result, load_k2_store, pareto_frontier
@@ -427,6 +429,112 @@ def cmd_replay_span(args: argparse.Namespace) -> int:
     return res.returncode
 
 
+def _precheck_bundle_out(out_arg: str | None, force: bool) -> Path | None:
+    if not out_arg:
+        return None
+    raw = Path(out_arg)
+    _check_no_symlinks_in_path(raw)
+    if raw.exists() and not force:
+        raise ValueError(f"bundle output path already exists (pass --force to overwrite): {raw}")
+    return raw
+
+
+def cmd_egraph(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    try:
+        out_raw = _precheck_bundle_out(args.out, args.force)
+        expr = parse_expr(args.expr)
+        params = sorted(expr_vars(expr))
+        var_map = validate_params(params)
+        internal_params = [var_map[p] for p in params]
+        eg = EGraph(width=args.width)
+        root = eg.add_expr(expr)
+        iters = eg.saturate(max_iters=args.max_iters)
+        cost, best = eg.extract_best(root)
+        lhs_c = expr.to_c(width=args.width)
+        rhs_c = best.to_c(width=args.width)
+        lhs_c_int = expr.to_c(width=args.width, var_map=var_map)
+        rhs_c_int = best.to_c(width=args.width, var_map=var_map)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+
+    verified, verdict, published = prove_expr_pair(
+        lhs_c_int,
+        rhs_c_int,
+        internal_params,
+        tc,
+        width=args.width,
+        out_dir=out_raw,
+        force=args.force,
+    )
+
+    payload = {
+        "schema": "popt-egraph-v1",
+        "width": args.width,
+        "params": params,
+        "lhs_c": lhs_c,
+        "rhs_c": rhs_c,
+        "extracted_cost": cost,
+        "saturation_iters": iters,
+        "eclasses": len(eg.classes),
+        "verified": verified,
+        "verdict": verdict,
+        "bundle_dir": str(published) if published else None,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"E-Graph (width={args.width}, iters={iters}, eclasses={len(eg.classes)}):")
+        print(f"  LHS: {lhs_c}")
+        print(f"  RHS: {rhs_c} (cost={cost})")
+        print(f"  Verdict: {verdict}")
+    return 0 if verified else 2
+
+
+def cmd_cegis(args: argparse.Namespace) -> int:
+    import shlex
+
+    tc = load_toolchain(cpu_override=args.cpu)
+    try:
+        out_raw = _precheck_bundle_out(args.out, args.force)
+        params = [p.strip() for p in args.params.split(",") if p.strip()]
+        gen_cmd = shlex.split(args.generator)
+        if not gen_cmd:
+            raise ValueError("generator command cannot be empty")
+        res = run_cegis_loop(
+            lhs_expr=args.expr,
+            params=params,
+            generator_cmd=gen_cmd,
+            tc=tc,
+            out_dir=out_raw,
+            force=args.force,
+            max_rounds=args.max_rounds,
+            width=args.width,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+
+    payload = {
+        "schema": "popt-cegis-v1",
+        "width": args.width,
+        "verified": res.verified,
+        "rounds": res.rounds,
+        "counterexamples": res.counterexamples,
+        "winning_expr": res.winning_expr,
+        "bundle_dir": res.bundle_dir,
+        "verdict": res.verdict,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"CEGIS (width={args.width}, rounds={res.rounds}, cex={len(res.counterexamples)}): {res.verdict}")
+        if res.winning_expr:
+            print(f"  Winner: {res.winning_expr}")
+    return 0 if res.verified else 2
+
+
 def cmd_k2_learn(args: argparse.Namespace) -> int:
     res_path = Path(args.dir) / "result.json" if Path(args.dir).is_dir() else Path(args.dir)
     try:
@@ -517,6 +625,26 @@ def main(argv: list[str] | None = None) -> int:
     p_k2.add_argument("--store", required=True, help="Path to K2 rule store JSON")
     p_k2.add_argument("--json", action="store_true")
 
+    p_eg = sub.add_parser("egraph", help="Simplify bitwise/hash expression via E-Graph and prove with F* LRAT")
+    p_eg.add_argument("--expr", required=True, help="Bitwise expression (e.g. '((x | y) - (x & y))')")
+    p_eg.add_argument("--width", type=int, default=32, choices=[32, 64])
+    p_eg.add_argument("--max-iters", type=int, default=8)
+    p_eg.add_argument("--cpu", default=None)
+    p_eg.add_argument("--out", default=None, help="Optional bundle output directory")
+    p_eg.add_argument("--force", action="store_true", help="Overwrite existing --out directory")
+    p_eg.add_argument("--json", action="store_true")
+
+    p_cg = sub.add_parser("cegis", help="Run CEGIS loop with an external/LLM candidate generator gated by F* LRAT")
+    p_cg.add_argument("--expr", required=True, help="Reference uint32/uint64 bitwise expression")
+    p_cg.add_argument("--params", required=True, help="Comma-separated parameter names (e.g. 'a,b,c')")
+    p_cg.add_argument("--width", type=int, default=32, choices=[32, 64])
+    p_cg.add_argument("--generator", required=True, help="Trusted local adapter command (JSON stdin -> stdout; candidate expression is AST-restricted and F* LRAT-gated)")
+    p_cg.add_argument("--max-rounds", type=int, default=4)
+    p_cg.add_argument("--cpu", default=None)
+    p_cg.add_argument("--out", default=None, help="Optional bundle output directory")
+    p_cg.add_argument("--force", action="store_true", help="Overwrite existing --out directory")
+    p_cg.add_argument("--json", action="store_true")
+
     p_bnc = sub.add_parser("bench", help="Run independent hardware confirmation benchmarks for suggest output")
     p_bnc.add_argument("dir", help="Output directory produced by `pulse-opt suggest --out`")
     p_bnc.add_argument("--confirm", action="store_true", help="Run full confirmation protocol (35+ blocks)")
@@ -536,6 +664,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_replay_span(args)
     if args.cmd == "k2-learn":
         return cmd_k2_learn(args)
+    if args.cmd == "egraph":
+        return cmd_egraph(args)
+    if args.cmd == "cegis":
+        return cmd_cegis(args)
     if args.cmd == "bench":
         return cmd_bench(args)
     return cmd_replay(args)
