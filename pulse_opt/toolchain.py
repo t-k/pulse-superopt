@@ -69,7 +69,10 @@ def load_toolchain(lock_path: Path | None = None, cpu_override: str | None = Non
             found = shutil.which("clang")
             if found:
                 clang = Path(found)
-        default_cpu = pc.get("expected_cpu", _default_host_cpu())
+        lock_cpu = pc.get("expected_cpu", _default_host_cpu())
+        host_cpu = _default_host_cpu()
+        # Only default to toolchain.lock's expected_cpu when running on a matching host arch
+        default_cpu = lock_cpu if arch_for_cpu(lock_cpu) == arch_for_cpu(host_cpu) else host_cpu
         pe = data["pulse_equiv"]
         pe_root = Path(os.environ.get(pe["env_override"], pe["default_root"]))
     else:
