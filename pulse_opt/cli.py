@@ -407,6 +407,24 @@ def cmd_bench(args: argparse.Namespace) -> int:
 def cmd_suggest_span(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     inc_dirs = [Path(p) for p in args.include]
+    pal_meta: dict | None = None
+    if args.pgs_cert:
+        try:
+            contract = load_pal_contract(
+                cert_path=Path(args.pgs_cert),
+                source_path=Path(args.source),
+                fn_name=args.fn,
+                required_window_bytes=0,
+                key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
+            )
+            if not contract.has_param_len_read(ptr_param=0, len_param=1, elem_size=1):
+                raise PalContractError(
+                    f"PGS certificate does not certify a readable (ptr_param=0, len_param=1, elem_size=1) span region for {args.fn}"
+                )
+            pal_meta = contract.to_dict()
+        except PalContractError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 4
     result = suggest_span_loop(
         source_path=Path(args.source),
         fn_name=args.fn,
@@ -415,11 +433,17 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
         include_dirs=inc_dirs,
         max_verify=args.max_verify,
         force=args.force,
+        width_bytes=args.bytes,
     )
+    result["width_bytes"] = args.bytes
+    result["cpu"] = tc.cpu
+    result["arch"] = tc.arch
+    if pal_meta is not None:
+        result["pal_contract"] = pal_meta
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
-    print(f"Span Target: {args.fn} (cpu={tc.cpu}, |S|={result['hit_set_size']})")
+    print(f"Span Target: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, |S|={result['hit_set_size']})")
     if not result["verified_candidates"]:
         print("Result: no verified arbitrary-length SIMD candidates found.")
     else:
@@ -805,8 +829,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_sspan.add_argument("source", help="Path to C source or header containing `(const uint8_t *p, size_t n)` loop")
     p_sspan.add_argument("--fn", required=True)
+    p_sspan.add_argument("--bytes", type=int, default=16, choices=[16, 32], help="Main vector stride in bytes (16 or 32)")
     p_sspan.add_argument("--cpu", default=None)
     p_sspan.add_argument("--max-verify", type=int, default=1)
+    p_sspan.add_argument("--pgs-cert", default=None, help="Optional PGS v3 certificate certifying (ptr_param=0, len_param=1) span region")
+    p_sspan.add_argument("--pgs-key-file", default=None, help="Optional HMAC-SHA256 key file for --pgs-cert")
     p_sspan.add_argument("-I", "--include", action="append", default=[])
     p_sspan.add_argument("--out", default=None)
     p_sspan.add_argument("--force", action="store_true")

@@ -29,6 +29,15 @@ class ScalarPrecond:
 
 
 @dataclass(frozen=True)
+class ParamRegion:
+    ptr_param: int
+    len_param: int
+    elem_size: int
+    is_write: bool
+    align: int
+
+
+@dataclass(frozen=True)
 class PalContract:
     cert_path: str
     cert_sha256: str
@@ -38,6 +47,17 @@ class PalContract:
     read_window_bytes: int
     read_align: int
     scalar_preconds: list[ScalarPrecond]
+    param_regions: list[ParamRegion] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.param_regions is None:
+            object.__setattr__(self, "param_regions", [])
+
+    def has_param_len_read(self, ptr_param: int = 0, len_param: int = 1, elem_size: int = 1) -> bool:
+        return any(
+            r.ptr_param == ptr_param and r.len_param == len_param and r.elem_size == elem_size and not r.is_write
+            for r in self.param_regions
+        )
 
     def to_dict(self) -> dict:
         return {
@@ -49,6 +69,7 @@ class PalContract:
             "read_window_bytes": self.read_window_bytes,
             "read_align": self.read_align,
             "scalar_preconds": [asdict(p) for p in self.scalar_preconds],
+            "param_regions": [asdict(r) for r in self.param_regions],
         }
 
 
@@ -202,6 +223,7 @@ def load_pal_contract(
 
     read_window = 0
     read_align = 1
+    param_regions: list[ParamRegion] = []
     for reg in raw_regions:
         if not isinstance(reg, dict):
             raise PalContractError("region entry must be a JSON object")
@@ -224,6 +246,19 @@ def load_pal_contract(
             if ptr_param == 0 and is_write is False and total > read_window:
                 read_window = total
                 read_align = align
+        elif len_kind == "param":
+            len_param = reg.get("len_param")
+            if not _is_strict_int(len_param) or len_param < 0 or (param_count is not None and len_param >= param_count):
+                raise PalContractError(f"invalid len_param in region entry: {len_param!r}")
+            param_regions.append(
+                ParamRegion(
+                    ptr_param=ptr_param,
+                    len_param=len_param,
+                    elem_size=elem_sz,
+                    is_write=is_write,
+                    align=align,
+                )
+            )
 
     scalar_preconds = _parse_scalar_preconds(fmeta.get("scalar_preconds", []), param_count)
     if required_window_bytes > 0 and read_window < required_window_bytes:
@@ -241,4 +276,5 @@ def load_pal_contract(
         read_window_bytes=read_window,
         read_align=read_align,
         scalar_preconds=scalar_preconds,
+        param_regions=param_regions,
     )

@@ -14,8 +14,27 @@ from .ir_pipeline import validate_c_identifier
 from .toolchain import Toolchain
 
 SPAN_RESULT_SCHEMA = "popt-span-result-v1"
-SPAN_COMPILER = "/usr/bin/clang"
-SPAN_TARGET_TRIPLE = "arm64-apple-macos14"
+
+
+def _span_compiler(tc: Toolchain) -> str:
+    import os as _os
+
+    env_cc = _os.environ.get("PEQUIV_CC")
+    if env_cc and Path(env_cc).is_file():
+        return env_cc
+    # On macOS, /usr/bin/clang (Apple Clang) preserves the 2-cut induction CFG expected by span-synth.py
+    if _os.uname().sysname == "Darwin" and Path("/usr/bin/clang").is_file():
+        return "/usr/bin/clang"
+    return str(tc.clang)
+
+
+def _span_target_triple(tc: Toolchain) -> str:
+    import os as _os
+
+    is_darwin = _os.uname().sysname == "Darwin"
+    if tc.arch == "x86_64":
+        return "x86_64-apple-macosx14.0" if is_darwin else "x86_64-unknown-linux-gnu"
+    return "arm64-apple-macos14" if is_darwin else "aarch64-unknown-linux-gnu"
 
 
 def extract_span_loop_truth_table(
@@ -54,13 +73,8 @@ def extract_span_loop_truth_table(
         inc_flags = [f"-I{source_path.resolve().parent}"]
         for d in include_dirs or []:
             inc_flags.append(f"-I{d.resolve()}")
-        cmd = [
-            SPAN_COMPILER,
+        cmd = tc.clang_host_flags() + [
             "-std=c11",
-            "-target",
-            SPAN_TARGET_TRIPLE,
-            "-O2",
-            "-fno-strict-aliasing",
             *inc_flags,
             "-include",
             str(source_path.resolve()),
@@ -111,8 +125,11 @@ def build_span_candidate_c(
     empty_ret: int,
     hit_set: set[int],
     fn_name: str = "pulse_opt_span_cand",
+    width_bytes: int = 16,
 ) -> str:
-    """Wrap a 16-byte presence kernel in the verified 2-cut Span template (16B main + 1B tail)."""
+    """Wrap a fixed-width presence kernel in the verified 2-cut Span template (width_bytes main + 1B tail)."""
+    if width_bytes not in (16, 32):
+        raise ValueError(f"Span width_bytes must be 16 or 32, got {width_bytes}")
     validate_c_identifier(fn_name, "fn_name")
     tail_cond = _build_scalar_byte_cond(hit_set)
     ret_hit = "false" if empty_ret == 1 else "true"
@@ -124,11 +141,11 @@ def build_span_candidate_c(
         f"{cand.c_code}\n"
         f"static inline bool {fn_name}(const uint8_t *p, size_t len) {{\n"
         "  size_t pos = 0U;\n"
-        "  while (len - pos >= 16U) {\n"
+        f"  while (len - pos >= {width_bytes}U) {{\n"
         "    if (pulse_opt_cand(p + pos) != 0U) {\n"
         f"      return {ret_hit};\n"
         "    }\n"
-        "    pos += 16U;\n"
+        f"    pos += {width_bytes}U;\n"
         "  }\n"
         "  while (pos < len) {\n"
         "    uint8_t b = p[pos];\n"
@@ -149,30 +166,52 @@ def _emit_span_ll(
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
 ) -> None:
-    """Emit Span-compatible LLVM IR via pulse-equiv's verified `scripts/emit-span-ir.sh`."""
+    """Emit Span-compatible LLVM IR for AArch64 or x86-64 (16B/32B)."""
     validate_c_identifier(fn_name, "fn_name")
-    emit_script = tc.pulse_equiv_root / "scripts" / "emit-span-ir.sh"
-    if not emit_script.is_file():
-        raise FileNotFoundError(f"emit-span-ir.sh not found: {emit_script}")
+    cc = _span_compiler(tc)
+    triple = _span_target_triple(tc)
+    arch_flags: list[str] = []
+    if tc.arch == "x86_64":
+        # Check if chosen clang supports -march=<cpu> (Apple Clang may lack znver5; fall back to x86-64-v3)
+        chk = subprocess.run(
+            [cc, "-target", triple, f"-march={tc.cpu}", "-x", "c", "-fsyntax-only", "-"],
+            input="int x;\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        arch_flags.append(f"-march={tc.cpu}" if chk.returncode == 0 else "-march=x86-64-v3")
+    if tc.sdk_path:
+        arch_flags.extend(["-isysroot", tc.sdk_path])
+
+    inc_flags = [f"-I{source_path.resolve().parent}"]
+    for d in include_dirs or []:
+        inc_flags.append(f"-I{d.resolve()}")
+
+    wrapper_src = (
+        source_path.resolve().read_text(encoding="utf-8")
+        + f"\n__attribute__((flatten)) bool pequiv_entry(const uint8_t *p, size_t n) {{ return {fn_name}(p, n); }}\n"
+    )
     cmd = [
-        "bash",
-        str(emit_script),
-        "--source",
-        str(source_path.resolve()),
-        "--fn",
-        fn_name,
-        "--target",
-        SPAN_TARGET_TRIPLE,
+        cc,
+        "-x",
+        "c",
+        "-std=c11",
+        "-target",
+        triple,
+        *arch_flags,
+        "-O2",
+        "-fno-strict-aliasing",
+        "-fno-vectorize",
+        "-fno-slp-vectorize",
+        *inc_flags,
+        "-S",
+        "-emit-llvm",
         "-o",
         str(out_ll),
+        "-",
     ]
-    for d in include_dirs or []:
-        cmd.extend(["--include-dir", str(d.resolve())])
-    import os as _os
-
-    env = dict(_os.environ)
-    env["PEQUIV_CC"] = SPAN_COMPILER
-    subprocess.run(cmd, env=env, check=True, timeout=30)
+    subprocess.run(cmd, input=wrapper_src, text=True, check=True, timeout=30)
 
 
 def suggest_span_loop(
@@ -183,7 +222,10 @@ def suggest_span_loop(
     include_dirs: list[Path] | None = None,
     max_verify: int = 2,
     force: bool = False,
+    width_bytes: int = 16,
 ) -> dict:
+    if width_bytes not in (16, 32):
+        raise ValueError(f"Span width_bytes must be 16 or 32, got {width_bytes}")
     validate_c_identifier(fn_name, "fn_name")
     src_resolved = source_path.resolve()
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -198,7 +240,14 @@ def suggest_span_loop(
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
     empty_ret, hit_set = extract_span_loop_truth_table(src_resolved, fn_name, tc, include_dirs)
-    raw_cands = synthesize_candidates("any_true", hit_set, fn_name="pulse_opt_cand")
+    raw_cands = synthesize_candidates(
+        "any_true",
+        hit_set,
+        fn_name="pulse_opt_cand",
+        arch=tc.arch,
+        cpu=tc.cpu,
+        width_bytes=width_bytes,
+    )
 
     with tempfile.TemporaryDirectory(prefix="popt-span-suggest-") as tmp_str:
         tmp = Path(tmp_str)
@@ -212,7 +261,7 @@ def suggest_span_loop(
         for idx, cand in enumerate(raw_cands):
             if len(verified) >= max_verify:
                 break
-            cand_c = build_span_candidate_c(cand, empty_ret, hit_set, fn_name="pulse_opt_span_cand")
+            cand_c = build_span_candidate_c(cand, empty_ret, hit_set, fn_name="pulse_opt_span_cand", width_bytes=width_bytes)
             c_hdr = tmp / f"cand_{idx}.h"
             c_hdr.write_text(cand_c, encoding="utf-8")
             rhs_ll = tmp / f"rhs_{idx}.ll"
@@ -277,8 +326,8 @@ def suggest_span_loop(
 
         result = {
             "schema": SPAN_RESULT_SCHEMA,
-            "compiler": SPAN_COMPILER,
-            "target_triple": SPAN_TARGET_TRIPLE,
+            "compiler": _span_compiler(tc),
+            "target_triple": _span_target_triple(tc),
             "source": str(src_resolved),
             "fn": fn_name,
             "empty_ret": empty_ret,
