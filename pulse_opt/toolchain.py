@@ -10,6 +10,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .checker_setup import default_checker_cache_dir
+
 X86_CPUS = {"znver5", "znver4", "znver3", "x86-64", "x86-64-v3", "x86-64-v4", "skylake", "sapphirerapids"}
 
 
@@ -74,14 +76,28 @@ def load_toolchain(lock_path: Path | None = None, cpu_override: str | None = Non
         # Only default to toolchain.lock's expected_cpu when running on a matching host arch
         default_cpu = lock_cpu if arch_for_cpu(lock_cpu) == arch_for_cpu(host_cpu) else host_cpu
         pe = data["pulse_equiv"]
-        pe_root = Path(os.environ.get(pe["env_override"], pe["default_root"]))
+        env_pe = os.environ.get(pe["env_override"])
+        if env_pe:
+            pe_root = Path(env_pe)
+        elif Path(pe["default_root"]).is_dir():
+            pe_root = Path(pe["default_root"])
+        elif default_checker_cache_dir().is_dir():
+            pe_root = default_checker_cache_dir()
+        else:
+            pe_root = Path(pe["default_root"])
     else:
         # Installed package (e.g. via pip / uv tool) without a repo-local toolchain.lock
         env_clang = os.environ.get("PULSE_OPT_CLANG")
         found_clang = env_clang or shutil.which("clang") or "/usr/bin/clang"
         clang = Path(found_clang)
         default_cpu = _default_host_cpu()
-        pe_root = Path(os.environ.get("PULSE_EQUIV_ROOT", str(Path.home() / "work" / "pulse-equiv")))
+        env_pe = os.environ.get("PULSE_EQUIV_ROOT")
+        if env_pe:
+            pe_root = Path(env_pe)
+        elif default_checker_cache_dir().is_dir():
+            pe_root = default_checker_cache_dir()
+        else:
+            pe_root = Path.home() / "work" / "pulse-equiv"
 
     objdump = clang.parent / "llvm-objdump"
     if not objdump.is_file():

@@ -1,0 +1,23 @@
+{
+  "a_ll_sha256": "6d08c61a96176b1284d2b345fbd7ce6b4d382ab515a64bda2f609de785db67d3",
+  "a_tokens_sha256": "c0269b0e4f167a6389584af19147ba9413afcb2e8de695989f63114be16e851c",
+  "b_ll_sha256": "81497389a87ddc7a66a4d7a86d8c65ac58e5a60d6f4bcadf8b89602201530aa0",
+  "b_tokens_sha256": "87ba6eb57d02e6041c667ec5e76fd508258fe44ffc26209cc67d87a78cc20efb",
+  "bundle_digest": "b4d3576e8d35a5a9077e5eacde8986a856a3f4f23ed613ab8304588d8f3a5771",
+  "bytes": 16,
+  "checker_id": {
+    "pair_checker_sha256": "625d86afdbf787383e899b21bd390b297f4461a785558b8aff0b1a14d467072f",
+    "pequiv_sha256": "957e20ab8f4b1632d8d11f5a34f543ab5c5fc7a4f09cee04f3c091b1d6f41e09"
+  },
+  "cnf_sha256": "4a55b815b13bda6aa34849e8ee79359d261212445d99cd2db3240a769d4eae68",
+  "fn_a": "pulse_opt_target",
+  "fn_b": "pulse_opt_target",
+  "footprint": "lhs-implied",
+  "fuel": 64,
+  "lrat_sha256": "43eee9d6ba8aa9f431e55598b8e61d7ace5fab99b71ba5eab376d25339576372",
+  "out_bytes": null,
+  "out_init": null,
+  "out_param": null,
+  "schema": "pequiv-bundle-v1",
+  "trivial_empty_clause": false
+}

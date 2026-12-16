@@ -1,0 +1,163 @@
+"""Re-prove existing proof bundles under the current PulseEquiv/checker toolchain without re-searching."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .toolchain import Toolchain
+
+
+def _run_subprocess_bounded(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def reprove_bundle(
+    bundle_dir: Path,
+    out_dir: Path,
+    tc: Toolchain,
+    force: bool = False,
+) -> dict:
+    """Re-prove a `pequiv-bundle-v1` or `pequiv-span-bundle-v1` directly from its `a.ll`/`b.ll`."""
+    if bundle_dir.is_symlink():
+        raise ValueError(f"refusing symlink bundle_dir: {bundle_dir}")
+    b_resolved = bundle_dir.resolve()
+    manifest_p = b_resolved / "manifest.json"
+    if not manifest_p.is_file() or manifest_p.is_symlink():
+        raise ValueError(f"manifest.json not found in bundle: {b_resolved}")
+
+    if out_dir.is_symlink():
+        raise ValueError(f"refusing symlink out_dir: {out_dir}")
+    out_resolved = out_dir.parent.resolve() / out_dir.name
+    if out_resolved == b_resolved:
+        raise ValueError("out_dir must differ from input bundle_dir")
+    if out_resolved.exists() and not force:
+        raise FileExistsError(f"output directory already exists (use --force): {out_resolved}")
+
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    schema = manifest.get("schema")
+    if schema not in ("pequiv-bundle-v1", "pequiv-span-bundle-v1"):
+        raise ValueError(f"unsupported bundle schema for reprove: {schema!r}")
+
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    if not bundle_tool.is_file():
+        raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
+
+    a_ll = b_resolved / "a.ll"
+    b_ll = b_resolved / "b.ll"
+    if not a_ll.is_file() or not b_ll.is_file():
+        raise ValueError(f"bundle missing a.ll or b.ll: {b_resolved}")
+
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".popt-reprove-", dir=str(out_resolved.parent)) as tmp_str:
+        stage_dir = Path(tmp_str) / "bundle"
+        env_nosolver = dict(os.environ)
+        env_nosolver["PATH"] = "/usr/bin:/bin"
+
+        if schema == "pequiv-bundle-v1":
+            fn_a = str(manifest.get("fn_a") or "pulse_opt_target")
+            fn_b = str(manifest.get("fn_b") or "pulse_opt_target")
+            n_bytes = manifest.get("bytes")
+            fuel = manifest.get("fuel")
+            footprint = manifest.get("footprint")
+            out_param = manifest.get("out_param")
+            out_bytes = manifest.get("out_bytes")
+            out_init = manifest.get("out_init")
+
+            cmd = [
+                sys.executable,
+                str(bundle_tool),
+                "--root",
+                str(tc.pulse_equiv_root),
+                "prove-pair",
+                "--a",
+                str(a_ll),
+                fn_a,
+                "--b",
+                str(b_ll),
+                fn_b,
+            ]
+            if n_bytes is not None:
+                cmd.extend(["--bytes", str(n_bytes)])
+            if fuel is not None:
+                cmd.extend(["--fuel", str(fuel)])
+            if footprint:
+                cmd.extend(["--footprint", str(footprint)])
+            if out_param is not None:
+                cmd.extend(["--out-param", str(out_param)])
+            if out_bytes is not None:
+                cmd.extend(["--out-bytes", str(out_bytes)])
+            if out_init is not None:
+                cmd.extend(["--out-init", str(out_init)])
+            cmd.extend(["--emit-bundle", str(stage_dir)])
+
+            p_res = _run_subprocess_bounded(cmd, timeout=180)
+            if p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
+                raise RuntimeError(f"reprove failed (rc={p_res.returncode}): {(p_res.stdout + p_res.stderr).strip()[:400]}")
+
+            r_res = _run_subprocess_bounded(
+                [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(stage_dir)],
+                env=env_nosolver,
+                timeout=60,
+            )
+            if r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
+                raise RuntimeError(f"reprove solver-free replay failed: {(r_res.stdout + r_res.stderr).strip()[:400]}")
+        else:
+            fn_a = str(manifest.get("fn_a") or "pequiv_entry")
+            fn_b = str(manifest.get("fn_b") or "pequiv_entry")
+            cmd = [
+                sys.executable,
+                str(bundle_tool),
+                "--root",
+                str(tc.pulse_equiv_root),
+                "prove-span",
+                "--a",
+                str(a_ll),
+                fn_a,
+                "--b",
+                str(b_ll),
+                fn_b,
+                "--auto-synth",
+                "--emit-bundle",
+                str(stage_dir),
+            ]
+            p_res = _run_subprocess_bounded(cmd, timeout=180)
+            if p_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in p_res.stdout:
+                raise RuntimeError(f"span reprove failed (rc={p_res.returncode}): {(p_res.stdout + p_res.stderr).strip()[:400]}")
+
+            r_res = _run_subprocess_bounded(
+                [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-span", "--bundle", str(stage_dir)],
+                env=env_nosolver,
+                timeout=60,
+            )
+            if r_res.returncode != 0 or "verdict: Equal (replayed, len < 2^63)" not in r_res.stdout:
+                raise RuntimeError(f"span reprove solver-free replay failed: {(r_res.stdout + r_res.stderr).strip()[:400]}")
+
+        new_manifest = json.loads((stage_dir / "manifest.json").read_text(encoding="utf-8"))
+        if out_resolved.exists():
+            shutil.rmtree(out_resolved)
+        shutil.move(str(stage_dir), str(out_resolved))
+
+    return {
+        "schema": "popt-reprove-v1",
+        "bundle_schema": schema,
+        "input_bundle": str(b_resolved),
+        "output_bundle": str(out_resolved),
+        "old_bundle_digest": manifest.get("bundle_digest"),
+        "new_bundle_digest": new_manifest.get("bundle_digest"),
+        "old_checker_id": manifest.get("checker_id"),
+        "new_checker_id": new_manifest.get("checker_id"),
+        "replayed": True,
+    }

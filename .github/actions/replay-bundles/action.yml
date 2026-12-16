@@ -1,0 +1,67 @@
+name: Replay pulse-superopt proof bundles
+description: Solver-free replay of pequiv-bundle-v1 and pequiv-span-bundle-v1 proof bundles
+inputs:
+  bundles-dir:
+    description: Directory containing one or more proof bundle subdirectories (with manifest.json)
+    required: true
+  pulse-equiv-root:
+    description: Optional path to PulseEquiv root containing build/pair-checker and build/span-checker
+    required: false
+    default: ""
+  version:
+    description: pulse-superopt PyPI version to install (empty installs latest)
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install pulse-superopt
+      shell: bash
+      env:
+        POPT_VER: ${{ inputs.version }}
+      run: |
+        if [ -n "$POPT_VER" ]; then
+          python3 -m pip install --no-deps "pulse-superopt==$POPT_VER"
+        else
+          python3 -m pip install --no-deps pulse-superopt
+        fi
+
+    - name: Setup pinned PulseEquiv binaries if PULSE_EQUIV_ROOT not provided
+      shell: bash
+      env:
+        IN_PE_ROOT: ${{ inputs.pulse-equiv-root }}
+      run: |
+        if [ -z "$IN_PE_ROOT" ] && [ -z "${PULSE_EQUIV_ROOT:-}" ]; then
+          pulse-superopt setup-checkers
+        fi
+
+    - name: Replay all proof bundles without any SAT solver
+      shell: bash
+      env:
+        BUNDLES_DIR: ${{ inputs.bundles-dir }}
+        IN_PE_ROOT: ${{ inputs.pulse-equiv-root }}
+      run: |
+        if [ -n "$IN_PE_ROOT" ]; then
+          export PULSE_EQUIV_ROOT="$IN_PE_ROOT"
+        fi
+        POPT_BIN="$(command -v pulse-superopt)"
+        count=0
+        while IFS= read -r -d '' manifest; do
+          bdir="$(dirname "$manifest")"
+          schema="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema",""))' "$manifest")"
+          if [ "$schema" = "pequiv-bundle-v1" ]; then
+            echo "Replaying pair bundle: $bdir"
+            PATH=/usr/bin:/bin "$POPT_BIN" replay --bundle "$bdir"
+            count=$((count + 1))
+          elif [ "$schema" = "pequiv-span-bundle-v1" ]; then
+            echo "Replaying span bundle: $bdir"
+            PATH=/usr/bin:/bin "$POPT_BIN" replay-span --bundle "$bdir"
+            count=$((count + 1))
+          fi
+        done < <(find "$BUNDLES_DIR" -name manifest.json -print0 | sort -z)
+        if [ "$count" -eq 0 ]; then
+          echo "::error::No pequiv-bundle-v1 or pequiv-span-bundle-v1 bundles found under $BUNDLES_DIR"
+          exit 1
+        fi
+        echo "Replayed $count proof bundle(s) solver-free."

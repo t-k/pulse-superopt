@@ -14,6 +14,7 @@ from . import __version__
 from .bench import confirm_bench_dir
 from .build_driver import parse_duration, run_build_driver
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
+from .checker_setup import setup_checkers
 from .egraph import EGraph, expr_vars, parse_expr
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel, validate_c_identifier
@@ -21,6 +22,7 @@ from .k2_store import classify_hit_set, instantiate_k2_candidates, learn_rules_f
 from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
+from .reprove import reprove_bundle
 from .span_opt import suggest_span_loop
 from .toolchain import load_toolchain
 
@@ -698,6 +700,50 @@ def cmd_suggest_transform(args: argparse.Namespace) -> int:
     return 0 if res["verified_candidates"] else 2
 
 
+def cmd_setup_checkers(args: argparse.Namespace) -> int:
+    try:
+        info = setup_checkers(
+            dest_dir=Path(args.dir) if args.dir else None,
+            archive_path=Path(args.archive) if args.archive else None,
+            url=args.url,
+            expected_sha256=args.sha256,
+            force=args.force,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"pulse-opt setup-checkers ({info['status']}, version={info['version']})")
+        print(f"  root        : {info['root']}")
+        print(f"  pequiv      : {info['pequiv']}")
+        print(f"  pair-checker: {info['pair_checker'] or 'not bundled (build from pulse-equiv source for full LRAT replay)'}")
+        print(f"  span-checker: {info['span_checker'] or 'not bundled (build from pulse-equiv source for Span replay)'}")
+    return 0
+
+
+def cmd_reprove(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    try:
+        res = reprove_bundle(
+            bundle_dir=Path(args.bundle),
+            out_dir=Path(args.out),
+            tc=tc,
+            force=args.force,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"pulse-opt reprove ({res['bundle_schema']}, replayed={res['replayed']})")
+        print(f"  output: {res['output_bundle']}")
+        print(f"  digest: {res['old_bundle_digest']} -> {res['new_bundle_digest']}")
+    return 0
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -844,6 +890,27 @@ def main(argv: list[str] | None = None) -> int:
     p_xf.add_argument("--force", action="store_true")
     p_xf.add_argument("--json", action="store_true")
 
+    p_sc = sub.add_parser(
+        "setup-checkers",
+        help="Download & SHA-256 verify pinned PulseEquiv verifier binaries into local cache",
+    )
+    p_sc.add_argument("--dir", default=None, help="Destination directory (default: ~/.cache/pulse-superopt/pulse-equiv/v0.5.0)")
+    p_sc.add_argument("--archive", default=None, help="Optional local .tar.gz archive (requires --sha256)")
+    p_sc.add_argument("--url", default=None, help="Optional HTTPS archive URL override")
+    p_sc.add_argument("--sha256", default=None, help="Expected SHA-256 hex digest (defaults to pinned v0.5.0 digest)")
+    p_sc.add_argument("--force", action="store_true")
+    p_sc.add_argument("--json", action="store_true")
+
+    p_rp = sub.add_parser(
+        "reprove",
+        help="Re-prove an existing proof bundle under the current checker without re-searching",
+    )
+    p_rp.add_argument("--bundle", required=True, help="Existing pequiv-bundle-v1 or pequiv-span-bundle-v1 directory")
+    p_rp.add_argument("--out", required=True, help="Output directory for the re-proved bundle")
+    p_rp.add_argument("--cpu", default=None)
+    p_rp.add_argument("--force", action="store_true")
+    p_rp.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
         return cmd_inspect(args)
@@ -867,6 +934,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_build(args)
     if args.cmd == "refine":
         return cmd_refine(args)
+    if args.cmd == "setup-checkers":
+        return cmd_setup_checkers(args)
+    if args.cmd == "reprove":
+        return cmd_reprove(args)
     return cmd_replay(args)
 
 
