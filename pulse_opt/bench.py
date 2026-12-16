@@ -21,6 +21,9 @@ from .toolchain import Toolchain
 PERF_SCHEMA = "popt-perf-v1"
 
 DRIVER_TEMPLATE = """\
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "perf_linux.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -357,6 +360,7 @@ def confirm_bench_dir(
             cmd = (
                 tc.clang_base_flags()
                 + [
+                    "-D_GNU_SOURCE",
                     f"-I{source.parent}",
                     f"-I{perf_inc}",
                     "-include",

@@ -194,7 +194,7 @@ def main() -> int:
                     encoding="utf-8",
                 )
                 r_syn = _sp.run(
-                    [clang_bin, "-fsyntax-only", f"-I{perf_inc}", str(stub_c)],
+                    [clang_bin, "-fsyntax-only", "-D_GNU_SOURCE", f"-I{perf_inc}", str(stub_c)],
                     capture_output=True,
                     text=True,
                     check=False,
