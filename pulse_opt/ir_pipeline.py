@@ -78,6 +78,10 @@ def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str)
         if use_site != "none":
             raise ValueError("use_site wrappers other than 'none' are only supported for ptr16 kernels")
         return f"uint32_t {wrapper_sym}(uint32_t x) {{ return {fn_name}(x); }}\n"
+    if sig == "outbuf":
+        if use_site != "none":
+            raise ValueError("use_site wrappers other than 'none' are not supported for outbuf kernels")
+        return f"void {wrapper_sym}(const uint8_t *restrict in, uint8_t *restrict out) {{ {fn_name}(in, out); }}\n"
     expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
     return f"uint32_t {wrapper_sym}(const uint8_t *p) {{ return {expr}; }}\n"
 

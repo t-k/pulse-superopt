@@ -77,8 +77,10 @@ All numbers below are from formally verified (`Equal (checked+replayed)`) optimi
 | `any_non_ascii16` (NEON -> SWAR) | Apple M5 Max | **+20.80% WIN** | 9 -> 5 | 36 B -> 20 B (-44.4%) | Class U (Use-site fusion) |
 | `any_json_special16` | Apple M5 Max | **+5.25% WIN** | 16 -> 13 | 64 B -> 52 B (-18.8%) | Class U (Use-site fusion) |
 | `scalar_any_non_ascii16` (PAL window) | Apple M5 Max | **+394.27% WIN** | 35 -> 5 | 140 B -> 20 B (-85.7%) | Class S (PAL-derived) |
-| `portable_any_non_ascii16` (Scalar -> AVX-512) | AMD Zen 5 (`znver5`) | Cross-compiled | 37 -> 9 | 107 B -> 21 B (-80.4%) | F\* LRAT (x86-64) |
-| `portable_any_json_special16` (Scalar -> AVX-512) | AMD Zen 5 (`znver5`) | Cross-compiled | 134 -> 12 | 486 B -> 54 B (-88.9%) | F\* LRAT (`avx512_insns=5`) |
+| `portable_any_json_special16` (Scalar -> AVX-512) | AMD Ryzen 9 9950X (`znver5`) | **+512.86% WIN** (6.1x) | 134 -> 12 | 486 B -> 54 B (-88.9%) | F\* LRAT (`avx512_insns=5`) |
+| `scalar_ascii64` (Scalar -> AVX-512 ZMM64) | AMD Ryzen 9 9950X (`znver5`) | **+1972.85% WIN** (20.7x) | 133 -> 10 | 563 B -> 29 B (-94.8%) | F\* LRAT (64B ZMM) |
+| `scalar_json64` (Scalar -> AVX-512 ZMM64) | AMD Ryzen 9 9950X (`znver5`) | **+2028.32% WIN** (21.3x) | 518 -> 13 | 2118 B -> 61 B (-97.1%) | F\* LRAT (64B ZMM) |
+| `scalar_tolower16` (Scalar -> NEON / AVX-512) | M5 Max / Ryzen 9950X | Output-buffer transform | 97->10 / 116->9 | 404->40 B / 356->43 B | F\* LRAT (`--out-bytes`) |
 | `scalar_is_pure_ascii` (arbitrary length) | Apple M5 Max | Span loop | Scalar -> SWAR | — | F\* Span (`len < 2^63`) |
 
 ---
@@ -143,12 +145,16 @@ pulse-opt k2-learn build/out_u1 --store build/k2.json
 pulse-opt suggest unseen_project.h --fn unseen_scan --evidence user-asserted \
   --k2-store build/k2.json --k2-only --objective size --out build/out_k2
 
-# 8. E-Graph equality saturation & pluggable CEGIS loop
+# 8. E-Graph equality saturation & built-in zero-dependency CEGIS adapter
 pulse-opt egraph --expr '((x | y) - (x & y))' --width 32 --out build/out_eg
 pulse-opt cegis --expr '((x & m) | (y & (~m)))' --params x,y,m \
-  --generator './my_local_adapter.py' --max-rounds 4 --out build/out_cegis
+  --adapter builtin --max-rounds 4 --out build/out_cegis
 
-# 9. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete)
+# 9. Wide SIMD (32B/64B ZMM) & output-buffer SIMD transforms (`--out-bytes` F* LRAT)
+pulse-opt suggest my_wide.h --fn scalar_json64 --bytes 64 --evidence user-asserted --cpu znver5
+pulse-opt suggest-transform my_xform.h --fn scalar_tolower64 --bytes 64 --cpu znver5
+
+# 10. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete)
 pulse-opt refine --a signed_vs_wrap.c signed_add2 --b signed_vs_wrap.c wrap_add2 --out build/r1_cert
 z3 -smt2 build/r1_cert/miter.smt2   # prints `unsat` and exits 0
 ```

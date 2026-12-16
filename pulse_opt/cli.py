@@ -18,6 +18,7 @@ from .egraph import EGraph, expr_vars, parse_expr
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel, validate_c_identifier
 from .k2_store import classify_hit_set, instantiate_k2_candidates, learn_rules_from_result, load_k2_store, pareto_frontier
+from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .span_opt import suggest_span_loop
@@ -108,7 +109,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 cert_path=Path(args.pgs_cert),
                 source_path=src_path,
                 fn_name=args.fn,
-                required_window_bytes=16,
+                required_window_bytes=args.bytes,
                 key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
             )
         except PalContractError as exc:
@@ -122,6 +123,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
 
     if args.k2_only and not args.k2_store:
         print("error: --k2-only requires --k2-store <path>", file=sys.stderr)
+        return 4
+    if args.k2_only and args.bytes != 16:
+        print("error: --k2-only currently supports --bytes 16 only", file=sys.stderr)
         return 4
     if args.k2_store and not args.k2_only:
         print("error: --k2-store currently requires --k2-only", file=sys.stderr)
@@ -147,13 +151,15 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             wrapper_sym="pulse_opt_target",
         )
 
-        kind, hit_set = extract_byte_truth_table(src_path, args.fn, args.use_site, tc, inc_dirs)
+        kind, hit_set = extract_byte_truth_table(src_path, args.fn, args.use_site, tc, inc_dirs, width_bytes=args.bytes)
         hit_set_class = classify_hit_set(hit_set)
         if args.k2_only:
             assert k2_rules is not None
             raw_cands = instantiate_k2_candidates(k2_rules, tc.arch, kind, hit_set, fn_name="pulse_opt_cand")
         else:
-            raw_cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu)
+            raw_cands = synthesize_candidates(
+                kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu, width_bytes=args.bytes
+            )
 
         seen_mc = {lhs.machine_code_sha256}
         ranked: list[tuple[tuple[int, int, int], object, object, dict]] = []
@@ -213,6 +219,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         for rank_idx, (_, cand, art, cmp) in enumerate(ranked[: args.max_verify]):
             b_rel = f"bundle_{rank_idx:02d}_{cand.name}"
             b_dir = stage_dir / b_rel
+            eff_fuel = args.fuel if args.fuel is not None else (64 if args.bytes == 16 else args.bytes * 6)
             prove_cmd = [
                 sys.executable,
                 str(bundle_tool),
@@ -226,9 +233,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 str(art.ll_path),
                 "pulse_opt_target",
                 "--bytes",
-                "16",
+                str(args.bytes),
                 "--fuel",
-                str(args.fuel),
+                str(eff_fuel),
                 "--footprint",
                 footprint_mode,
                 "--emit-bundle",
@@ -301,13 +308,13 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             "footprint_mode": footprint_mode,
             "pal_contract": pal_contract.to_dict() if pal_contract else None,
             "assumption_notice": (
-                "Proved under LHS-implied load footprint and 16-byte initialized input contract (R0)."
+                f"Proved under LHS-implied load footprint and {args.bytes}-byte initialized input contract (R0)."
                 if args.evidence == "lhs-implied"
                 else (
                     f"Proved under PAL-DERIVED PGS v3 certificate ({pal_contract.cert_sha256[:12]}..., "
-                    f"{pal_contract.read_window_bytes}B window) and 16-byte initialized input contract (R0)."
+                    f"{pal_contract.read_window_bytes}B window) and {args.bytes}-byte initialized input contract (R0)."
                     if pal_contract is not None
-                    else "Proved under USER-ASSERTED 16-byte initialized read window assumption (R0)."
+                    else f"Proved under USER-ASSERTED {args.bytes}-byte initialized read window assumption (R0)."
                 )
             ),
             "semantics_kind": kind,
@@ -502,7 +509,17 @@ def cmd_cegis(args: argparse.Namespace) -> int:
     try:
         out_raw = _precheck_bundle_out(args.out, args.force)
         params = [p.strip() for p in args.params.split(",") if p.strip()]
-        gen_cmd = shlex.split(args.generator)
+        if args.adapter == "builtin":
+            pkg_parent = str(Path(__file__).resolve().parent.parent)
+            gen_cmd = [
+                sys.executable,
+                "-c",
+                f"import sys; sys.path.insert(0, {pkg_parent!r}); from pulse_opt.cegis_adapter import main; raise SystemExit(main())",
+            ]
+        elif args.generator:
+            gen_cmd = shlex.split(args.generator)
+        else:
+            raise ValueError("either --generator <cmd> or --adapter builtin is required")
         if not gen_cmd:
             raise ValueError("generator command cannot be empty")
         res = run_cegis_loop(
@@ -651,6 +668,33 @@ def cmd_refine(args: argparse.Namespace) -> int:
     return 3 if res.verdict.startswith("Refused") else 1
 
 
+def cmd_suggest_transform(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        out_raw = _precheck_bundle_out(args.out, args.force)
+        res = suggest_transform(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            width_bytes=args.bytes,
+            tc=tc,
+            include_dirs=inc_dirs,
+            out_dir=out_raw,
+            force=args.force,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"suggest-transform ({args.fn}, {args.bytes}B, cpu={tc.cpu}): {len(res['verified_candidates'])} winner(s)")
+        print(f"  Contract: {res.get('contract')}")
+        for c in res["verified_candidates"]:
+            print(f"  + {c['name']}: insns={c['features']['insn_count']} bytes={c['features']['code_bytes']} [{c['proof_verdict']}]")
+    return 0 if res["verified_candidates"] else 2
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -692,10 +736,11 @@ def main(argv: list[str] | None = None) -> int:
     p_sug.add_argument("--pgs-cert", default=None, help="Path to PGS v3 certificate JSON (required for pal-derived)")
     p_sug.add_argument("--pgs-key-file", default=None, help="Optional HMAC-SHA256 key file to authenticate PGS cert")
     p_sug.add_argument("--cpu", default=None)
+    p_sug.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64], help="Input block width in bytes (16, 32, or 64)")
     p_sug.add_argument("--objective", default="latency", choices=["latency", "size", "uops", "pareto"])
     p_sug.add_argument("--k2-store", default=None, help="Path to K2 cross-project rule store JSON")
     p_sug.add_argument("--k2-only", action="store_true", help="Only instantiate candidates matched by K2 store")
-    p_sug.add_argument("--fuel", type=int, default=64)
+    p_sug.add_argument("--fuel", type=int, default=None, help="PulseEquiv symbolic fuel (default: 64 for 16B, bytes*6 for 32/64B)")
     p_sug.add_argument("--max-verify", type=int, default=6)
     p_sug.add_argument("-I", "--include", action="append", default=[])
     p_sug.add_argument("--out", default=None, help="Optional directory to emit patches, bundles, and result.json")
@@ -739,7 +784,8 @@ def main(argv: list[str] | None = None) -> int:
     p_cg.add_argument("--expr", required=True, help="Reference uint32/uint64 bitwise expression")
     p_cg.add_argument("--params", required=True, help="Comma-separated parameter names (e.g. 'a,b,c')")
     p_cg.add_argument("--width", type=int, default=32, choices=[32, 64])
-    p_cg.add_argument("--generator", required=True, help="Trusted local adapter command (JSON stdin -> stdout; candidate expression is AST-restricted and F* LRAT-gated)")
+    p_cg.add_argument("--generator", default=None, help="Trusted local adapter command (JSON stdin -> stdout; candidate expression is AST-restricted and F* LRAT-gated)")
+    p_cg.add_argument("--adapter", default=None, choices=["builtin"], help="Use built-in zero-dependency local bitvector synthesizer adapter")
     p_cg.add_argument("--max-rounds", type=int, default=4)
     p_cg.add_argument("--cpu", default=None)
     p_cg.add_argument("--out", default=None, help="Optional bundle output directory")
@@ -782,11 +828,26 @@ def main(argv: list[str] | None = None) -> int:
     p_r1.add_argument("--force", action="store_true")
     p_r1.add_argument("--json", action="store_true")
 
+    p_xf = sub.add_parser(
+        "suggest-transform",
+        help="Synthesize & prove SIMD output-buffer transforms (contract: disjoint `restrict` in/out, 16B-aligned out)",
+    )
+    p_xf.add_argument("source", help="Path to C source or header")
+    p_xf.add_argument("--fn", required=True)
+    p_xf.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64])
+    p_xf.add_argument("--cpu", default=None)
+    p_xf.add_argument("-I", "--include", action="append", default=[])
+    p_xf.add_argument("--out", default=None)
+    p_xf.add_argument("--force", action="store_true")
+    p_xf.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
         return cmd_inspect(args)
     if args.cmd == "suggest":
         return cmd_suggest(args)
+    if args.cmd == "suggest-transform":
+        return cmd_suggest_transform(args)
     if args.cmd == "suggest-span":
         return cmd_suggest_span(args)
     if args.cmd == "replay-span":

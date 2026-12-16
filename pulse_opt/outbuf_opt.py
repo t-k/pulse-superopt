@@ -1,0 +1,343 @@
+"""Output-buffer SIMD transformation synthesizer (`pulse-opt suggest-transform`).
+
+Targets lane-wise byte transformations with signature `void fn(const uint8_t *in, uint8_t *out)`
+of width 16, 32, or 64 bytes (e.g., `ascii_tolower`, `ascii_toupper`, `xor_mask`, `const_fill`),
+synthesizes AArch64 NEON and AMD Zen 5 AVX-512 candidates, and proves soundness via F*-extracted
+PulseEquiv LRAT with `--out-param 1 --out-bytes N --out-init poison` + solver-free replay.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from .cegis_plug import _run_bounded, publish_bundle_dir
+from .g1_synth import AVX512_CPUS, CandidateSpec
+from .ir_pipeline import compare_artifacts, compile_kernel, validate_c_identifier
+from .toolchain import Toolchain
+
+
+@dataclass(frozen=True)
+class TransformSpec:
+    kind: str  # "const_fill", "xor_mask", "or_mask", "and_mask", "range_add"
+    params: dict[str, int]
+
+
+def probe_byte_transform_table(
+    source_path: Path,
+    fn_name: str,
+    width_bytes: int,
+    tc: Toolchain,
+    include_dirs: list[Path] | None = None,
+) -> list[int]:
+    """Concretely evaluate a trusted local `void fn(const uint8_t *in, uint8_t *out)` on all 256 bytes."""
+    if width_bytes not in (16, 32, 64):
+        raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
+    validate_c_identifier(fn_name, "fn_name")
+    probe_c = (
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#include <string.h>\n"
+        "int main(void) {\n"
+        f"  _Alignas(64) uint8_t inb[{width_bytes}];\n"
+        f"  _Alignas(64) uint8_t outb[{width_bytes}];\n"
+        "  for (unsigned b = 0; b < 256U; b++) {\n"
+        f"    memset(inb, (int)b, {width_bytes});\n"
+        f"    memset(outb, 0xA5, {width_bytes});\n"
+        f"    {fn_name}(inb, outb);\n"
+        f"    for (int i = 1; i < {width_bytes}; i++) {{\n"
+        "      if (outb[i] != outb[0]) { fprintf(stderr, \"non-uniform lane output\\n\"); return 2; }\n"
+        "    }\n"
+        "    printf(\"%u\\n\", (unsigned)outb[0]);\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="popt-xform-probe-") as tmp_str:
+        tmp = Path(tmp_str)
+        src_c = tmp / "probe.c"
+        exe = tmp / "probe"
+        src_c.write_text(probe_c, encoding="utf-8")
+        inc_flags = [f"-I{source_path.resolve().parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+        cmd = tc.clang_host_flags() + inc_flags + ["-include", str(source_path.resolve()), str(src_c), "-o", str(exe)]
+        res_c = _run_bounded(cmd, timeout=20)
+        if res_c.timed_out or res_c.returncode != 0:
+            raise RuntimeError(f"transform probe compile failed: {res_c.stderr.strip()[:200]}")
+        res_r = _run_bounded([str(exe)], timeout=10)
+        if res_r.timed_out or res_r.returncode != 0:
+            raise RuntimeError(f"transform probe failed: {res_r.stderr.strip()[:200]}")
+        vals = [int(x) for x in res_r.stdout.strip().splitlines()]
+        if len(vals) != 256:
+            raise RuntimeError(f"expected 256 output entries, got {len(vals)}")
+        return vals
+
+
+def classify_byte_transform(table: list[int]) -> TransformSpec | None:
+    """Classify a 256-entry byte->byte map into a SIMD-synthesizable transform family."""
+    if len(table) != 256:
+        return None
+    if len(set(table)) == 1:
+        return TransformSpec("const_fill", {"k": table[0]})
+    # Check bitwise XOR / OR / AND with constant mask
+    k_xor = table[0]
+    if all(((b ^ k_xor) & 0xFF) == table[b] for b in range(256)):
+        return TransformSpec("xor_mask", {"k": k_xor})
+    k_or = table[0]
+    if all(((b | k_or) & 0xFF) == table[b] for b in range(256)):
+        return TransformSpec("or_mask", {"k": k_or})
+    k_and = table[255]
+    if all(((b & k_and) & 0xFF) == table[b] for b in range(256)):
+        return TransformSpec("and_mask", {"k": k_and})
+
+    # Check affine range-add: c in [lo, hi] -> (c + delta) & 0xFF, else c
+    changed = [b for b in range(256) if table[b] != b]
+    if changed:
+        lo, hi = changed[0], changed[-1]
+        if changed == list(range(lo, hi + 1)):
+            delta = (table[lo] - lo) & 0xFF
+            if all(((b + delta) & 0xFF) == table[b] for b in changed):
+                return TransformSpec("range_add", {"lo": lo, "hi": hi, "delta": delta})
+    return None
+
+
+def synthesize_transform_candidates(
+    spec: TransformSpec,
+    width_bytes: int,
+    arch: str,
+    cpu: str | None = None,
+    fn_name: str = "pulse_opt_cand",
+) -> list[CandidateSpec]:
+    """Synthesize NEON (AArch64) or AVX-512 (Zen 5) output-buffer transform candidates."""
+    if width_bytes not in (16, 32, 64):
+        raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
+    validate_c_identifier(fn_name, "fn_name")
+    cands: list[CandidateSpec] = []
+
+    if arch == "aarch64":
+        n_vecs = width_bytes // 16
+        if spec.kind == "const_fill":
+            k = spec.params["k"]
+            stores = "\n".join(f"  vst1q_u8(out + {i * 16}, vk);" for i in range(n_vecs))
+            code = (
+                "#include <arm_neon.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                f"  (void)in;\n  uint8x16_t vk = vdupq_n_u8({k}U);\n{stores}\n}}\n"
+            )
+            cands.append(CandidateSpec(f"neon{width_bytes}_const_fill", "const_fill", "neon_store", code))
+        elif spec.kind in ("xor_mask", "or_mask", "and_mask"):
+            k = spec.params["k"]
+            vop = {"xor_mask": "veorq_u8", "or_mask": "vorrq_u8", "and_mask": "vandq_u8"}[spec.kind]
+            body = "\n".join(
+                f"  vst1q_u8(out + {i * 16}, {vop}(vld1q_u8(in + {i * 16}), vk));" for i in range(n_vecs)
+            )
+            code = (
+                "#include <arm_neon.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                f"  uint8x16_t vk = vdupq_n_u8({k}U);\n{body}\n}}\n"
+            )
+            cands.append(CandidateSpec(f"neon{width_bytes}_{spec.kind}", spec.kind, "neon_store", code))
+        elif spec.kind == "range_add":
+            lo, hi, delta = spec.params["lo"], spec.params["hi"], spec.params["delta"]
+            span = hi - lo
+            lines = [
+                f"  uint8x16_t vlo = vdupq_n_u8({lo}U);",
+                f"  uint8x16_t vspan = vdupq_n_u8({span}U);",
+                f"  uint8x16_t vdelta = vdupq_n_u8({delta}U);",
+            ]
+            for i in range(n_vecs):
+                lines.append(f"  uint8x16_t v{i} = vld1q_u8(in + {i * 16});")
+                lines.append(f"  uint8x16_t m{i} = vcleq_u8(vsubq_u8(v{i}, vlo), vspan);")
+                lines.append(f"  vst1q_u8(out + {i * 16}, vaddq_u8(v{i}, vandq_u8(m{i}, vdelta)));")
+            code = (
+                "#include <arm_neon.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                + "\n".join(lines)
+                + "\n}\n"
+            )
+            cands.append(CandidateSpec(f"neon{width_bytes}_range_add", "range_add", "neon_store", code))
+        return cands
+
+    if arch == "x86_64" and (cpu in AVX512_CPUS or cpu is None):
+        if width_bytes == 16:
+            pref, vty, mty = "_mm", "__m128i", "__mmask16"
+            ld = "_mm_loadu_si128((const __m128i *)in)"
+            st = "_mm_storeu_si128((__m128i *)out, res)"
+            tag = "avx512_xmm16"
+        elif width_bytes == 32:
+            pref, vty, mty = "_mm256", "__m256i", "__mmask32"
+            ld = "_mm256_loadu_si256((const __m256i *)in)"
+            st = "_mm256_storeu_si256((__m256i *)out, res)"
+            tag = "avx512_ymm32"
+        else:
+            pref, vty, mty = "_mm512", "__m512i", "__mmask64"
+            ld = "_mm512_loadu_si512((const void *)in)"
+            st = "_mm512_storeu_si512((void *)out, res)"
+            tag = "avx512_zmm64"
+
+        if spec.kind == "const_fill":
+            k = spec.params["k"]
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                f"  (void)in;\n  {vty} res = {pref}_set1_epi8((char){k}U);\n  {st};\n}}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_const_fill", "const_fill", "avx512_store", code))
+        elif spec.kind in ("xor_mask", "or_mask", "and_mask"):
+            k = spec.params["k"]
+            suf = {16: "si128", 32: "si256", 64: "si512"}[width_bytes]
+            op_n = {"xor_mask": "xor", "or_mask": "or", "and_mask": "and"}[spec.kind]
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                f"  {vty} v = {ld};\n"
+                f"  {vty} res = {pref}_{op_n}_{suf}(v, {pref}_set1_epi8((char){k}U));\n"
+                f"  {st};\n}}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_{spec.kind}", spec.kind, "avx512_store", code))
+        elif spec.kind == "range_add":
+            lo, hi, delta = spec.params["lo"], spec.params["hi"], spec.params["delta"]
+            span = hi - lo
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                f"  {vty} v = {ld};\n"
+                f"  {vty} shifted = {pref}_sub_epi8(v, {pref}_set1_epi8((char){lo}U));\n"
+                f"  {mty} m = {pref}_cmple_epu8_mask(shifted, {pref}_set1_epi8((char){span}U));\n"
+                f"  {vty} res = {pref}_mask_add_epi8(v, m, v, {pref}_set1_epi8((char){delta}U));\n"
+                f"  {st};\n}}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_range_add", "range_add", "avx512_mask_add", code))
+    return cands
+
+
+def suggest_transform(
+    source_path: Path,
+    fn_name: str,
+    width_bytes: int,
+    tc: Toolchain,
+    *,
+    include_dirs: list[Path] | None = None,
+    out_dir: Path | None = None,
+    force: bool = False,
+) -> dict:
+    """Synthesize and formally prove SIMD output-buffer transformations via F* LRAT (`--out-bytes`)."""
+    table = probe_byte_transform_table(source_path, fn_name, width_bytes, tc, include_dirs=include_dirs)
+    spec = classify_byte_transform(table)
+    if spec is None:
+        return {"schema": "popt-transform-v1", "fn": fn_name, "width_bytes": width_bytes, "verified_candidates": []}
+
+    cands = synthesize_transform_candidates(spec, width_bytes, arch=tc.arch, cpu=tc.cpu)
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    env_nosolver = dict(os.environ)
+    env_nosolver["PATH"] = "/usr/bin:/bin"
+
+    verified = []
+    with tempfile.TemporaryDirectory(prefix="popt-xform-") as tmp_str:
+        tmp = Path(tmp_str)
+        lhs_art = compile_kernel(
+            source_path=source_path,
+            fn_name=fn_name,
+            use_site="none",
+            out_dir=tmp / "lhs",
+            toolchain=tc,
+            include_dirs=include_dirs,
+            sig="outbuf",
+            wrapper_sym="pulse_opt_target",
+        )
+        for idx, cand in enumerate(cands):
+            c_hdr = tmp / f"cand_{idx}.h"
+            c_hdr.write_text(cand.c_code, encoding="utf-8")
+            rhs_art = compile_kernel(
+                source_path=c_hdr,
+                fn_name="pulse_opt_cand",
+                use_site="none",
+                out_dir=tmp / f"rhs_{idx}",
+                toolchain=tc,
+                sig="outbuf",
+                wrapper_sym="pulse_opt_target",
+            )
+            cmp = compare_artifacts(lhs_art, rhs_art)
+            staged = tmp / f"bundle_{idx}"
+            p_res = _run_bounded(
+                [
+                    sys.executable,
+                    str(bundle_tool),
+                    "--root",
+                    str(tc.pulse_equiv_root),
+                    "prove-pair",
+                    "--a",
+                    str(lhs_art.ll_path),
+                    lhs_art.wrapper_symbol,
+                    "--b",
+                    str(rhs_art.ll_path),
+                    rhs_art.wrapper_symbol,
+                    "--bytes",
+                    str(width_bytes),
+                    "--out-param",
+                    "1",
+                    "--out-bytes",
+                    str(width_bytes),
+                    "--out-init",
+                    "poison",
+                    "--fuel",
+                    str(max(128, width_bytes * 10)),
+                    "--emit-bundle",
+                    str(staged),
+                ],
+                timeout=30,
+            )
+            out_txt = (p_res.stdout + "\n" + p_res.stderr).strip()
+            if p_res.timed_out or p_res.returncode != 0 or "verdict: Equal (checked)" not in out_txt:
+                continue
+            r_res = _run_bounded(
+                [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(staged)],
+                timeout=15,
+                env=env_nosolver,
+            )
+            if r_res.timed_out or r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
+                continue
+
+            pub_path = None
+            if out_dir is not None:
+                pub = publish_bundle_dir(staged, out_dir / f"bundle_{idx:02d}_{cand.name}", force=force)
+                pub_path = str(pub)
+            verified.append(
+                {
+                    "name": cand.name,
+                    "transform_kind": spec.kind,
+                    "features": {
+                        "insn_count": rhs_art.features.insn_count,
+                        "code_bytes": rhs_art.features.code_bytes,
+                        "avx512_insns": rhs_art.features.avx512_insns,
+                    },
+                    "comparison": cmp,
+                    "bundle_dir": pub_path,
+                    "c_code": cand.c_code,
+                    "proof_verdict": "Equal (checked+replayed)",
+                }
+            )
+        return {
+            "schema": "popt-transform-v1",
+            "cpu": tc.cpu,
+            "fn": fn_name,
+            "width_bytes": width_bytes,
+            "contract": (
+                f"disjoint {width_bytes}-byte input/output buffers (restrict, "
+                "16-byte aligned output per PulseEquiv --out-param 1)"
+            ),
+            "transform_kind": spec.kind,
+            "lhs_features": {
+                "insn_count": lhs_art.features.insn_count,
+                "code_bytes": lhs_art.features.code_bytes,
+            },
+            "verified_candidates": verified,
+        }

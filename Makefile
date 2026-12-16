@@ -42,6 +42,7 @@ test: doctor verify-formal
 	$(PYTHON) test/test_build_and_avx512.py
 	$(PYTHON) test/test_r1_refine.py
 	$(PYTHON) test/test_unit_pure.py
+	$(PYTHON) test/test_v02_features.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

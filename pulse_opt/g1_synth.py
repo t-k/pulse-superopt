@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -27,8 +28,11 @@ def extract_byte_truth_table(
     toolchain: Toolchain,
     include_dirs: list[Path] | None = None,
     extra_flags: list[str] | None = None,
+    width_bytes: int = 16,
 ) -> tuple[str, set[int]]:
     """Concretely evaluate LHS on all 256 byte values to classify semantics and hit set S."""
+    if width_bytes not in (16, 32, 64):
+        raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
     validate_c_identifier(fn_name, "fn_name")
     if use_site not in USE_SITE_EXPRESSIONS:
         raise ValueError(f"unsupported use_site: {use_site!r}")
@@ -40,9 +44,9 @@ def extract_byte_truth_table(
         "#include <string.h>\n"
         f"static uint32_t probe_eval(const uint8_t *p) {{ return {expr}; }}\n"
         "int main(void) {\n"
-        "  _Alignas(16) uint8_t buf[16];\n"
+        f"  _Alignas(64) uint8_t buf[{width_bytes}];\n"
         "  for (unsigned b = 0; b < 256U; b++) {\n"
-        "    memset(buf, (int)b, 16);\n"
+        f"    memset(buf, (int)b, {width_bytes});\n"
         "    printf(\"%u\\n\", probe_eval(buf));\n"
         "  }\n"
         "  return 0;\n"
@@ -72,8 +76,8 @@ def extract_byte_truth_table(
 
     uniq = set(vals)
     if use_site == "none":
-        if uniq <= {0, 16}:
-            # first-position kernel: 0 when all 16 bytes match, 16 when none match
+        if uniq <= {0, width_bytes}:
+            # first-position kernel: 0 when all bytes match, width_bytes when none match
             hit_set = {b for b, v in enumerate(vals) if v == 0}
             return "first_pos", hit_set
         if uniq <= {0, 1}:
@@ -297,26 +301,125 @@ def _synthesize_x86_avx512_candidates(kind: str, hit_set: set[int], fn_name: str
     return cands
 
 
-def synthesize_candidates(
-    kind: str, hit_set: set[int], fn_name: str = "pulse_opt_cand", arch: str = "aarch64", cpu: str | None = None
+def _x86_avx512_wide_interval_mask_expr(lo: int, hi: int, prefix: str) -> str | None:
+    if lo == hi:
+        return f"{prefix}_cmpeq_epi8_mask(v, {prefix}_set1_epi8((char){lo}U))"
+    if lo == 0 and hi < 255:
+        return f"{prefix}_cmplt_epu8_mask(v, {prefix}_set1_epi8((char){hi + 1}U))"
+    if hi == 255 and lo > 0:
+        if lo == 0x80:
+            return f"{prefix}_movepi8_mask(v)"
+        return f"{prefix}_cmpge_epu8_mask(v, {prefix}_set1_epi8((char){lo}U))"
+    return None
+
+
+def _synthesize_wide_candidates(
+    kind: str, hit_set: set[int], fn_name: str, arch: str, cpu: str | None, width_bytes: int
 ) -> list[CandidateSpec]:
-    """Generate candidate C implementations from (semantics kind, 256-entry hit set, target arch)."""
+    """Synthesize 32-byte and 64-byte SIMD/SWAR candidates (AArch64 NEON 2x/4x & Zen 5 YMM/ZMM)."""
+    if kind not in ("any_true", "all_false"):
+        return []
+    cands: list[CandidateSpec] = []
+    is_msb_only = hit_set == set(range(0x80, 0x100))
+
+    if is_msb_only:
+        n_words = width_bytes // 8
+        cmp_op = "!= 0ULL" if kind == "any_true" else "== 0ULL"
+        loads = "\n".join(f"  uint64_t w{i}; memcpy(&w{i}, p + {i * 8}, 8);" for i in range(n_words))
+        or_expr = " | ".join(f"w{i}" for i in range(n_words))
+        code = (
+            "#include <stdint.h>\n"
+            "#include <string.h>\n"
+            f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+            f"{loads}\n"
+            f"  return ((({or_expr}) & 0x8080808080808080ULL) {cmp_op}) ? 1U : 0U;\n"
+            "}\n"
+        )
+        cands.append(CandidateSpec(name=f"swar{width_bytes}_msb__any_swar", template=f"swar{width_bytes}_msb", reduction="any_swar", c_code=code))
+
+    if arch == "x86_64" and (cpu in AVX512_CPUS or cpu is None):
+        ivs = _intervals_of_set(hit_set)
+        if ivs and len(ivs) <= 3:
+            if width_bytes == 32:
+                prefix, vtype, mtype, load_fn, zero_lit = "_mm256", "__m256i", "__mmask32", "_mm256_loadu_si256((const __m256i *)p)", "0U"
+                tag = "avx512_ymm32"
+            else:
+                prefix, vtype, mtype, load_fn, zero_lit = "_mm512", "__m512i", "__mmask64", "_mm512_loadu_si512((const void *)p)", "0ULL"
+                tag = "avx512_zmm64"
+            exprs = [_x86_avx512_wide_interval_mask_expr(lo, hi, prefix) for lo, hi in ivs]
+            if all(e is not None for e in exprs):
+                acc = " | ".join(e for e in exprs if e is not None)
+                cmp_op = f"!= {zero_lit}" if kind == "any_true" else f"== {zero_lit}"
+                code = (
+                    "#include <immintrin.h>\n"
+                    "#include <stdint.h>\n"
+                    f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+                    f"  {vtype} v = {load_fn};\n"
+                    f"  {mtype} m = ({mtype})({acc});\n"
+                    f"  return (m {cmp_op}) ? 1U : 0U;\n"
+                    "}\n"
+                )
+                cands.append(CandidateSpec(name=f"{tag}__kortest", template=tag, reduction="avx512_kortest", c_code=code))
+        return cands
+
+    if arch == "aarch64":
+        n_vecs = width_bytes // 16
+        single = solve_single_cmp(hit_set)
+        multi = solve_multi_cmp_or(hit_set, max_terms=3)
+        cls_expr = single or multi
+        if cls_expr is not None:
+            cmp32 = "!= 0U" if kind == "any_true" else "== 0U"
+            lines = []
+            for idx in range(n_vecs):
+                v_expr = re.sub(r"\bv\b", f"v{idx}", cls_expr)
+                lines.append(f"  uint8x16_t v{idx} = vld1q_u8(p + {idx * 16});")
+                lines.append(f"  uint8x16_t h{idx} = {v_expr};")
+            if n_vecs == 2:
+                lines.append("  uint8x16_t hits = vorrq_u8(h0, h1);")
+            else:
+                lines.append("  uint8x16_t hits = vorrq_u8(vorrq_u8(h0, h1), vorrq_u8(h2, h3));")
+            body = "\n".join(lines)
+            code = (
+                "#include <arm_neon.h>\n"
+                "#include <stdint.h>\n"
+                f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+                f"{body}\n"
+                f"  return (vmaxvq_u8(hits) {cmp32}) ? 1U : 0U;\n"
+                "}\n"
+            )
+            cands.append(CandidateSpec(name=f"neon{width_bytes}_multi__any_umaxv", template=f"neon{width_bytes}", reduction="any_umaxv", c_code=code))
+    return cands
+
+
+def synthesize_candidates(
+    kind: str,
+    hit_set: set[int],
+    fn_name: str = "pulse_opt_cand",
+    arch: str = "aarch64",
+    cpu: str | None = None,
+    width_bytes: int = 16,
+) -> list[CandidateSpec]:
+    """Generate candidate C implementations from (semantics kind, 256-entry hit set, target arch, width_bytes)."""
+    if width_bytes not in (16, 32, 64):
+        raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
     validate_c_identifier(fn_name, "fn_name")
     cands: list[CandidateSpec] = []
-    # 0. Constant-result candidates for empty / full hit sets
     if not hit_set or len(hit_set) == 256:
         if kind == "any_true":
             val = "0U" if not hit_set else "1U"
         elif kind == "all_false":
             val = "1U" if not hit_set else "0U"
         else:
-            val = "16U" if not hit_set else "0U"
+            val = f"{width_bytes}U" if not hit_set else "0U"
         code = (
             "#include <stdint.h>\n"
             f"static inline uint32_t {fn_name}(const uint8_t *p) {{ (void)p; return {val}; }}\n"
         )
         cands.append(CandidateSpec(name=f"const_{val}__const", template="const", reduction="const", c_code=code))
         return cands
+
+    if width_bytes in (32, 64):
+        return _synthesize_wide_candidates(kind, hit_set, fn_name, arch, cpu, width_bytes)
 
     is_msb_only = hit_set == set(range(0x80, 0x100))
 
