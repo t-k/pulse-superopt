@@ -1,0 +1,10 @@
+# PICT model for pequiv-bundle-v1 replay & tamper-detection matrix
+TargetField:  none, a_ll, b_ll, proof_lrat, bytes, fuel, checker_id
+MutationType: none, bitflip, truncate, swap_other_pair, missing_file
+ProofKind:    lrat, trivial_empty
+SolverInPath: present, absent
+
+IF [TargetField] = "none" THEN [MutationType] = "none";
+IF [TargetField] <> "none" THEN [MutationType] <> "none";
+IF [ProofKind] = "trivial_empty" AND [TargetField] = "proof_lrat" THEN [MutationType] <> "truncate" AND [MutationType] <> "missing_file";
+IF [TargetField] IN {"bytes", "fuel", "checker_id"} THEN [MutationType] IN {"bitflip", "swap_other_pair"};

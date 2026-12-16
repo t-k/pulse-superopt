@@ -3,10 +3,20 @@ CLANG ?= /opt/homebrew/opt/llvm@22/bin/clang
 PULSE_EQUIV_ROOT ?= /Users/tk/work/pulse-equiv
 CPU ?= apple-m5
 
-.PHONY: doctor spike-prove spike-bench spike clean
+.PHONY: doctor verify-formal test spike-prove spike-bench spike clean
 
 doctor:
 	$(PYTHON) scripts/doctor.py
+
+verify-formal:
+	mkdir -p build/pict build/tla
+	pict verification/pict/bundle_tamper.pict /e:verification/pict/bundle_tamper.seed.tsv > build/pict/bundle_tamper.tsv
+	pict-check verification/pict/bundle_tamper.pict verification/pict/bundle_tamper.seed.tsv build/pict/bundle_tamper.tsv
+	tla2tools -deadlock -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
+
+test: doctor verify-formal
+	$(PYTHON) test/test_bundle_replay.py
+	$(PYTHON) test/test_inspect.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

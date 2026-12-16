@@ -1,0 +1,254 @@
+"""Kernel IR compilation, use-site wrapper generation, asm feature extraction, and Backend-Undo detection."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import subprocess
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .toolchain import Toolchain
+
+USE_SITE_EXPRESSIONS: dict[str, str] = {
+    "none": "{fn}(p)",
+    "ne16": "({fn}(p) != 16U ? 1U : 0U)",
+    "lt16": "({fn}(p) < 16U ? 1U : 0U)",
+    "eq16": "({fn}(p) == 16U ? 1U : 0U)",
+}
+
+C_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+GPR_REG_RE = re.compile(r"\b(?:[wx](?:[0-9]|[12][0-9]|30|zr)|sp)\b", re.IGNORECASE)
+VEC_REG_RE = re.compile(r"\b(?:[bhsdqv](?:[0-9]|[12][0-9]|3[01]))\b", re.IGNORECASE)
+BRANCH_OPS = {"b", "bl", "br", "blr", "cbz", "cbnz", "tbz", "tbnz"}
+
+
+@dataclass(frozen=True)
+class AsmFeatures:
+    insn_count: int
+    vec_gpr_xfers: int
+    branch_count: int
+    code_bytes: int
+
+
+@dataclass(frozen=True)
+class KernelArtifact:
+    source: str
+    fn_name: str
+    use_site: str
+    wrapper_symbol: str
+    ir_sha256: str
+    machine_code_sha256: str
+    features: AsmFeatures
+    normalized_disasm: list[str]
+    ll_path: str | None = None
+    asm_path: str | None = None
+    obj_path: str | None = None
+
+    def to_dict(self, include_paths: bool = False) -> dict:
+        d = asdict(self)
+        if not include_paths:
+            d.pop("ll_path", None)
+            d.pop("asm_path", None)
+            d.pop("obj_path", None)
+        return d
+
+
+def validate_c_identifier(name: str, label: str) -> str:
+    if not C_IDENT_RE.match(name):
+        raise ValueError(f"invalid C identifier for {label}: {name!r}")
+    return name
+
+
+def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str) -> str:
+    validate_c_identifier(fn_name, "fn_name")
+    validate_c_identifier(wrapper_sym, "wrapper_sym")
+    if use_site not in USE_SITE_EXPRESSIONS:
+        raise ValueError(f"unsupported use_site: {use_site!r} (expected one of {sorted(USE_SITE_EXPRESSIONS)})")
+    if sig == "u32_u32":
+        if use_site != "none":
+            raise ValueError("use_site wrappers other than 'none' are only supported for ptr16 kernels")
+        return f"uint32_t {wrapper_sym}(uint32_t x) {{ return {fn_name}(x); }}\n"
+    expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
+    return f"uint32_t {wrapper_sym}(const uint8_t *p) {{ return {expr}; }}\n"
+
+
+def _extract_const_sections(objdump: Path, obj_path: Path) -> bytes:
+    """Capture read-only constant / literal pool sections so constant diffs break Backend-Undo."""
+    res = subprocess.run(
+        [str(objdump), "-s", str(obj_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out: list[str] = []
+    capture = False
+    for line in res.stdout.splitlines():
+        if line.startswith("Contents of section "):
+            sec = line[len("Contents of section ") :].strip().rstrip(":")
+            capture = any(tok in sec for tok in ("__const", "__literal", "__cstring", ".rodata"))
+            if capture:
+                out.append(line)
+        elif capture:
+            out.append(line)
+    return "\n".join(out).encode("utf-8")
+
+
+def _extract_machine_fingerprint(
+    objdump: Path, obj_path: Path, wrapper_sym: str
+) -> tuple[list[str], AsmFeatures, str]:
+    sym_name = f"_{wrapper_sym}" if os.uname().sysname == "Darwin" else wrapper_sym
+    # Include raw instruction bytes AND relocations (`-d -r`) to prevent Backend-Undo false positives.
+    res = subprocess.run(
+        [str(objdump), "-d", "-r", f"--disassemble-symbols={sym_name}", str(obj_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = res.stdout.splitlines()
+    sym_pat = re.compile(rf"^([0-9a-fA-F]+)\s+<_?{re.escape(wrapper_sym)}>:$")
+    other_sym_pat = re.compile(r"^[0-9a-fA-F]+\s+<[^>]+>:$")
+    # Format: "       0: 3dc00000     ldr q0, [x0]"
+    insn_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F ]+?)\s{2,}(.+)$")
+    reloc_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([A-Z0-9_]+)\s+(.+)$")
+
+    in_fn = False
+    base_addr: int | None = None
+    norm_disasm: list[str] = []
+    fingerprint_lines: list[str] = []
+    total_code_bytes = 0
+    vec_gpr = 0
+    branches = 0
+
+    for line in lines:
+        sm = sym_pat.match(line)
+        if sm:
+            in_fn = True
+            base_addr = int(sm.group(1), 16)
+            continue
+        if not in_fn:
+            continue
+        if other_sym_pat.match(line):
+            break
+
+        rm = reloc_pat.match(line)
+        if rm and not insn_pat.match(line):
+            rel_off = int(rm.group(1), 16) - (base_addr or 0)
+            fingerprint_lines.append(f"RELOC +0x{rel_off:x} {rm.group(2)} {rm.group(3).strip()}")
+            continue
+
+        m = insn_pat.match(line)
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        if base_addr is None:
+            base_addr = addr
+        rel_off = addr - base_addr
+        raw_hex = "".join(m.group(2).split()).lower()
+        total_code_bytes += len(raw_hex) // 2
+
+        body = re.split(r"\s*(?:;|//)", m.group(3), maxsplit=1)[0].strip()
+
+        # Replace absolute hex target address with function-relative offset `<+0xNN>` instead of collapsing to `<REL>`.
+        def _rel_target(match: re.Match) -> str:
+            tgt_addr = int(match.group(1), 16)
+            return f"<+0x{tgt_addr - base_addr:x}>"
+
+        body_norm = re.sub(r"0x([0-9a-fA-F]+)\s+<[^>]+>", _rel_target, body)
+        body_norm = re.sub(r"\s+", " ", body_norm)
+        norm_disasm.append(body_norm)
+        fingerprint_lines.append(f"+0x{rel_off:x}:{raw_hex}:{body_norm}")
+
+        parts = body_norm.split(" ", 1)
+        op = parts[0].lower()
+        operands = parts[1] if len(parts) > 1 else ""
+        if op in ("fmov", "umov", "smov", "ins"):
+            if GPR_REG_RE.search(operands) and VEC_REG_RE.search(operands):
+                vec_gpr += 1
+        if op in BRANCH_OPS or op.startswith("b."):
+            branches += 1
+
+    if not norm_disasm:
+        raise RuntimeError(f"failed to extract disassembled instructions for symbol {sym_name!r} in {obj_path}")
+
+    const_bytes = _extract_const_sections(objdump, obj_path)
+    h = hashlib.sha256()
+    h.update("\n".join(fingerprint_lines).encode("utf-8"))
+    h.update(b"\n--CONST--\n")
+    h.update(const_bytes)
+
+    return (
+        norm_disasm,
+        AsmFeatures(
+            insn_count=len(norm_disasm),
+            vec_gpr_xfers=vec_gpr,
+            branch_count=branches,
+            code_bytes=total_code_bytes,
+        ),
+        h.hexdigest(),
+    )
+
+
+def compile_kernel(
+    source_path: Path,
+    fn_name: str,
+    use_site: str,
+    out_dir: Path,
+    toolchain: Toolchain,
+    include_dirs: list[Path] | None = None,
+    sig: str = "ptr16",
+    wrapper_sym: str = "pulse_opt_target",
+) -> KernelArtifact:
+    # Validate identifiers before creating any files.
+    validate_c_identifier(fn_name, "fn_name")
+    validate_c_identifier(wrapper_sym, "wrapper_sym")
+    src_resolved = source_path.resolve()
+    if not src_resolved.is_file():
+        raise FileNotFoundError(f"source file not found: {src_resolved}")
+
+    wrapper_src = _generate_wrapper_c(fn_name, use_site, wrapper_sym, sig)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wrapper_c = out_dir / f"{wrapper_sym}.c"
+    wrapper_c.write_text(wrapper_src, encoding="utf-8")
+
+    ll_path = out_dir / f"{wrapper_sym}.ll"
+    asm_path = out_dir / f"{wrapper_sym}.s"
+    obj_path = out_dir / f"{wrapper_sym}.o"
+
+    inc_flags = [f"-I{src_resolved.parent}"]
+    for d in include_dirs or []:
+        inc_flags.append(f"-I{d.resolve()}")
+    # Pass target source via compiler argv (`-include`) instead of interpolating into C `#include`.
+    base = toolchain.clang_base_flags() + inc_flags + ["-include", str(src_resolved)]
+    subprocess.run(base + ["-S", "-emit-llvm", str(wrapper_c), "-o", str(ll_path)], check=True)
+    subprocess.run(base + ["-S", str(wrapper_c), "-o", str(asm_path)], check=True)
+    # Compile the exact emitted LLVM IR through the backend so IR and machine code stay bound.
+    subprocess.run(toolchain.clang_base_flags() + ["-c", str(ll_path), "-o", str(obj_path)], check=True)
+
+    norm_disasm, features, mc_sha256 = _extract_machine_fingerprint(toolchain.objdump, obj_path, wrapper_sym)
+    ir_sha256 = hashlib.sha256(ll_path.read_bytes()).hexdigest()
+
+    return KernelArtifact(
+        source=str(src_resolved),
+        fn_name=fn_name,
+        use_site=use_site,
+        wrapper_symbol=wrapper_sym,
+        ll_path=str(ll_path),
+        asm_path=str(asm_path),
+        obj_path=str(obj_path),
+        ir_sha256=ir_sha256,
+        machine_code_sha256=mc_sha256,
+        features=features,
+        normalized_disasm=norm_disasm,
+    )
+
+
+def compare_artifacts(lhs: KernelArtifact, rhs: KernelArtifact) -> dict:
+    return {
+        "backend_undo": lhs.machine_code_sha256 == rhs.machine_code_sha256,
+        "insn_delta": rhs.features.insn_count - lhs.features.insn_count,
+        "vec_gpr_xfer_delta": rhs.features.vec_gpr_xfers - lhs.features.vec_gpr_xfers,
+        "branch_delta": rhs.features.branch_count - lhs.features.branch_count,
+        "code_bytes_delta": rhs.features.code_bytes - lhs.features.code_bytes,
+    }
