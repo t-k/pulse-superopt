@@ -1,8 +1,8 @@
-# pulse-opt
+# pulse-superopt
 
 **Formally verified targeted superoptimizer with F\* LRAT proofs, solver-free CI replay, and hardware-confirmed benchmarking.**
 
-`pulse-opt` discovers faster and smaller machine code beyond `-O3` for hot C kernels, use-site fused predicates, arbitrary-length early-exit loops, and bitwise/hash expressions across **Apple Silicon (AArch64/NEON)** and **AMD Zen 5 (x86-64/SSE2/AVX2/AVX-512)**. Every accepted optimization is proved by an F\*-extracted proof checker (or auditable QF_BV refinement miter) and can be re-verified in CI **without running any SAT solver**.
+`pulse-superopt` (CLI: `pulse-superopt` / `pulse-opt`) discovers faster and smaller machine code beyond `-O3` for hot C kernels, use-site fused predicates, arbitrary-length early-exit loops, and bitwise/hash expressions across **Apple Silicon (AArch64/NEON)** and **AMD Zen 5 (x86-64/SSE2/AVX2/AVX-512)**. Every accepted optimization is proved by an F\*-extracted proof checker (or auditable QF_BV refinement miter) and can be re-verified in CI **without running any SAT solver**.
 
 ---
 
@@ -85,18 +85,18 @@ All numbers below are from formally verified (`Equal (checked+replayed)`) optimi
 
 ## Installation
 
-`pulse-opt` has **zero third-party Python dependencies** (Python 3.10+ stdlib only).
+`pulse-superopt` has **zero third-party Python dependencies** (Python 3.10+ stdlib only) and installs both `pulse-superopt` and `pulse-opt` CLI commands.
 
 ```sh
 # Install from PyPI (recommended)
-pip install pulse-opt
+pip install pulse-superopt
 
 # Or with uv / pipx
-uv tool install pulse-opt
-pipx install pulse-opt
+uv tool install pulse-superopt
+pipx install pulse-superopt
 
 # Verify CLI
-pulse-opt --version
+pulse-superopt --version
 ```
 
 ### External Verification Tools
@@ -176,4 +176,4 @@ make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)

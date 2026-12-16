@@ -3,11 +3,11 @@ requires = ["setuptools>=69.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pulse-opt"
+name = "pulse-superopt"
 version = "0.1.0"
 description = "Formally verified targeted superoptimizer with F* LRAT proofs, solver-free CI replay, and hardware-confirmed benchmarking"
 readme = "README.md"
-license = "MIT"
+license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
@@ -38,11 +38,12 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/t-k/pulse-opt"
-Repository = "https://github.com/t-k/pulse-opt"
-Issues = "https://github.com/t-k/pulse-opt/issues"
+Homepage = "https://github.com/t-k/pulse-superopt"
+Repository = "https://github.com/t-k/pulse-superopt"
+Issues = "https://github.com/t-k/pulse-superopt/issues"
 
 [project.scripts]
+pulse-superopt = "pulse_opt.cli:main"
 pulse-opt = "pulse_opt.cli:main"
 
 [tool.setuptools.packages.find]

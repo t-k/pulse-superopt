@@ -56,8 +56,9 @@ jobs:
         run: |
           python3 -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/pip install --no-deps dist/*.whl
+          /tmp/smoke-venv/bin/pulse-superopt --version
           /tmp/smoke-venv/bin/pulse-opt --version
-          /tmp/smoke-venv/bin/pulse-opt --help >/dev/null
+          /tmp/smoke-venv/bin/pulse-superopt --help >/dev/null
 
       - name: Generate SHA256SUMS
         run: |
@@ -78,7 +79,7 @@ jobs:
     timeout-minutes: 10
     environment:
       name: pypi
-      url: https://pypi.org/p/pulse-opt
+      url: https://pypi.org/p/pulse-superopt
     permissions:
       id-token: write
     steps:
@@ -113,5 +114,5 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           gh release create "$TAG_NAME" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
-            --title "pulse-opt $TAG_NAME" \
+            --title "pulse-superopt $TAG_NAME" \
             --generate-notes
