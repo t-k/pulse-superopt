@@ -1,0 +1,199 @@
+"""Precondition-guarded equivalence verification (Range / NonZero / KnownBits) with zero TCB expansion.
+
+Given single-parameter uint32_t preconditions P(x), checks:
+1. Strict normalization & satisfiability via exact O(32) bitwise witness search (rejects vacuous P).
+2. Guarded equivalence: `P(x) ? lhs(x) : 0` == `P(x) ? rhs(x) : 0` via `pequiv-bundle.py prove-pair`
+   and solver-free `replay-pair`.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .ir_pipeline import validate_c_identifier
+from .pal_contract import ScalarPrecond
+from .toolchain import Toolchain
+
+UINT32_MAX = 0xFFFFFFFF
+
+
+def _is_u32(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= UINT32_MAX
+
+
+def _min_ge_with_mask(min_val: int, zmask: int, omask: int) -> int | None:
+    """Return the smallest uint32 w >= min_val such that (w & zmask) == 0 and (w & omask) == omask."""
+    if (zmask & omask) != 0 or min_val > UINT32_MAX:
+        return None
+    fixed = zmask | omask
+    # Start with min_val; scan from MSB (31) to LSB (0) for the first fixed bit violation.
+    w = max(0, min_val)
+    for b in range(31, -1, -1):
+        bit = 1 << b
+        if not (fixed & bit):
+            continue
+        want_one = bool(omask & bit)
+        have_one = bool(w & bit)
+        if want_one and not have_one:
+            # Set bit b to 1 and minimize all lower bits (set lower omask bits to 1, others to 0).
+            lower_mask = bit - 1
+            w = (w & ~lower_mask) | bit | (omask & lower_mask)
+            return w if w <= UINT32_MAX else None
+        if not want_one and have_one:
+            # Must carry into the lowest free (non-fixed) 0-bit above b.
+            carry_bit = -1
+            for k in range(b + 1, 32):
+                kbit = 1 << k
+                if not (fixed & kbit) and not (w & kbit):
+                    carry_bit = k
+                    break
+            if carry_bit < 0:
+                return None
+            cbit = 1 << carry_bit
+            lower_mask = cbit - 1
+            w = (w & ~lower_mask) | cbit | (omask & lower_mask)
+            return w if w <= UINT32_MAX else None
+    return w if w <= UINT32_MAX else None
+
+
+def normalize_and_check_u32_preconds(preconds: list[ScalarPrecond]) -> tuple[int, str]:
+    """Validate single-arg uint32 preconditions, find an exact witness, and return (witness, C_expr)."""
+    lo = 0
+    hi = UINT32_MAX
+    zmask = 0
+    omask = 0
+    exprs: list[str] = []
+
+    for p in preconds:
+        if p.param != 0:
+            raise ValueError(f"single-arg uint32 verifier only supports param 0, got param {p.param}")
+        if p.kind == "nonzero":
+            lo = max(lo, 1)
+            exprs.append("(x != 0U)")
+        elif p.kind == "range":
+            if not _is_u32(p.lo) or not _is_u32(p.hi) or p.lo > p.hi:  # type: ignore[operator]
+                raise ValueError(f"invalid uint32 range: [{p.lo!r}, {p.hi!r}]")
+            lo = max(lo, p.lo)  # type: ignore[arg-type]
+            hi = min(hi, p.hi)  # type: ignore[arg-type]
+            exprs.append(f"(x >= {p.lo}U && x <= {p.hi}U)")
+        elif p.kind == "known_bits":
+            if not _is_u32(p.zero_mask) or not _is_u32(p.one_mask):
+                raise ValueError(f"invalid uint32 known_bits masks: zero={p.zero_mask!r}, one={p.one_mask!r}")
+            if (p.zero_mask & p.one_mask) != 0:  # type: ignore[operator]
+                raise ValueError("contradictory known_bits masks")
+            zmask |= p.zero_mask  # type: ignore[operator]
+            omask |= p.one_mask  # type: ignore[operator]
+            mask = p.zero_mask | p.one_mask  # type: ignore[operator]
+            exprs.append(f"((x & {mask}U) == {p.one_mask}U)")
+        else:
+            raise ValueError(f"unsupported precondition kind: {p.kind!r}")
+
+    if lo > hi or (zmask & omask) != 0:
+        raise ValueError("unsatisfiable precondition conjunction")
+
+    witness = _min_ge_with_mask(lo, zmask, omask)
+    if witness is None or witness > hi:
+        raise ValueError("unsatisfiable precondition conjunction (no witness in [lo, hi])")
+
+    return witness, " && ".join(exprs)
+
+
+def check_preconds_satisfiable(preconds: list[ScalarPrecond]) -> int:
+    witness, _ = normalize_and_check_u32_preconds(preconds)
+    return witness
+
+
+def prove_guarded_u32_pair(
+    source_path: Path,
+    lhs_fn: str,
+    rhs_fn: str,
+    preconds: list[ScalarPrecond],
+    bundle_dir: Path,
+    tc: Toolchain,
+    fuel: int = 32,
+) -> tuple[bool, str]:
+    validate_c_identifier(lhs_fn, "lhs_fn")
+    validate_c_identifier(rhs_fn, "rhs_fn")
+    if preconds:
+        _, cond = normalize_and_check_u32_preconds(preconds)
+        wrap_c = (
+            "#include <stdint.h>\n"
+            f"uint32_t guarded_lhs(uint32_t x) {{ return ({cond}) ? {lhs_fn}(x) : 0U; }}\n"
+            f"uint32_t guarded_rhs(uint32_t x) {{ return ({cond}) ? {rhs_fn}(x) : 0U; }}\n"
+        )
+    else:
+        wrap_c = (
+            "#include <stdint.h>\n"
+            f"uint32_t guarded_lhs(uint32_t x) {{ return {lhs_fn}(x); }}\n"
+            f"uint32_t guarded_rhs(uint32_t x) {{ return {rhs_fn}(x); }}\n"
+        )
+
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    with tempfile.TemporaryDirectory(prefix="popt-precond-") as tmp_str:
+        tmp = Path(tmp_str)
+        src_c = tmp / "guarded.c"
+        ll_p = tmp / "guarded.ll"
+        src_c.write_text(wrap_c, encoding="utf-8")
+        cmd = (
+            tc.clang_base_flags()
+            + [
+                f"-I{source_path.resolve().parent}",
+                "-include",
+                str(source_path.resolve()),
+                "-S",
+                "-emit-llvm",
+                str(src_c),
+                "-o",
+                str(ll_p),
+            ]
+        )
+        subprocess.run(cmd, check=True, timeout=30)
+
+        p_res = subprocess.run(
+            [
+                sys.executable,
+                str(bundle_tool),
+                "--root",
+                str(tc.pulse_equiv_root),
+                "prove-pair",
+                "--a",
+                str(ll_p),
+                "guarded_lhs",
+                "--b",
+                str(ll_p),
+                "guarded_rhs",
+                "--bytes",
+                "0",
+                "--fuel",
+                str(fuel),
+                "--emit-bundle",
+                str(bundle_dir),
+                "--force",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out = (p_res.stdout + "\n" + p_res.stderr).strip()
+        if p_res.returncode == 0 and "verdict: Equal (checked)" in out:
+            r_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(bundle_tool),
+                    "--root",
+                    str(tc.pulse_equiv_root),
+                    "replay-pair",
+                    "--bundle",
+                    str(bundle_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_res.returncode == 0 and "verdict: Equal (replayed)" in r_res.stdout:
+                return True, "Equal (checked+replayed)"
+            return False, "replay failed"
+        return False, out.splitlines()[-1] if out else f"exit={p_res.returncode}"

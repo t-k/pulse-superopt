@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Tests for PAL-derived PGS v3 certificate contract extraction and Fail-Closed rejection."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+BIN = REPO / "bin" / "pulse-opt"
+SPIKE_H = REPO / "benchmarks" / "spike" / "spike_kernels.h"
+
+sys.path.insert(0, str(REPO))
+from pulse_opt.pal_contract import PalContractError, load_pal_contract
+
+
+def make_cert(
+    source_path: Path,
+    fn_name: str,
+    *,
+    schema_version: int = 3,
+    status: str = "verified",
+    window_bytes: int = 16,
+    source_sha256: str | None = None,
+    scalar_preconds: list | None = None,
+) -> dict:
+    fentry: dict = {
+        "abi_flags": [],
+        "functions": {
+            fn_name: {
+                "status": status,
+                "reason": "c2pulse_preprocessor_divergence" if status != "verified" else None,
+                "proven_classes": ["memory_safety", "bounds_ub", "arithmetic_ub"],
+                "regions": (
+                    [
+                        {
+                            "ptr_param": 0,
+                            "elem_size": 1,
+                            "len_kind": "const",
+                            "len_const": window_bytes,
+                            "align": 1,
+                            "is_write": False,
+                        }
+                    ]
+                    if window_bytes > 0
+                    else []
+                ),
+                "scalar_preconds": scalar_preconds or [],
+            }
+        },
+    }
+    if source_sha256 is not None:
+        fentry["sha256"] = source_sha256
+    else:
+        fentry["sha256"] = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    return {"schema_version": schema_version, "files": {str(source_path.resolve()): fentry}}
+
+
+def main() -> int:
+    # 1. Verify PGS real certificate from ~/work/proof-guided-sanitizer/build/kernels.cert.json parses scalar preconds
+    real_cert = Path("/Users/tk/work/proof-guided-sanitizer/build/kernels.cert.json")
+    real_src = Path("/Users/tk/work/proof-guided-sanitizer/examples/kernels.c")
+    if real_cert.is_file() and real_src.is_file():
+        c = load_pal_contract(real_cert, real_src, "bounded_sum_u16", required_window_bytes=0)
+        assert any(p.kind == "range" and p.param == 1 and p.hi == 65535 for p in c.scalar_preconds), (
+            f"Expected len <= 65535 range precond, got {c.scalar_preconds}"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="popt-pal-test-") as tmp_str:
+        tmp = Path(tmp_str)
+        src_sha = hashlib.sha256(SPIKE_H.read_bytes()).hexdigest()
+
+        # 2. Valid PGS v3 cert enables `pulse-opt suggest --evidence pal-derived` on Class S1 scalar loop!
+        cert_ok = tmp / "ok.cert.json"
+        cert_ok.write_text(
+            json.dumps(
+                make_cert(
+                    SPIKE_H,
+                    "lhs_scalar_any_non_ascii16",
+                    window_bytes=16,
+                    source_sha256=src_sha,
+                    scalar_preconds=[{"lhs_param": 1, "op": "ne", "rhs_kind": "const", "rhs_const": 0, "text": "n != 0"}],
+                )
+            ),
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(BIN),
+                "suggest",
+                str(SPIKE_H),
+                "--fn",
+                "lhs_scalar_any_non_ascii16",
+                "--use-site",
+                "none",
+                "--evidence",
+                "pal-derived",
+                "--pgs-cert",
+                str(cert_ok),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(res.stdout)
+        assert "PAL-DERIVED" in data["assumption_notice"]
+        assert data["pal_contract"]["read_window_bytes"] == 16
+        assert data["verified_candidates"][0]["name"] == "swar_msb__any_swar"
+
+        # 3. Fail-Closed cases: unverified, bad schema, window < 16, source_sha256 drift
+        bad_cases = [
+            ("unverified", make_cert(SPIKE_H, "lhs_scalar_any_non_ascii16", status="unverified")),
+            ("bad_schema", make_cert(SPIKE_H, "lhs_scalar_any_non_ascii16", schema_version=2)),
+            ("small_window", make_cert(SPIKE_H, "lhs_scalar_any_non_ascii16", window_bytes=8)),
+            ("drifted_src", make_cert(SPIKE_H, "lhs_scalar_any_non_ascii16", source_sha256="0" * 64)),
+        ]
+        # Also test bool-as-int and dict-as-proven_classes type confusion
+        bad_dict_proven = make_cert(SPIKE_H, "lhs_scalar_any_non_ascii16")
+        bad_dict_proven["files"][str(SPIKE_H.resolve())]["functions"]["lhs_scalar_any_non_ascii16"]["proven_classes"] = {
+            "memory_safety": True,
+            "bounds_ub": True,
+        }
+        bad_cases.append(("dict_proven", bad_dict_proven))
+
+        # Test HMAC-SHA256 signature verification (valid key passes, wrong key fails)
+        import hmac as _hmac
+
+        key_file = tmp / "pgs.key"
+        key_file.write_bytes(b"test-secret-key\n")
+        sig_file = Path(str(cert_ok) + ".sig")
+        sig_file.write_text(_hmac.new(b"test-secret-key", cert_ok.read_bytes(), hashlib.sha256).hexdigest() + "\n")
+        c_hmac = load_pal_contract(cert_ok, SPIKE_H, "lhs_scalar_any_non_ascii16", key_file=key_file)
+        assert c_hmac.hmac_verified is True
+        bad_key = tmp / "bad.key"
+        bad_key.write_bytes(b"wrong-key\n")
+        try:
+            load_pal_contract(cert_ok, SPIKE_H, "lhs_scalar_any_non_ascii16", key_file=bad_key)
+            raise AssertionError("Expected HMAC mismatch error")
+        except PalContractError:
+            pass
+        for label, obj in bad_cases:
+            p = tmp / f"{label}.cert.json"
+            p.write_text(json.dumps(obj), encoding="utf-8")
+            try:
+                load_pal_contract(p, SPIKE_H, "lhs_scalar_any_non_ascii16", required_window_bytes=16)
+                raise AssertionError(f"Expected PalContractError for {label}")
+            except PalContractError:
+                pass
+            r_cli = subprocess.run(
+                [
+                    sys.executable, str(BIN), "suggest", str(SPIKE_H),
+                    "--fn", "lhs_scalar_any_non_ascii16", "--evidence", "pal-derived", "--pgs-cert", str(p),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r_cli.returncode == 3, f"Expected exit 3 for {label}, got {r_cli.returncode}"
+
+    print("PASS test_pal_contract: real PGS v3 cert parse, S1 pal-derived auto-SWAR, 4 Fail-Closed rejections")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

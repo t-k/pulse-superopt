@@ -10,8 +10,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .bench import confirm_bench_dir
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel
+from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .toolchain import load_toolchain
 
 RESULT_SCHEMA = "popt-result-v1"
@@ -89,7 +91,27 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         print(f"error: pequiv-bundle.py not found at {bundle_tool}", file=sys.stderr)
         return 4
 
-    footprint_mode = "lhs-implied" if args.evidence == "lhs-implied" else "window"
+    pal_contract: PalContract | None = None
+    if args.evidence == "pal-derived":
+        if not args.pgs_cert:
+            print("error: --evidence pal-derived requires --pgs-cert <path>", file=sys.stderr)
+            return 3
+        try:
+            pal_contract = load_pal_contract(
+                cert_path=Path(args.pgs_cert),
+                source_path=src_path,
+                fn_name=args.fn,
+                required_window_bytes=16,
+                key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
+            )
+        except PalContractError as exc:
+            print(f"verdict: Refused (pal-derived contract failed: {exc})", file=sys.stderr)
+            return 3
+        footprint_mode = "window"
+    elif args.evidence == "lhs-implied":
+        footprint_mode = "lhs-implied"
+    else:
+        footprint_mode = "window"
 
     with tempfile.TemporaryDirectory(prefix="pulse-opt-suggest-") as tmp_str:
         tmp = Path(tmp_str)
@@ -229,10 +251,16 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             "use_site": args.use_site,
             "evidence": args.evidence,
             "footprint_mode": footprint_mode,
+            "pal_contract": pal_contract.to_dict() if pal_contract else None,
             "assumption_notice": (
                 "Proved under LHS-implied load footprint and 16-byte initialized input contract (R0)."
                 if args.evidence == "lhs-implied"
-                else "Proved under USER-ASSERTED 16-byte initialized read window assumption (R0)."
+                else (
+                    f"Proved under PAL-DERIVED PGS v3 certificate ({pal_contract.cert_sha256[:12]}..., "
+                    f"{pal_contract.read_window_bytes}B window) and 16-byte initialized input contract (R0)."
+                    if pal_contract is not None
+                    else "Proved under USER-ASSERTED 16-byte initialized read window assumption (R0)."
+                )
             ),
             "semantics_kind": kind,
             "hit_set_size": len(hit_set),
@@ -291,6 +319,33 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bench(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    perf = confirm_bench_dir(
+        out_dir=Path(args.dir).resolve(),
+        tc=tc,
+        blocks=args.blocks,
+        lengths=args.len if args.len else [4096],
+        confirm=args.confirm,
+    )
+    if args.json:
+        print(json.dumps(perf, indent=2))
+        return 0
+    print(f"Benchmark ({perf['cpu']}): {perf['fn']} (use_site={perf['use_site']}, blocks={perf['blocks']})")
+    for c in perf["candidates"]:
+        print(f"  Candidate: {c['name']}")
+        for sc in c["scenarios"]:
+            if sc["status"] == "INCONCLUSIVE":
+                print(f"    len={sc['len']} {sc['pattern']}: INCONCLUSIVE (drop={sc['drop_rate']*100:.1f}%)")
+            else:
+                print(
+                    f"    len={sc['len']} {sc['pattern']}: {sc['speedup_pct']:+.2f}% "
+                    f"[{sc['ci95_lo_pct']:+.2f}%, {sc['ci95_hi_pct']:+.2f}%] "
+                    f"(drop={sc['drop_rate']*100:.1f}%) [{sc['status']}]"
+                )
+    return 0
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -327,7 +382,9 @@ def main(argv: list[str] | None = None) -> int:
     p_sug.add_argument("source", help="Path to C source or header containing the kernel")
     p_sug.add_argument("--fn", required=True, help="Target function name")
     p_sug.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
-    p_sug.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted"])
+    p_sug.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "pal-derived"])
+    p_sug.add_argument("--pgs-cert", default=None, help="Path to PGS v3 certificate JSON (required for pal-derived)")
+    p_sug.add_argument("--pgs-key-file", default=None, help="Optional HMAC-SHA256 key file to authenticate PGS cert")
     p_sug.add_argument("--cpu", default=None)
     p_sug.add_argument("--fuel", type=int, default=64)
     p_sug.add_argument("--max-verify", type=int, default=6)
@@ -339,11 +396,21 @@ def main(argv: list[str] | None = None) -> int:
     p_rep = sub.add_parser("replay", help="Replay a pequiv-bundle-v1 proof bundle without any SAT solver")
     p_rep.add_argument("--bundle", required=True)
 
+    p_bnc = sub.add_parser("bench", help="Run independent hardware confirmation benchmarks for suggest output")
+    p_bnc.add_argument("dir", help="Output directory produced by `pulse-opt suggest --out`")
+    p_bnc.add_argument("--confirm", action="store_true", help="Run full confirmation protocol (35+ blocks)")
+    p_bnc.add_argument("--blocks", type=int, default=35)
+    p_bnc.add_argument("--len", type=int, action="append", default=[])
+    p_bnc.add_argument("--cpu", default=None)
+    p_bnc.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
         return cmd_inspect(args)
     if args.cmd == "suggest":
         return cmd_suggest(args)
+    if args.cmd == "bench":
+        return cmd_bench(args)
     return cmd_replay(args)
 
 

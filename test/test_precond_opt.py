@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Phase 1 gate test: 3 real proof-unlocked optimizations (Equal WITH precondition, NotEqual WITHOUT)."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from pulse_opt.pal_contract import ScalarPrecond
+from pulse_opt.precond_prove import check_preconds_satisfiable, prove_guarded_u32_pair
+from pulse_opt.toolchain import load_toolchain
+
+FIXTURE_C = """\
+#include <stdint.h>
+
+/* 1. Range (x <= 65535): narrow 16-bit magic multiply-shift replaces general 32-bit div by 10 */
+static inline uint32_t div10_lhs(uint32_t x) { return x / 10U; }
+static inline uint32_t div10_narrow_rhs(uint32_t x) { return (x * 52429U) >> 19; }
+
+/* 2. KnownBits ((x & 15) == 0 && x <= 0xFFFFFFF0): 16-byte block count round-up collapses to shift */
+static inline uint32_t blocks16_lhs(uint32_t x) { return (x + 15U) >> 4; }
+static inline uint32_t blocks16_rhs(uint32_t x) { return x >> 4; }
+
+/* 3. NonZero (x != 0): eliminate zero-guard on saturating decrement */
+static inline uint32_t dec_sat_lhs(uint32_t x) { return x == 0U ? 0U : (x - 1U); }
+static inline uint32_t dec_unguarded_rhs(uint32_t x) { return x - 1U; }
+"""
+
+
+def main() -> int:
+    tc = load_toolchain()
+
+    # Contradictory preconditions must be rejected before proving (prevents vacuous UNSAT).
+    try:
+        check_preconds_satisfiable([ScalarPrecond(kind="range", param=0, lo=100, hi=50)])
+        raise AssertionError("Contradictory range should fail")
+    except ValueError:
+        pass
+    try:
+        check_preconds_satisfiable([ScalarPrecond(kind="known_bits", param=0, zero_mask=0xF, one_mask=0x1)])
+        raise AssertionError("Contradictory known_bits should fail")
+    except ValueError:
+        pass
+    # Non-zero param must be rejected in single-arg u32 verifier
+    try:
+        check_preconds_satisfiable([ScalarPrecond(kind="nonzero", param=1)])
+        raise AssertionError("Non-zero param should fail")
+    except ValueError:
+        pass
+    # Sparse mask witness beyond 65536 (sol review case): [1, 0x20001] with zero_mask=0x1ffff -> 0x20000
+    w_sparse = check_preconds_satisfiable(
+        [
+            ScalarPrecond(kind="range", param=0, lo=1, hi=0x20001),
+            ScalarPrecond(kind="known_bits", param=0, zero_mask=0x1FFFF, one_mask=0),
+        ]
+    )
+    assert w_sparse == 0x20000, f"Expected 0x20000 witness, got {w_sparse:#x}"
+
+    cases = [
+        (
+            "Range (x <= 65535): narrow div10",
+            "div10_lhs",
+            "div10_narrow_rhs",
+            [ScalarPrecond(kind="range", param=0, lo=0, hi=65535, source_text="x <= 65535")],
+        ),
+        (
+            "KnownBits ((x & 15) == 0): blocks16 round-up -> shift",
+            "blocks16_lhs",
+            "blocks16_rhs",
+            [
+                ScalarPrecond(kind="known_bits", param=0, zero_mask=0xF, one_mask=0, source_text="(x & 15) == 0"),
+                ScalarPrecond(kind="range", param=0, lo=0, hi=0xFFFFFFF0, source_text="x <= 0xFFFFFFF0"),
+            ],
+        ),
+        (
+            "NonZero (x != 0): eliminate saturating-dec zero-guard",
+            "dec_sat_lhs",
+            "dec_unguarded_rhs",
+            [ScalarPrecond(kind="nonzero", param=0, source_text="x != 0")],
+        ),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="popt-precond-test-") as tmp_str:
+        tmp = Path(tmp_str)
+        hdr = tmp / "precond_kernels.h"
+        hdr.write_text(FIXTURE_C, encoding="utf-8")
+
+        for idx, (label, lhs, rhs, preconds) in enumerate(cases):
+            # WITH precondition -> MUST PROVE & REPLAY
+            ok_with, v_with = prove_guarded_u32_pair(hdr, lhs, rhs, preconds, tmp / f"with_{idx}", tc)
+            assert ok_with, f"[{label}] expected Equal WITH precondition, got: {v_with}"
+
+            # WITHOUT precondition -> MUST REJECT with NotEqual counterexample
+            ok_without, v_without = prove_guarded_u32_pair(hdr, lhs, rhs, [], tmp / f"without_{idx}", tc)
+            assert not ok_without and "NotEqual" in v_without, (
+                f"[{label}] expected NotEqual WITHOUT precondition, got: ok={ok_without}, {v_without}"
+            )
+            print(f"OK   {label}: WITH={v_with}, WITHOUT={v_without}")
+
+    print("PASS test_precond_opt: 3 proof-unlocked optimizations verified (Range, KnownBits, NonZero) + vacuous guards")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

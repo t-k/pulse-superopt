@@ -1,0 +1,9 @@
+# PICT model for PAL contract & PGS v3 certificate validation
+Evidence:      lhs_implied, user_asserted, pal_derived
+CertStatus:    none, verified, unverified, bad_schema, source_drifted
+WindowBytes:   none, 8, 16, 32
+ScalarPrecond: none, nonzero, range
+
+IF [Evidence] <> "pal_derived" THEN [CertStatus] = "none" AND [WindowBytes] = "none" AND [ScalarPrecond] = "none";
+IF [Evidence] = "pal_derived" THEN [CertStatus] <> "none";
+IF [CertStatus] IN {"unverified", "bad_schema", "source_drifted"} THEN [WindowBytes] IN {"none", "16"};
