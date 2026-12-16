@@ -31,6 +31,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .bench import DRIVER_TEMPLATE, _analyze_tsv
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import (
@@ -41,6 +42,7 @@ from .ir_pipeline import (
     validate_c_identifier,
 )
 from .k2_store import pareto_frontier
+from .pal_contract import PalContractError, load_pal_contract
 from .toolchain import Toolchain
 
 CACHE_SCHEMA = "popt-proof-cache-v1"
@@ -208,6 +210,108 @@ def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) ->
     return prefix + src_text[:open_brace] + cand_body + src_text[end_idx:]
 
 
+_USE_SITE_CALL_OPS: dict[str, tuple[str, str]] = {
+    "ne16": (r"!=", r"16(?:[uUlL]{0,3})?"),
+    "eq16": (r"==", r"16(?:[uUlL]{0,3})?"),
+    "lt16": (r"<", r"16(?:[uUlL]{0,3})?"),
+    "ne0": (r"!=", r"0(?:[uUlL]{0,3})?"),
+    "eq0": (r"==", r"0(?:[uUlL]{0,3})?"),
+}
+
+
+def _patch_use_site_calls(src_text: str, fn_name: str, use_site: str, cand_c_code: str) -> str:
+    """Inject a verified fused helper `_popt_fused_<fn>_<use_site>` and rewrite matching call-site comparisons."""
+    if use_site not in _USE_SITE_CALL_OPS:
+        raise ValueError(f"unsupported use_site for call-site patching: {use_site!r}")
+    op_re, rhs_re = _USE_SITE_CALL_OPS[use_site]
+    fused_name = f"_popt_fused_{fn_name}_{use_site}"
+    masked = _mask_c_comments_and_strings(src_text)
+
+    call_pat = re.compile(rf"\b{re.escape(fn_name)}\s*\(")
+    cmp_pat = re.compile(rf"\s*{op_re}\s*{rhs_re}\b")
+    spans: list[tuple[int, int, str]] = []
+    pos = 0
+    while True:
+        m = call_pat.search(masked, pos)
+        if not m:
+            break
+        open_p = m.end() - 1
+        depth = 0
+        end_p = -1
+        for i in range(open_p, len(masked)):
+            ch = masked[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_p = i
+                    break
+        if end_p < 0:
+            break
+        cm = cmp_pat.match(masked, end_p + 1)
+        if cm:
+            arg_text = src_text[open_p + 1 : end_p].strip()
+            spans.append((m.start(), cm.end(), arg_text))
+            pos = cm.end()
+        else:
+            pos = end_p + 1
+
+    if not spans:
+        raise ValueError(f"no call-site pattern `{fn_name}(...)` matching {use_site} found")
+
+    out = src_text
+    for s_start, s_end, arg_text in reversed(spans):
+        out = out[:s_start] + f"({fused_name}({arg_text}) != 0U)" + out[s_end:]
+
+    helper = re.sub(r"\bpulse_opt_cand\b", fused_name, cand_c_code)
+    if fused_name not in src_text:
+        out = helper + "\n" + out
+    return out
+
+
+def _quick_perf_gate(
+    src_shadow: Path,
+    fn_name: str,
+    use_site: str,
+    cand_c_code: str,
+    hit_set: set[int],
+    width_bytes: int,
+    eff_includes: list[Path],
+    tc: Toolchain,
+    work_dir: Path,
+) -> tuple[bool, str]:
+    """Run a fast ABBA/BAAB hardware sanity gate; reject candidate if statistically slower (LOSS) or MISMATCH."""
+    if tc.arch != ("x86_64" if os.uname().machine.lower() in ("x86_64", "amd64") else "aarch64"):
+        return True, "cross_arch_skipped"
+    safe_byte = next((b for b in range(0x41, 0x7F) if b not in hit_set), 0x41)
+    hit_byte = next(iter(sorted(hit_set)), 0x80)
+    lhs_expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
+    cand_h = work_dir / "perf_cand.h"
+    cand_h.write_text(cand_c_code, encoding="utf-8")
+    drv_c = work_dir / "perf_drv.c"
+    drv_c.write_text(
+        DRIVER_TEMPLATE.format(lhs_expr=lhs_expr, safe_byte=safe_byte, hit_byte=hit_byte, step_bytes=width_bytes),
+        encoding="utf-8",
+    )
+    drv_bin = work_dir / "perf_drv"
+    perf_inc = tc.repo_root / "benchmarks"
+    if not (perf_inc / "perf_linux.h").is_file():
+        perf_inc = Path(__file__).resolve().parent / "data"
+    inc_flags = [f"-I{d}" for d in eff_includes] + [f"-I{perf_inc}"]
+    cmd = tc.clang_base_flags() + ["-D_GNU_SOURCE", *inc_flags, "-include", str(src_shadow), "-include", str(cand_h), str(drv_c), "-o", str(drv_bin)]
+    c_res = _run_bounded(cmd, timeout=20)
+    if c_res.timed_out or c_res.returncode != 0:
+        return False, "perf_compile_failed"
+    r_res = _run_bounded([str(drv_bin), "--len", "2048", "--blocks", "15", "--seed", "1337"], timeout=20)
+    if r_res.timed_out or r_res.returncode != 0:
+        return False, f"perf_run_failed(rc={r_res.returncode})"
+    stats = _analyze_tsv(r_res.stdout, seed=1337)
+    if stats.get("status") == "LOSS":
+        return False, f"perf_loss({stats.get('speedup_pct', 0.0):+.2f}%)"
+    return True, f"{stats.get('status')}({stats.get('speedup_pct', 0.0):+.2f}%)"
+
+
 def _toolchain_fingerprint(tc: Toolchain) -> str:
     h = hashlib.sha256()
     h.update(f"{tc.cpu}:{tc.arch}:{tc.clang}".encode("utf-8"))
@@ -247,8 +351,9 @@ class ProofCache:
         objective: str,
         evidence: str,
         tc_fp: str,
+        width_bytes: int = 16,
     ) -> str:
-        raw = f"{pp_sha256}|{fn_name}|{use_site}|{cpu}|{objective}|{evidence}|{tc_fp}"
+        raw = f"{pp_sha256}|{fn_name}|{use_site}|{cpu}|{objective}|{evidence}|{tc_fp}|{width_bytes}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     def bundle_path_for_key(self, key: str) -> Path:
@@ -377,6 +482,7 @@ def _prove_and_stage_candidate(
     tc: Toolchain,
     staged_bundle: Path,
     timeout: int = 20,
+    width_bytes: int = 16,
 ) -> tuple[bool, str]:
     """Prove LHS vs candidate via F* Footprint + PulseEquiv LRAT and replay solver-free."""
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -394,9 +500,9 @@ def _prove_and_stage_candidate(
             str(rhs_art.ll_path),
             rhs_art.wrapper_symbol,
             "--bytes",
-            "16",
+            str(width_bytes),
             "--fuel",
-            "64",
+            str(max(64, width_bytes * 4)),
             "--footprint",
             fp_mode,
             "--emit-bundle",
@@ -496,8 +602,12 @@ def run_build_driver(
     budget_sec: float = 10.0,
     cached_only: bool = False,
     require_proof: bool = True,
+    require_perf: bool = False,
     objective: str = "latency",
     evidence: str = "lhs-implied",
+    width_bytes: int = 16,
+    pgs_cert: Path | None = None,
+    pgs_key_file: Path | None = None,
     cache_dir: Path | None = None,
     profile_path: Path | None = None,
     target_specs: list[str] | None = None,
@@ -507,6 +617,8 @@ def run_build_driver(
     """Run drop-in verified superoptimization build wrapping `compiler_cmd`."""
     if not compiler_cmd:
         raise ValueError("compiler command cannot be empty")
+    if width_bytes not in (16, 32, 64):
+        raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
     if report_path is not None:
         _check_no_symlinks_in_path(report_path)
 
@@ -519,8 +631,10 @@ def run_build_driver(
             "build --evidence user-asserted requires at least one explicit --target-fn "
             "(refusing to silently apply window read assumptions to all auto-discovered functions)"
         )
+    if evidence == "pal-derived" and pgs_cert is None:
+        raise ValueError("build --evidence pal-derived requires --pgs-cert")
     assumption_notice = (
-        f"PROVED UNDER USER-ASSERTED ASSUMPTION (footprint_mode={fp_mode}): "
+        f"PROVED UNDER USER-ASSERTED ASSUMPTION (footprint_mode={fp_mode}, width={width_bytes}B): "
         "callers must guarantee the full fixed-width byte window is readable at every call site"
         if evidence == "user-asserted"
         else None
@@ -561,6 +675,19 @@ def run_build_driver(
                 eff_includes = [src_path.parent] + include_dirs
 
                 for fn_name, use_site in targets:
+                    if evidence == "pal-derived" and pgs_cert is not None:
+                        try:
+                            load_pal_contract(
+                                cert_path=pgs_cert,
+                                source_path=src_path,
+                                fn_name=fn_name,
+                                required_window_bytes=width_bytes,
+                                key_file=pgs_key_file,
+                            )
+                        except PalContractError:
+                            decisions.append(BuildDecision(fn_name, use_site, "pal_contract_rejected", None, 0, 0, None))
+                            continue
+
                     fn_tmp = tmp / f"work_{arg_idx}_{fn_name}"
                     fn_tmp.mkdir(parents=True, exist_ok=True)
                     shadow_src = re.sub(
@@ -576,7 +703,7 @@ def run_build_driver(
                         encoding="utf-8",
                     )
 
-                    cache_key = cache.make_key(pp_sha, fn_name, use_site, tc.cpu, objective, evidence, tc_fp)
+                    cache_key = cache.make_key(pp_sha, fn_name, use_site, tc.cpu, objective, evidence, tc_fp, width_bytes)
                     cached = cache.lookup(cache_key)
                     if cached is not None:
                         b_dir = cache.bundle_path_for_key(cache_key)
@@ -613,14 +740,14 @@ def run_build_driver(
                             except Exception:
                                 proof_ok = False
                         if proof_ok:
-                            if use_site == "none":
-                                try:
+                            try:
+                                if use_site == "none":
                                     cur_text = _replace_c_function_body(cur_text, fn_name, cached["c_code"])
-                                    modified = True
-                                    status = "cache_hit_applied"
-                                except ValueError:
-                                    status = "verified_not_patched"
-                            else:
+                                else:
+                                    cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, cached["c_code"])
+                                modified = True
+                                status = "cache_hit_applied"
+                            except ValueError:
                                 status = "verified_not_patched"
                             decisions.append(
                                 BuildDecision(
@@ -656,13 +783,26 @@ def run_build_driver(
                             extra_flags=pp_flags,
                         )
                         kind, hit_set = extract_byte_truth_table(
-                            src_shadow, fn_name, use_site, tc, include_dirs=eff_includes, extra_flags=pp_flags
+                            src_shadow,
+                            fn_name,
+                            use_site,
+                            tc,
+                            include_dirs=eff_includes,
+                            extra_flags=pp_flags,
+                            width_bytes=width_bytes,
                         )
                     except Exception:
                         decisions.append(BuildDecision(fn_name, use_site, "no_winner", None, 0, 0, None))
                         continue
 
-                    cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu)
+                    cands = synthesize_candidates(
+                        kind,
+                        hit_set,
+                        fn_name="pulse_opt_cand",
+                        arch=tc.arch,
+                        cpu=tc.cpu,
+                        width_bytes=width_bytes,
+                    )
                     shortlist: list[tuple[CandidateSpec, KernelArtifact, dict]] = []
                     for c_idx, cand in enumerate(cands):
                         c_hdr = fn_tmp / f"cand_{c_idx}_{cand.name}.h"
@@ -699,6 +839,7 @@ def run_build_driver(
                             tc,
                             staged,
                             timeout=max(1, int(min(20.0, rem))),
+                            width_bytes=width_bytes,
                         )
                         if ok:
                             verified_rows.append(
@@ -743,6 +884,24 @@ def run_build_driver(
                     insn_delta = int(win["comparison"]["insn_delta"])
                     bytes_delta = int(win["comparison"]["code_bytes_delta"])
 
+                    if require_perf:
+                        perf_ok, _perf_note = _quick_perf_gate(
+                            src_shadow,
+                            fn_name,
+                            use_site,
+                            w_cand.c_code,
+                            hit_set,
+                            width_bytes,
+                            eff_includes,
+                            tc,
+                            fn_tmp,
+                        )
+                        if not perf_ok:
+                            decisions.append(
+                                BuildDecision(fn_name, use_site, "perf_rejected", w_cand.name, insn_delta, bytes_delta, None)
+                            )
+                            continue
+
                     published = cache.store(
                         cache_key,
                         {
@@ -751,6 +910,7 @@ def run_build_driver(
                             "cpu": tc.cpu,
                             "objective": objective,
                             "evidence": evidence,
+                            "width_bytes": width_bytes,
                             "candidate": w_cand.name,
                             "c_code": w_cand.c_code,
                             "insn_delta": insn_delta,
@@ -758,14 +918,14 @@ def run_build_driver(
                         },
                         w_staged,
                     )
-                    if use_site == "none":
-                        try:
+                    try:
+                        if use_site == "none":
                             cur_text = _replace_c_function_body(cur_text, fn_name, w_cand.c_code)
-                            modified = True
-                            status = "synthesized_applied"
-                        except ValueError:
-                            status = "verified_not_patched"
-                    else:
+                        else:
+                            cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, w_cand.c_code)
+                        modified = True
+                        status = "synthesized_applied"
+                    except ValueError:
                         status = "verified_not_patched"
                     decisions.append(
                         BuildDecision(

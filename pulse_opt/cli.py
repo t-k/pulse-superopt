@@ -613,8 +613,12 @@ def cmd_build(args: argparse.Namespace) -> int:
             budget_sec=budget_sec,
             cached_only=args.cached_only,
             require_proof=args.require_proof,
+            require_perf=args.require_perf,
             objective=args.objective,
             evidence=args.evidence,
+            width_bytes=args.bytes,
+            pgs_cert=Path(args.pgs_cert) if args.pgs_cert else None,
+            pgs_key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
             cache_dir=Path(args.cache_dir) if args.cache_dir else None,
             profile_path=Path(args.profile) if args.profile else None,
             target_specs=args.target_fn,
@@ -883,10 +887,14 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--budget", default="10s", help="Optimization time budget (e.g. 10s, 5m, 8h)")
     p_bld.add_argument("--cached-only", action="store_true", help="Only replay & apply previously proved cache entries (no SAT solver)")
     p_bld.add_argument("--require-proof", dest="require_proof", action="store_true", default=True, help="Require solver-free F* LRAT replay before applying")
+    p_bld.add_argument("--require-perf", action="store_true", help="Gate application on ABBA/BAAB non-regression benchmark check")
     p_bld.add_argument("--profile", default=None, help="Hot-function profile (JSON or `perf report --stdio`)")
     p_bld.add_argument("--cpu", default=None, help="Target CPU microarchitecture (e.g. apple-m5, znver5)")
+    p_bld.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64], help="Fixed-width kernel window in bytes (16, 32, or 64)")
     p_bld.add_argument("--objective", default="latency", choices=["latency", "size", "pareto"])
-    p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted"])
+    p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "pal-derived"])
+    p_bld.add_argument("--pgs-cert", default=None, help="PGS v3 certificate path for --evidence pal-derived")
+    p_bld.add_argument("--pgs-key-file", default=None, help="Optional HMAC-SHA256 key file for --pgs-cert")
     p_bld.add_argument("--cache-dir", default=None, help="Persistent proof cache directory (default: .pulse-opt-cache)")
     p_bld.add_argument("--target-fn", action="append", default=[], help="Optional target function name (or fn:use_site)")
     p_bld.add_argument("--report", default=None, help="Optional path to write popt-build-report-v1 JSON")
