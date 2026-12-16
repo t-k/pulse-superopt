@@ -112,7 +112,7 @@ def synthesize_ternlog(
         )
         neon_c = (
             "#include <arm_neon.h>\n#include <stdint.h>\n"
-            f"/* AArch64 NEON {neon_name} (imm8 = 0x{imm8:02X}) */\n"
+            f"/* AArch64 NEON {neon_name} (imm8 = 0x{imm8:02X}); contract: disjoint restrict 48B in, 16B-aligned out */\n"
             "static inline void rhs_tern(const uint8_t *in, uint8_t *out) {\n"
             "  uint8x16_t va = vld1q_u8(in);\n"
             "  uint8x16_t vb = vld1q_u8(in + 16);\n"

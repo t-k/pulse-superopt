@@ -21,18 +21,23 @@ PGS_BRIDGE_SCHEMA = "popt-pgs-bridge-v1"
 
 def emit_pgs_derived_cert(
     out_path: Path,
-    contracts_by_fn: dict[str, PalContract],
+    contracts_by_key: dict[tuple[str, str], PalContract],
     decisions: list[dict],
 ) -> dict:
-    """Emit an atomic `popt-pgs-bridge-v1` JSON chaining PGS v3 certificates with F* LRAT bundle digests."""
+    """Emit an atomic `popt-pgs-bridge-v1` JSON chaining PGS v3 certificates with F* LRAT bundle digests.
+
+    Security model: this file is an advisory index of verifiable evidence pointers; downstream
+    consumers MUST verify upstream PGS HMAC signatures and replay `equiv_bundle_dir` solver-free.
+    """
     _check_no_symlinks_in_path(out_path)
     entries: list[dict] = []
     for dec in decisions:
         fn = dec.get("fn_name")
+        src_p = dec.get("source_path")
         b_dir_raw = dec.get("bundle_dir")
-        if dec.get("status") not in ("synthesized_applied", "cache_hit_applied") or not b_dir_raw:
+        if dec.get("status") not in ("synthesized_applied", "cache_hit_applied") or not b_dir_raw or not src_p:
             continue
-        contract = contracts_by_fn.get(fn)
+        contract = contracts_by_key.get((str(src_p), str(fn)))
         if contract is None:
             continue
         b_dir = Path(b_dir_raw)
@@ -40,25 +45,35 @@ def emit_pgs_derived_cert(
         if not man_p.is_file() or man_p.is_symlink():
             continue
         man = json.loads(man_p.read_text(encoding="utf-8"))
-        chain_input = f"{contract.cert_sha256}|{man.get('bundle_digest')}|{man.get('footprint')}|{fn}"
+        b_digest = man.get("bundle_digest")
+        fp_mode = man.get("footprint")
+        chk_id = man.get("checker_id")
+        if not b_digest or not fp_mode or not chk_id:
+            continue
+        use_site = dec.get("use_site", "none")
+        chain_input = f"{src_p}|{fn}|{use_site}|{contract.cert_sha256}|{b_digest}|{fp_mode}"
         entries.append(
             {
+                "source_path": str(src_p),
                 "fn_name": fn,
+                "use_site": use_site,
                 "candidate": dec.get("candidate"),
                 "upstream_pgs_cert_sha256": contract.cert_sha256,
                 "upstream_hmac_verified": contract.hmac_verified,
                 "certified_read_window_bytes": contract.read_window_bytes,
                 "certified_read_align": contract.read_align,
                 "equiv_bundle_dir": str(b_dir),
-                "equiv_bundle_digest": man.get("bundle_digest"),
-                "equiv_footprint_mode": man.get("footprint"),
-                "equiv_checker_id": man.get("checker_id"),
+                "equiv_bundle_digest": b_digest,
+                "equiv_footprint_mode": fp_mode,
+                "equiv_checker_id": chk_id,
                 "chain_sha256": hashlib.sha256(chain_input.encode("utf-8")).hexdigest(),
             }
         )
 
     payload = {
         "schema": PGS_BRIDGE_SCHEMA,
+        "schema_version": 1,
+        "verification_note": "Advisory evidence chain: downstream tools must verify upstream PGS cert HMAC and solver-free replay equiv_bundle_dir.",
         "derived_functions": entries,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)

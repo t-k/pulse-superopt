@@ -499,6 +499,7 @@ class BuildDecision:
     insn_delta: int
     bytes_delta: int
     bundle_dir: str | None
+    source_path: str | None = None
 
 
 def _prove_and_stage_candidate(
@@ -685,7 +686,7 @@ def run_build_driver(
     start_t = time.monotonic()
     deadline = start_t + budget_sec
     decisions: list[BuildDecision] = []
-    verified_pal_contracts: dict[str, PalContract] = {}
+    verified_pal_contracts: dict[tuple[str, str], PalContract] = {}
     patched_cmd = list(compiler_cmd)
 
     with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
@@ -718,7 +719,7 @@ def run_build_driver(
                                 required_window_bytes=width_bytes,
                                 key_file=pgs_key_file,
                             )
-                            verified_pal_contracts[fn_name] = contract
+                            verified_pal_contracts[(str(src_path.resolve()), fn_name)] = contract
                         except PalContractError:
                             decisions.append(BuildDecision(fn_name, use_site, "pal_contract_rejected", None, 0, 0, None))
                             continue
@@ -818,6 +819,7 @@ def run_build_driver(
                                     insn_delta=int(cached["insn_delta"]),
                                     bytes_delta=int(cached["bytes_delta"]),
                                     bundle_dir=str(b_dir),
+                                    source_path=str(src_path.resolve()),
                                 )
                             )
                             continue
@@ -1002,6 +1004,7 @@ def run_build_driver(
                             insn_delta=insn_delta,
                             bytes_delta=bytes_delta,
                             bundle_dir=str(published),
+                            source_path=str(src_path.resolve()),
                         )
                     )
 
@@ -1048,6 +1051,7 @@ def run_build_driver(
         "compiler_stderr": c_stderr,
         "decisions": [
             {
+                "source_path": d.source_path,
                 "fn_name": d.fn_name,
                 "use_site": d.use_site,
                 "status": d.status,
@@ -1059,7 +1063,7 @@ def run_build_driver(
             for d in decisions
         ],
     }
-    if emit_pgs_derived_cert_path is not None and evidence == "pal-derived":
+    if emit_pgs_derived_cert_path is not None and evidence == "pal-derived" and c_rc == 0 and require_proof:
         derived_cert = emit_pgs_derived_cert(emit_pgs_derived_cert_path, verified_pal_contracts, report["decisions"])
         report["pgs_derived_cert"] = str(emit_pgs_derived_cert_path)
         report["pgs_derived_functions"] = len(derived_cert["derived_functions"])

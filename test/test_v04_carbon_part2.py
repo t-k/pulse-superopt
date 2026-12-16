@@ -261,6 +261,32 @@ def main() -> int:
         assert ranked and ranked[0].name == "swar_msb__any_swar", f"WIN candidate should rank first: {[c.name for c in ranked]}"
         print("OK   k2/pmu_feedback   : perf_record.json WIN (+21.5%, IPC 3.1) ranked above NO_WIN despite fewer static insns")
 
+        # 7. Review regression guards: reject length-dependent Span-Index & position-dependent Span-Transform
+        bad_h = tmp / "bad_span.h"
+        bad_h.write_text(
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            "static inline size_t bad_len2_scan(const uint8_t *p, size_t len) {\n"
+            "  if (len == 2U) return len;\n"
+            "  for (size_t i = 0; i < len; i++) if (p[i] == '\"') return i;\n"
+            "  return len;\n"
+            "}\n"
+            "static inline void bad_pos_xform(const uint8_t *in, uint8_t *out, size_t len) {\n"
+            "  for (size_t i = 0; i < len; i++) out[i] = (uint8_t)(in[i] ^ (uint8_t)i);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_bad_si = subprocess.run(
+            [sys.executable, str(BIN), "suggest-span-index", str(bad_h), "--fn", "bad_len2_scan", "--bytes", "16", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_bad_si.returncode == 4, f"length-dependent Span-Index must be rejected: rc={r_bad_si.returncode}"
+        r_bad_st = subprocess.run(
+            [sys.executable, str(BIN), "suggest-span-transform", str(bad_h), "--fn", "bad_pos_xform", "--bytes", "16", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_bad_st.returncode == 4, f"position-dependent Span-Transform must be rejected: rc={r_bad_st.returncode}"
+        print("OK   span/soundness_rej: length-dependent Span-Index & position-dependent Span-Transform rejected")
+
     print("PASS test_v04_carbon_part2: Span-Index + Span-Transform + ternlog + narrow-div + PGS bridge + PMU-K2 all verified")
     return 0
 

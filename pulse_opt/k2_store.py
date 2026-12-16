@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -454,23 +455,55 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
         hclass = "msb_only" if hit_size == 128 else "interval_le_3"
 
     # Optionally ingest sibling `perf_record.json` (PMU / ABBA-BAAB hardware confirmation feedback)
+    # Strictly binds perf_record cpu & fn to result.json and rejects NaN/Inf or mixed-regression candidates.
     perf_by_name: dict[str, tuple[float | None, float | None, str | None]] = {}
     perf_p = result_json_path.parent / "perf_record.json"
     if perf_p.is_file() and not perf_p.is_symlink():
         try:
             pdata = json.loads(_read_regular_nofollow_path(perf_p).decode("utf-8"))
-            if isinstance(pdata, dict) and pdata.get("schema") == "popt-perf-v1":
+            if (
+                isinstance(pdata, dict)
+                and pdata.get("schema") == "popt-perf-v1"
+                and (pdata.get("cpu") is None or pdata.get("cpu") == cpu)
+                and (pdata.get("fn") is None or pdata.get("fn") == origin_fn)
+            ):
                 for c in pdata.get("candidates", []):
                     cname = c.get("name")
                     scens = c.get("scenarios", [])
-                    if isinstance(cname, str) and scens:
-                        best_sc = max(scens, key=lambda s: float(s.get("speedup_pct", -1e9)))
-                        hw = best_sc.get("hw_counters") or {}
-                        perf_by_name[cname] = (
-                            float(best_sc.get("speedup_pct")) if best_sc.get("speedup_pct") is not None else None,
-                            float(hw.get("rhs_ipc")) if hw.get("rhs_ipc") is not None else None,
-                            str(best_sc.get("status")) if best_sc.get("status") is not None else None,
-                        )
+                    if not isinstance(cname, str) or not scens:
+                        continue
+                    has_regression = any(
+                        isinstance(s.get("ci95_hi_pct"), (int, float))
+                        and math.isfinite(float(s["ci95_hi_pct"]))
+                        and float(s["ci95_hi_pct"]) < 0.0
+                        for s in scens
+                    )
+                    wins = [
+                        s
+                        for s in scens
+                        if s.get("status") == "WIN"
+                        and isinstance(s.get("speedup_pct"), (int, float))
+                        and math.isfinite(float(s["speedup_pct"]))
+                    ]
+                    if wins and not has_regression:
+                        # Conservative worst-case WIN speedup across scenarios
+                        chosen = min(wins, key=lambda s: float(s["speedup_pct"]))
+                        pstat = "WIN"
+                    else:
+                        valid = [
+                            s
+                            for s in scens
+                            if isinstance(s.get("speedup_pct"), (int, float))
+                            and math.isfinite(float(s["speedup_pct"]))
+                        ]
+                        if not valid:
+                            continue
+                        chosen = min(valid, key=lambda s: float(s["speedup_pct"]))
+                        pstat = "REGRESSION" if has_regression else str(chosen.get("status") or "NO_WIN")
+                    hw = chosen.get("hw_counters") or {}
+                    ipc_raw = hw.get("rhs_ipc")
+                    ipc_val = float(ipc_raw) if isinstance(ipc_raw, (int, float)) and math.isfinite(float(ipc_raw)) else None
+                    perf_by_name[cname] = (float(chosen["speedup_pct"]), ipc_val, pstat)
         except Exception:
             pass
 

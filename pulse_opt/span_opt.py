@@ -388,7 +388,7 @@ def suggest_span_index(
     and wraps it in a main+1B-tail arbitrary-length loop.
     """
     import os as _os
-    from .cegis_plug import _run_bounded, publish_bundle_dir
+    from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
     from .ir_pipeline import compile_kernel
 
     if width_bytes not in (16, 32, 64):
@@ -396,8 +396,7 @@ def suggest_span_index(
     validate_c_identifier(fn_name, "fn_name")
     src_resolved = source_path.resolve()
     if out_dir is not None:
-        if out_dir.is_symlink():
-            raise ValueError(f"refusing symlink out_dir: {out_dir}")
+        _check_no_symlinks_in_path(out_dir)
         out_dir = out_dir.parent.resolve() / out_dir.name
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
@@ -433,6 +432,43 @@ def suggest_span_index(
         if len(vals) != 256:
             raise RuntimeError(f"expected 256 probe values, got {len(vals)}")
         hit_set = {b for b, v in enumerate(vals) if v == 0}
+
+        # Multi-length / multi-position consistency check against original function (rejects length/position-dependent fns)
+        safe_b = next((b for b in range(ord("a"), ord("z") + 1) if b not in hit_set), None)
+        if safe_b is None:
+            safe_b = next((b for b in range(256) if b not in hit_set), 0)
+        hit_b = next(iter(sorted(hit_set)), safe_b)
+        cons_c = (
+            "#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n"
+            "int main(void) {\n"
+            f"  size_t lens[] = {{0, 1, 2, 3, {width_bytes - 1}, {width_bytes}, {width_bytes + 1}, {2 * width_bytes + 1}}};\n"
+            f"  uint8_t buf[{2 * width_bytes + 16}];\n"
+            "  for (size_t li = 0; li < sizeof(lens)/sizeof(lens[0]); li++) {\n"
+            "    size_t L = lens[li];\n"
+            f"    memset(buf, {safe_b}, sizeof(buf));\n"
+            f"    if ({fn_name}(buf, L) != L) return 10;\n"
+            "    for (size_t hp = 0; hp < L; hp++) {\n"
+            f"      memset(buf, {safe_b}, sizeof(buf));\n"
+            f"      buf[hp] = (uint8_t){hit_b}U;\n"
+            f"      if ({fn_name}(buf, L) != hp) return 11;\n"
+            "    }\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        if hit_set and len(hit_set) < 256:
+            (tmp / "cons.c").write_text(cons_c, encoding="utf-8")
+            rc_c = _run_bounded(
+                tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(tmp / "cons.c"), "-o", str(tmp / "cons")],
+                timeout=20,
+            )
+            if rc_c.timed_out or rc_c.returncode != 0:
+                raise ValueError("source function failed multi-length consistency compile")
+            rc_r = _run_bounded([str(tmp / "cons")], timeout=10)
+            if rc_r.timed_out or rc_r.returncode != 0:
+                raise ValueError(
+                    f"source function {fn_name!r} is length- or position-dependent (failed multi-length byte-predicate check)"
+                )
 
         tail_cond = _build_scalar_byte_cond(hit_set)
         ref_block_h = tmp / "ref_block.h"
@@ -522,7 +558,8 @@ def suggest_span_index(
                     "block_lhs_insns": lhs_blk.features.insn_count,
                     "block_rhs_insns": rhs_blk.features.insn_count,
                     "avx512_insns": rhs_blk.features.avx512_insns,
-                    "proof_verdict": f"Block Equal (F* LRAT checked+replayed, {width_bytes}B main + 1B tail)",
+                    "proof_scope": "block_level_fstar_lrat",
+                    "proof_verdict": f"Block Equal (F* LRAT checked+replayed for {width_bytes}B block; arbitrary-length loop assumes byte-independent scan)",
                     "bundle_dir": str(out_dir / b_rel) if out_dir else None,
                     "patch_file": str(out_dir / patch_rel) if out_dir else None,
                 }
@@ -556,7 +593,7 @@ def suggest_span_transform(
     force: bool = False,
 ) -> dict:
     """Synthesize arbitrary-length `void fn(const uint8_t *restrict in, uint8_t *restrict out, size_t len)` transform."""
-    from .cegis_plug import _run_bounded, publish_bundle_dir
+    from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
     from .outbuf_opt import classify_byte_transform, suggest_transform
 
     if width_bytes not in (16, 32, 64):
@@ -564,8 +601,7 @@ def suggest_span_transform(
     validate_c_identifier(fn_name, "fn_name")
     src_resolved = source_path.resolve()
     if out_dir is not None:
-        if out_dir.is_symlink():
-            raise ValueError(f"refusing symlink out_dir: {out_dir}")
+        _check_no_symlinks_in_path(out_dir)
         out_dir = out_dir.parent.resolve() / out_dir.name
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
@@ -599,6 +635,36 @@ def suggest_span_transform(
         if spec is None:
             return {"schema": "popt-span-transform-v1", "fn": fn_name, "width_bytes": width_bytes, "verified_candidates": []}
 
+        # Multi-length & position-independence check on original function (rejects index- or length-dependent transforms)
+        tbl_lit = ", ".join(f"{x}U" for x in table)
+        cons_xf = (
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            f"static const uint8_t REF_T[256] = {{{tbl_lit}}};\n"
+            "int main(void) {\n"
+            f"  size_t lens[] = {{1, 2, 17, {width_bytes}, {width_bytes + 1}, {2 * width_bytes + 1}}};\n"
+            f"  uint8_t inb[{2 * width_bytes + 16}], outb[{2 * width_bytes + 16}];\n"
+            "  for (size_t li = 0; li < sizeof(lens)/sizeof(lens[0]); li++) {\n"
+            "    size_t L = lens[li];\n"
+            "    for (size_t i = 0; i < L; i++) inb[i] = (uint8_t)((i * 37U + li * 13U) & 0xFFU);\n"
+            f"    {fn_name}(inb, outb, L);\n"
+            "    for (size_t i = 0; i < L; i++) if (outb[i] != REF_T[inb[i]]) return 12;\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        (tmp / "cons_xf.c").write_text(cons_xf, encoding="utf-8")
+        r_xc = _run_bounded(
+            tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(tmp / "cons_xf.c"), "-o", str(tmp / "cons_xf")],
+            timeout=20,
+        )
+        if r_xc.timed_out or r_xc.returncode != 0:
+            raise ValueError("source transform failed multi-length consistency compile")
+        r_xr = _run_bounded([str(tmp / "cons_xf")], timeout=10)
+        if r_xr.timed_out or r_xr.returncode != 0:
+            raise ValueError(
+                f"source transform {fn_name!r} is position- or length-dependent (failed multi-length separability check)"
+            )
+
         blk_h = tmp / "blk_wrap.h"
         blk_h.write_text(
             f'#include "{src_resolved}"\n'
@@ -615,7 +681,7 @@ def suggest_span_transform(
             span_c = (
                 "#include <stddef.h>\n#include <stdint.h>\n"
                 f"{cand_code}\n"
-                f"/* Contract: disjoint restrict in/out buffers of `len` bytes */\n"
+                f"/* Contract: disjoint restrict in/out buffers of `len` bytes; out must be 16-byte aligned */\n"
                 f"static inline void pulse_opt_span_transform(const uint8_t *restrict in, uint8_t *restrict out, size_t len) {{\n"
                 "  size_t pos = 0U;\n"
                 f"  while (len - pos >= {width_bytes}U) {{\n"

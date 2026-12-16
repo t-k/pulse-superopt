@@ -206,7 +206,10 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 or art.features.code_bytes < lhs.features.code_bytes
                 or art.features.branch_count < lhs.features.branch_count
             ):
-                if args.objective == "size":
+                if args.k2_only:
+                    # Preserve K2 PMU-confirmed WIN ranking order ahead of static tie-breakers
+                    key = (idx, art.features.insn_count, art.features.code_bytes)
+                elif args.objective == "size":
                     key = (art.features.code_bytes, art.features.insn_count, art.features.vec_gpr_xfers)
                 elif args.objective == "uops":
                     key = (art.features.vec_gpr_xfers, art.features.insn_count, art.features.code_bytes)
