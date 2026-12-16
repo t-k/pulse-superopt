@@ -1,0 +1,7 @@
+LhsState	RhsState	Width
+poison_nsw	same_concrete	32
+concrete	poison_nsw	32
+poison_nsw	ub_sdiv	32
+ub_sdiv	same_concrete	32
+concrete	diff_concrete	32
+poison_nsw	same_concrete	64

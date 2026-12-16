@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Pure-Python unit tests (pytest & standalone compatible) for CI and TMT mutation testing."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from pulse_opt.bench import _analyze_tsv  # noqa: E402
+from pulse_opt.build_driver import (  # noqa: E402
+    _mask_c_comments_and_strings,
+    _replace_c_function_body,
+    discover_ptr16_functions,
+    parse_duration,
+)
+from pulse_opt.egraph import EGraph, Expr, expr_vars, parse_expr  # noqa: E402
+from pulse_opt.k2_store import classify_hit_set, pareto_frontier  # noqa: E402
+from pulse_opt.r1_refine import UnsupportedIR, parse_llvm_scalar_fn  # noqa: E402
+
+
+def _eval_egraph(expr_str: str, width: int = 32, max_iters: int = 8) -> tuple[int, Expr]:
+    e = parse_expr(expr_str)
+    eg = EGraph(width=width)
+    root = eg.add_expr(e)
+    eg.saturate(max_iters=max_iters)
+    return eg.extract_best(root)
+
+
+def test_egraph_identities_32_and_64() -> None:
+    for w in (32, 64):
+        mask = (1 << w) - 1
+        c, e = _eval_egraph("((x ^ y) ^ y)", width=w)
+        assert c == 0 and e == Expr("var", ("x",))
+        c, e = _eval_egraph("(y ^ (x ^ y))", width=w)
+        assert c == 0 and e == Expr("var", ("x",))
+        c, e = _eval_egraph("(x ^ x)", width=w)
+        assert c == 0 and e == Expr("const", (0,))
+        c, e = _eval_egraph("(x ^ 0)", width=w)
+        assert c == 0 and e == Expr("var", ("x",))
+        c, e = _eval_egraph(f"(~(x ^ {mask}))", width=w)
+        assert c == 0 and e == Expr("var", ("x",))
+        c, e = _eval_egraph(f"(x * {1 << (w - 1)})", width=w)
+        assert c == 1 and e == Expr("shl", (Expr("var", ("x",)), Expr("const", (w - 1,))))
+        c, e = _eval_egraph("((~a) & (~b))", width=w)
+        assert c == 2 and e.op == "not"
+        c, e = _eval_egraph("((~a) | (~b))", width=w)
+        assert c == 2 and e.op == "not"
+        c, e = _eval_egraph("(x & (~x))", width=w)
+        assert c == 0 and e == Expr("const", (0,))
+        c, e = _eval_egraph("(x | (~x))", width=w)
+        assert c == 0 and e == Expr("const", (mask,))
+        c, e = _eval_egraph("((~(~x)) | (~((~x) + 0)))", width=w)
+        assert c == 0 and e == Expr("var", ("x",))
+        c, e = _eval_egraph("((x | y) - (x & y))", width=w)
+        assert c == 1 and e.op == "xor"
+        c, e = _eval_egraph("((x + y) - (x & y))", width=w)
+        assert c == 1 and e.op == "or"
+        c, e = _eval_egraph("(x * 0)", width=w)
+        assert c == 0 and e == Expr("const", (0,))
+        c, e = _eval_egraph("(x * 1)", width=w)
+        assert c == 0 and e == Expr("var", ("x",))
+        c, e = _eval_egraph("(x * 8)", width=w)
+        assert c == 1 and e.op == "shl"
+        c, e = _eval_egraph("(x - x)", width=w)
+        assert c == 0 and e == Expr("const", (0,))
+        c, e = _eval_egraph("(x - 0)", width=w)
+        assert c == 0 and e == Expr("var", ("x",))
+        c, e = _eval_egraph("((a & c) ^ (b & c))", width=w)
+        assert c == 2 and e.op == "and"
+        c, e = _eval_egraph("((a & c) | (b & c))", width=w)
+        assert c == 2 and e.op == "and"
+        c, e = _eval_egraph("((a * 5) + (b * 5))", width=w)
+        assert c == 4 and e.op == "mul"
+        c, e = _eval_egraph(f"((x << 5) | (x >> {w - 5}))", width=w)
+        assert c == 1 and e.op == "rol"
+
+
+def test_egraph_parser_and_to_c_guards() -> None:
+    e = parse_expr("rol(x, 7) ^ ror(y, 3) ^ (-(y)) + 5")
+    assert expr_vars(e) == {"x", "y"}
+    c32 = e.to_c(width=32, var_map={"x": "_p0", "y": "_p1"})
+    c64 = e.to_c(width=64, var_map={"x": "_p0", "y": "_p1"})
+    assert "_popt_rol32(_p0," in c32 and "_popt_ror32(_p1," in c32 and "(uint32_t)(5U)" in c32
+    assert "_popt_rol64(_p0," in c64 and "_popt_ror64(_p1," in c64 and "(uint64_t)(5ULL)" in c64
+    assert "((_p0) << ((_p1) & 31U))" == parse_expr("x << y").to_c(width=32, var_map={"x": "_p0", "y": "_p1"})
+    assert "((_p0) >> 3ULL)" == parse_expr("x >> 67").to_c(width=64, var_map={"x": "_p0"})
+
+    # Exact length boundary 4096 accepted, 4097 rejected
+    assert parse_expr("x" + " " * 4095) == Expr("var", ("x",))
+    for bad in ("", "x" + " " * 4096, "uint32_t + 1", "foo(x)", "x / y", "True", "1 + 2 + " * 140 + "1"):
+        try:
+            parse_expr(bad)
+            raise AssertionError(f"expected ValueError for len={len(bad)}")
+        except ValueError:
+            pass
+
+    # Verify early fixpoint termination and max_nodes budget cutoff
+    eg_fp = EGraph(width=32)
+    eg_fp.add_expr(parse_expr("x"))
+    assert eg_fp.saturate(max_iters=8) == 1
+    eg_bud = EGraph(width=32)
+    eg_bud.add_expr(parse_expr("((a & c) ^ (b & c))"))
+    assert eg_bud.saturate(max_iters=8, max_nodes=len(eg_bud.hashcons)) == 0
+
+
+def test_build_driver_pure_helpers() -> None:
+    assert parse_duration("250ms") == 0.25
+    assert parse_duration("15s") == 15.0
+    assert parse_duration("2m") == 120.0
+    assert parse_duration("1h") == 3600.0
+    try:
+        parse_duration("abc")
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+
+    src = (
+        '/* static uint32_t fake(const uint8_t *p) { return 0; } */\n'
+        'static uint32_t real_fn(const uint8_t *buf) {\n'
+        '  const char *s = "not } end";\n'
+        '  return buf[0] > 0x7F;\n'
+        '}\n'
+        'static size_t skip64(const uint8_t *p) { return 0; }\n'
+    )
+    assert discover_ptr16_functions(src) == ["real_fn"]
+    masked = _mask_c_comments_and_strings(src)
+    assert "fake" not in masked and "not } end" not in masked
+    patched = _replace_c_function_body(
+        src,
+        "real_fn",
+        "#include <stdint.h>\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p) { return p[0] >> 7; }\n",
+    )
+    assert "return buf[0] >> 7;" in patched and "skip64" in patched
+
+
+def test_k2_and_bench_helpers() -> None:
+    assert classify_hit_set(set(range(0x80, 0x100))) == "msb_only"
+    assert classify_hit_set({0x22, 0x5C} | set(range(0x00, 0x20))) == "interval_le_3"
+    front = pareto_frontier([((10, 40, 0), "a"), ((12, 36, 0), "b"), ((15, 50, 1), "c")])
+    assert [p for _, p in front] == ["a", "b"]
+
+    tsv = ["block\tcanary_pre\tcanary_post\tlhs_ns\trhs_ns"]
+    for b in range(20):
+        tsv.append(f"{b}\t10000\t10000\t2000\t1400")
+    tsv.append("#HW\tlhs_cyc=2000\tlhs_ins=4000\tlhs_brm=2\tlhs_cm=1\trhs_cyc=1000\trhs_ins=3000\trhs_brm=0\trhs_cm=1\tpin=2")
+    out = _analyze_tsv("\n".join(tsv), seed=7)
+    assert out["status"] == "WIN" and out["hw_counters"]["rhs_ipc"] == 3.0
+
+
+def test_r1_parser_fail_closed() -> None:
+    fn = parse_llvm_scalar_fn("define i32 @f(i32 noundef %x) {\n  %r = add nsw i32 %x, 1\n  ret i32 %r\n}\n", "f")
+    assert fn.ret_width == 32 and fn.params == [("%x", 32)]
+    try:
+        parse_llvm_scalar_fn("define i32 @f(ptr %p) {\n  ret i32 0\n}\n", "f")
+        raise AssertionError("expected UnsupportedIR for ptr param")
+    except UnsupportedIR:
+        pass
+
+
+def main() -> int:
+    test_egraph_identities_32_and_64()
+    test_egraph_parser_and_to_c_guards()
+    test_build_driver_pure_helpers()
+    test_k2_and_bench_helpers()
+    test_r1_parser_fail_closed()
+    print("PASS test_unit_pure: all pure-Python unit tests passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

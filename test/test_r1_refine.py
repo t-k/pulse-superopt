@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Tests for Extension 4: R1 Directional Refinement SAT/SMT Miter (`pulse-opt refine`).
+
+Executes every row of `build/pict/r1_refine.tsv` (falling back to `r1_refine.seed.tsv` when
+`pict` is unavailable in minimal CI runners) and verifies:
+- R01 (poison -> concrete): `add nsw` <= `add` is Refined (unsat) + `z3 -smt2 miter.smt2` exits 0
+- R02 (concrete -> poison): `add` <= `add nsw` is Refuted (sat) with `R02_concrete_to_poison`
+- R06 (poison -> immediate UB): `add nsw` <= `udiv` and `ret poison` <= `noundef ret poison` are Refuted (`R06_poison_to_ub`)
+- `sdiv` `INT_MIN / -1` immediate UB vs concrete
+- Real C source `.c` auto-compilation: signed `(x + 1) + 1` <= unsigned `x + 2U`
+- Fail-closed rejections: `undef`, post-`ret` instruction, illegal flag `and nsw`, multi-block CFG
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+BIN = REPO / "bin" / "pulse-opt"
+PICT_TSV = REPO / "build" / "pict" / "r1_refine.tsv"
+SEED_TSV = REPO / "verification" / "pict" / "r1_refine.seed.tsv"
+
+
+def _ensure_pict_rows() -> list[dict[str, str]]:
+    if not PICT_TSV.is_file():
+        if shutil.which("pict"):
+            PICT_TSV.parent.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                [
+                    "pict",
+                    str(REPO / "verification" / "pict" / "r1_refine.pict"),
+                    f"/e:{SEED_TSV}",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            PICT_TSV.write_text(res.stdout, encoding="utf-8")
+        else:
+            with SEED_TSV.open("r", encoding="utf-8") as fh:
+                return list(csv.DictReader(fh, delimiter="\t"))
+    with PICT_TSV.open("r", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh, delimiter="\t"))
+
+
+def _make_ll_fn(name: str, kind: str, width: int) -> str:
+    ty = f"i{width}"
+    if kind in ("concrete", "same_concrete"):
+        return f"define {ty} @{name}({ty} %x) {{\n  %r = add {ty} %x, 1\n  ret {ty} %r\n}}\n"
+    if kind == "diff_concrete":
+        return f"define {ty} @{name}({ty} %x) {{\n  %r = add {ty} %x, 2\n  ret {ty} %r\n}}\n"
+    if kind == "poison_nsw":
+        return f"define {ty} @{name}({ty} %x) {{\n  %r = add nsw {ty} %x, 1\n  ret {ty} %r\n}}\n"
+    if kind == "ub_sdiv":
+        imax = (1 << (width - 1)) - 1
+        return (
+            f"define {ty} @{name}({ty} %x) {{\n"
+            f"  %d = sub {ty} %x, {imax}\n"
+            f"  %q = sdiv {ty} 1, %d\n"
+            f"  %r = add {ty} %x, 1\n"
+            f"  ret {ty} %r\n"
+            f"}}\n"
+        )
+    raise ValueError(f"unknown kind: {kind}")
+
+
+def main() -> int:
+    rows = _ensure_pict_rows()
+    assert len(rows) >= 6
+
+    with tempfile.TemporaryDirectory(prefix="popt-r1-test-") as tmp_str:
+        tmp = Path(tmp_str)
+
+        # 1. Execute EVERY row of r1_refine.pict (or seed.tsv in minimal CI)
+        for idx, row in enumerate(rows):
+            lhs_k = row["LhsState"]
+            rhs_k = row["RhsState"]
+            w = int(row["Width"])
+            ll_p = tmp / f"row_{idx}.ll"
+            ll_p.write_text(_make_ll_fn("lhs_f", lhs_k, w) + "\n" + _make_ll_fn("rhs_f", rhs_k, w), encoding="utf-8")
+            cert_dir = tmp / f"cert_{idx}"
+            res = subprocess.run(
+                [
+                    sys.executable, str(BIN), "refine",
+                    "--a", str(ll_p), "lhs_f",
+                    "--b", str(ll_p), "rhs_f",
+                    "--out", str(cert_dir),
+                    "--json",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            data = json.loads(res.stdout)
+
+            if lhs_k == "ub_sdiv":
+                expect_refined = rhs_k in ("same_concrete", "poison_nsw", "ub_sdiv")
+            elif lhs_k == "poison_nsw":
+                expect_refined = rhs_k in ("same_concrete", "poison_nsw")
+            else:
+                expect_refined = rhs_k == "same_concrete"
+
+            assert data["refined"] is expect_refined, f"row {idx} ({row}) mismatch: got {data}, expected {expect_refined}"
+            if expect_refined:
+                assert res.returncode == 0 and (cert_dir / "miter.smt2").is_file() and (cert_dir / "cert.json").is_file()
+                # Verify miter.smt2 cleanly exits 0 with `unsat` under standalone z3
+                z3_chk = subprocess.run(["z3", "-smt2", str(cert_dir / "miter.smt2")], capture_output=True, text=True, check=False)
+                assert z3_chk.returncode == 0 and z3_chk.stdout.strip() == "unsat", f"z3 cert replay failed: {z3_chk.stdout} {z3_chk.stderr}"
+            else:
+                assert res.returncode == 1 and data["counterexample"] is not None and not cert_dir.exists()
+                if lhs_k == "concrete" and rhs_k == "poison_nsw":
+                    assert data["counterexample"]["violation"] == "R02_concrete_to_poison"
+                    assert data["counterexample"]["args"] == [(1 << (w - 1)) - 1]
+                elif lhs_k == "poison_nsw" and rhs_k == "ub_sdiv":
+                    assert data["counterexample"]["violation"] == "R06_poison_to_ub"
+                    assert data["counterexample"]["args"] == [(1 << (w - 1)) - 1]
+        print(f"OK   pict/r1_refine    : all {len(rows)} PICT rows verified + standalone z3 miter.smt2 replay OK")
+
+        # 2. Real C source auto-compilation: signed (x + 1) + 1 <= unsigned x + 2U
+        c_file = tmp / "signed_vs_wrap.c"
+        c_file.write_text(
+            "#include <stdint.h>\n"
+            "int32_t signed_add2(int32_t x) { return (x + 1) + 1; }\n"
+            "uint32_t wrap_add2(uint32_t x) { return x + 2U; }\n",
+            encoding="utf-8",
+        )
+        c_cert = tmp / "cert_c_fwd"
+        r_fwd = subprocess.run(
+            [
+                sys.executable, str(BIN), "refine",
+                "--a", str(c_file), "signed_add2",
+                "--b", str(c_file), "wrap_add2",
+                "--out", str(c_cert), "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        fwd_d = json.loads(r_fwd.stdout)
+        assert r_fwd.returncode == 0 and fwd_d["refined"] is True and (c_cert / "miter.smt2").is_file()
+
+        r_rev = subprocess.run(
+            [
+                sys.executable, str(BIN), "refine",
+                "--a", str(c_file), "wrap_add2",
+                "--b", str(c_file), "signed_add2", "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        rev_d = json.loads(r_rev.stdout)
+        assert r_rev.returncode == 1 and rev_d["refined"] is False
+        assert rev_d["counterexample"]["violation"] in ("R02_concrete_to_poison", "concrete_to_ub")
+        print(f"OK   r1/real_c_nsw     : signed_add2 <= wrap_add2 Refined; reverse Refuted ({rev_d['counterexample']['violation']} at x={rev_d['counterexample']['args'][0]})")
+
+        # 3. Regression: return `noundef` turns poison return into immediate UB (R06_poison_to_ub)
+        noundef_ll = tmp / "noundef.ll"
+        noundef_ll.write_text(
+            "define i8 @lhs_p() {\n  ret i8 poison\n}\n"
+            "define noundef i8 @rhs_ub() {\n  ret i8 poison\n}\n",
+            encoding="utf-8",
+        )
+        r_nu = subprocess.run(
+            [sys.executable, str(BIN), "refine", "--a", str(noundef_ll), "lhs_p", "--b", str(noundef_ll), "rhs_ub", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        nu_d = json.loads(r_nu.stdout)
+        assert r_nu.returncode == 1 and nu_d["counterexample"]["violation"] == "R06_poison_to_ub", f"expected R06: {nu_d}"
+
+        # 4. Regression: sdiv INT_MIN / -1 immediate UB
+        sdiv_ll = tmp / "sdiv_ovf.ll"
+        sdiv_ll.write_text(
+            "define i8 @lhs_const(i8 %x) {\n  ret i8 %x\n}\n"
+            "define i8 @rhs_sdiv(i8 %x) {\n  %q = sdiv i8 %x, -1\n  %r = sub i8 0, %q\n  ret i8 %r\n}\n",
+            encoding="utf-8",
+        )
+        r_sd = subprocess.run(
+            [sys.executable, str(BIN), "refine", "--a", str(sdiv_ll), "lhs_const", "--b", str(sdiv_ll), "rhs_sdiv", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        sd_d = json.loads(r_sd.stdout)
+        assert r_sd.returncode == 1 and sd_d["counterexample"]["violation"] == "concrete_to_ub" and sd_d["counterexample"]["args"] == [128]
+
+        # 5. Fail-closed regressions: undef, post-ret block, illegal flag `and nsw`, multi-block CFG
+        for label, ll_body in [
+            ("undef", "define i8 @f() {\n  %r = and i8 undef, 0\n  ret i8 %r\n}\n"),
+            ("post_ret", "define i8 @f() {\n  ret i8 0\n  ret i8 1\n}\n"),
+            ("bad_flag", "define i8 @f(i8 %x) {\n  %r = and nsw i8 %x, 1\n  ret i8 %r\n}\n"),
+            ("multi_cfg", "define i32 @f(i32 %x) {\nentry:\n  br label %next\nnext:\n  ret i32 %x\n}\n"),
+        ]:
+            p = tmp / f"{label}.ll"
+            p.write_text(ll_body, encoding="utf-8")
+            rr = subprocess.run(
+                [sys.executable, str(BIN), "refine", "--a", str(p), "f", "--b", str(p), "f", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            rd = json.loads(rr.stdout)
+            assert rr.returncode == 3 and rd["verdict"].startswith("Refused"), f"{label} was not Refused: {rd}"
+        print("OK   r1/regressions    : noundef R06, sdiv INT_MIN/-1 UB, undef/post-ret/bad-flag/multi-cfg Refused")
+
+    print("PASS test_r1_refine: all PICT rows + real C nsw/wrap + R06/sdiv/fail-closed regressions verified")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

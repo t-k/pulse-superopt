@@ -21,6 +21,7 @@ from .toolchain import Toolchain
 PERF_SCHEMA = "popt-perf-v1"
 
 DRIVER_TEMPLATE = """\
+#include "perf_linux.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,7 +30,6 @@ DRIVER_TEMPLATE = """\
 #if defined(__APPLE__)
 #include <pthread.h>
 #endif
-#include "perf_linux.h"
 
 static volatile uint64_t g_sink = 0;
 

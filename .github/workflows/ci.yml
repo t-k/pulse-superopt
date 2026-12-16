@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86-64:
+    name: Linux x86-64 (unit + R1 miter + perf_linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install clang and z3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang z3
+
+      - name: Compile-check all Python modules
+        run: python3 -m compileall -q pulse_opt scripts test
+
+      - name: Run pure-Python unit suite
+        run: python3 test/test_unit_pure.py
+
+      - name: Verify benchmarks/perf_linux.h on Linux glibc
+        run: |
+          cat <<'EOF' > /tmp/test_perf_linux.c
+          #include "perf_linux.h"
+          #include <stdio.h>
+          int main(void) {
+            uint64_t t0 = popt_now_ns();
+            popt_perf_ctx_t ctx;
+            popt_perf_init(&ctx);
+            popt_perf_start(&ctx);
+            volatile uint64_t s = 0;
+            for (uint32_t i = 0; i < 50000U; i++) s += i;
+            popt_hw_sample_t smp;
+            popt_perf_stop(&ctx, &smp);
+            popt_perf_close(&ctx);
+            uint64_t t1 = popt_now_ns();
+            if (t1 < t0) return 1;
+            printf("LINUX_PERF_OK avail=%d dt=%llu\n", smp.available, (unsigned long long)(t1 - t0));
+            return 0;
+          }
+          EOF
+          clang -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Ibenchmarks /tmp/test_perf_linux.c -o /tmp/test_perf_linux
+          /tmp/test_perf_linux
+
+      - name: Run R1 directional refinement miter tests (Z3 QF_BV)
+        env:
+          PULSE_OPT_CLANG: /usr/bin/clang
+        run: python3 test/test_r1_refine.py
+
+  macos-arm64:
+    name: macOS ARM64 (unit + perf fallback)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check all Python modules
+        run: python3 -m compileall -q pulse_opt scripts test
+
+      - name: Run pure-Python unit suite
+        run: python3 test/test_unit_pure.py
+
+      - name: Verify benchmarks/perf_linux.h on macOS
+        run: |
+          cat <<'EOF' > /tmp/test_perf_macos.c
+          #include "perf_linux.h"
+          #include <stdio.h>
+          int main(void) {
+            uint64_t t0 = popt_now_ns();
+            popt_perf_ctx_t ctx;
+            popt_perf_init(&ctx);
+            popt_perf_start(&ctx);
+            popt_hw_sample_t smp;
+            popt_perf_stop(&ctx, &smp);
+            popt_perf_close(&ctx);
+            uint64_t t1 = popt_now_ns();
+            if (t1 < t0 || smp.available != 0) return 1;
+            printf("MACOS_PERF_OK dt=%llu\n", (unsigned long long)(t1 - t0));
+            return 0;
+          }
+          EOF
+          clang -O2 -Wall -Wextra -Werror -Ibenchmarks /tmp/test_perf_macos.c -o /tmp/test_perf_macos
+          /tmp/test_perf_macos

@@ -15,9 +15,10 @@ from .build_driver import parse_duration, run_build_driver
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
 from .egraph import EGraph, expr_vars, parse_expr
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
-from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel
+from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel, validate_c_identifier
 from .k2_store import classify_hit_set, instantiate_k2_candidates, learn_rules_from_result, load_k2_store, pareto_frontier
 from .pal_contract import PalContract, PalContractError, load_pal_contract
+from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .span_opt import suggest_span_loop
 from .toolchain import load_toolchain
 
@@ -592,6 +593,63 @@ def cmd_build(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_refine(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    try:
+        out_raw = _precheck_bundle_out(args.out, args.force)
+        a_path = Path(args.a[0]).resolve()
+        a_fn = validate_c_identifier(args.a[1], "lhs_fn")
+        b_path = Path(args.b[0]).resolve()
+        b_fn = validate_c_identifier(args.b[1], "rhs_fn")
+        if not a_path.is_file() or not b_path.is_file():
+            raise ValueError("input file not found")
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+
+    with tempfile.TemporaryDirectory(prefix="popt-r1-") as tmp_str:
+        tmp = Path(tmp_str)
+        if a_path.suffix == ".c":
+            a_ll = tmp / "a.ll"
+            compile_c_to_ll_for_r1(a_path, a_ll, tc)
+        else:
+            a_ll = a_path
+        if b_path.suffix == ".c":
+            b_ll = tmp / "b.ll"
+            compile_c_to_ll_for_r1(b_path, b_ll, tc)
+        else:
+            b_ll = b_path
+
+        res = prove_r1_refinement(
+            a_ll,
+            a_fn,
+            b_ll,
+            b_fn,
+            out_dir=out_raw,
+            force=args.force,
+        )
+
+    payload = {
+        "schema": "popt-r1-result-v1",
+        "lhs_fn": a_fn,
+        "rhs_fn": b_fn,
+        "refined": res.refined,
+        "verdict": res.verdict,
+        "counterexample": res.counterexample,
+        "smt2_sha256": res.smt2_sha256,
+        "cert_dir": res.cert_dir,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"R1 Refinement ({a_fn} <= {b_fn}): {res.verdict}")
+        if res.counterexample:
+            print(f"  Counterexample ({res.counterexample['violation']}): args={res.counterexample['args']}")
+    if res.refined:
+        return 0
+    return 3 if res.verdict.startswith("Refused") else 1
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -711,6 +769,17 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--json", action="store_true")
     p_bld.add_argument("compiler_cmd", nargs=argparse.REMAINDER, help="Wrapped compiler command after '--'")
 
+    p_r1 = sub.add_parser(
+        "refine",
+        help="Prove R1 directional refinement (PEquiv.Refine.fst: UB/poison/concrete) via QF_BV miter",
+    )
+    p_r1.add_argument("--a", nargs=2, metavar=("FILE", "FN"), required=True, help="LHS .ll or .c file and function name")
+    p_r1.add_argument("--b", nargs=2, metavar=("FILE", "FN"), required=True, help="RHS .ll or .c file and function name")
+    p_r1.add_argument("--cpu", default=None)
+    p_r1.add_argument("--out", default=None, help="Optional directory to emit popt-r1-cert-v1 audit certificate")
+    p_r1.add_argument("--force", action="store_true")
+    p_r1.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
         return cmd_inspect(args)
@@ -730,6 +799,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_bench(args)
     if args.cmd == "build":
         return cmd_build(args)
+    if args.cmd == "refine":
+        return cmd_refine(args)
     return cmd_replay(args)
 
 

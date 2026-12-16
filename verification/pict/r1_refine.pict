@@ -1,0 +1,4 @@
+# PICT model for R1 Directional Refinement (PEquiv.Refine.fst)
+LhsState: concrete, poison_nsw, ub_sdiv
+RhsState: same_concrete, diff_concrete, poison_nsw, ub_sdiv
+Width:    32, 64

@@ -24,6 +24,8 @@ verify-formal:
 	pict-check verification/pict/egraph_cegis.pict verification/pict/egraph_cegis.seed.tsv build/pict/egraph_cegis.tsv
 	pict verification/pict/build_avx512.pict /e:verification/pict/build_avx512.seed.tsv > build/pict/build_avx512.tsv
 	pict-check verification/pict/build_avx512.pict verification/pict/build_avx512.seed.tsv build/pict/build_avx512.tsv
+	pict verification/pict/r1_refine.pict /e:verification/pict/r1_refine.seed.tsv > build/pict/r1_refine.tsv
+	pict-check verification/pict/r1_refine.pict verification/pict/r1_refine.seed.tsv build/pict/r1_refine.tsv
 	tla2tools -deadlock -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
 
 test: doctor verify-formal
@@ -38,6 +40,8 @@ test: doctor verify-formal
 	$(PYTHON) test/test_k2_phase4.py
 	$(PYTHON) test/test_egraph_cegis.py
 	$(PYTHON) test/test_build_and_avx512.py
+	$(PYTHON) test/test_r1_refine.py
+	$(PYTHON) test/test_unit_pure.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

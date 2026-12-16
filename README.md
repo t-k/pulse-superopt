@@ -49,6 +49,10 @@ PATH=/usr/bin:/bin ./bin/pulse-opt replay-span --bundle build/out_span/span_bund
   clang -O3 -march=znver5 app.c -o app
 PATH=/usr/bin:/bin ./bin/pulse-opt build --cached-only --require-proof -- \
   clang -O3 -march=znver5 app.c -o app
+
+# 11. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete, emits auditable miter.smt2)
+./bin/pulse-opt refine --a signed_vs_wrap.c signed_add2 --b signed_vs_wrap.c wrap_add2 --out build/r1_cert
+z3 -smt2 build/r1_cert/miter.smt2   # prints `unsat` and exits 0
 ```
 
 > **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered on concrete inputs, and gated by F*-extracted PulseEquiv LRAT proof + solver-free replay in an isolated staging directory before any bundle is published.
@@ -65,6 +69,6 @@ When a Proof-Guided Sanitizer v3 certificate (`pgs.cert.json`, optionally HMAC-S
 ## Verification & Testing
 
 ```sh
-make test   # doctor + PICT (7 models) + TLA+ TLC + all 11 test suites (Phase 0..4 + Ext 1..3)
+make test   # doctor + PICT (8 models) + TLA+ TLC + all 13 test suites (Phase 0..4 + Ext 1..5)
 make spike  # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
