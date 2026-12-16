@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "primary_compiler": {
+    "name": "homebrew-llvm",
+    "default_path": "/opt/homebrew/opt/llvm@22/bin/clang",
+    "env_override": "PULSE_OPT_CLANG",
+    "expected_version_prefix": "Homebrew clang version 22.1.8",
+    "expected_cpu": "apple-m5"
+  },
+  "secondary_compiler": {
+    "name": "apple-clang",
+    "default_path": "/usr/bin/clang",
+    "expected_version_prefix": "Apple clang version 21.0.0"
+  },
+  "pulse_equiv": {
+    "default_root": "/Users/tk/work/pulse-equiv",
+    "env_override": "PULSE_EQUIV_ROOT",
+    "expected_version": "pequiv 0.4.1",
+    "expected_git_commit": "d9853f3d570e982dc3b76ce35f0588ac2570508d",
+    "binaries": {
+      "pequiv": {
+        "relpath": "build/pequiv",
+        "sha256": "bc45bd6fb06a0b639fbc4b5ce8dfd5384d1d92b40a3b2ff076a69b3199826e88"
+      },
+      "pair-checker": {
+        "relpath": "build/pair-checker",
+        "sha256": "e2d1a6684e83a5e2e4dd806d9b15baaaaa4a1dd57047dd86a0fa109edcc4ba80"
+      }
+    }
+  },
+  "solvers": {
+    "cadical": {
+      "expected_version": "3.1.0"
+    },
+    "z3": {
+      "expected_version_prefix": "Z3 version 5.4.1"
+    }
+  }
+}

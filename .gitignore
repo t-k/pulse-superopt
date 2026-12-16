@@ -1,0 +1,19 @@
+# Local design notes, coverage ledgers, work logs, and scratch artifacts
+docs.local/
+
+# Build and benchmark outputs
+build/
+.worktree/
+*.o
+*.ll
+*.bc
+*.s
+*.dSYM/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# macOS metadata
+.DS_Store
