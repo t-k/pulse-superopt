@@ -5,6 +5,27 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-17
+
+### Added
+- **Pinned `PulseEquiv v0.6.2` with bundled `pair-checker` & `span-checker`** (`pulse_opt/checker_setup.py`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):
+  - Updated pinned Linux x86-64 and macOS ARM64 verifier archives to `PulseEquiv v0.6.2` (`replay_ready: true`, `span_replay_ready: true` out of the box) and updated `verification/golden_bundles/pair_ascii16_swar`.
+  - Clean-environment release smoke test in `release.yml` now installs the built wheel, runs `setup-checkers`, `doctor`, solver-free golden `replay`, and asserts `>= 1` verified candidate on Zen 5 `suggest`.
+- **Clang AST-based use-site discovery & caller-level Translation Validation** (`pulse_opt/ast_usesite.py`, `pulse_opt/build_driver.py`):
+  - Uses `clang -Xclang -ast-dump=json` (zero third-party deps) to match direct `FunctionDecl` calls, rejecting shadowed local function pointers, member calls, chained comparisons, and macro expansions, and passes enclosing caller function names to `build --validate-tu` for caller-level F\* LRAT Translation Validation.
+- **Multiversion final dispatcher ISA audit (SF-4)** (`pulse_opt/multiversion.py`):
+  - Recompiles the generated multiversion dispatcher header under baseline `x86-64` and disassembles the resolver and every clone via `llvm-objdump` to verify zero AVX/AVX-512 leakage (`dispatcher_verified: true`, `isa_audit`).
+- **Unified assurance-level schema (SF-3)** (`pulse_opt/assurance.py`):
+  - Standardized `assurance: {level, scope, verifier, assumptions}` (`sampled` / `solver_checked` / `certificate_checked` / `inductive_checked`) across `suggest`, `replay`, `multiversion`, `tv-validate`, `guarded-opt`, `fuse-scans`, and `suggest-span-transform`.
+- **2-block separability F\* LRAT proof for Span-Transform** (`pulse_opt/span_opt.py`):
+  - Machine-checks `T(x ++ y) == T(x) ++ T(y)` over `2*W` bytes via F\* LRAT + solver-free replay (`separability_2block_proved: true`).
+- **Real-world DX & CI workflow upgrades** (`pulse_opt/toolchain.py`, `pulse_opt/cli.py`):
+  - `pulse-opt doctor`: inspects resolved `clang`, `llvm-objdump`, `PulseEquiv`, `pair-checker`, `span-checker`, `cadical`, and `z3` paths/versions.
+  - `pulse-opt bench-caller --cmd-old ... --cmd-new ...`: interleaved ABBA/BAAB end-to-end caller benchmarking with 95% bootstrap CI.
+  - `pulse-opt suggest --all-fns / --fn-regex / --fail-on-improvement`: batch-scan headers in CI and exit `10` when verified improvements are found; accepts existing empty `--out` directories without `--force`.
+  - `pulse-opt replay`: re-verifies LRAT under the current checker when `checker_id` differs (strict pinning via `--pin-checker` with `reprove` hint), adds `--source FILE --fn FN` IR source-drift detection (exit `3`), and prints target triple.
+  - Robust toolchain discovery: probes `clang --version` / `llvm-objdump --version` to skip broken PATH shims (e.g. stale `~/.swiftly/bin/clang`), adds `PULSE_OPT_OBJDUMP`, and reports clean 2-line `ToolchainError` messages (exit `2`).
+
 ## [0.5.1] - 2026-12-16
 
 ### Fixed

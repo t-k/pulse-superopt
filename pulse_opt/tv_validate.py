@@ -16,6 +16,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .ir_pipeline import validate_c_identifier
 from .toolchain import Toolchain
@@ -443,6 +444,15 @@ def validate_tu_patch(
         "output_artifact_sha256": artifact_sha,
         "output_artifact_provenance": "observed_file_hash_not_rebuilt_by_tv" if artifact_sha else None,
         "verified": all_ok and unchanged_preserved,
+        "assurance": (
+            make_assurance(
+                "certificate_checked",
+                f"translation_unit_ir_equivalence({width_bytes}B)",
+                [f"footprint_mode={fp_mode}", "exact_normalized_ir_flags"],
+            )
+            if (all_ok and unchanged_preserved)
+            else None
+        ),
         "functions": results,
     }
     return report

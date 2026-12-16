@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .assurance import make_assurance
 from .g1_synth import CandidateSpec, synthesize_candidates
 from .ir_pipeline import validate_c_identifier
 from .toolchain import Toolchain
@@ -695,18 +696,98 @@ def suggest_span_transform(
             )
             patch_rel = f"span_transform_{idx:02d}_{cand['name']}.h"
             (stage / patch_rel).write_text(span_c, encoding="utf-8")
+            # A-5: Machine-check 2-block separability T(x ++ y) == T(x) ++ T(y) via F* LRAT when 2*W <= 64
+            sep_proved = False
+            sep_verdict = "skipped(2*W > 64)"
+            if 2 * width_bytes <= 64:
+                two_w = 2 * width_bytes
+                lhs_2w_c = tmp / f"lhs_2w_{idx}.c"
+                rhs_2w_c = tmp / f"rhs_2w_{idx}.c"
+                lhs_2w_ll = tmp / f"lhs_2w_{idx}.ll"
+                rhs_2w_ll = tmp / f"rhs_2w_{idx}.ll"
+                lhs_2w_c.write_text(
+                    f'#include "{src_resolved}"\n'
+                    f"void pulse_opt_sep(const uint8_t *restrict in, uint8_t *restrict out) {{ {fn_name}(in, out, {two_w}U); }}\n",
+                    encoding="utf-8",
+                )
+                rhs_2w_c.write_text(
+                    f"{cand_code}\n"
+                    f"void pulse_opt_sep(const uint8_t *restrict in, uint8_t *restrict out) {{\n"
+                    f"  pulse_opt_cand(in, out);\n"
+                    f"  pulse_opt_cand(in + {width_bytes}U, out + {width_bytes}U);\n"
+                    f"}}\n",
+                    encoding="utf-8",
+                )
+                cc_flags = tc.clang_base_flags() + [*inc_flags, "-S", "-emit-llvm"]
+                c_a = _run_bounded(cc_flags + [str(lhs_2w_c), "-o", str(lhs_2w_ll)], timeout=20)
+                c_b = _run_bounded(cc_flags + [str(rhs_2w_c), "-o", str(rhs_2w_ll)], timeout=20)
+                if c_a.returncode == 0 and c_b.returncode == 0:
+                    sep_bundle = stage / f"sep_2block_{idx:02d}_{cand['name']}"
+                    b_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+                    p_sep = _run_bounded(
+                        [
+                            sys.executable,
+                            str(b_tool),
+                            "--root",
+                            str(tc.pulse_equiv_root),
+                            "prove-pair",
+                            "--a",
+                            str(lhs_2w_ll),
+                            "pulse_opt_sep",
+                            "--b",
+                            str(rhs_2w_ll),
+                            "pulse_opt_sep",
+                            "--bytes",
+                            str(two_w),
+                            "--out-param",
+                            "1",
+                            "--out-bytes",
+                            str(two_w),
+                            "--out-init",
+                            "poison",
+                            "--fuel",
+                            str(max(128, two_w * 4)),
+                            "--emit-bundle",
+                            str(sep_bundle),
+                        ],
+                        timeout=45,
+                    )
+                    if (not p_sep.timed_out) and p_sep.returncode == 0 and "verdict: Equal (checked)" in p_sep.stdout:
+                        import os as _os
+                        env_ns = dict(_os.environ)
+                        env_ns["PATH"] = "/usr/bin:/bin"
+                        r_sep = _run_bounded(
+                            [sys.executable, str(b_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(sep_bundle)],
+                            timeout=20,
+                            env=env_ns,
+                        )
+                        if (not r_sep.timed_out) and r_sep.returncode == 0 and "verdict: Equal (replayed)" in r_sep.stdout:
+                            sep_proved = True
+                            sep_verdict = f"Equal (checked+replayed, {two_w}B 2-block separability)"
+                        else:
+                            sep_verdict = "replay_failed"
+                    elif "verdict: NotEqual" in (p_sep.stdout + "\n" + p_sep.stderr):
+                        # Counterexample found at 2*W: source is NOT separable; refuse to publish this candidate!
+                        sep_verdict = "NotEqual (counterexample at 2*W; rejected)"
+                        continue
+                    else:
+                        sep_verdict = "not_proved"
+
             verified.append(
                 {
                     "name": cand["name"],
                     "transform_kind": spec.kind,
                     "width_bytes": width_bytes,
                     "block_proof_verdict": cand["proof_verdict"],
+                    "separability_2block_proved": sep_proved,
+                    "separability_2block_verdict": sep_verdict,
                     "bundle_dir": str(out_dir / "block_proof" / Path(cand["bundle_dir"]).name) if (out_dir and cand.get("bundle_dir")) else None,
                     "patch_file": str(out_dir / patch_rel) if out_dir else None,
                 }
             )
             break
 
+        any_sep = any(v.get("separability_2block_proved") for v in verified)
         result = {
             "schema": "popt-span-transform-v1",
             "cpu": tc.cpu,
@@ -715,9 +796,25 @@ def suggest_span_transform(
             "source": str(src_resolved),
             "fn": fn_name,
             "transform_kind": spec.kind,
-            "proof_scope": "block_level_fstar_lrat",
+            "proof_scope": "block_and_2block_separability_fstar_lrat" if any_sep else "block_level_fstar_lrat",
+            "assurance": (
+                make_assurance(
+                    "certificate_checked",
+                    f"fixed_width_{width_bytes}B_and_{2*width_bytes}B_separability" if any_sep else f"fixed_width_{width_bytes}B_block",
+                    [
+                        "disjoint restrict in/out buffers",
+                        "16-byte aligned out buffer",
+                        "arbitrary-length tail delegates to original function",
+                    ],
+                )
+                if verified
+                else None
+            ),
             "assumption_notice": (
-                f"Block-level F* LRAT proof covers {width_bytes}-byte chunks only; arbitrary-length loop "
+                f"Block-level ({width_bytes}B) and 2-block separability ({2*width_bytes}B) F* LRAT proved; "
+                "arbitrary-length loop assumes general separability for arbitrary len, disjoint restrict, and 16B-aligned out."
+                if any_sep
+                else f"Block-level F* LRAT proof covers {width_bytes}-byte chunks only; arbitrary-length loop "
                 "assumes source transform is separable (T(x++y)=T(x)++T(y)), disjoint restrict, and 16B-aligned out."
             ),
             "block_verified_candidates": verified,

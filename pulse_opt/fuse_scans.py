@@ -19,6 +19,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .g1_synth import extract_byte_truth_table
 from .ir_pipeline import compile_kernel, validate_c_identifier
@@ -506,6 +507,15 @@ def fuse_byte_scans(
         "variant": variant,
         "verified": all_proved,
         "proof_scope": "fixed_width_block_projections_proved",
+        "assurance": (
+            make_assurance(
+                "certificate_checked",
+                f"fixed_width_{width_bytes}B_all_{len(fn_names)}_projections",
+                [f"footprint_mode={fp_mode}", "scalar_tail_for_arbitrary_len_span"],
+            )
+            if all_proved
+            else None
+        ),
         "assumption_notice": (
             f"All {len(fn_names)} fixed-width ({width_bytes}B) projections ((fused(p) >> i) & 1) == (fn_i(p) != 0) "
             f"are F* LRAT proved under footprint_mode={fp_mode}; `{fused_name}_span` applies the proved "

@@ -11,10 +11,11 @@ import tempfile
 from pathlib import Path
 
 from . import __version__
+from .assurance import make_assurance
 from .bench import confirm_bench_dir
-from .build_driver import parse_duration, run_build_driver
+from .build_driver import _canonical_ir_sha256, discover_ptr16_functions, parse_duration, run_build_driver
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
-from .checker_setup import setup_checkers
+from .checker_setup import inspect_checker_root, setup_checkers
 from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
 from .fuse_scans import fuse_byte_scans
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
@@ -39,7 +40,7 @@ from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .reprove import reprove_bundle
 from .span_opt import suggest_span_index, suggest_span_loop, suggest_span_transform
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
-from .toolchain import load_toolchain
+from .toolchain import ToolchainError, _probe_executable, load_toolchain
 from .tv_validate import validate_tu_patch
 
 RESULT_SCHEMA = "popt-result-v1"
@@ -109,6 +110,55 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_suggest(args: argparse.Namespace) -> int:
+    if getattr(args, "all_fns", False) or getattr(args, "fn_regex", None):
+        import re as _re
+
+        src_p = Path(args.source).resolve()
+        if not src_p.is_file():
+            print(f"error: source file not found: {src_p}", file=sys.stderr)
+            return 4
+        discovered = discover_ptr16_functions(src_p.read_text(encoding="utf-8"))
+        if getattr(args, "fn_regex", None):
+            pat = _re.compile(args.fn_regex)
+            discovered = [f for f in discovered if pat.search(f)]
+        if not discovered:
+            print(f"error: no matching functions discovered in {src_p}", file=sys.stderr)
+            return 4
+        any_improved = False
+        first_err_rc = 0
+        summaries: list[dict] = []
+        for fn in discovered:
+            sub_args = argparse.Namespace(**vars(args))
+            sub_args.fn = fn
+            sub_args.all_fns = False
+            sub_args.fn_regex = None
+            if args.out:
+                sub_args.out = str(Path(args.out) / fn)
+            sub_args.fail_on_improvement = False
+            sub_args._capture_result = []
+            rc_i = cmd_suggest(sub_args)
+            if rc_i != 0 and first_err_rc == 0:
+                first_err_rc = rc_i
+            if sub_args._capture_result:
+                r_i = sub_args._capture_result[0]
+                r_i["exit_code"] = rc_i
+                summaries.append(r_i)
+                if r_i.get("verified_candidates"):
+                    any_improved = True
+            else:
+                summaries.append({"fn": fn, "exit_code": rc_i, "verified_candidates": []})
+        if args.json:
+            print(json.dumps({"schema": "popt-suggest-batch-v1", "source": str(src_p), "results": summaries}, indent=2))
+        if first_err_rc != 0:
+            return first_err_rc
+        if getattr(args, "fail_on_improvement", False) and any_improved:
+            return 10
+        return 0
+
+    if not args.fn:
+        print("error: --fn is required unless --all-fns or --fn-regex is specified", file=sys.stderr)
+        return 4
+
     tc = load_toolchain(cpu_override=args.cpu)
     inc_dirs = [Path(p) for p in args.include]
     src_path = Path(args.source).resolve()
@@ -229,8 +279,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 print(f"error: refusing to write to symlink: {out_dir}", file=sys.stderr)
                 return 4
             out_dir = out_dir.parent.resolve() / out_dir.name
-            if out_dir.exists() and not args.force:
-                print(f"error: output directory already exists (use --force to replace): {out_dir}", file=sys.stderr)
+            out_is_nonempty = out_dir.exists() and not (out_dir.is_dir() and not any(out_dir.iterdir()))
+            if out_is_nonempty and not args.force:
+                print(f"error: output directory already exists and is non-empty (use --force to replace): {out_dir}", file=sys.stderr)
                 return 4
 
         # Stage all bundles, patches, and result.json in a private directory before publishing.
@@ -326,6 +377,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         result = {
             "schema": RESULT_SCHEMA,
             "compiler": str(tc.clang),
+            "target_triple": tc.target_triple(),
             "cpu": tc.cpu,
             "objective": args.objective,
             "k2_only": args.k2_only,
@@ -335,6 +387,15 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             "n_bytes": args.bytes,
             "evidence": args.evidence,
             "footprint_mode": footprint_mode,
+            "assurance": (
+                make_assurance(
+                    "certificate_checked",
+                    f"fixed_width_{args.bytes}B_kernel({tc.target_triple()}, cpu={tc.cpu})",
+                    [f"evidence={args.evidence}", f"footprint_mode={footprint_mode}"],
+                )
+                if verified_winners
+                else None
+            ),
             "pal_contract": pal_contract.to_dict() if pal_contract else None,
             "assumption_notice": (
                 f"Proved under LHS-implied load footprint and {args.bytes}-byte initialized input contract (R0)."
@@ -364,7 +425,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             shutil.copytree(stage_dir, pub_stage)
             try:
                 if out_dir.exists():
-                    if not args.force:
+                    out_empty = out_dir.is_dir() and not any(out_dir.iterdir())
+                    if not args.force and not out_empty:
                         raise FileExistsError(f"output directory already exists: {out_dir}")
                     backup = Path(tempfile.mkdtemp(prefix=".old-popt-out-", dir=str(out_dir.parent)))
                     backup.rmdir()
@@ -381,10 +443,17 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 shutil.rmtree(pub_stage, ignore_errors=True)
                 raise
 
-    if args.json:
+    if hasattr(args, "_capture_result") and isinstance(args._capture_result, list):
+        args._capture_result.append(result)
+        if args.json:
+            return 2 if (not verified_winners and verifier_errors) else 0
+    elif args.json:
         print(json.dumps(result, indent=2))
     else:
-        print(f"Target: {args.fn} (use_site={args.use_site}, cpu={tc.cpu}, kind={kind}, |S|={len(hit_set)})")
+        print(
+            f"Target: {args.fn} (use_site={args.use_site}, cpu={tc.cpu}, target={tc.target_triple()}, "
+            f"kind={kind}, |S|={len(hit_set)})"
+        )
         print(f"Contract: {result['assumption_notice']}")
         lf = result["lhs_features"]
         print(
@@ -408,8 +477,16 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     f"vec_gpr_xfers={wf['vec_gpr_xfers']} ({wc['vec_gpr_xfer_delta']:+d}) "
                     f"code_bytes={wf['code_bytes']} ({wc['code_bytes_delta']:+d}) [{w['proof_verdict']}]"
                 )
+            if args.use_site != "none":
+                print(
+                    "  Note: for callers that need the match index on hit (e.g. short strings), "
+                    "keep `any_*` on the clean fast-path and call `first_*` only on hit; "
+                    "verify end-to-end with `pulse-opt bench-caller`."
+                )
     if not verified_winners and verifier_errors:
         return 2
+    if getattr(args, "fail_on_improvement", False) and verified_winners:
+        return 10
     return 0
 
 
@@ -1174,16 +1251,316 @@ def cmd_maintain(args: argparse.Namespace) -> int:
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
-    tc = load_toolchain()
+    import hashlib
+    import os
+    import re as _re
+
+    from .build_driver import _open_nofollow
+
+    tc = load_toolchain(cpu_override=getattr(args, "cpu", None))
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
     if not tool.is_file():
         print(f"error: pequiv-bundle.py not found at {tool}", file=sys.stderr)
         return 4
+
+    bundle_dir = Path(args.bundle).resolve()
+    if not bundle_dir.is_dir() or bundle_dir.is_symlink():
+        print(f"error: invalid bundle directory: {bundle_dir}", file=sys.stderr)
+        return 2
+
+    def _read_nofollow_bytes(p: Path) -> bytes:
+        fd = _open_nofollow(p, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read()
+
+    # Snapshot ONLY required regular files with O_NOFOLLOW (never follow symlinks or copy unrelated files)
+    try:
+        manifest_raw = _read_nofollow_bytes(bundle_dir / "manifest.json")
+        a_ll_raw = _read_nofollow_bytes(bundle_dir / "a.ll")
+        b_ll_raw = _read_nofollow_bytes(bundle_dir / "b.ll")
+        lrat_p = bundle_dir / "proof.lrat"
+        lrat_raw = _read_nofollow_bytes(lrat_p) if lrat_p.exists() else None
+        orig_manifest = json.loads(manifest_raw.decode("utf-8"))
+    except Exception as exc:
+        print(f"error: failed to read regular bundle files in {bundle_dir}: {exc}", file=sys.stderr)
+        return 2
+
+    target_triple = "unknown"
+    tm = _re.search(r'^target\s+triple\s*=\s*"([^"]+)"', a_ll_raw.decode("utf-8", errors="replace"), _re.MULTILINE)
+    if tm:
+        target_triple = tm.group(1)
+
+    env_ns = dict(os.environ)
+    env_ns["PATH"] = "/usr/bin:/bin"
     res = subprocess.run(
-        [sys.executable, str(tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", args.bundle],
+        [sys.executable, str(tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(bundle_dir)],
+        capture_output=True,
+        text=True,
+        env=env_ns,
         check=False,
     )
-    return res.returncode
+    out_all = (res.stdout + "\n" + res.stderr).strip()
+    checker_differs = False
+
+    if res.returncode != 0 and "checker_id mismatch" in out_all:
+        if getattr(args, "pin_checker", False):
+            print(out_all)
+            print(
+                f"hint: run 'pulse-opt reprove --bundle {bundle_dir} --out <new-bundle>' to re-prove under the current checker.",
+                file=sys.stderr,
+            )
+            return res.returncode
+
+        # Re-verify LRAT under current checker using ONLY snapshotted regular files after checking bundle_digest
+        try:
+            orig_payload = {k: v for k, v in orig_manifest.items() if k != "bundle_digest"}
+            expected_dig = hashlib.sha256(
+                json.dumps(orig_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if orig_manifest.get("bundle_digest") != expected_dig:
+                print("verdict: Rejected (original bundle_digest mismatch)", file=sys.stderr)
+                return 2
+            chk_info = inspect_checker_root(tc.pulse_equiv_root)
+            if not chk_info.get("pequiv_sha256") or not chk_info.get("pair_checker_sha256"):
+                print("error: current PulseEquiv root is missing pequiv or pair-checker", file=sys.stderr)
+                return 2
+            with tempfile.TemporaryDirectory(prefix="popt-replay-unpinned-") as tmp_str:
+                tmp_b = Path(tmp_str) / "bundle"
+                tmp_b.mkdir(mode=0o700)
+                (tmp_b / "a.ll").write_bytes(a_ll_raw)
+                (tmp_b / "b.ll").write_bytes(b_ll_raw)
+                if lrat_raw is not None:
+                    (tmp_b / "proof.lrat").write_bytes(lrat_raw)
+                patched_m = dict(orig_manifest)
+                patched_m["checker_id"] = {
+                    "pequiv_sha256": chk_info["pequiv_sha256"],
+                    "pair_checker_sha256": chk_info["pair_checker_sha256"],
+                }
+                p_payload = {k: v for k, v in patched_m.items() if k != "bundle_digest"}
+                patched_m["bundle_digest"] = hashlib.sha256(
+                    json.dumps(p_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                (tmp_b / "manifest.json").write_text(json.dumps(patched_m, indent=2) + "\n", encoding="utf-8")
+                res2 = subprocess.run(
+                    [sys.executable, str(tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(tmp_b)],
+                    capture_output=True,
+                    text=True,
+                    env=env_ns,
+                    check=False,
+                )
+                if res2.returncode == 0 and "verdict: Equal (replayed)" in res2.stdout:
+                    res = res2
+                    checker_differs = True
+                else:
+                    print((res2.stdout + "\n" + res2.stderr).strip())
+                    print(
+                        f"hint: run 'pulse-opt reprove --bundle {bundle_dir} --out <new-bundle>' to re-prove under the current checker.",
+                        file=sys.stderr,
+                    )
+                    return res2.returncode if res2.returncode != 0 else 2
+        except Exception as exc:
+            print(f"error: failed unpinned replay: {exc}", file=sys.stderr)
+            return 2
+
+    if res.returncode != 0 or "verdict: Equal (replayed)" not in res.stdout:
+        print(out_all or "verdict: Rejected (replay did not confirm Equal (replayed))")
+        return res.returncode if res.returncode != 0 else 2
+
+    # Optional source-drift verification against the EXACT snapshotted IR & manifest target symbol
+    source_bound: bool | None = None
+    if getattr(args, "source", None):
+        if not getattr(args, "fn", None):
+            print("error: --source requires --fn <function_name>", file=sys.stderr)
+            return 4
+        inc_dirs = [Path(p) for p in getattr(args, "include", [])]
+        side = getattr(args, "bind_side", "rhs")
+        target_sym = str(orig_manifest.get("fn_a" if side == "lhs" else "fn_b") or "pulse_opt_target")
+        snap_ll_bytes = a_ll_raw if side == "lhs" else b_ll_raw
+        target_name = "a.ll" if side == "lhs" else "b.ll"
+        with tempfile.TemporaryDirectory(prefix="popt-replay-src-") as tmp_str:
+            tmp_p = Path(tmp_str)
+            cur_art = compile_kernel(
+                source_path=Path(args.source).resolve(),
+                fn_name=args.fn,
+                use_site=getattr(args, "use_site", "none"),
+                out_dir=tmp_p / "cur",
+                toolchain=tc,
+                include_dirs=inc_dirs,
+                wrapper_sym=target_sym,
+            )
+            snap_ll_p = tmp_p / target_name
+            snap_ll_p.write_bytes(snap_ll_bytes)
+            cur_sha = _canonical_ir_sha256(Path(cur_art.ll_path))
+            bnd_sha = _canonical_ir_sha256(snap_ll_p)
+            source_bound = cur_sha == bnd_sha
+        if not source_bound:
+            msg = (
+                f"SOURCE DRIFT: current IR for {args.fn} ({args.source}, sym={target_sym}) "
+                f"does not match snapshotted bundle {target_name}"
+            )
+            if getattr(args, "json", False):
+                print(
+                    json.dumps(
+                        {
+                            "schema": "popt-replay-v1",
+                            "bundle": str(bundle_dir),
+                            "target_triple": target_triple,
+                            "replayed": True,
+                            "checker_id_differs": checker_differs,
+                            "source_bound": False,
+                            "error": msg,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"verdict: Rejected ({msg})", file=sys.stderr)
+            return 3
+
+    verdict_str = (
+        "Equal (replayed; checker_id differs from bundle)" if checker_differs else "Equal (replayed)"
+    )
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "schema": "popt-replay-v1",
+                    "bundle": str(bundle_dir),
+                    "target_triple": target_triple,
+                    "fn_a": orig_manifest.get("fn_a"),
+                    "fn_b": orig_manifest.get("fn_b"),
+                    "bytes": orig_manifest.get("bytes"),
+                    "footprint": orig_manifest.get("footprint"),
+                    "replayed": True,
+                    "checker_id_differs": checker_differs,
+                    "source_bound": source_bound,
+                    "verdict": verdict_str,
+                    "assurance": make_assurance(
+                        "certificate_checked",
+                        f"solver_free_lrat_replay(target={target_triple})",
+                        ["checker_id_unpinned"] if checker_differs else [],
+                    ),
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"verdict: {verdict_str}")
+        print(f"  target_triple : {target_triple}")
+        if source_bound is True:
+            print(f"  source_bound  : OK ({args.source}:{args.fn} matches bundle {'a.ll' if args.bind_side == 'lhs' else 'b.ll'})")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    chk = inspect_checker_root(tc.pulse_equiv_root)
+    z3_p = shutil.which("z3")
+    cadical_p = shutil.which("cadical")
+    z3_ver = _probe_executable(Path(z3_p)) if z3_p else None
+    cadical_ver = _probe_executable(Path(cadical_p)) if cadical_p else None
+    payload = {
+        "schema": "popt-doctor-v1",
+        "version": __version__,
+        "cpu": tc.cpu,
+        "arch": tc.arch,
+        "target_triple": tc.target_triple(),
+        "clang": {"path": str(tc.clang), "version": _probe_executable(tc.clang)},
+        "objdump": {"path": str(tc.objdump), "version": _probe_executable(tc.objdump)},
+        "sdk_path": tc.sdk_path,
+        "pulse_equiv": chk,
+        "z3": {"path": z3_p, "version": z3_ver},
+        "cadical": {"path": cadical_p, "version": cadical_ver},
+        "ready_for_replay": bool(chk.get("replay_ready")),
+        "ready_for_prove": bool(chk.get("replay_ready") and cadical_ver),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"pulse-superopt doctor (v{__version__}, cpu={tc.cpu}, target={tc.target_triple()})")
+        print(f"  clang       : {tc.clang} ({payload['clang']['version']})")
+        print(f"  objdump     : {tc.objdump} ({payload['objdump']['version']})")
+        print(f"  pulse-equiv : {tc.pulse_equiv_root}")
+        print(f"  pequiv      : {chk['pequiv'] or 'MISSING'}")
+        print(f"  pair-checker: {chk['pair_checker'] or 'MISSING'}")
+        print(f"  span-checker: {chk['span_checker'] or 'MISSING'}")
+        print(f"  cadical     : {cadical_p or 'MISSING (needed for prove, not replay)'}")
+        print(f"  z3          : {z3_p or 'MISSING (needed for refine / CEGIS)'}")
+        print(f"  replay_ready: {payload['ready_for_replay']}  prove_ready: {payload['ready_for_prove']}")
+    return 0 if payload["ready_for_replay"] else 2
+
+
+def cmd_bench_caller(args: argparse.Namespace) -> int:
+    import math
+    import random
+    import shlex
+    import statistics
+    import time
+
+    cmd_old = shlex.split(args.cmd_old)
+    cmd_new = shlex.split(args.cmd_new)
+    if not cmd_old or not cmd_new:
+        print("error: --cmd-old and --cmd-new must be non-empty", file=sys.stderr)
+        return 4
+    runs = max(3, int(args.runs))
+    old_ms: list[float] = []
+    new_ms: list[float] = []
+    # Warmup
+    for c in (cmd_old, cmd_new):
+        r = subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if r.returncode != 0:
+            print(f"error: warmup command failed (rc={r.returncode}): {c}", file=sys.stderr)
+            return 2
+
+    # Interleaved ABBA/BAAB measurement
+    for i in range(runs):
+        order = [("old", cmd_old, old_ms), ("new", cmd_new, new_ms)] if (i % 2 == 0) else [("new", cmd_new, new_ms), ("old", cmd_old, old_ms)]
+        for _tag, c, lst in order:
+            t0 = time.perf_counter_ns()
+            r = subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            dt_ms = (time.perf_counter_ns() - t0) / 1e6
+            if r.returncode != 0:
+                print(f"error: benchmark command failed (rc={r.returncode}): {c}", file=sys.stderr)
+                return 2
+            lst.append(dt_ms)
+
+    # Paired log-ratio bootstrap 95% CI
+    ratios = [math.log(o / n) for o, n in zip(old_ms, new_ms) if o > 0 and n > 0]
+    rng = random.Random(1337)
+    boots: list[float] = []
+    for _ in range(1000):
+        sample = [ratios[rng.randrange(len(ratios))] for _ in range(len(ratios))]
+        boots.append((math.exp(sum(sample) / len(sample)) - 1.0) * 100.0)
+    boots.sort()
+    speedup_pct = (math.exp(sum(ratios) / len(ratios)) - 1.0) * 100.0
+    ci_lo = boots[25]
+    ci_hi = boots[975]
+    status = "WIN" if ci_lo > 0.0 else ("REGRESSION" if ci_hi < 0.0 else "NO_WIN")
+
+    payload = {
+        "schema": "popt-bench-caller-v1",
+        "runs": runs,
+        "cmd_old": args.cmd_old,
+        "cmd_new": args.cmd_new,
+        "old_median_ms": round(statistics.median(old_ms), 4),
+        "old_min_ms": round(min(old_ms), 4),
+        "new_median_ms": round(statistics.median(new_ms), 4),
+        "new_min_ms": round(min(new_ms), 4),
+        "speedup_pct": round(speedup_pct, 2),
+        "ci95_lo_pct": round(ci_lo, 2),
+        "ci95_hi_pct": round(ci_hi, 2),
+        "status": status,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"pulse-opt bench-caller (runs={runs}): {speedup_pct:+.2f}% "
+            f"[{ci_lo:+.2f}%, {ci_hi:+.2f}%] [{status}]"
+        )
+        print(f"  old: median={payload['old_median_ms']} ms (min={payload['old_min_ms']} ms)")
+        print(f"  new: median={payload['new_median_ms']} ms (min={payload['new_min_ms']} ms)")
+    return 0 if status != "REGRESSION" else 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1208,7 +1585,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Synthesize, filter, and formally prove candidate optimizations (executes trusted local probe binary)",
     )
     p_sug.add_argument("source", help="Path to C source or header containing the kernel")
-    p_sug.add_argument("--fn", required=True, help="Target function name")
+    p_sug.add_argument("--fn", default=None, help="Target function name (or use --all-fns / --fn-regex)")
+    p_sug.add_argument("--all-fns", action="store_true", help="Discover and check all eligible functions in source")
+    p_sug.add_argument("--fn-regex", default=None, help="Discover and check functions matching this regex")
+    p_sug.add_argument("--fail-on-improvement", action="store_true", help="Exit 10 when >=1 verified improvement is found (CI check)")
     p_sug.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
     p_sug.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "pal-derived"])
     p_sug.add_argument("--pgs-cert", default=None, help="Path to PGS v3 certificate JSON (required for pal-derived)")
@@ -1227,6 +1607,24 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rep = sub.add_parser("replay", help="Replay a pequiv-bundle-v1 proof bundle without any SAT solver")
     p_rep.add_argument("--bundle", required=True)
+    p_rep.add_argument("--pin-checker", action="store_true", help="Strictly require exact checker binary SHA-256 match")
+    p_rep.add_argument("--source", default=None, help="Optional current C source/header to verify against bundle IR (detects source drift)")
+    p_rep.add_argument("--fn", default=None, help="Function name in --source for drift check")
+    p_rep.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
+    p_rep.add_argument("--bind-side", default="rhs", choices=["rhs", "lhs"], help="Which bundle IR side to compare --source against (default: rhs)")
+    p_rep.add_argument("-I", "--include", action="append", default=[])
+    p_rep.add_argument("--cpu", default=None)
+    p_rep.add_argument("--json", action="store_true")
+
+    p_doc = sub.add_parser("doctor", help="Inspect resolved clang, llvm-objdump, PulseEquiv, cadical, and z3 paths/versions")
+    p_doc.add_argument("--cpu", default=None)
+    p_doc.add_argument("--json", action="store_true")
+
+    p_bc = sub.add_parser("bench-caller", help="Interleaved ABBA/BAAB end-to-end caller benchmark comparing two commands")
+    p_bc.add_argument("--cmd-old", required=True, help="Baseline command string")
+    p_bc.add_argument("--cmd-new", required=True, help="Candidate command string")
+    p_bc.add_argument("--runs", type=int, default=12, help="Number of paired ABBA/BAAB runs (default: 12)")
+    p_bc.add_argument("--json", action="store_true")
 
     p_sspan = sub.add_parser(
         "suggest-span",
@@ -1513,55 +1911,63 @@ def main(argv: list[str] | None = None) -> int:
     p_mt.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
-    if args.cmd == "inspect":
-        return cmd_inspect(args)
-    if args.cmd == "suggest":
-        return cmd_suggest(args)
-    if args.cmd == "suggest-transform":
-        return cmd_suggest_transform(args)
-    if args.cmd == "suggest-span":
-        return cmd_suggest_span(args)
-    if args.cmd == "suggest-span-index":
-        return cmd_suggest_span_index(args)
-    if args.cmd == "suggest-span-transform":
-        return cmd_suggest_span_transform(args)
-    if args.cmd == "replay-span":
-        return cmd_replay_span(args)
-    if args.cmd == "k2-learn":
-        return cmd_k2_learn(args)
-    if args.cmd == "k2-prove-rule":
-        return cmd_k2_prove_rule(args)
-    if args.cmd == "egraph":
-        return cmd_egraph(args)
-    if args.cmd == "cegis":
-        return cmd_cegis(args)
-    if args.cmd == "bench":
-        return cmd_bench(args)
-    if args.cmd == "build":
-        return cmd_build(args)
-    if args.cmd == "refine":
-        return cmd_refine(args)
-    if args.cmd == "setup-checkers":
-        return cmd_setup_checkers(args)
-    if args.cmd == "reprove":
-        return cmd_reprove(args)
-    if args.cmd == "multiversion":
-        return cmd_multiversion(args)
-    if args.cmd == "prove-mutant":
-        return cmd_prove_mutant(args)
-    if args.cmd == "ternlog":
-        return cmd_ternlog(args)
-    if args.cmd == "narrow-div":
-        return cmd_narrow_div(args)
-    if args.cmd == "tv-validate":
-        return cmd_tv_validate(args)
-    if args.cmd == "guarded-opt":
-        return cmd_guarded_opt(args)
-    if args.cmd == "fuse-scans":
-        return cmd_fuse_scans(args)
-    if args.cmd == "maintain":
-        return cmd_maintain(args)
-    return cmd_replay(args)
+    try:
+        if args.cmd == "inspect":
+            return cmd_inspect(args)
+        if args.cmd == "suggest":
+            return cmd_suggest(args)
+        if args.cmd == "suggest-transform":
+            return cmd_suggest_transform(args)
+        if args.cmd == "suggest-span":
+            return cmd_suggest_span(args)
+        if args.cmd == "suggest-span-index":
+            return cmd_suggest_span_index(args)
+        if args.cmd == "suggest-span-transform":
+            return cmd_suggest_span_transform(args)
+        if args.cmd == "replay-span":
+            return cmd_replay_span(args)
+        if args.cmd == "k2-learn":
+            return cmd_k2_learn(args)
+        if args.cmd == "k2-prove-rule":
+            return cmd_k2_prove_rule(args)
+        if args.cmd == "egraph":
+            return cmd_egraph(args)
+        if args.cmd == "cegis":
+            return cmd_cegis(args)
+        if args.cmd == "bench":
+            return cmd_bench(args)
+        if args.cmd == "bench-caller":
+            return cmd_bench_caller(args)
+        if args.cmd == "build":
+            return cmd_build(args)
+        if args.cmd == "refine":
+            return cmd_refine(args)
+        if args.cmd == "setup-checkers":
+            return cmd_setup_checkers(args)
+        if args.cmd == "doctor":
+            return cmd_doctor(args)
+        if args.cmd == "reprove":
+            return cmd_reprove(args)
+        if args.cmd == "multiversion":
+            return cmd_multiversion(args)
+        if args.cmd == "prove-mutant":
+            return cmd_prove_mutant(args)
+        if args.cmd == "ternlog":
+            return cmd_ternlog(args)
+        if args.cmd == "narrow-div":
+            return cmd_narrow_div(args)
+        if args.cmd == "tv-validate":
+            return cmd_tv_validate(args)
+        if args.cmd == "guarded-opt":
+            return cmd_guarded_opt(args)
+        if args.cmd == "fuse-scans":
+            return cmd_fuse_scans(args)
+        if args.cmd == "maintain":
+            return cmd_maintain(args)
+        return cmd_replay(args)
+    except ToolchainError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

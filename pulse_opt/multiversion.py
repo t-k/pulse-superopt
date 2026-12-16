@@ -16,6 +16,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import compare_artifacts, compile_kernel, validate_c_identifier
@@ -242,6 +243,90 @@ def synthesize_multiversion(
             + "\n}\n"
         )
 
+        # SF-4: Recompile the final generated dispatcher header under lowest baseline ISA (`x86-64`)
+        # and audit machine code of the resolver and every clone to ensure zero ISA leakage.
+        tc_base = load_toolchain(cpu_override="x86-64")
+        audit_c = tmp / "mv_isa_audit.c"
+        audit_o = tmp / "mv_isa_audit.o"
+        # Force each clone & resolver to stay out-of-line so objdump can audit each symbol independently
+        non_inline_clones = [
+            re.sub(r"\bstatic\s+inline\b", "__attribute__((noinline)) static", cd, count=1) for cd in clone_defs
+        ]
+        audit_src = (
+            "\n".join(all_incs)
+            + "\n\n"
+            + "\n\n".join(non_inline_clones)
+            + "\n\n"
+            + "__attribute__((noinline)) uint32_t popt_mv_resolver(const uint8_t *p) {\n"
+            + "\n".join(dispatch_branches)
+            + "\n}\n"
+        )
+        audit_c.write_text(audit_src, encoding="utf-8")
+        a_res = _run_bounded(tc_base.clang_base_flags() + ["-c", str(audit_c), "-o", str(audit_o)], timeout=20)
+        if a_res.timed_out or a_res.returncode != 0:
+            raise ValueError(f"multiversion final dispatcher failed baseline x86-64 compile: {a_res.stderr[:200]}")
+
+        od_res = _run_bounded([str(tc_base.objdump), "-d", str(audit_o)], timeout=15)
+        if od_res.timed_out or od_res.returncode != 0:
+            raise ValueError("multiversion final dispatcher objdump failed")
+
+        # Split disassembly per symbol (strip Mach-O leading '_' only on Darwin so ELF/Mach-O both match)
+        # Keep raw instruction bytes so EVEX prefix byte `62` is also caught even for XMM/YMM-only EVEX ops.
+        is_darwin = os.uname().sysname == "Darwin"
+        sym_insns: dict[str, list[tuple[str, str]]] = {}
+        cur_sym: str | None = None
+        for line in od_res.stdout.splitlines():
+            sm = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:", line.strip())
+            if sm:
+                raw_sym = sm.group(1)
+                cur_sym = raw_sym[1:] if (is_darwin and raw_sym.startswith("_")) else raw_sym
+                sym_insns[cur_sym] = []
+            elif cur_sym is not None and "\t" in line:
+                parts = line.split("\t")
+                raw_hex = parts[1].strip().lower() if len(parts) >= 2 else ""
+                disasm = parts[2].strip().lower() if len(parts) >= 3 else raw_hex
+                sym_insns[cur_sym].append((raw_hex, disasm))
+
+        # Reject AVX/AVX2/AVX-512, BMI/BMI2/LZCNT/FMA instructions in baseline, and AVX-512/EVEX/BMI2/FMA in AVX2-only clones
+        baseline_forbidden_re = re.compile(
+            r"\b(ymm\d+|zmm\d+|k[0-7]|v[a-z0-9]+|tzcnt|lzcnt|blsi|blsr|blsmsk|bzhi|pext|pdep|shlx|shrx|sarx|rorx|mulx)\b|\{evex\}"
+        )
+        avx512_or_extra_re = re.compile(
+            r"\b(zmm\d+|k[0-7]|kortest[a-z]*|kmov[a-z]*|vfmadd[a-z0-9]*|vfmsub[a-z0-9]*|pext|pdep|bzhi)\b|\{evex\}"
+        )
+
+        def _has_evex_byte(raw_hex: str) -> bool:
+            toks = raw_hex.split()
+            return bool(toks and toks[0] == "62")
+
+        isa_audit: list[dict] = []
+        dispatcher_verified = True
+
+        # Check resolver itself (must be pure baseline x86-64)
+        res_lines = sym_insns.get("popt_mv_resolver", [])
+        res_viols = [dis for raw_h, dis in res_lines if baseline_forbidden_re.search(dis) or _has_evex_byte(raw_h)]
+        if not res_lines or res_viols:
+            dispatcher_verified = False
+        isa_audit.append({"symbol": "popt_mv_resolver", "required_isa": "x86-64", "ok": bool(res_lines) and not res_viols, "violations": res_viols[:3]})
+
+        for c in ordered:
+            cpu_slug = re.sub(r"[^A-Za-z0-9_]", "_", c["cpu"])
+            clone_fn = f"{fn_name}__popt_{cpu_slug}"
+            guard = _runtime_guard_for_cpu(c["cpu"])
+            cl_lines = sym_insns.get(clone_fn, [])
+            viols: list[str] = []
+            if guard is None:
+                viols = [dis for raw_h, dis in cl_lines if baseline_forbidden_re.search(dis) or _has_evex_byte(raw_h)]
+            elif "avx512" not in guard:
+                viols = [dis for raw_h, dis in cl_lines if avx512_or_extra_re.search(dis) or _has_evex_byte(raw_h)]
+            ok_c = bool(cl_lines) and not viols
+            if not ok_c:
+                dispatcher_verified = False
+            isa_audit.append({"symbol": clone_fn, "cpu": c["cpu"], "guard": guard or "baseline", "ok": ok_c, "violations": viols[:3]})
+
+        if not dispatcher_verified:
+            raise ValueError(f"multiversion final dispatcher ISA audit failed: {isa_audit}")
+
         result = {
             "schema": MULTIVERSION_SCHEMA,
             "source": str(src_resolved),
@@ -250,6 +335,13 @@ def synthesize_multiversion(
             "evidence": evidence,
             "footprint_mode": fp_mode,
             "requested_cpus": uniq_cpus,
+            "dispatcher_verified": dispatcher_verified,
+            "isa_audit": isa_audit,
+            "assurance": make_assurance(
+                "certificate_checked",
+                f"fixed_width_{width_bytes}B_multiversion_clones_and_baseline_isa_audit",
+                [f"footprint_mode={fp_mode}", "runtime_dispatch_via___builtin_cpu_supports"],
+            ),
             "verified_clones": [
                 {k: v for k, v in c.items() if k != "c_code"} for c in ordered
             ],

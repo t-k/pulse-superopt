@@ -31,6 +31,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .ast_usesite import patch_use_site_calls_ast
 from .bench import DRIVER_TEMPLATE, _analyze_tsv
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
@@ -751,7 +752,8 @@ def run_build_driver(
                 cur_text = src_text
                 modified = False
                 patched_body_fns: list[str] = []
-                patched_use_site_fns: list[str] = []
+                patched_caller_fns: list[str] = []
+                patched_use_site_unverified_callers: list[str] = []
                 eff_includes = [src_path.parent] + include_dirs
 
                 for fn_name, use_site in targets:
@@ -858,8 +860,19 @@ def run_build_driver(
                                     cur_text = _replace_c_function_body(cur_text, fn_name, cached["c_code"])
                                     patched_body_fns.append(fn_name)
                                 else:
-                                    cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, cached["c_code"])
-                                    patched_use_site_fns.append(f"{fn_name}:{use_site}")
+                                    ast_src = fn_tmp / f"ast_cur_{src_path.name}"
+                                    ast_src.write_text(cur_text, encoding="utf-8")
+                                    ast_res = patch_use_site_calls_ast(
+                                        ast_src, cur_text, fn_name, use_site, cached["c_code"], eff_includes, pp_flags, tc
+                                    )
+                                    if ast_res is not None:
+                                        cur_text, callers = ast_res
+                                        for cfn in callers:
+                                            if cfn not in patched_caller_fns:
+                                                patched_caller_fns.append(cfn)
+                                    else:
+                                        cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, cached["c_code"])
+                                        patched_use_site_unverified_callers.append(f"{fn_name}:{use_site}")
                                 modified = True
                                 status = "cache_hit_applied"
                             except ValueError:
@@ -1048,8 +1061,19 @@ def run_build_driver(
                             cur_text = _replace_c_function_body(cur_text, fn_name, w_cand.c_code)
                             patched_body_fns.append(fn_name)
                         else:
-                            cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, w_cand.c_code)
-                            patched_use_site_fns.append(f"{fn_name}:{use_site}")
+                            ast_src = fn_tmp / f"ast_cur_s_{src_path.name}"
+                            ast_src.write_text(cur_text, encoding="utf-8")
+                            ast_res = patch_use_site_calls_ast(
+                                ast_src, cur_text, fn_name, use_site, w_cand.c_code, eff_includes, pp_flags, tc
+                            )
+                            if ast_res is not None:
+                                cur_text, callers = ast_res
+                                for cfn in callers:
+                                    if cfn not in patched_caller_fns:
+                                        patched_caller_fns.append(cfn)
+                            else:
+                                cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, w_cand.c_code)
+                                patched_use_site_unverified_callers.append(f"{fn_name}:{use_site}")
                         modified = True
                         status = "synthesized_applied"
                     except ValueError:
@@ -1074,23 +1098,23 @@ def run_build_driver(
                     patched_src.write_text(f'#line 1 "{escaped_orig}"\n' + cur_text, encoding="utf-8")
                     tv_ok = True
                     if validate_tu:
-                        if patched_use_site_fns:
-                            # Fail closed: use-site call-site rewrites modify caller bodies that require
-                            # explicit caller-level TV; refuse to silently bypass TU validation.
+                        tv_targets = list(dict.fromkeys(patched_body_fns + patched_caller_fns))
+                        if patched_use_site_unverified_callers or not tv_targets:
+                            # Fail closed if lexical fallback ran without AST caller discovery
                             tv_reports.append(
                                 {
                                     "schema": "popt-tv-report-v1",
                                     "verified": False,
-                                    "error": "use_site_tv_unsupported_fail_closed",
-                                    "patched_use_site_fns": list(patched_use_site_fns),
+                                    "error": "use_site_tv_missing_ast_callers_fail_closed",
+                                    "patched_use_site_fns": list(patched_use_site_unverified_callers),
                                 }
                             )
                             tv_ok = False
-                        elif patched_body_fns:
+                        else:
                             tv_rep = validate_tu_patch(
                                 orig_src=src_path,
                                 patched_src=patched_src,
-                                fn_names=patched_body_fns,
+                                fn_names=tv_targets,
                                 compiler_cmd=compiler_cmd,
                                 tc=tc,
                                 width_bytes=width_bytes,
@@ -1098,8 +1122,6 @@ def run_build_driver(
                             )
                             tv_reports.append(tv_rep)
                             tv_ok = bool(tv_rep.get("verified"))
-                        else:
-                            tv_ok = False
                     if tv_ok:
                         patched_cmd[arg_idx] = str(patched_src)
                         iq = f"-iquote{src_path.parent}"

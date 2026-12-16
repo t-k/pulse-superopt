@@ -68,10 +68,10 @@ jobs:
           PULSE_OPT_CLANG: /usr/bin/clang
         run: python3 test/test_r1_refine.py
 
-      - name: Verify pinned PulseEquiv setup-checkers (SHA-256)
+      - name: Verify pinned PulseEquiv v0.6.2 setup-checkers & solver-free golden replay
         run: |
-          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --allow-partial --json
-          /tmp/pe-ci/build/pequiv --version || true
+          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
+          PULSE_EQUIV_ROOT=/tmp/pe-ci PATH=/usr/bin:/bin python3 bin/pulse-opt replay --bundle verification/golden_bundles/pair_ascii16_swar --json
 
   macos-arm64:
     name: macOS ARM64 (unit + perf fallback)
@@ -116,7 +116,7 @@ jobs:
           clang -O2 -Wall -Wextra -Werror -Ibenchmarks /tmp/test_perf_macos.c -o /tmp/test_perf_macos
           /tmp/test_perf_macos
 
-      - name: Verify pinned PulseEquiv setup-checkers (SHA-256)
+      - name: Verify pinned PulseEquiv v0.6.2 setup-checkers & solver-free golden replay
         run: |
-          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --allow-partial --json
-          /tmp/pe-ci/build/pequiv --version || true
+          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
+          PULSE_EQUIV_ROOT=/tmp/pe-ci PATH=/usr/bin:/bin python3 bin/pulse-opt replay --bundle verification/golden_bundles/pair_ascii16_swar --json

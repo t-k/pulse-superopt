@@ -52,13 +52,25 @@ jobs:
           python3 -m pip install --upgrade pip build
           python3 -m build --outdir dist
 
-      - name: Smoke-test installed wheel in clean venv
+      - name: Smoke-test installed wheel in clean venv (setup-checkers + golden replay + Zen 5 suggest >= 1 verified)
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm cadical
           python3 -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/pip install --no-deps dist/*.whl
           /tmp/smoke-venv/bin/pulse-superopt --version
           /tmp/smoke-venv/bin/pulse-opt --version
-          /tmp/smoke-venv/bin/pulse-superopt --help >/dev/null
+          /tmp/smoke-venv/bin/pulse-opt setup-checkers --dir /tmp/pe-rel --json
+          PULSE_EQUIV_ROOT=/tmp/pe-rel /tmp/smoke-venv/bin/pulse-opt doctor --json
+          PULSE_EQUIV_ROOT=/tmp/pe-rel PATH=/usr/bin:/bin /tmp/smoke-venv/bin/pulse-opt replay --bundle verification/golden_bundles/pair_ascii16_swar --json
+          PULSE_EQUIV_ROOT=/tmp/pe-rel /tmp/smoke-venv/bin/pulse-opt suggest test/fixtures/portable_scalar16.h \
+            --fn portable_any_json_special16 --evidence user-asserted --cpu znver5 --json > /tmp/rel_suggest.json
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/rel_suggest.json"))
+          assert len(d["verified_candidates"]) >= 1, f"expected >=1 verified candidate in clean release env: {d}"
+          print("OK clean release suggest verified:", [c["name"] for c in d["verified_candidates"]])
+          '
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4.6.2

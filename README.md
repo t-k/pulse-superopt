@@ -101,12 +101,16 @@ pip install pulse-superopt
 uv tool install pulse-superopt
 pipx install pulse-superopt
 
-# Verify CLI & download SHA-256-pinned PulseEquiv binaries
+# Verify CLI & download SHA-256-pinned PulseEquiv v0.6.2 binaries (pequiv + pair-checker + span-checker)
 pulse-superopt --version
 pulse-superopt setup-checkers
+pulse-superopt doctor
 ```
 
-> **Note on `PulseEquiv v0.5.0` prebuilt archives**: The current upstream `PulseEquiv v0.5.0` release tarball bundles `pequiv` and `tools/pequiv-bundle.py` but does not yet bundle `pair-checker` / `span-checker`. `setup-checkers` reports `incomplete_missing_checkers` (exit 2 unless `--allow-partial`) when those replay checkers are absent; for full F\* LRAT proving and solver-free replay, build `pair-checker` / `span-checker` from [t-k/pulse-equiv](https://github.com/t-k/pulse-equiv) and export `PULSE_EQUIV_ROOT=/path/to/pulse-equiv`.
+Environment overrides when using custom local toolchains:
+- `PULSE_OPT_CLANG=/path/to/clang`
+- `PULSE_OPT_OBJDUMP=/path/to/llvm-objdump`
+- `PULSE_EQUIV_ROOT=/path/to/pulse-equiv`
 
 ### External Verification Tools
 
@@ -207,7 +211,7 @@ pulse-opt suggest my_kernels.h --fn my_scalar_scan \
 
 ```sh
 make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make test    # doctor + PICT (8 models) + TLA+ TLC + all 22 test suites
+make test    # doctor + PICT (8 models) + TLA+ TLC + all 23 test suites
 make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
 

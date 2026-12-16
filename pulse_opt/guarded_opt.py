@@ -31,6 +31,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir, validate_params
 from .egraph import C_BV_HELPERS, expr_vars, parse_expr
 from .ir_pipeline import _extract_machine_fingerprint, validate_c_identifier
@@ -319,6 +320,15 @@ def synthesize_guarded_opt(
         "magic_meta": magic_meta,
         "verified": verified,
         "proof_scope": "unconditional_full_domain",
+        "assurance": (
+            make_assurance(
+                "certificate_checked",
+                f"unconditional_full_domain_i{width}",
+                ["pure_total_bitvector_semantics"],
+            )
+            if verified
+            else None
+        ),
         "proof_verdict": verdict,
         "cost_model": {
             "orig_insns": cost_orig["insn_count"],
