@@ -116,6 +116,23 @@ int main(void) {
         assert "global:g_magic" in tv_bad_g["unexpected_symbol_diffs"]
         assert tv_bad_g["verified"] is False
 
+        # Negative test 1c: unintended change to private string literal (`@.str`) in non-target function must be caught
+        orig_str = tmp / "orig_str.c"
+        bad_str = tmp / "bad_str.c"
+        orig_str.write_text(
+            orig_ext.read_text(encoding="utf-8") + '\nconst char *greet(void) { return "hello"; }\n',
+            encoding="utf-8",
+        )
+        bad_str.write_text(
+            orig_ext.read_text(encoding="utf-8") + '\nconst char *greet(void) { return "HACKED"; }\n',
+            encoding="utf-8",
+        )
+        tv_bad_str = validate_tu_patch(
+            orig_str, bad_str, ["scan_ascii16"], [str(tc.clang), "-O3", "-fno-strict-aliasing", str(orig_str)], tc, width_bytes=16, fp_mode="window"
+        )
+        assert tv_bad_str["unchanged_symbols_preserved"] is False, f"expected @.str drift caught: {tv_bad_str}"
+        assert tv_bad_str["verified"] is False
+
         # Negative test 2: semantically wrong target patch must be rejected by F* LRAT
         bad_sem = tmp / "bad_sem.c"
         bad_sem.write_text(

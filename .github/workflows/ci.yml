@@ -70,7 +70,7 @@ jobs:
 
       - name: Verify pinned PulseEquiv setup-checkers (SHA-256)
         run: |
-          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
+          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --allow-partial --json
           /tmp/pe-ci/build/pequiv --version || true
 
   macos-arm64:
@@ -118,5 +118,5 @@ jobs:
 
       - name: Verify pinned PulseEquiv setup-checkers (SHA-256)
         run: |
-          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
+          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --allow-partial --json
           /tmp/pe-ci/build/pequiv --version || true

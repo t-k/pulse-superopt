@@ -199,6 +199,33 @@ def main() -> int:
             assert rr.returncode == 3 and rd["verdict"].startswith("Refused"), f"{label} was not Refused: {rd}"
         print("OK   r1/regressions    : noundef R06, sdiv INT_MIN/-1 UB, undef/post-ret/bad-flag/multi-cfg Refused")
 
+        # 6. Regression: LLVM `noreturn` attribute on RHS triggers immediate UB on return -> Refuted (sat)
+        ll_norm = tmp / "norm.ll"
+        ll_nr_inline = tmp / "nr_inline.ll"
+        ll_nr_attr = tmp / "nr_attr.ll"
+        ll_norm.write_text("define i32 @f(i32 %x) {\n  ret i32 %x\n}\n", encoding="utf-8")
+        ll_nr_inline.write_text("define i32 @f(i32 %x) noreturn {\n  ret i32 %x\n}\n", encoding="utf-8")
+        ll_nr_attr.write_text(
+            "define i32 @f(i32 %x) #0 {\n  ret i32 %x\n}\nattributes #0 = { nounwind noreturn }\n",
+            encoding="utf-8",
+        )
+        for label, rhs_ll in [("noreturn_inline", ll_nr_inline), ("noreturn_attr_group", ll_nr_attr)]:
+            r_nr = subprocess.run(
+                [sys.executable, str(BIN), "refine", "--a", str(ll_norm), "f", "--b", str(rhs_ll), "f", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            nr_d = json.loads(r_nr.stdout)
+            assert r_nr.returncode == 1 and nr_d["refined"] is False and nr_d["verdict"] == "Refuted (sat)", (
+                f"{label} must be Refuted (sat): {nr_d}"
+            )
+        r_nr_ok = subprocess.run(
+            [sys.executable, str(BIN), "refine", "--a", str(ll_nr_inline), "f", "--b", str(ll_norm), "f", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        nr_ok_d = json.loads(r_nr_ok.stdout)
+        assert r_nr_ok.returncode == 0 and nr_ok_d["refined"] is True and nr_ok_d["verdict"] == "Refined (unsat)"
+        print("OK   r1/noreturn_ub    : inline & #0 noreturn on RHS Refuted (sat), UB removal Refined (unsat)")
+
     print("PASS test_r1_refine: all PICT rows + real C nsw/wrap + R06/sdiv/fail-closed regressions verified")
     return 0
 

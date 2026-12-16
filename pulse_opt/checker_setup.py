@@ -111,6 +111,15 @@ def inspect_checker_root(root: Path) -> dict:
     pair_checker = _safe_file(root / "build" / "pair-checker") or _safe_file(root / "bin" / "pair-checker")
     span_checker = _safe_file(root / "build" / "span-checker") or _safe_file(root / "bin" / "span-checker")
     bundle_tool = _safe_file(root / "tools" / "pequiv-bundle.py")
+    missing_checkers: list[str] = []
+    if not pequiv_bin:
+        missing_checkers.append("pequiv")
+    if not pair_checker:
+        missing_checkers.append("pair-checker")
+    if not span_checker:
+        missing_checkers.append("span-checker")
+    if not bundle_tool:
+        missing_checkers.append("tools/pequiv-bundle.py")
     return {
         "root": str(root),
         "pequiv": str(pequiv_bin) if pequiv_bin else None,
@@ -120,6 +129,9 @@ def inspect_checker_root(root: Path) -> dict:
         "span_checker": str(span_checker) if span_checker else None,
         "span_checker_sha256": sha256_file(span_checker) if span_checker else None,
         "bundle_tool": str(bundle_tool) if bundle_tool else None,
+        "replay_ready": bool(pequiv_bin and pair_checker and bundle_tool),
+        "span_replay_ready": bool(pequiv_bin and span_checker and bundle_tool),
+        "missing_checkers": missing_checkers,
     }
 
 
@@ -167,7 +179,7 @@ def setup_checkers(
                 and info["pequiv"]
                 and info["bundle_tool"]
             ):
-                info["status"] = "already_installed"
+                info["status"] = "already_installed" if info["replay_ready"] else "incomplete_missing_checkers"
                 info["version"] = PINNED_PULSE_EQUIV_VERSION
                 info["archive_sha256"] = meta["archive_sha256"]
                 return info
@@ -229,7 +241,7 @@ def setup_checkers(
             shutil.move(str(inner), str(target_dir))
 
     info = inspect_checker_root(target_dir)
-    info["status"] = "installed"
+    info["status"] = "installed" if info["replay_ready"] else "incomplete_missing_checkers"
     info["version"] = PINNED_PULSE_EQUIV_VERSION
     info["archive_sha256"] = actual_sha
     return info

@@ -274,6 +274,21 @@ def main() -> int:
     except ValueError:
         pass
 
+    # P1-1: inspect_checker_root must mark replay_ready=False when pair-checker is absent
+    import tempfile as _tempfile
+    from pulse_opt.checker_setup import inspect_checker_root
+
+    with _tempfile.TemporaryDirectory(prefix="popt-chk-partial-") as td:
+        p_root = Path(td)
+        (p_root / "bin").mkdir()
+        (p_root / "tools").mkdir()
+        (p_root / "bin" / "pequiv").write_text("#!/bin/sh\n", encoding="utf-8")
+        (p_root / "tools" / "pequiv-bundle.py").write_text("# stub\n", encoding="utf-8")
+        c_info = inspect_checker_root(p_root)
+        assert c_info["replay_ready"] is False
+        assert "pair-checker" in c_info["missing_checkers"]
+        assert "span-checker" in c_info["missing_checkers"]
+
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0
 

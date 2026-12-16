@@ -237,6 +237,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         stage_dir = tmp / "out_stage"
         stage_dir.mkdir(parents=True, exist_ok=True)
         verified_winners: list[dict] = []
+        verifier_errors: list[str] = []
 
         for rank_idx, (_, cand, art, cmp) in enumerate(ranked[: args.max_verify]):
             b_rel = f"bundle_{rank_idx:02d}_{cand.name}"
@@ -265,6 +266,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             ]
             p_res = subprocess.run(prove_cmd, capture_output=True, text=True, check=False)
             if p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
+                err_txt = (p_res.stderr or p_res.stdout).strip()
+                if "binary not found" in err_txt or "No such file or directory" in err_txt or p_res.returncode not in (0, 1):
+                    verifier_errors.append(f"{cand.name}: {err_txt.splitlines()[-1] if err_txt else f'exit={p_res.returncode}'}")
                 continue
 
             # Immediately self-verify solver-free replay before accepting.
@@ -283,6 +287,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 check=False,
             )
             if r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
+                err_txt = (r_res.stderr or r_res.stdout).strip()
+                verifier_errors.append(f"{cand.name} replay: {err_txt.splitlines()[-1] if err_txt else f'exit={r_res.returncode}'}")
                 shutil.rmtree(b_dir, ignore_errors=True)
                 continue
 
@@ -346,6 +352,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             "lhs_features": lhs.to_dict(include_paths=False)["features"],
             "generated_candidates": len(raw_cands),
             "skipped_backend_undo": skipped_backend_undo,
+            "verifier_errors": verifier_errors,
             "verified_candidates": verified_winners,
         }
 
@@ -385,7 +392,13 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             f"(generated={len(raw_cands)}, backend_undo_skipped={skipped_backend_undo})"
         )
         if not verified_winners:
-            print("Result: no strictly improving verified candidates found.")
+            if verifier_errors:
+                print(
+                    f"Result: 0 verified candidates due to verifier error(s): {verifier_errors[0]}",
+                    file=sys.stderr,
+                )
+            else:
+                print("Result: no strictly improving verified candidates found.")
         else:
             for w in verified_winners:
                 wf = w["features"]
@@ -395,6 +408,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     f"vec_gpr_xfers={wf['vec_gpr_xfers']} ({wc['vec_gpr_xfer_delta']:+d}) "
                     f"code_bytes={wf['code_bytes']} ({wc['code_bytes_delta']:+d}) [{w['proof_verdict']}]"
                 )
+    if not verified_winners and verifier_errors:
+        return 2
     return 0
 
 
@@ -830,9 +845,15 @@ def cmd_setup_checkers(args: argparse.Namespace) -> int:
         print(f"pulse-opt setup-checkers ({info['status']}, version={info['version']})")
         print(f"  root        : {info['root']}")
         print(f"  pequiv      : {info['pequiv']}")
-        print(f"  pair-checker: {info['pair_checker'] or 'not bundled (build from pulse-equiv source for full LRAT replay)'}")
-        print(f"  span-checker: {info['span_checker'] or 'not bundled (build from pulse-equiv source for Span replay)'}")
-    return 0
+        print(f"  pair-checker: {info['pair_checker'] or 'MISSING (required for F* LRAT prove & replay)'}")
+        print(f"  span-checker: {info['span_checker'] or 'MISSING (required for Span replay)'}")
+        if not info.get("replay_ready"):
+            print(
+                "error: downloaded PulseEquiv release archive does not bundle pair-checker/span-checker; "
+                "build them from https://github.com/t-k/pulse-equiv and set PULSE_EQUIV_ROOT.",
+                file=sys.stderr,
+            )
+    return 0 if (info.get("replay_ready") or args.allow_partial) else 2
 
 
 def cmd_reprove(args: argparse.Namespace) -> int:
@@ -1343,6 +1364,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sc.add_argument("--url", default=None, help="Optional HTTPS archive URL override")
     p_sc.add_argument("--sha256", default=None, help="Expected SHA-256 hex digest (defaults to pinned v0.5.0 digest)")
     p_sc.add_argument("--force", action="store_true")
+    p_sc.add_argument("--allow-partial", action="store_true", help="Exit 0 even if pair-checker/span-checker are missing from archive")
     p_sc.add_argument("--json", action="store_true")
 
     p_rp = sub.add_parser(

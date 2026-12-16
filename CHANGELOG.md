@@ -5,6 +5,13 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-16
+
+### Fixed
+- **R1 directional refinement `noreturn` UB soundness** (`pulse_opt/r1_refine.py`): parse trailing function attributes and module-level `attributes #N = { ... }` groups, modeling returning from a `noreturn` function as immediate UB so adding `noreturn` on RHS is always `Refuted (sat)` (and unresolved `#N` references fail closed).
+- **Translation Validation private literal/constant & attribute preservation** (`pulse_opt/tv_validate.py`): stop skipping `@.str*` / `@__const.*` in `_extract_module_globals` and verify referenced `#N` attribute groups for non-target functions so unintended output changes in non-target functions are reliably rejected.
+- **First-run checker diagnostics & non-zero exit codes** (`pulse_opt/checker_setup.py`, `pulse_opt/cli.py`): report `status: "incomplete_missing_checkers"` (with `replay_ready: false`, `missing_checkers`, and exit code `2` unless `--allow-partial`) when `pair-checker`/`span-checker` are absent from the downloaded `PulseEquiv` archive, and make `pulse-opt suggest` exit non-zero (`2`) when verifier errors leave zero verified candidates.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

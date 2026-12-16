@@ -106,6 +106,8 @@ pulse-superopt --version
 pulse-superopt setup-checkers
 ```
 
+> **Note on `PulseEquiv v0.5.0` prebuilt archives**: The current upstream `PulseEquiv v0.5.0` release tarball bundles `pequiv` and `tools/pequiv-bundle.py` but does not yet bundle `pair-checker` / `span-checker`. `setup-checkers` reports `incomplete_missing_checkers` (exit 2 unless `--allow-partial`) when those replay checkers are absent; for full F\* LRAT proving and solver-free replay, build `pair-checker` / `span-checker` from [t-k/pulse-equiv](https://github.com/t-k/pulse-equiv) and export `PULSE_EQUIV_ROOT=/path/to/pulse-equiv`.
+
 ### External Verification Tools
 
 Depending on which subcommands you use:

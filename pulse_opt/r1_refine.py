@@ -69,6 +69,7 @@ class ParsedFn:
     ret_width: int
     ret_noundef: bool
     ret_range: tuple[int, int] | None  # optional LLVM `range(iW lo, hi)` wrapped interval [lo, hi)
+    ret_noreturn: bool
     params: list[tuple[str, int]]  # [(ssa_name, bitwidth), ...]
     body_lines: list[str]
 
@@ -92,23 +93,54 @@ def _parse_int_width(ty: str) -> int:
     return w
 
 
+def _parse_attr_groups(ll_text: str) -> dict[str, str]:
+    """Parse module-level `attributes #N = { ... }` definitions."""
+    groups: dict[str, str] = {}
+    attr_re = re.compile(r"^attributes\s+(#\d+)\s*=\s*\{(.*)\}\s*$")
+    for line in ll_text.splitlines():
+        m = attr_re.match(line.strip())
+        if m:
+            groups[m.group(1)] = m.group(2)
+    return groups
+
+
+def _check_fn_trailing_attrs(trailing: str, attr_groups: dict[str, str], fn_name: str) -> bool:
+    """Inspect function-level trailing attributes and referenced `#N` groups.
+
+    Returns True if `noreturn` is present (which makes any `ret` immediate UB in LLVM IR).
+    Rejects unresolved `#N` references fail-closed.
+    """
+    combined_parts = [trailing]
+    for ref in re.findall(r"#\d+", trailing):
+        if ref not in attr_groups:
+            raise UnsupportedIR(f"unresolved attribute group {ref} on @{fn_name}")
+        combined_parts.append(attr_groups[ref])
+    full = " ".join(combined_parts)
+    no_quotes = re.sub(r'"[^"]*"(?:\s*=\s*"[^"]*")?', " ", full)
+    return bool(re.search(r"\bnoreturn\b", no_quotes))
+
+
 def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
     """Extract a single straight-line scalar function from LLVM IR text (fail-closed)."""
     validate_c_identifier(fn_name, "fn_name")
+    attr_groups = _parse_attr_groups(ll_text)
     header_re = re.compile(
-        rf"^define\s+.*?@(?:\"{re.escape(fn_name)}\"|{re.escape(fn_name)})\s*\(([^)]*)\)[^{{]*\{{\s*$"
+        rf"^define\s+.*?@(?:\"{re.escape(fn_name)}\"|{re.escape(fn_name)})\s*\(([^)]*)\)([^{{]*)\{{\s*$"
     )
     lines = ll_text.splitlines()
     start_idx = -1
     ret_width = 0
     ret_noundef = False
     ret_range: tuple[int, int] | None = None
+    ret_noreturn = False
     params_raw = ""
     for i, line in enumerate(lines):
         m = header_re.match(line)
         if m:
             start_idx = i
             params_raw = m.group(1).strip()
+            trailing_attrs = m.group(2).strip()
+            ret_noreturn = _check_fn_trailing_attrs(trailing_attrs, attr_groups, fn_name)
             before_at = line.split(f"@{fn_name}", 1)[0].split(f'@"{fn_name}"', 1)[0]
             # Parse optional `range(iW lo, hi)` return attribute before splitting whitespace tokens
             m_rng = re.search(r"\brange\(\s*(i\d+)\s+(-?\d+)\s*,\s*(-?\d+)\s*\)", before_at)
@@ -176,6 +208,7 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
         ret_width=ret_width,
         ret_noundef=ret_noundef,
         ret_range=ret_range,
+        ret_noreturn=ret_noreturn,
         params=params,
         body_lines=body,
     )
@@ -260,6 +293,9 @@ def _encode_fn_smt2(fn: ParsedFn, prefix: str, shared_args: list[tuple[str, int]
             if rw != fn.ret_width:
                 raise UnsupportedIR(f"ret width i{rw} != declared i{fn.ret_width}")
             ret_val, ret_pois = resolve(m_ret.group(2), rw)
+            if fn.ret_noreturn:
+                # Returning from a `noreturn` function is immediate UB per LLVM LangRef
+                ub_terms.append("true")
             seen_ret = True
             continue
 
