@@ -16,7 +16,7 @@
     "default_root": "/Users/tk/work/pulse-equiv",
     "env_override": "PULSE_EQUIV_ROOT",
     "expected_version": "pequiv 0.4.1",
-    "expected_git_commit": "d9853f3d570e982dc3b76ce35f0588ac2570508d",
+    "expected_git_commit": "c87a4b1c69c66da2d655a1fe3c0a98f241f7d534",
     "binaries": {
       "pequiv": {
         "relpath": "build/pequiv",
@@ -25,6 +25,10 @@
       "pair-checker": {
         "relpath": "build/pair-checker",
         "sha256": "625d86afdbf787383e899b21bd390b297f4461a785558b8aff0b1a14d467072f"
+      },
+      "span-checker": {
+        "relpath": "build/span-checker",
+        "sha256": "8e96a68e0d91e491fb669a288cebb49e8f9ebed3a33e87022291a078e6eaa810"
       }
     }
   },

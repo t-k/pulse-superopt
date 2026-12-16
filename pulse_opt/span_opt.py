@@ -1,0 +1,320 @@
+"""Phase 2: Automatic arbitrary-length early-exit loop SIMD synthesis & Span induction proof."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .g1_synth import CandidateSpec, synthesize_candidates
+from .ir_pipeline import validate_c_identifier
+from .toolchain import Toolchain
+
+SPAN_RESULT_SCHEMA = "popt-span-result-v1"
+SPAN_COMPILER = "/usr/bin/clang"
+SPAN_TARGET_TRIPLE = "arm64-apple-macos14"
+
+
+def extract_span_loop_truth_table(
+    source_path: Path,
+    fn_name: str,
+    tc: Toolchain,
+    include_dirs: list[Path] | None = None,
+) -> tuple[int, set[int]]:
+    """Evaluate `bool (const uint8_t *p, size_t n)` on empty input and 256 1-byte inputs.
+
+    Enforces at compile time that `fn_name` actually returns `_Bool` (rejecting non-bool
+    integer return functions that would silently truncate). Uses the same compiler as IR emission.
+    """
+    validate_c_identifier(fn_name, "fn_name")
+    probe_c = (
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "int main(void) {\n"
+        "  uint8_t b = 0;\n"
+        f"  _Static_assert(_Generic({fn_name}(&b, 0), _Bool: 1, default: 0), \"span target must return bool\");\n"
+        f"  printf(\"%u\\n\", (unsigned)({fn_name}(&b, 0) ? 1U : 0U));\n"
+        "  for (unsigned x = 0; x < 256U; x++) {\n"
+        "    b = (uint8_t)x;\n"
+        f"    printf(\"%u\\n\", (unsigned)({fn_name}(&b, 1) ? 1U : 0U));\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="popt-span-probe-") as tmp_str:
+        tmp = Path(tmp_str)
+        src_c = tmp / "probe.c"
+        bin_p = tmp / "probe"
+        src_c.write_text(probe_c, encoding="utf-8")
+        inc_flags = [f"-I{source_path.resolve().parent}"]
+        for d in include_dirs or []:
+            inc_flags.append(f"-I{d.resolve()}")
+        cmd = [
+            SPAN_COMPILER,
+            "-std=c11",
+            "-target",
+            SPAN_TARGET_TRIPLE,
+            "-O2",
+            "-fno-strict-aliasing",
+            *inc_flags,
+            "-include",
+            str(source_path.resolve()),
+            str(src_c),
+            "-o",
+            str(bin_p),
+        ]
+        subprocess.run(cmd, check=True, timeout=30)
+        out = subprocess.check_output([str(bin_p)], text=True, timeout=10)
+
+    vals = [int(x) for x in out.strip().splitlines()]
+    if len(vals) != 257:
+        raise RuntimeError(f"expected 257 probe values, got {len(vals)}")
+    empty_ret = vals[0]
+    hit_set = {b for b, v in enumerate(vals[1:]) if v != empty_ret}
+    return empty_ret, hit_set
+
+
+def _build_scalar_byte_cond(hit_set: set[int]) -> str:
+    """Emit compact C boolean expression for `b in hit_set` used in the 1-byte tail loop."""
+    if not hit_set:
+        return "0"
+    ordered = sorted(hit_set)
+    ivs: list[tuple[int, int]] = []
+    lo = hi = ordered[0]
+    for b in ordered[1:]:
+        if b == hi + 1:
+            hi = b
+        else:
+            ivs.append((lo, hi))
+            lo = hi = b
+    ivs.append((lo, hi))
+    parts: list[str] = []
+    for a, b in ivs:
+        if a == b:
+            parts.append(f"(b == {a}U)")
+        elif a == 0:
+            parts.append(f"(b <= {b}U)")
+        elif b == 255:
+            parts.append(f"(b >= {a}U)")
+        else:
+            parts.append(f"(b >= {a}U && b <= {b}U)")
+    return " || ".join(parts)
+
+
+def build_span_candidate_c(
+    cand: CandidateSpec,
+    empty_ret: int,
+    hit_set: set[int],
+    fn_name: str = "pulse_opt_span_cand",
+) -> str:
+    """Wrap a 16-byte presence kernel in the verified 2-cut Span template (16B main + 1B tail)."""
+    validate_c_identifier(fn_name, "fn_name")
+    tail_cond = _build_scalar_byte_cond(hit_set)
+    ret_hit = "false" if empty_ret == 1 else "true"
+    ret_done = "true" if empty_ret == 1 else "false"
+    return (
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        f"{cand.c_code}\n"
+        f"static inline bool {fn_name}(const uint8_t *p, size_t len) {{\n"
+        "  size_t pos = 0U;\n"
+        "  while (len - pos >= 16U) {\n"
+        "    if (pulse_opt_cand(p + pos) != 0U) {\n"
+        f"      return {ret_hit};\n"
+        "    }\n"
+        "    pos += 16U;\n"
+        "  }\n"
+        "  while (pos < len) {\n"
+        "    uint8_t b = p[pos];\n"
+        f"    if ({tail_cond}) {{\n"
+        f"      return {ret_hit};\n"
+        "    }\n"
+        "    pos++;\n"
+        "  }\n"
+        f"  return {ret_done};\n"
+        "}\n"
+    )
+
+
+def _emit_span_ll(
+    source_path: Path,
+    fn_name: str,
+    out_ll: Path,
+    tc: Toolchain,
+    include_dirs: list[Path] | None = None,
+) -> None:
+    """Emit Span-compatible LLVM IR via pulse-equiv's verified `scripts/emit-span-ir.sh`."""
+    validate_c_identifier(fn_name, "fn_name")
+    emit_script = tc.pulse_equiv_root / "scripts" / "emit-span-ir.sh"
+    if not emit_script.is_file():
+        raise FileNotFoundError(f"emit-span-ir.sh not found: {emit_script}")
+    cmd = [
+        "bash",
+        str(emit_script),
+        "--source",
+        str(source_path.resolve()),
+        "--fn",
+        fn_name,
+        "--target",
+        SPAN_TARGET_TRIPLE,
+        "-o",
+        str(out_ll),
+    ]
+    for d in include_dirs or []:
+        cmd.extend(["--include-dir", str(d.resolve())])
+    import os as _os
+
+    env = dict(_os.environ)
+    env["PEQUIV_CC"] = SPAN_COMPILER
+    subprocess.run(cmd, env=env, check=True, timeout=30)
+
+
+def suggest_span_loop(
+    source_path: Path,
+    fn_name: str,
+    tc: Toolchain,
+    out_dir: Path | None = None,
+    include_dirs: list[Path] | None = None,
+    max_verify: int = 2,
+    force: bool = False,
+) -> dict:
+    validate_c_identifier(fn_name, "fn_name")
+    src_resolved = source_path.resolve()
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    if not bundle_tool.is_file():
+        raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
+
+    if out_dir is not None:
+        if out_dir.is_symlink():
+            raise RuntimeError(f"refusing symlink out_dir: {out_dir}")
+        out_dir = out_dir.parent.resolve() / out_dir.name
+        if out_dir.exists() and not force:
+            raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
+
+    empty_ret, hit_set = extract_span_loop_truth_table(src_resolved, fn_name, tc, include_dirs)
+    raw_cands = synthesize_candidates("any_true", hit_set, fn_name="pulse_opt_cand")
+
+    with tempfile.TemporaryDirectory(prefix="popt-span-suggest-") as tmp_str:
+        tmp = Path(tmp_str)
+        lhs_ll = tmp / "lhs.ll"
+        _emit_span_ll(src_resolved, fn_name, lhs_ll, tc, include_dirs)
+
+        stage_dir = tmp / "stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        verified: list[dict] = []
+
+        for idx, cand in enumerate(raw_cands):
+            if len(verified) >= max_verify:
+                break
+            cand_c = build_span_candidate_c(cand, empty_ret, hit_set, fn_name="pulse_opt_span_cand")
+            c_hdr = tmp / f"cand_{idx}.h"
+            c_hdr.write_text(cand_c, encoding="utf-8")
+            rhs_ll = tmp / f"rhs_{idx}.ll"
+            _emit_span_ll(c_hdr, "pulse_opt_span_cand", rhs_ll, tc, include_dirs)
+
+            b_rel = f"span_bundle_{idx:02d}_{cand.name}"
+            b_dir = stage_dir / b_rel
+            p_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(bundle_tool),
+                    "--root",
+                    str(tc.pulse_equiv_root),
+                    "prove-span",
+                    "--a",
+                    str(rhs_ll),
+                    "pequiv_entry",
+                    "--b",
+                    str(lhs_ll),
+                    "pequiv_entry",
+                    "--auto-synth",
+                    "--emit-bundle",
+                    str(b_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if p_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in p_res.stdout:
+                continue
+
+            r_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(bundle_tool),
+                    "--root",
+                    str(tc.pulse_equiv_root),
+                    "replay-span",
+                    "--bundle",
+                    str(b_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_res.returncode != 0 or "verdict: Equal (replayed, len < 2^63)" not in r_res.stdout:
+                shutil.rmtree(b_dir, ignore_errors=True)
+                continue
+
+            patch_rel = f"span_candidate_{idx:02d}_{cand.name}.h"
+            (stage_dir / patch_rel).write_text(cand_c, encoding="utf-8")
+            verified.append(
+                {
+                    "name": cand.name,
+                    "template": cand.template,
+                    "reduction": cand.reduction,
+                    "proof_verdict": "Equal (checked+replayed, every length < 2^63)",
+                    "bundle_dir": str(out_dir / b_rel) if out_dir else None,
+                    "patch_file": str(out_dir / patch_rel) if out_dir else None,
+                }
+            )
+
+        result = {
+            "schema": SPAN_RESULT_SCHEMA,
+            "compiler": SPAN_COMPILER,
+            "target_triple": SPAN_TARGET_TRIPLE,
+            "source": str(src_resolved),
+            "fn": fn_name,
+            "empty_ret": empty_ret,
+            "hit_set_size": len(hit_set),
+            "length_contract": "len < 2^63 (initialized buffer)",
+            "verified_candidates": verified,
+        }
+
+        if out_dir is not None:
+            (stage_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            pub_stage = Path(tempfile.mkdtemp(prefix=".tmp-popt-span-", dir=str(out_dir.parent)))
+            pub_stage.rmdir()
+            shutil.copytree(stage_dir, pub_stage)
+            try:
+                if not force:
+                    if out_dir.exists() or out_dir.is_symlink():
+                        raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
+                    pub_stage.rename(out_dir)
+                else:
+                    if out_dir.is_symlink():
+                        raise RuntimeError(f"refusing to replace symlink: {out_dir}")
+                    if out_dir.exists():
+                        backup = Path(tempfile.mkdtemp(prefix=".old-popt-span-", dir=str(out_dir.parent)))
+                        backup.rmdir()
+                        out_dir.rename(backup)
+                        try:
+                            pub_stage.rename(out_dir)
+                        except Exception:
+                            backup.rename(out_dir)
+                            raise
+                        shutil.rmtree(backup, ignore_errors=True)
+                    else:
+                        pub_stage.rename(out_dir)
+            except Exception:
+                shutil.rmtree(pub_stage, ignore_errors=True)
+                raise
+
+    return result

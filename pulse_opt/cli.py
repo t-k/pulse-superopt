@@ -14,6 +14,7 @@ from .bench import confirm_bench_dir
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel
 from .pal_contract import PalContract, PalContractError, load_pal_contract
+from .span_opt import suggest_span_loop
 from .toolchain import load_toolchain
 
 RESULT_SCHEMA = "popt-result-v1"
@@ -346,6 +347,43 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_suggest_span(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    result = suggest_span_loop(
+        source_path=Path(args.source),
+        fn_name=args.fn,
+        tc=tc,
+        out_dir=Path(args.out) if args.out else None,
+        include_dirs=inc_dirs,
+        max_verify=args.max_verify,
+        force=args.force,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"Span Target: {args.fn} (cpu={tc.cpu}, |S|={result['hit_set_size']})")
+    if not result["verified_candidates"]:
+        print("Result: no verified arbitrary-length SIMD candidates found.")
+    else:
+        for w in result["verified_candidates"]:
+            print(f"  VERIFIED {w['name']}: [{w['proof_verdict']}]")
+    return 0
+
+
+def cmd_replay_span(args: argparse.Namespace) -> int:
+    tc = load_toolchain()
+    tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    if not tool.is_file():
+        print(f"error: pequiv-bundle.py not found at {tool}", file=sys.stderr)
+        return 4
+    res = subprocess.run(
+        [sys.executable, str(tool), "--root", str(tc.pulse_equiv_root), "replay-span", "--bundle", args.bundle],
+        check=False,
+    )
+    return res.returncode
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -396,6 +434,22 @@ def main(argv: list[str] | None = None) -> int:
     p_rep = sub.add_parser("replay", help="Replay a pequiv-bundle-v1 proof bundle without any SAT solver")
     p_rep.add_argument("--bundle", required=True)
 
+    p_sspan = sub.add_parser(
+        "suggest-span",
+        help="Automatically SIMD-vectorize an arbitrary-length early-exit loop with F* Span induction proof",
+    )
+    p_sspan.add_argument("source", help="Path to C source or header containing `(const uint8_t *p, size_t n)` loop")
+    p_sspan.add_argument("--fn", required=True)
+    p_sspan.add_argument("--cpu", default=None)
+    p_sspan.add_argument("--max-verify", type=int, default=1)
+    p_sspan.add_argument("-I", "--include", action="append", default=[])
+    p_sspan.add_argument("--out", default=None)
+    p_sspan.add_argument("--force", action="store_true")
+    p_sspan.add_argument("--json", action="store_true")
+
+    p_rspan = sub.add_parser("replay-span", help="Replay a pequiv-span-bundle-v1 without any SAT solver")
+    p_rspan.add_argument("--bundle", required=True)
+
     p_bnc = sub.add_parser("bench", help="Run independent hardware confirmation benchmarks for suggest output")
     p_bnc.add_argument("dir", help="Output directory produced by `pulse-opt suggest --out`")
     p_bnc.add_argument("--confirm", action="store_true", help="Run full confirmation protocol (35+ blocks)")
@@ -409,6 +463,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_inspect(args)
     if args.cmd == "suggest":
         return cmd_suggest(args)
+    if args.cmd == "suggest-span":
+        return cmd_suggest_span(args)
+    if args.cmd == "replay-span":
+        return cmd_replay_span(args)
     if args.cmd == "bench":
         return cmd_bench(args)
     return cmd_replay(args)

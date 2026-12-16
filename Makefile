@@ -25,6 +25,7 @@ test: doctor verify-formal
 	$(PYTHON) test/test_g1_suggest.py
 	$(PYTHON) test/test_pal_contract.py
 	$(PYTHON) test/test_precond_opt.py
+	$(PYTHON) test/test_span_phase2.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)
