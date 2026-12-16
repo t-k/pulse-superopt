@@ -15,7 +15,7 @@ from .bench import confirm_bench_dir
 from .build_driver import parse_duration, run_build_driver
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
 from .checker_setup import setup_checkers
-from .egraph import EGraph, expr_vars, parse_expr
+from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel, validate_c_identifier
 from .k2_store import (
@@ -494,16 +494,17 @@ def cmd_egraph(args: argparse.Namespace) -> int:
         eg = EGraph(width=args.width)
         root = eg.add_expr(expr)
         k2_applied = 0
+        rw_rules: list[tuple] = []
         if getattr(args, "k2_store", None):
-            rw_rules = [
-                (parse_expr(r.lhs_expr), parse_expr(r.rhs_expr))
-                for r in load_rewrite_rules(Path(args.k2_store), require_exists=True)
-                if r.width == args.width and not r.preconds
-            ]
+            for r in load_rewrite_rules(Path(args.k2_store), require_exists=True):
+                if r.width == args.width and not r.preconds:
+                    lhs_p, rhs_p = parse_expr(r.lhs_expr), parse_expr(r.rhs_expr)
+                    if expr_vars(rhs_p).issubset(expr_vars(lhs_p)):
+                        rw_rules.append((lhs_p, rhs_p))
             if rw_rules:
                 k2_applied = eg.apply_proved_rules(rw_rules)
         iters = eg.saturate(max_iters=args.max_iters)
-        if getattr(args, "k2_store", None) and rw_rules:
+        if rw_rules:
             k2_applied += eg.apply_proved_rules(rw_rules)
         cost, best = eg.extract_best(root)
         lhs_c = expr.to_c(width=args.width)
@@ -533,11 +534,7 @@ def cmd_egraph(args: argparse.Namespace) -> int:
 
         ctype = "uint64_t" if args.width == 64 else "uint32_t"
         sig_c = ", ".join(f"{ctype} {p}" for p in internal_params)
-        helpers_c = (
-            "#include <stdint.h>\n"
-            f"static inline {ctype} _popt_rol({ctype} x, {ctype} s) {{ unsigned sh = (unsigned)(s & {args.width - 1}U); return sh == 0U ? x : ({ctype})((x << sh) | (x >> ({args.width}U - sh))); }}\n"
-            f"static inline {ctype} _popt_ror({ctype} x, {ctype} s) {{ unsigned sh = (unsigned)(s & {args.width - 1}U); return sh == 0U ? x : ({ctype})((x >> sh) | (x << ({args.width}U - sh))); }}\n"
-        )
+        helpers_c = f"#include <stdint.h>\n{C_BV_HELPERS}"
         with tempfile.TemporaryDirectory(prefix="popt-eg-bu-") as bu_tmp:
             bp = Path(bu_tmp)
             for tag, body in (("lhs", lhs_c_int), ("rhs", rhs_c_int)):

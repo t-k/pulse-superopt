@@ -265,7 +265,10 @@ def suggest_span_loop(
             c_hdr = tmp / f"cand_{idx}.h"
             c_hdr.write_text(cand_c, encoding="utf-8")
             rhs_ll = tmp / f"rhs_{idx}.ll"
-            _emit_span_ll(c_hdr, "pulse_opt_span_cand", rhs_ll, tc, include_dirs)
+            try:
+                _emit_span_ll(c_hdr, "pulse_opt_span_cand", rhs_ll, tc, include_dirs)
+            except (subprocess.SubprocessError, OSError):
+                continue
 
             b_rel = f"span_bundle_{idx:02d}_{cand.name}"
             b_dir = stage_dir / b_rel

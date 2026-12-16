@@ -43,6 +43,11 @@ test: doctor verify-formal
 	$(PYTHON) test/test_r1_refine.py
 	$(PYTHON) test/test_unit_pure.py
 	$(PYTHON) test/test_v02_features.py
+	$(PYTHON) test/test_v03_replay_reprove.py
+	$(PYTHON) test/test_v03_lut_avx2.py
+	$(PYTHON) test/test_v03_span_general.py
+	$(PYTHON) test/test_v03_build_upgrade.py
+	$(PYTHON) test/test_v03_k2_rewrite.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

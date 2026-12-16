@@ -201,6 +201,42 @@ def main() -> int:
                 )
                 assert r_syn.returncode == 0, f"DRIVER_TEMPLATE syntax error (step={step_b}): {r_syn.stderr}{r_syn.stdout}"
 
+    # 8. v0.3 review regression guards: use-site operator precedence, reprove ancestor guard, K2 running average
+    from pulse_opt.build_driver import _patch_use_site_calls
+    from pulse_opt.reprove import reprove_bundle
+    from pulse_opt.toolchain import load_toolchain
+
+    try:
+        _patch_use_site_calls(
+            "int f(const uint8_t *p) { return first_non_ascii16(p) != 16 + k; }",
+            "first_non_ascii16",
+            "ne16",
+            "static inline uint32_t pulse_opt_cand(const uint8_t *p) { return 0U; }",
+        )
+        raise AssertionError("must not rewrite `fn(p) != 16 + k`")
+    except ValueError:
+        pass
+
+    patched_ok = _patch_use_site_calls(
+        "int f(const uint8_t *p) { if (first_non_ascii16(p) != 16U) return 1; return 0; }",
+        "first_non_ascii16",
+        "ne16",
+        "static inline uint32_t pulse_opt_cand(const uint8_t *p) { return 0U; }",
+    )
+    assert "_popt_fused_first_non_ascii16_ne16(p) != 0U" in patched_ok
+
+    # Golden bundle completeness check (manifest + a.ll + b.ll + proof.lrat must all be tracked)
+    gb = REPO / "verification" / "golden_bundles" / "pair_ascii16_swar"
+    for fname in ("manifest.json", "a.ll", "b.ll", "proof.lrat"):
+        assert (gb / fname).is_file(), f"golden bundle missing {fname}"
+
+    # reprove must reject ancestor output directory even with force=True
+    try:
+        reprove_bundle(gb, gb.parent, load_toolchain(), force=True)
+        raise AssertionError("reprove must reject ancestor out_dir")
+    except ValueError as exc:
+        assert "overlap" in str(exc).lower()
+
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0
 

@@ -213,14 +213,18 @@ def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) ->
 _USE_SITE_CALL_OPS: dict[str, tuple[str, str]] = {
     "ne16": (r"!=", r"16(?:[uUlL]{0,3})?"),
     "eq16": (r"==", r"16(?:[uUlL]{0,3})?"),
-    "lt16": (r"<", r"16(?:[uUlL]{0,3})?"),
+    "lt16": (r"<", r"16[uU](?:[lL]{0,2})?"),
     "ne0": (r"!=", r"0(?:[uUlL]{0,3})?"),
     "eq0": (r"==", r"0(?:[uUlL]{0,3})?"),
 }
 
 
 def _patch_use_site_calls(src_text: str, fn_name: str, use_site: str, cand_c_code: str) -> str:
-    """Inject a verified fused helper `_popt_fused_<fn>_<use_site>` and rewrite matching call-site comparisons."""
+    """Inject a verified fused helper `_popt_fused_<fn>_<use_site>` and rewrite standalone call-site comparisons.
+
+    Enforces operator-precedence boundaries on both sides of the comparison so expressions such as
+    `fn(p) != 16 + x` or `obj.fn(p) != 16` are never mis-rewritten.
+    """
     if use_site not in _USE_SITE_CALL_OPS:
         raise ValueError(f"unsupported use_site for call-site patching: {use_site!r}")
     op_re, rhs_re = _USE_SITE_CALL_OPS[use_site]
@@ -228,13 +232,26 @@ def _patch_use_site_calls(src_text: str, fn_name: str, use_site: str, cand_c_cod
     masked = _mask_c_comments_and_strings(src_text)
 
     call_pat = re.compile(rf"\b{re.escape(fn_name)}\s*\(")
-    cmp_pat = re.compile(rf"\s*{op_re}\s*{rhs_re}\b")
+    cmp_pat = re.compile(rf"\s*{op_re}\s*{rhs_re}(?=\s*(?:[),;?:]|&&|\|\||$))")
     spans: list[tuple[int, int, str]] = []
     pos = 0
     while True:
         m = call_pat.search(masked, pos)
         if not m:
             break
+        # Reject member access (`a.fn`, `a->fn`) or higher-precedence prefix ops (`!fn(p) != 16`, `~fn(p) != 16`, `+`, `-`, `*`, `/`, `&`, `|`, `^`)
+        prev_idx = m.start() - 1
+        while prev_idx >= 0 and masked[prev_idx].isspace():
+            prev_idx -= 1
+        if prev_idx >= 0:
+            prev_ch = masked[prev_idx]
+            two_prev = masked[max(0, prev_idx - 1) : prev_idx + 1]
+            if prev_ch in (".", "!", "~", "+", "-", "*", "/", "%", "^") or two_prev == "->":
+                pos = m.end()
+                continue
+            if prev_ch in ("&", "|") and two_prev not in ("&&", "||"):
+                pos = m.end()
+                continue
         open_p = m.end() - 1
         depth = 0
         end_p = -1
@@ -258,7 +275,7 @@ def _patch_use_site_calls(src_text: str, fn_name: str, use_site: str, cand_c_cod
             pos = end_p + 1
 
     if not spans:
-        raise ValueError(f"no call-site pattern `{fn_name}(...)` matching {use_site} found")
+        raise ValueError(f"no standalone call-site pattern `{fn_name}(...)` matching {use_site} found")
 
     out = src_text
     for s_start, s_end, arg_text in reversed(spans):
@@ -281,9 +298,10 @@ def _quick_perf_gate(
     tc: Toolchain,
     work_dir: Path,
 ) -> tuple[bool, str]:
-    """Run a fast ABBA/BAAB hardware sanity gate; reject candidate if statistically slower (LOSS) or MISMATCH."""
-    if tc.arch != ("x86_64" if os.uname().machine.lower() in ("x86_64", "amd64") else "aarch64"):
-        return True, "cross_arch_skipped"
+    """Run an ABBA/BAAB hardware confirmation gate; fail closed on cross-arch, regression, or INCONCLUSIVE."""
+    host_arch = "x86_64" if os.uname().machine.lower() in ("x86_64", "amd64") else "aarch64"
+    if tc.arch != host_arch:
+        return False, "perf_cross_arch_unavailable"
     safe_byte = next((b for b in range(0x41, 0x7F) if b not in hit_set), 0x41)
     hit_byte = next(iter(sorted(hit_set)), 0x80)
     lhs_expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
@@ -307,9 +325,11 @@ def _quick_perf_gate(
     if r_res.timed_out or r_res.returncode != 0:
         return False, f"perf_run_failed(rc={r_res.returncode})"
     stats = _analyze_tsv(r_res.stdout, seed=1337)
-    if stats.get("status") == "LOSS":
-        return False, f"perf_loss({stats.get('speedup_pct', 0.0):+.2f}%)"
-    return True, f"{stats.get('status')}({stats.get('speedup_pct', 0.0):+.2f}%)"
+    status = stats.get("status", "INCONCLUSIVE")
+    ci_hi = float(stats.get("ci95_hi_pct", -100.0))
+    if status == "INCONCLUSIVE" or ci_hi < 0.0:
+        return False, f"perf_rejected({status}, ci95_hi={ci_hi:+.2f}%)"
+    return True, f"{status}({stats.get('speedup_pct', 0.0):+.2f}%)"
 
 
 def _toolchain_fingerprint(tc: Toolchain) -> str:
@@ -740,6 +760,31 @@ def run_build_driver(
                             except Exception:
                                 proof_ok = False
                         if proof_ok:
+                            if require_perf and not cached.get("perf_verified"):
+                                p_ok, _p_note = _quick_perf_gate(
+                                    src_shadow,
+                                    fn_name,
+                                    use_site,
+                                    str(cached.get("c_code", "")),
+                                    {0x80},
+                                    width_bytes,
+                                    eff_includes,
+                                    tc,
+                                    fn_tmp,
+                                )
+                                if not p_ok:
+                                    decisions.append(
+                                        BuildDecision(
+                                            fn_name,
+                                            use_site,
+                                            "perf_rejected",
+                                            cached["candidate"],
+                                            int(cached["insn_delta"]),
+                                            int(cached["bytes_delta"]),
+                                            str(b_dir),
+                                        )
+                                    )
+                                    continue
                             try:
                                 if use_site == "none":
                                     cur_text = _replace_c_function_body(cur_text, fn_name, cached["c_code"])
@@ -911,6 +956,7 @@ def run_build_driver(
                             "objective": objective,
                             "evidence": evidence,
                             "width_bytes": width_bytes,
+                            "perf_verified": bool(require_perf),
                             "candidate": w_cand.name,
                             "c_code": w_cand.c_code,
                             "insn_delta": insn_delta,

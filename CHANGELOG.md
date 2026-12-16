@@ -5,6 +5,31 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-16
+
+### Added
+- **Pinned verifier setup, golden proof bundle, and solver-free `reprove`** (`pulse_opt/checker_setup.py`, `pulse_opt/reprove.py`):
+  - `pulse-opt setup-checkers`: downloads and SHA-256 verifies pinned `PulseEquiv v0.5.0` binaries (`linux-x86_64`, `macos-arm64`) with strict tar traversal/symlink rejection and staged layout checks, auto-discovered by `toolchain.py`.
+  - `pulse-opt reprove`: re-proves existing `pequiv-bundle-v1` / `pequiv-span-bundle-v1` bundles directly from `a.ll`/`b.ll` (preserving existing `cert.fst` when present) without re-searching, rejecting overlapping/ancestor output paths and symlinked IRs.
+  - Tracked golden proof bundle (`verification/golden_bundles/pair_ascii16_swar`) and reusable `.github/actions/replay-bundles` Composite Action.
+- **Arbitrary byte-set LUT & pure AVX2 32B synthesis** (`pulse_opt/g1_synth.py`, `pulse_opt/outbuf_opt.py`):
+  - AArch64 simdjson-style 2-nibble NEON TBL bitmask LUT (`solve_two_nibble_lut`, `vtstq_u8(tbl(lo), tbl(hi))`) for arbitrary byte sets up to 8 row patterns.
+  - Arbitrary x86-64 unsigned interval synthesis `[lo, hi]` across SSE2, AVX2, and AVX-512 (`[a-z]`, `isxdigit`, `isalnum`).
+  - Pure AVX2 32-byte synthesis (`x86_avx2_ymm32__movemask`, `avx512_insns == 0`, gated to AVX2-capable CPUs such as `x86-64-v3`).
+  - New output-buffer SIMD transform families: `low_nibble_lut16` / `high_nibble_lut16` (NEON `vqtbl1q_u8`, e.g. hex encoding) and `multi_range_add` (up to 4 disjoint ranges, e.g. `swapcase` 238->16 insns on M5 Max, 214->13 insns on Zen 5).
+- **Generalized Span induction** (`pulse_opt/span_opt.py`, `pulse_opt/pal_contract.py`):
+  - Cross-architecture Span synthesis for both AArch64 and x86-64 (`--bytes 16|32`, `len < 2^63` F\* Span proof + solver-free replay).
+  - PGS v3 `len_kind: "param"` region contract parsing (`ParamRegion`) and `suggest-span --pgs-cert` validation.
+- **Drop-in `pulse-opt build` real-world upgrades** (`pulse_opt/build_driver.py`):
+  - Automatic use-site fusion call-site patching (`--target-fn fn:ne16|eq16|lt16|ne0|eq0`) with strict operator-precedence boundary checks.
+  - Wide kernel support (`--bytes 16|32|64`), `--evidence pal-derived --pgs-cert`, and fail-closed `--require-perf` hardware confirmation gate (applied on both synthesis and cache-hit paths).
+- **K2 proved conditional rewrite rules & E-Graph Backend-Undo** (`pulse_opt/k2_store.py`, `pulse_opt/egraph.py`):
+  - `pulse-opt k2-prove-rule`: proves unconditional or PGS-precondition-guarded bitvector rewrite rules via F\* LRAT + solver-free replay, with optional `--verify-precond-necessity` (distinguishing explicit `NotEqual` counterexamples from tool errors) and strict `validate_params` + bound-variable checks.
+  - `pulse-opt egraph --k2-store`: applies proved rewrite rules via structural e-matching and reports real `clang -O3` `backend_undo`, `insn_delta`, and `code_bytes_delta`.
+
+### Fixed
+- `pulse_opt/k2_store.py`: track exact `total_insn_delta` and `samples` for `avg_insn_delta` instead of last-write-wins or stepwise rounding drift.
+
 ## [0.2.1] - 2026-12-16
 
 ### Fixed
@@ -46,6 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Statistical hardware confirmation** (`bench --confirm`): ABBA/BAAB interleaved benchmarking with bootstrap CI and Linux `perf_event_open` hardware counter support (`pulse_opt/data/perf_linux.h`).
 - **R1 directional refinement miter** (`refine`): `PEquiv.Refine.fst`-aligned QF\_BV miter (`unsat` checkable with standalone `z3 -smt2`).
 
+[0.3.0]: https://github.com/t-k/pulse-superopt/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/t-k/pulse-superopt/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/t-k/pulse-superopt/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/t-k/pulse-superopt/compare/v0.1.0...v0.1.1

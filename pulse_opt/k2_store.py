@@ -19,8 +19,8 @@ import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .cegis_plug import _run_bounded, publish_bundle_dir
-from .egraph import Expr, expr_vars, parse_expr
+from .cegis_plug import _run_bounded, publish_bundle_dir, validate_params
+from .egraph import C_BV_HELPERS, Expr, expr_vars, parse_expr
 from .g1_synth import CandidateSpec, synthesize_candidates
 from .pal_contract import ScalarPrecond
 from .precond_prove import prove_guarded_u32_pair
@@ -43,6 +43,11 @@ class K2Rule:
     origin_fn: str
     avg_insn_delta: int
     samples: int = 1
+    total_insn_delta: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.total_insn_delta is None:
+            object.__setattr__(self, "total_insn_delta", self.avg_insn_delta * self.samples)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -138,6 +143,9 @@ def _validate_rule_dict(item: object) -> K2Rule:
     samples = item.get("samples", 1)
     if not isinstance(samples, int) or isinstance(samples, bool) or samples < 1:
         raise ValueError(f"K2 samples must be a positive int, got {samples!r}")
+    total_delta = item.get("total_insn_delta", delta * samples)
+    if not isinstance(total_delta, int) or isinstance(total_delta, bool):
+        raise ValueError(f"K2 total_insn_delta must be an int, got {total_delta!r}")
     return K2Rule(
         rule_id=item["rule_id"],
         arch=item["arch"],
@@ -148,6 +156,7 @@ def _validate_rule_dict(item: object) -> K2Rule:
         origin_fn=item["origin_fn"],
         avg_insn_delta=delta,
         samples=samples,
+        total_insn_delta=total_delta,
     )
 
 
@@ -238,24 +247,25 @@ _PRECOND_RE = re.compile(
 )
 
 
-def _precond_to_c(cond: str, valid_params: set[str], width: int) -> str:
+def _precond_to_c(cond: str, var_map: dict[str, str], width: int) -> str:
     m = _PRECOND_RE.match(cond)
     if not m:
         raise ValueError(f"invalid precondition syntax (expected `<param> <op> <const|param>`): {cond!r}")
     lhs, op, rhs = m.group(1), m.group(2), m.group(3)
-    if lhs not in valid_params:
+    if lhs not in var_map:
         raise ValueError(f"unknown parameter in precondition: {lhs!r}")
+    lhs_c = var_map[lhs]
     if rhs[0].isalpha() or rhs[0] == "_":
-        if rhs not in valid_params:
+        if rhs not in var_map:
             raise ValueError(f"unknown RHS parameter in precondition: {rhs!r}")
-        rhs_c = rhs
+        rhs_c = var_map[rhs]
     else:
         val = int(rhs, 0)
         max_v = (1 << width) - 1
         if val < 0 or val > max_v:
             raise ValueError(f"precondition constant out of {width}-bit range: {rhs!r}")
         rhs_c = f"{val}ULL" if width == 64 else f"{val}U"
-    return f"({lhs} {op} {rhs_c})"
+    return f"({lhs_c} {op} {rhs_c})"
 
 
 def _prove_conditional_expr_pair(
@@ -266,21 +276,20 @@ def _prove_conditional_expr_pair(
     preconds: list[str],
     tc: Toolchain,
     bundle_out: Path | None = None,
-) -> tuple[bool, str | None]:
-    """Prove `preconds => (lhs == rhs)` via PulseEquiv F* LRAT + solver-free replay."""
+) -> tuple[str, str | None]:
+    """Prove `preconds => (lhs == rhs)` via PulseEquiv F* LRAT + solver-free replay.
+
+    Returns `("equal", digest)` if proved+replayed, `("not_equal", None)` if a counterexample
+    was explicitly found by PulseEquiv, or `("error", None)` on compile/timeout/tool errors.
+    """
+    var_map = validate_params(params)
     ctype = "uint64_t" if width == 64 else "uint32_t"
     zero_lit = "0ULL" if width == 64 else "0U"
-    valid_p = set(params)
-    guard_parts = [_precond_to_c(c, valid_p, width) for c in preconds]
+    guard_parts = [_precond_to_c(c, var_map, width) for c in preconds]
     guard_c = f"  if (!({' && '.join(guard_parts)})) return {zero_lit};\n" if guard_parts else ""
-    sig = ", ".join(f"{ctype} {p}" for p in params)
-    helpers = (
-        "#include <stdint.h>\n"
-        f"static inline {ctype} _popt_rol({ctype} x, {ctype} s) {{ unsigned sh = (unsigned)(s & {width - 1}U); return sh == 0U ? x : ({ctype})((x << sh) | (x >> ({width}U - sh))); }}\n"
-        f"static inline {ctype} _popt_ror({ctype} x, {ctype} s) {{ unsigned sh = (unsigned)(s & {width - 1}U); return sh == 0U ? x : ({ctype})((x >> sh) | (x << ({width}U - sh))); }}\n"
-    )
-    a_c = f"{helpers}{ctype} popt_rule_fn({sig}) {{\n{guard_c}  return {lhs.to_c(width=width)};\n}}\n"
-    b_c = f"{helpers}{ctype} popt_rule_fn({sig}) {{\n{guard_c}  return {rhs.to_c(width=width)};\n}}\n"
+    sig = ", ".join(f"{ctype} {var_map[p]}" for p in params)
+    a_c = f"#include <stdint.h>\n{C_BV_HELPERS}{ctype} popt_rule_fn({sig}) {{\n{guard_c}  return {lhs.to_c(width=width, var_map=var_map)};\n}}\n"
+    b_c = f"#include <stdint.h>\n{C_BV_HELPERS}{ctype} popt_rule_fn({sig}) {{\n{guard_c}  return {rhs.to_c(width=width, var_map=var_map)};\n}}\n"
 
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
     with tempfile.TemporaryDirectory(prefix="popt-k2rule-") as tmp_str:
@@ -291,7 +300,7 @@ def _prove_conditional_expr_pair(
         for tag in ("a", "b"):
             r_cc = _run_bounded(base + ["-S", "-emit-llvm", str(tmp / f"{tag}.c"), "-o", str(tmp / f"{tag}.ll")], timeout=20)
             if r_cc.timed_out or r_cc.returncode != 0:
-                return False, None
+                return "error", None
         stage = tmp / "bundle"
         r_p = _run_bounded(
             [
@@ -315,21 +324,26 @@ def _prove_conditional_expr_pair(
             ],
             timeout=60,
         )
-        if r_p.timed_out or r_p.returncode != 0 or "verdict: Equal (checked)" not in r_p.stdout:
-            return False, None
-        env_ns = dict(os.environ)
-        env_ns["PATH"] = "/usr/bin:/bin"
-        r_v = _run_bounded(
-            [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(stage)],
-            env=env_ns,
-            timeout=30,
-        )
-        if r_v.timed_out or r_v.returncode != 0 or "verdict: Equal (replayed)" not in r_v.stdout:
-            return False, None
-        digest = json.loads((stage / "manifest.json").read_text(encoding="utf-8")).get("bundle_digest")
-        if bundle_out is not None:
-            publish_bundle_dir(stage, bundle_out, force=True)
-        return True, digest
+        if r_p.timed_out:
+            return "error", None
+        out_txt = r_p.stdout + "\n" + r_p.stderr
+        if r_p.returncode == 0 and "verdict: Equal (checked)" in out_txt:
+            env_ns = dict(os.environ)
+            env_ns["PATH"] = "/usr/bin:/bin"
+            r_v = _run_bounded(
+                [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(stage)],
+                env=env_ns,
+                timeout=30,
+            )
+            if r_v.timed_out or r_v.returncode != 0 or "verdict: Equal (replayed)" not in r_v.stdout:
+                return "error", None
+            digest = json.loads((stage / "manifest.json").read_text(encoding="utf-8")).get("bundle_digest")
+            if bundle_out is not None:
+                publish_bundle_dir(stage, bundle_out, force=True)
+            return "equal", digest
+        if "verdict: NotEqual" in out_txt or "NotEqual" in out_txt:
+            return "not_equal", None
+        return "error", None
 
 
 def prove_and_store_rewrite_rule(
@@ -347,26 +361,31 @@ def prove_and_store_rewrite_rule(
     """Prove a (possibly conditional) bitvector rewrite rule via F* LRAT and store in K2 store."""
     if width not in (32, 64):
         raise ValueError(f"width must be 32 or 64, got {width}")
+    validate_params(params)
     lhs = parse_expr(lhs_str)
     rhs = parse_expr(rhs_str)
-    used = expr_vars(lhs) | expr_vars(rhs)
+    lhs_vars = expr_vars(lhs)
+    rhs_vars = expr_vars(rhs)
+    used = lhs_vars | rhs_vars
     if not used.issubset(set(params)):
         raise ValueError(f"expression uses undeclared params: {sorted(used - set(params))}")
+    if not rhs_vars.issubset(lhs_vars):
+        raise ValueError(f"RHS introduces unbound variable(s) not present in LHS: {sorted(rhs_vars - lhs_vars)}")
 
     rid_raw = f"{width}|{','.join(params)}|{';'.join(preconds)}|{lhs_str}=>{rhs_str}"
     rid = "rw_" + hashlib.sha256(rid_raw.encode("utf-8")).hexdigest()[:16]
     b_out = (bundles_dir / rid) if bundles_dir is not None else None
-    ok, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out)
-    if not ok:
-        raise ValueError(f"rewrite rule could not be proved equal under F* LRAT: {lhs_str} => {rhs_str}")
+    status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out)
+    if status != "equal":
+        raise ValueError(f"rewrite rule could not be proved equal under F* LRAT ({status}): {lhs_str} => {rhs_str}")
 
     necessary = False
     if verify_precond_necessity and preconds:
         necessary = True
         for i in range(len(preconds)):
             dropped = preconds[:i] + preconds[i + 1 :]
-            ok_drop, _ = _prove_conditional_expr_pair(lhs, rhs, params, width, dropped, tc, bundle_out=None)
-            if ok_drop:
+            drop_status, _ = _prove_conditional_expr_pair(lhs, rhs, params, width, dropped, tc, bundle_out=None)
+            if drop_status != "not_equal":
                 necessary = False
                 break
 
@@ -449,9 +468,12 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
                 prev = existing.get(rid)
                 if prev is not None:
                     new_samples = prev.samples + 1
-                    avg_delta = round((prev.avg_insn_delta * prev.samples + delta) / new_samples)
+                    prev_total = prev.total_insn_delta if prev.total_insn_delta is not None else prev.avg_insn_delta * prev.samples
+                    new_total = prev_total + delta
+                    avg_delta = round(new_total / new_samples)
                 else:
                     new_samples = 1
+                    new_total = delta
                     avg_delta = delta
                 rule = K2Rule(
                     rule_id=rid,
@@ -463,6 +485,7 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
                     origin_fn=origin_fn,
                     avg_insn_delta=avg_delta,
                     samples=new_samples,
+                    total_insn_delta=new_total,
                 )
                 existing[rid] = rule
                 added.append(rule)

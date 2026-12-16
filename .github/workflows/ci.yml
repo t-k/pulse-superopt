@@ -68,6 +68,11 @@ jobs:
           PULSE_OPT_CLANG: /usr/bin/clang
         run: python3 test/test_r1_refine.py
 
+      - name: Verify pinned PulseEquiv setup-checkers (SHA-256)
+        run: |
+          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
+          /tmp/pe-ci/build/pequiv --version || true
+
   macos-arm64:
     name: macOS ARM64 (unit + perf fallback)
     runs-on: macos-15
@@ -110,3 +115,8 @@ jobs:
           EOF
           clang -O2 -Wall -Wextra -Werror -Ibenchmarks /tmp/test_perf_macos.c -o /tmp/test_perf_macos
           /tmp/test_perf_macos
+
+      - name: Verify pinned PulseEquiv setup-checkers (SHA-256)
+        run: |
+          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
+          /tmp/pe-ci/build/pequiv --version || true

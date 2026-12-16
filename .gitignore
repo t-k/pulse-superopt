@@ -8,6 +8,7 @@ dist/
 .worktree/
 *.o
 *.ll
+!verification/golden_bundles/**/*.ll
 *.bc
 *.s
 *.dSYM/

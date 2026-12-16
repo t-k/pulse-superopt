@@ -95,27 +95,31 @@ def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> Path:
 
 
 def inspect_checker_root(root: Path) -> dict:
-    """Return paths and SHA-256 digests of PulseEquiv binaries under `root`."""
-    pequiv_candidates = [root / "build" / "pequiv", root / "bin" / "pequiv"]
-    pequiv_bin = next((p for p in pequiv_candidates if p.is_file()), None)
-    pair_checker = root / "build" / "pair-checker"
-    if not pair_checker.is_file():
-        alt = root / "bin" / "pair-checker"
-        pair_checker = alt if alt.is_file() else pair_checker
-    span_checker = root / "build" / "span-checker"
-    if not span_checker.is_file():
-        alt = root / "bin" / "span-checker"
-        span_checker = alt if alt.is_file() else span_checker
-    bundle_tool = root / "tools" / "pequiv-bundle.py"
+    """Return paths and SHA-256 digests of non-symlink PulseEquiv binaries under `root`."""
+    root_res = root.resolve()
+
+    def _safe_file(p: Path) -> Path | None:
+        if not p.is_file() or p.is_symlink():
+            return None
+        try:
+            p.resolve().relative_to(root_res)
+        except ValueError:
+            return None
+        return p
+
+    pequiv_bin = _safe_file(root / "build" / "pequiv") or _safe_file(root / "bin" / "pequiv")
+    pair_checker = _safe_file(root / "build" / "pair-checker") or _safe_file(root / "bin" / "pair-checker")
+    span_checker = _safe_file(root / "build" / "span-checker") or _safe_file(root / "bin" / "span-checker")
+    bundle_tool = _safe_file(root / "tools" / "pequiv-bundle.py")
     return {
         "root": str(root),
         "pequiv": str(pequiv_bin) if pequiv_bin else None,
         "pequiv_sha256": sha256_file(pequiv_bin) if pequiv_bin else None,
-        "pair_checker": str(pair_checker) if pair_checker.is_file() else None,
-        "pair_checker_sha256": sha256_file(pair_checker) if pair_checker.is_file() else None,
-        "span_checker": str(span_checker) if span_checker.is_file() else None,
-        "span_checker_sha256": sha256_file(span_checker) if span_checker.is_file() else None,
-        "bundle_tool": str(bundle_tool) if bundle_tool.is_file() else None,
+        "pair_checker": str(pair_checker) if pair_checker else None,
+        "pair_checker_sha256": sha256_file(pair_checker) if pair_checker else None,
+        "span_checker": str(span_checker) if span_checker else None,
+        "span_checker_sha256": sha256_file(span_checker) if span_checker else None,
+        "bundle_tool": str(bundle_tool) if bundle_tool else None,
     }
 
 
@@ -126,26 +130,22 @@ def setup_checkers(
     expected_sha256: str | None = None,
     force: bool = False,
 ) -> dict:
-    """Download (or verify local archive), SHA-256 check, and atomically install PulseEquiv binaries."""
+    """Download (or copy local archive), SHA-256 verify, stage-check, and atomically install PulseEquiv binaries."""
+    import json
+
     target_dir = (dest_dir or default_checker_cache_dir()).expanduser()
     if target_dir.is_symlink():
         raise ValueError(f"refusing symlink destination: {target_dir}")
     target_dir = target_dir.parent.resolve() / target_dir.name
 
-    if target_dir.exists() and not force:
-        info = inspect_checker_root(target_dir)
-        if info["pequiv"] and info["bundle_tool"]:
-            info["status"] = "already_installed"
-            info["version"] = PINNED_PULSE_EQUIV_VERSION
-            return info
-
     if archive_path is not None:
         arch_p = archive_path.resolve()
-        if not arch_p.is_file():
-            raise FileNotFoundError(f"archive not found: {arch_p}")
+        if not arch_p.is_file() or arch_p.is_symlink():
+            raise FileNotFoundError(f"archive not found or symlink: {arch_p}")
         want_sha = expected_sha256
         if not want_sha:
             raise ValueError("--sha256 is required when installing from a local --archive")
+        dl_url = ""
     else:
         plat = detect_platform_key()
         asset = PINNED_ASSETS[plat]
@@ -154,13 +154,32 @@ def setup_checkers(
         if not dl_url.startswith("https://"):
             raise ValueError(f"refusing non-HTTPS download URL: {dl_url}")
 
+    if target_dir.exists() and not force:
+        meta_p = target_dir / ".install_meta.json"
+        if meta_p.is_file() and not meta_p.is_symlink():
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+            info = inspect_checker_root(target_dir)
+            if (
+                meta.get("archive_sha256", "").lower() == want_sha.lower()
+                and info["pequiv"]
+                and info["bundle_tool"]
+            ):
+                info["status"] = "already_installed"
+                info["version"] = PINNED_PULSE_EQUIV_VERSION
+                info["archive_sha256"] = meta["archive_sha256"]
+                return info
+
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".popt-setup-", dir=str(target_dir.parent)) as tmp_str:
         tmp = Path(tmp_str)
+        local_arch = tmp / "pulse-equiv.tar.gz"
         if archive_path is not None:
-            local_arch = archive_path.resolve()
+            # Copy into private staging before hashing & extracting (prevents TOCTOU)
+            shutil.copyfile(archive_path.resolve(), local_arch)
         else:
-            local_arch = tmp / "pulse-equiv.tar.gz"
             with urllib.request.urlopen(dl_url, timeout=60) as resp, local_arch.open("wb") as out_f:
                 shutil.copyfileobj(resp, out_f)
 
@@ -182,12 +201,32 @@ def setup_checkers(
             for name in ("pequiv", "pair-checker", "span-checker"):
                 src_bin = bin_dir / name
                 dst_bin = build_dir / name
-                if src_bin.is_file() and not dst_bin.exists():
+                if src_bin.is_file() and not src_bin.is_symlink() and not dst_bin.exists():
                     shutil.copy2(src_bin, dst_bin)
 
+        # Validate required layout inside staging BEFORE touching existing target_dir
+        staged_info = inspect_checker_root(inner)
+        if not staged_info["pequiv"] or not staged_info["bundle_tool"]:
+            raise ValueError(
+                "PulseEquiv archive missing required files (need bin/pequiv and tools/pequiv-bundle.py)"
+            )
+        (inner / ".install_meta.json").write_text(
+            json.dumps({"version": PINNED_PULSE_EQUIV_VERSION, "archive_sha256": actual_sha}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
         if target_dir.exists():
-            shutil.rmtree(target_dir)
-        shutil.move(str(inner), str(target_dir))
+            backup = Path(tempfile.mkdtemp(prefix=".popt-setup-old-", dir=str(target_dir.parent)))
+            backup.rmdir()
+            target_dir.rename(backup)
+            try:
+                shutil.move(str(inner), str(target_dir))
+            except BaseException:
+                backup.rename(target_dir)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+        else:
+            shutil.move(str(inner), str(target_dir))
 
     info = inspect_checker_root(target_dir)
     info["status"] = "installed"

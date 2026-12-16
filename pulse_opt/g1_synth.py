@@ -294,6 +294,7 @@ def _synthesize_x86_candidates(kind: str, hit_set: set[int], fn_name: str) -> li
 
 
 AVX512_CPUS = {"znver5", "znver4", "x86-64-v4", "sapphirerapids", "icelake-server", "skylake-avx512"}
+AVX2_CPUS = AVX512_CPUS | {"x86-64-v3", "znver3", "znver2", "znver1", "skylake", "haswell", "broadwell"}
 
 
 def _x86_avx512_interval_mask_expr(lo: int, hi: int) -> str:
@@ -406,8 +407,8 @@ def _synthesize_wide_candidates(
             )
             cands.append(CandidateSpec(name=f"{tag}__kortest", template=tag, reduction="avx512_kortest", c_code=code))
 
-        # Pure AVX2 (no AVX-512 required, works on x86-64-v3 / znver3+) for 32-byte width
-        if width_bytes == 32 and ivs and len(ivs) <= 4:
+        # Pure AVX2 (no AVX-512 required, gated to AVX2-capable CPUs) for 32-byte width
+        if width_bytes == 32 and (cpu in AVX2_CPUS or cpu is None) and ivs and len(ivs) <= 4:
             avx2_exprs = [_x86_interval_expr(lo, hi, prefix="_mm256") for lo, hi in ivs]
             acc2 = avx2_exprs[0]
             for e2 in avx2_exprs[1:]:

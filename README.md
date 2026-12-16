@@ -81,7 +81,9 @@ All numbers below are from formally verified (`Equal (checked+replayed)`) optimi
 | `scalar_ascii64` (Scalar -> AVX-512 ZMM64) | AMD Ryzen 9 9950X (`znver5`) | **+1972.85% WIN** (20.7x) | 133 -> 10 | 563 B -> 29 B (-94.8%) | F\* LRAT (64B ZMM) |
 | `scalar_json64` (Scalar -> AVX-512 ZMM64) | AMD Ryzen 9 9950X (`znver5`) | **+2028.32% WIN** (21.3x) | 518 -> 13 | 2118 B -> 61 B (-97.1%) | F\* LRAT (64B ZMM) |
 | `scalar_tolower16` (Scalar -> NEON / AVX-512) | M5 Max / Ryzen 9950X | Output-buffer transform | 97->10 / 116->9 | 404->40 B / 356->43 B | F\* LRAT (`--out-bytes`) |
-| `scalar_is_pure_ascii` (arbitrary length) | Apple M5 Max | Span loop | Scalar -> SWAR | — | F\* Span (`len < 2^63`) |
+| `scalar_swapcase16` (Scalar -> NEON / AVX-512) | M5 Max / Ryzen 9950X | Output-buffer transform | 238->16 / 214->13 | — | F\* LRAT (`multi_range_add`) |
+| `scalar_any_lower32` (Scalar -> Pure AVX2 32B) | x86-64-v3 (`avx512=0`) | Pure AVX2 YMM32 | 134 -> 13 | — | F\* LRAT (`vpmovmskb`) |
+| `scalar_is_pure_ascii` (arbitrary length 16B/32B) | M5 Max / x86-64-v3 | Span loop | Scalar -> SWAR/SIMD | — | F\* Span (`len < 2^63`) |
 
 ---
 
@@ -97,8 +99,9 @@ pip install pulse-superopt
 uv tool install pulse-superopt
 pipx install pulse-superopt
 
-# Verify CLI
+# Verify CLI & download SHA-256-pinned PulseEquiv binaries
 pulse-superopt --version
+pulse-superopt setup-checkers
 ```
 
 ### External Verification Tools
@@ -150,11 +153,20 @@ pulse-opt egraph --expr '((x | y) - (x & y))' --width 32 --out build/out_eg
 pulse-opt cegis --expr '((x & m) | (y & (~m)))' --params x,y,m \
   --adapter builtin --max-rounds 4 --out build/out_cegis
 
-# 9. Wide SIMD (32B/64B ZMM) & output-buffer SIMD transforms (`--out-bytes` F* LRAT)
+# 9. Wide SIMD (32B AVX2 / 64B ZMM), 2-nibble NEON TBL LUT, & output-buffer transforms
 pulse-opt suggest my_wide.h --fn scalar_json64 --bytes 64 --evidence user-asserted --cpu znver5
-pulse-opt suggest-transform my_xform.h --fn scalar_tolower64 --bytes 64 --cpu znver5
+pulse-opt suggest my_wide.h --fn scalar_any_lower32 --bytes 32 --evidence user-asserted --cpu x86-64-v3
+pulse-opt suggest-transform my_xform.h --fn scalar_swapcase16 --bytes 16 --cpu znver5
 
-# 10. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete)
+# 10. Re-prove existing proof bundles under a newer checker without re-searching
+pulse-opt reprove --bundle verification/golden_bundles/pair_ascii16_swar --out build/reproved
+
+# 11. K2 proved conditional rewrite rules (PGS precondition-guarded) + E-Graph Backend-Undo
+pulse-opt k2-prove-rule --lhs '(x & 255)' --rhs 'x' --params x --width 32 \
+  --precond 'x <= 255' --verify-precond-necessity --store build/k2.json
+pulse-opt egraph --expr '((a & b) + (a ^ b))' --width 32 --k2-store build/k2.json
+
+# 12. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete)
 pulse-opt refine --a signed_vs_wrap.c signed_add2 --b signed_vs_wrap.c wrap_add2 --out build/r1_cert
 z3 -smt2 build/r1_cert/miter.smt2   # prints `unsat` and exits 0
 ```
@@ -176,7 +188,7 @@ pulse-opt suggest my_kernels.h --fn my_scalar_scan \
 
 ```sh
 make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make test    # doctor + PICT (8 models) + TLA+ TLC + all 14 test suites
+make test    # doctor + PICT (8 models) + TLA+ TLC + all 19 test suites
 make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
 

@@ -41,8 +41,8 @@ def reprove_bundle(
     if out_dir.is_symlink():
         raise ValueError(f"refusing symlink out_dir: {out_dir}")
     out_resolved = out_dir.parent.resolve() / out_dir.name
-    if out_resolved == b_resolved:
-        raise ValueError("out_dir must differ from input bundle_dir")
+    if out_resolved == b_resolved or out_resolved in b_resolved.parents or b_resolved in out_resolved.parents:
+        raise ValueError("out_dir must not overlap with input bundle_dir (same, ancestor, or descendant)")
     if out_resolved.exists() and not force:
         raise FileExistsError(f"output directory already exists (use --force): {out_resolved}")
 
@@ -57,8 +57,13 @@ def reprove_bundle(
 
     a_ll = b_resolved / "a.ll"
     b_ll = b_resolved / "b.ll"
-    if not a_ll.is_file() or not b_ll.is_file():
-        raise ValueError(f"bundle missing a.ll or b.ll: {b_resolved}")
+    for ir_p in (a_ll, b_ll):
+        if ir_p.is_symlink() or not ir_p.is_file():
+            raise ValueError(f"bundle missing regular file {ir_p.name}: {b_resolved}")
+        try:
+            ir_p.resolve().relative_to(b_resolved)
+        except ValueError as exc:
+            raise ValueError(f"bundle IR escapes bundle_dir: {ir_p}") from exc
 
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".popt-reprove-", dir=str(out_resolved.parent)) as tmp_str:
@@ -117,6 +122,7 @@ def reprove_bundle(
         else:
             fn_a = str(manifest.get("fn_a") or "pequiv_entry")
             fn_b = str(manifest.get("fn_b") or "pequiv_entry")
+            cert_fst = b_resolved / "cert.fst"
             cmd = [
                 sys.executable,
                 str(bundle_tool),
@@ -129,10 +135,12 @@ def reprove_bundle(
                 "--b",
                 str(b_ll),
                 fn_b,
-                "--auto-synth",
-                "--emit-bundle",
-                str(stage_dir),
             ]
+            if cert_fst.is_file() and not cert_fst.is_symlink():
+                cmd.extend(["--cert", str(cert_fst)])
+            else:
+                cmd.append("--auto-synth")
+            cmd.extend(["--emit-bundle", str(stage_dir)])
             p_res = _run_subprocess_bounded(cmd, timeout=180)
             if p_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in p_res.stdout:
                 raise RuntimeError(f"span reprove failed (rc={p_res.returncode}): {(p_res.stdout + p_res.stderr).strip()[:400]}")
