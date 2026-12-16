@@ -17,10 +17,14 @@ MUTANT_SCHEMA = "popt-mutant-v1"
 
 
 def _parse_counterexample(output: str) -> dict | None:
-    """Extract counterexample bytes or scalar parameter assignments from PulseEquiv NotEqual output."""
+    """Extract counterexample witness bytes or scalar assignments from PulseEquiv NotEqual output."""
     cex: dict = {}
     for line in output.splitlines():
         s = line.strip()
+        m_wit = re.match(r"^witness:\s*bytes\s*\[([0-9a-fA-FxX,\s]+)\]$", s)
+        if m_wit:
+            cex["bytes"] = [tok.strip() for tok in m_wit.group(1).split(",") if tok.strip()]
+            continue
         m_win = re.match(r"^(?:window|buf|mem|bytes)\s*[:=]\s*([0-9a-fA-F ]+)$", s)
         if m_win:
             cex["bytes_hex"] = m_win.group(1).strip()
@@ -155,13 +159,13 @@ def prove_mutant_pair(
                 "bundle_dir": published,
             }
 
-        if "NotEqual" in out_txt:
+        if p_res.returncode == 1 and re.search(r"(?m)^verdict:\s*NotEqual\b", p_res.stdout):
             return {
                 "schema": MUTANT_SCHEMA,
                 "classification": "non_equivalent",
                 "proof_verdict": "NotEqual (killable mutant)",
-                "counterexample": _parse_counterexample(out_txt),
-                "raw_excerpt": out_txt[:400],
+                "counterexample": _parse_counterexample(p_res.stdout),
+                "raw_excerpt": p_res.stdout.strip()[:400],
                 "bundle_dir": None,
             }
 

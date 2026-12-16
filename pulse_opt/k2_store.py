@@ -276,6 +276,7 @@ def _prove_conditional_expr_pair(
     preconds: list[str],
     tc: Toolchain,
     bundle_out: Path | None = None,
+    force: bool = False,
 ) -> tuple[str, str | None]:
     """Prove `preconds => (lhs == rhs)` via PulseEquiv F* LRAT + solver-free replay.
 
@@ -339,7 +340,7 @@ def _prove_conditional_expr_pair(
                 return "error", None
             digest = json.loads((stage / "manifest.json").read_text(encoding="utf-8")).get("bundle_digest")
             if bundle_out is not None:
-                publish_bundle_dir(stage, bundle_out, force=True)
+                publish_bundle_dir(stage, bundle_out, force=force)
             return "equal", digest
         if "verdict: NotEqual" in out_txt or "NotEqual" in out_txt:
             return "not_equal", None
@@ -375,7 +376,7 @@ def prove_and_store_rewrite_rule(
     rid_raw = f"{width}|{','.join(params)}|{';'.join(preconds)}|{lhs_str}=>{rhs_str}"
     rid = "rw_" + hashlib.sha256(rid_raw.encode("utf-8")).hexdigest()[:16]
     b_out = (bundles_dir / rid) if bundles_dir is not None else None
-    status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out)
+    status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out, force=True)
     if status != "equal":
         raise ValueError(f"rewrite rule could not be proved equal under F* LRAT ({status}): {lhs_str} => {rhs_str}")
 

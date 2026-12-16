@@ -174,7 +174,18 @@ def main() -> int:
         chk_c = tmp / "check_mv.c"
         chk_c.write_text(f'#include "{mv_hdr}"\nuint32_t entry(const uint8_t *p) {{ return portable_any_json_special16_dispatch(p); }}\n', encoding="utf-8")
         subprocess.run(tc_x86.clang_base_flags() + ["-fsyntax-only", str(chk_c)], check=True)
-        print("OK   multiversion      : x86-64 + x86-64-v3 (avx512=0) + znver5 (avx512>0) all F* LRAT proved & dispatcher syntax OK")
+        # 3b. multiversion MUST fail closed when no unguarded baseline clone (e.g. x86-64) is proved
+        r_mv_bad = subprocess.run(
+            [
+                sys.executable, str(BIN), "multiversion",
+                str(REPO / "test" / "fixtures" / "portable_scalar16.h"),
+                "--fn", "portable_any_json_special16",
+                "--cpus", "x86-64-v3", "--evidence", "user-asserted", "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_mv_bad.returncode == 4 and "baseline" in r_mv_bad.stderr.lower()
+        print("OK   multiversion      : x86-64 + x86-64-v3 (avx512=0) + znver5 (avx512>0) proved, baseline-missing rejected")
 
         # 4. Conditional K2 rule firing inside `egraph --precond`
         k2_p = tmp / "k2_cond.json"
@@ -200,7 +211,16 @@ def main() -> int:
         )
         d_eg_yes = json.loads(r_eg_yes.stdout)
         assert d_eg_yes["verified"] is True and d_eg_yes["k2_rules_applied"] >= 1 and d_eg_yes["rhs_c"].strip("()") == "x"
-        print("OK   egraph/precond_k2 : conditional K2 rule fires ONLY when --precond matches, proved via F* LRAT")
+        # Compound subexpression `((x + 1) & 255)` MUST NOT bind `x <= 255` onto `x + 1`
+        r_eg_cmp = subprocess.run(
+            [
+                sys.executable, str(BIN), "egraph", "--expr", "((x + 1) & 255)", "--width", "32",
+                "--k2-store", str(k2_p), "--precond", "x <= 255", "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(r_eg_cmp.stdout)["k2_rules_applied"] == 0
+        print("OK   egraph/precond_k2 : conditional K2 rule fires ONLY on identity var match under --precond")
 
         # 5. TMT-C `prove-mutant` (equivalent + non_equivalent)
         mut_c = tmp / "mut.c"

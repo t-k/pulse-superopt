@@ -202,8 +202,13 @@ def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) ->
             prefix += inc + "\n"
 
     sig_head = src_text[m.start(1) : m.end(1)]
-    pm = re.search(r"const\s+uint8_t\s*\*(?:\s*(?:restrict|__restrict|__restrict__|const))*\s*([A-Za-z_][A-Za-z0-9_]*)", sig_head)
-    if pm and pm.group(1) != "p":
+    pm = re.search(
+        r"const\s+uint8_t\s*\*(?:\s*(?:restrict|__restrict|__restrict__|const)\b)*\s*([A-Za-z_][A-Za-z0-9_]*)",
+        sig_head,
+    )
+    if not pm:
+        raise ValueError(f"cannot determine pointer parameter name for {fn_name}")
+    if pm.group(1) != "p":
         orig_param = pm.group(1)
         cand_body = re.sub(r"\bp\b", orig_param, cand_body)
 
@@ -681,7 +686,10 @@ def run_build_driver(
     with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
         tmp = Path(tmp_str)
         extra_iquotes: list[str] = []
-        if not passthrough_only:
+        # Refuse multi-directory patching or multi-TU `-c` without `-o` to preserve exact header search order & output `.o` names
+        distinct_src_dirs = {p.parent.resolve() for _, p in c_indices}
+        safe_to_patch = (not passthrough_only) and len(distinct_src_dirs) <= 1 and not (has_compile_only and not has_output_flag and len(c_indices) > 1)
+        if safe_to_patch:
             for arg_idx, src_path in c_indices:
                 src_text = src_path.read_text(encoding="utf-8")
                 pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tc)

@@ -512,14 +512,25 @@ class EGraph:
         rr = self.find(root_id)
         return best_cost[rr], build(rr, set())
 
-    def apply_proved_rules(self, rules: list[tuple[Expr, Expr]], max_rounds: int = 2) -> int:
-        """Apply externally proved rewrite rules `(lhs_pattern, rhs_pattern)` via structural e-matching."""
+    def apply_proved_rules(
+        self,
+        rules: list[tuple[Expr, Expr]] | list[tuple[Expr, Expr, bool]],
+        max_rounds: int = 2,
+    ) -> int:
+        """Apply externally proved rewrite rules `(lhs_pattern, rhs_pattern[, identity_var_binding_only])`.
+
+        When `identity_var_binding_only=True` (used for precondition-guarded rules), each pattern
+        variable `v` may ONLY match the e-class containing `("var", v)`, preventing unsound merges
+        such as binding `x <= 255` onto compound subexpressions like `x + 1`.
+        """
         applied = 0
 
-        def match_pat(pat: Expr, eid: int, env: dict[str, int]) -> list[dict[str, int]]:
+        def match_pat(pat: Expr, eid: int, env: dict[str, int], id_only: bool) -> list[dict[str, int]]:
             r = self.find(eid)
             if pat.op == "var":
                 vname = str(pat.args[0])
+                if id_only and ("var", vname) not in self.classes.get(r, set()):
+                    return []
                 if vname in env:
                     return [env] if self.find(env[vname]) == r else []
                 nxt = dict(env)
@@ -536,10 +547,10 @@ class EGraph:
                 if n[0] != pat.op:
                     continue
                 if pat.op == "not":
-                    out_envs.extend(match_pat(pat.args[0], n[1], env))
+                    out_envs.extend(match_pat(pat.args[0], n[1], env, id_only))
                 else:
-                    for env1 in match_pat(pat.args[0], n[1], env):
-                        out_envs.extend(match_pat(pat.args[1], n[2], env1))
+                    for env1 in match_pat(pat.args[0], n[1], env, id_only):
+                        out_envs.extend(match_pat(pat.args[1], n[2], env1, id_only))
             return out_envs
 
         def instantiate(pat: Expr, env: dict[str, int]) -> int:
@@ -553,9 +564,14 @@ class EGraph:
 
         for _ in range(max_rounds):
             merges: list[tuple[int, int]] = []
-            for lhs_p, rhs_p in rules:
+            for item in rules:
+                if len(item) == 3:
+                    lhs_p, rhs_p, id_only = item
+                else:
+                    lhs_p, rhs_p = item
+                    id_only = False
                 for cid in list(self.classes.keys()):
-                    for env in match_pat(lhs_p, cid, {}):
+                    for env in match_pat(lhs_p, cid, {}, id_only):
                         rhs_id = instantiate(rhs_p, env)
                         if self.find(cid) != self.find(rhs_id):
                             merges.append((cid, rhs_id))

@@ -512,7 +512,8 @@ def cmd_egraph(args: argparse.Namespace) -> int:
                     continue
                 lhs_p, rhs_p = parse_expr(r.lhs_expr), parse_expr(r.rhs_expr)
                 if expr_vars(rhs_p).issubset(expr_vars(lhs_p)):
-                    rw_rules.append((lhs_p, rhs_p))
+                    # Conditional rules require identity variable binding so `x <= 255` never binds onto `x + 1`
+                    rw_rules.append((lhs_p, rhs_p, bool(r_pre)))
             if rw_rules:
                 k2_applied = eg.apply_proved_rules(rw_rules)
         iters = eg.saturate(max_iters=args.max_iters)
@@ -530,7 +531,7 @@ def cmd_egraph(args: argparse.Namespace) -> int:
     if preconds:
         try:
             st, _dig = _prove_conditional_expr_pair(
-                expr, best, params, args.width, preconds, tc, bundle_out=out_raw
+                expr, best, params, args.width, preconds, tc, bundle_out=out_raw, force=args.force
             )
             verified = st == "equal"
             verdict = "Equal (checked+replayed, precond-guarded)" if verified else f"Failed ({st})"
