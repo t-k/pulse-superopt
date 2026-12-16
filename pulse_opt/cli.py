@@ -19,6 +19,7 @@ from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel, validate_c_identifier
 from .k2_store import (
+    _prove_conditional_expr_pair,
     classify_hit_set,
     instantiate_k2_candidates,
     learn_rules_from_result,
@@ -27,6 +28,8 @@ from .k2_store import (
     pareto_frontier,
     prove_and_store_rewrite_rule,
 )
+from .multiversion import synthesize_multiversion
+from .mutant_prove import prove_mutant_pair
 from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
@@ -195,11 +198,12 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 continue
             seen_mc.add(art.machine_code_sha256)
             cmp = compare_artifacts(lhs, art)
-            # Only keep candidates that strictly improve static insns or vec_gpr_xfers or code_bytes.
+            # Keep candidates that improve static insns, vec_gpr_xfers, code_bytes, or eliminate branches (unrolled loops).
             if (
                 art.features.insn_count < lhs.features.insn_count
                 or art.features.vec_gpr_xfers < lhs.features.vec_gpr_xfers
                 or art.features.code_bytes < lhs.features.code_bytes
+                or art.features.branch_count < lhs.features.branch_count
             ):
                 if args.objective == "size":
                     key = (art.features.code_bytes, art.features.insn_count, art.features.vec_gpr_xfers)
@@ -314,6 +318,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             "source": str(src_path),
             "fn": args.fn,
             "use_site": args.use_site,
+            "n_bytes": args.bytes,
             "evidence": args.evidence,
             "footprint_mode": footprint_mode,
             "pal_contract": pal_contract.to_dict() if pal_contract else None,
@@ -493,14 +498,21 @@ def cmd_egraph(args: argparse.Namespace) -> int:
         internal_params = [var_map[p] for p in params]
         eg = EGraph(width=args.width)
         root = eg.add_expr(expr)
+        preconds = list(getattr(args, "precond", None) or [])
+        norm_preconds = {" ".join(c.split()) for c in preconds}
         k2_applied = 0
         rw_rules: list[tuple] = []
         if getattr(args, "k2_store", None):
             for r in load_rewrite_rules(Path(args.k2_store), require_exists=True):
-                if r.width == args.width and not r.preconds:
-                    lhs_p, rhs_p = parse_expr(r.lhs_expr), parse_expr(r.rhs_expr)
-                    if expr_vars(rhs_p).issubset(expr_vars(lhs_p)):
-                        rw_rules.append((lhs_p, rhs_p))
+                if r.width != args.width:
+                    continue
+                r_pre = {" ".join(c.split()) for c in r.preconds}
+                # Allow unconditional rules OR conditional rules whose preconditions are satisfied by --precond
+                if r_pre and not r_pre.issubset(norm_preconds):
+                    continue
+                lhs_p, rhs_p = parse_expr(r.lhs_expr), parse_expr(r.rhs_expr)
+                if expr_vars(rhs_p).issubset(expr_vars(lhs_p)):
+                    rw_rules.append((lhs_p, rhs_p))
             if rw_rules:
                 k2_applied = eg.apply_proved_rules(rw_rules)
         iters = eg.saturate(max_iters=args.max_iters)
@@ -515,15 +527,27 @@ def cmd_egraph(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 4
 
-    verified, verdict, published = prove_expr_pair(
-        lhs_c_int,
-        rhs_c_int,
-        internal_params,
-        tc,
-        width=args.width,
-        out_dir=out_raw,
-        force=args.force,
-    )
+    if preconds:
+        try:
+            st, _dig = _prove_conditional_expr_pair(
+                expr, best, params, args.width, preconds, tc, bundle_out=out_raw
+            )
+            verified = st == "equal"
+            verdict = "Equal (checked+replayed, precond-guarded)" if verified else f"Failed ({st})"
+            published = out_raw if (verified and out_raw is not None) else None
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 4
+    else:
+        verified, verdict, published = prove_expr_pair(
+            lhs_c_int,
+            rhs_c_int,
+            internal_params,
+            tc,
+            width=args.width,
+            out_dir=out_raw,
+            force=args.force,
+        )
 
     # Check whether clang -O3 already lowers LHS and RHS to identical machine code (Backend-Undo)
     backend_undo: bool | None = None
@@ -552,6 +576,7 @@ def cmd_egraph(args: argparse.Namespace) -> int:
         "schema": "popt-egraph-v1",
         "width": args.width,
         "params": params,
+        "preconds": preconds,
         "lhs_c": lhs_c,
         "rhs_c": rhs_c,
         "extracted_cost": cost,
@@ -846,6 +871,60 @@ def cmd_k2_prove_rule(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_multiversion(args: argparse.Namespace) -> int:
+    cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        res = synthesize_multiversion(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            cpus=cpus,
+            width_bytes=args.bytes,
+            evidence=args.evidence,
+            include_dirs=inc_dirs,
+            out_dir=Path(args.out) if args.out else None,
+            force=args.force,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"pulse-opt multiversion ({args.fn}, width={args.bytes}B, clones={len(res['verified_clones'])})")
+        for c in res["verified_clones"]:
+            print(f"  {c['cpu']:10s}: {c['candidate']} insns={c['lhs_insns']}->{c['rhs_insns']} avx512={c['avx512_insns']} [{c['proof_verdict']}]")
+    return 0
+
+
+def cmd_prove_mutant(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        res = prove_mutant_pair(
+            orig_source=Path(args.orig[0]),
+            orig_fn=args.orig[1],
+            mutant_source=Path(args.mutant[0]),
+            mutant_fn=args.mutant[1],
+            tc=tc,
+            width_bytes=args.bytes,
+            footprint=args.footprint,
+            include_dirs=inc_dirs,
+            out_dir=Path(args.out) if args.out else None,
+            force=args.force,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"pulse-opt prove-mutant: {res['classification']}")
+        if res.get("counterexample"):
+            print(f"  counterexample: {res['counterexample']}")
+    return 0 if res["classification"] in ("equivalent", "non_equivalent") else 2
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -945,6 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
     p_eg.add_argument("--width", type=int, default=32, choices=[32, 64])
     p_eg.add_argument("--max-iters", type=int, default=8)
     p_eg.add_argument("--k2-store", default=None, help="Optional K2 store JSON with proved rewrite rules")
+    p_eg.add_argument("--precond", action="append", default=[], help="Precondition guard enabling matching K2 conditional rules (e.g. 'x <= 255')")
     p_eg.add_argument("--cpu", default=None)
     p_eg.add_argument("--out", default=None, help="Optional bundle output directory")
     p_eg.add_argument("--force", action="store_true", help="Overwrite existing --out directory")
@@ -1036,6 +1116,34 @@ def main(argv: list[str] | None = None) -> int:
     p_rp.add_argument("--force", action="store_true")
     p_rp.add_argument("--json", action="store_true")
 
+    p_mv = sub.add_parser(
+        "multiversion",
+        help="Synthesize & F* LRAT-prove multi-ISA clones (SSE2/AVX2/AVX-512) with portable runtime dispatcher",
+    )
+    p_mv.add_argument("source", help="Path to portable scalar C source or header")
+    p_mv.add_argument("--fn", required=True)
+    p_mv.add_argument("--cpus", default="x86-64,x86-64-v3,znver5", help="Comma-separated x86-64 CPU targets")
+    p_mv.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64])
+    p_mv.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted"])
+    p_mv.add_argument("-I", "--include", action="append", default=[])
+    p_mv.add_argument("--out", default=None, help="Output directory for dispatcher header & per-ISA proof bundles")
+    p_mv.add_argument("--force", action="store_true")
+    p_mv.add_argument("--json", action="store_true")
+
+    p_pm = sub.add_parser(
+        "prove-mutant",
+        help="Prove TMT-C mutant equivalence via F* LRAT or extract minimal counterexample for targeted-fuzzing",
+    )
+    p_pm.add_argument("--orig", nargs=2, metavar=("FILE", "FN"), required=True)
+    p_pm.add_argument("--mutant", nargs=2, metavar=("FILE", "FN"), required=True)
+    p_pm.add_argument("--bytes", type=int, default=0, help="Pointer window width in bytes (0 for scalar functions)")
+    p_pm.add_argument("--footprint", default="lhs-implied", choices=["lhs-implied", "window"])
+    p_pm.add_argument("-I", "--include", action="append", default=[])
+    p_pm.add_argument("--cpu", default=None)
+    p_pm.add_argument("--out", default=None, help="Optional directory to emit equivalent-mutant proof bundle")
+    p_pm.add_argument("--force", action="store_true")
+    p_pm.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
         return cmd_inspect(args)
@@ -1065,6 +1173,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_setup_checkers(args)
     if args.cmd == "reprove":
         return cmd_reprove(args)
+    if args.cmd == "multiversion":
+        return cmd_multiversion(args)
+    if args.cmd == "prove-mutant":
+        return cmd_prove_mutant(args)
     return cmd_replay(args)
 
 

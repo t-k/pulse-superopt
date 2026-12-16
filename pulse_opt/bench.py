@@ -129,10 +129,10 @@ int main(int argc, char **argv) {{
   popt_perf_ctx_t perf_ctx;
   popt_perf_init(&perf_ctx);
 
-  uint8_t *raw = (uint8_t *)malloc(buf_len + 64U);
+  uint8_t *raw = (uint8_t *)malloc(buf_len + 128U);
   if (!raw) return 3;
   uint8_t *buf = raw + 1U; /* unaligned +1 offset to match real callers */
-  memset(buf, (int)safe_byte, buf_len);
+  memset(buf, (int)safe_byte, buf_len + {step_bytes}U);
   uint64_t rng = seed ? seed : 1ULL;
   if (mixed && buf_len >= 32U) {{
     size_t hit_pos = (buf_len * 70U) / 100U + (size_t)(xorshift64(&rng) % ((buf_len * 15U) / 100U + 1U));
@@ -276,10 +276,12 @@ def _analyze_tsv(tsv: str, seed: int) -> dict:
     return res_dict
 
 
-def _pick_probe_bytes(source: Path, fn_name: str, use_site: str, tc: Toolchain) -> tuple[int, int]:
+def _pick_probe_bytes(
+    source: Path, fn_name: str, use_site: str, tc: Toolchain, width_bytes: int = 16
+) -> tuple[int, int]:
     from .g1_synth import extract_byte_truth_table
 
-    kind, hit_set = extract_byte_truth_table(source, fn_name, use_site, tc)
+    kind, hit_set = extract_byte_truth_table(source, fn_name, use_site, tc, width_bytes=width_bytes)
     safe = next((b for b in range(ord("a"), ord("z") + 1) if b not in hit_set), None)
     if safe is None:
         safe = next((b for b in range(256) if b not in hit_set), 0)
@@ -320,11 +322,10 @@ def confirm_bench_dir(
     fn_name = validate_c_identifier(result["fn"], "fn")
     use_site = result["use_site"]
     lhs_expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
-    safe_byte, hit_byte = _pick_probe_bytes(source, fn_name, use_site, tc)
-
     step_bytes = int(result.get("n_bytes", 16))
     if step_bytes not in (16, 32, 64):
         step_bytes = 16
+    safe_byte, hit_byte = _pick_probe_bytes(source, fn_name, use_site, tc, width_bytes=step_bytes)
     records = []
     for idx, cand in enumerate(result.get("verified_candidates", [])):
         patch_raw = cand.get("patch_file")

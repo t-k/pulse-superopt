@@ -10,18 +10,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .cegis_plug import _run_bounded, publish_bundle_dir
 from .toolchain import Toolchain
 
 
-def _run_subprocess_bounded(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=timeout,
-        check=False,
-    )
+def _run_subprocess_bounded(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 120):
+    return _run_bounded(cmd, env=env, timeout=timeout)
 
 
 def reprove_bundle(
@@ -154,9 +148,7 @@ def reprove_bundle(
                 raise RuntimeError(f"span reprove solver-free replay failed: {(r_res.stdout + r_res.stderr).strip()[:400]}")
 
         new_manifest = json.loads((stage_dir / "manifest.json").read_text(encoding="utf-8"))
-        if out_resolved.exists():
-            shutil.rmtree(out_resolved)
-        shutil.move(str(stage_dir), str(out_resolved))
+        publish_bundle_dir(stage_dir, out_resolved, force=force)
 
     return {
         "schema": "popt-reprove-v1",

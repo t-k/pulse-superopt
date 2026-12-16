@@ -85,15 +85,15 @@ def extract_byte_truth_table(
             return "any_true", hit_set
         raise ValueError(f"unsupported return value set for use_site=none: {sorted(uniq)}")
 
-    if use_site in ("ne16", "lt16"):
+    if use_site in ("ne16", "lt16", "ne0"):
         if not (uniq <= {0, 1}):
             raise ValueError(f"expected boolean outputs for {use_site}, got {sorted(uniq)}")
         hit_set = {b for b, v in enumerate(vals) if v == 1}
         return "any_true", hit_set
 
-    # use_site == "eq16": returns 1 when NO byte hits, 0 when any byte hits.
+    # use_site in ("eq16", "eq0"): returns 1 when NO byte hits, 0 when any byte hits.
     if not (uniq <= {0, 1}):
-        raise ValueError(f"expected boolean outputs for eq16, got {sorted(uniq)}")
+        raise ValueError(f"expected boolean outputs for {use_site}, got {sorted(uniq)}")
     hit_set = {b for b, v in enumerate(vals) if v == 0}
     return "all_false", hit_set
 

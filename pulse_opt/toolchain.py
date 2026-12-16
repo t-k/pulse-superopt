@@ -12,10 +12,27 @@ from pathlib import Path
 
 from .checker_setup import default_checker_cache_dir
 
-X86_CPUS = {"znver5", "znver4", "znver3", "x86-64", "x86-64-v3", "x86-64-v4", "skylake", "sapphirerapids"}
+X86_CPUS = {
+    "znver5",
+    "znver4",
+    "znver3",
+    "znver2",
+    "znver1",
+    "x86-64",
+    "x86-64-v3",
+    "x86-64-v4",
+    "haswell",
+    "broadwell",
+    "skylake",
+    "skylake-avx512",
+    "icelake-server",
+    "sapphirerapids",
+}
 
 
 def arch_for_cpu(cpu: str) -> str:
+    if cpu == "native":
+        return "x86_64" if platform.machine().lower() in ("x86_64", "amd64") else "aarch64"
     if cpu in X86_CPUS or cpu.startswith("znver") or cpu.startswith("x86"):
         return "x86_64"
     return "aarch64"

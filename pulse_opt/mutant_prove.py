@@ -1,0 +1,174 @@
+"""Equivalent-mutant F* LRAT prover & counterexample extractor for TMT-C / targeted-fuzzing (`pulse-opt prove-mutant`)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
+from .ir_pipeline import validate_c_identifier
+from .toolchain import Toolchain
+
+MUTANT_SCHEMA = "popt-mutant-v1"
+
+
+def _parse_counterexample(output: str) -> dict | None:
+    """Extract counterexample bytes or scalar parameter assignments from PulseEquiv NotEqual output."""
+    cex: dict = {}
+    for line in output.splitlines():
+        s = line.strip()
+        m_win = re.match(r"^(?:window|buf|mem|bytes)\s*[:=]\s*([0-9a-fA-F ]+)$", s)
+        if m_win:
+            cex["bytes_hex"] = m_win.group(1).strip()
+            continue
+        m_arg = re.match(r"^(?:arg|param|p)(\d+)\s*[:=]\s*(0x[0-9a-fA-F]+|-?[0-9]+)$", s)
+        if m_arg:
+            cex.setdefault("params", {})[f"arg{m_arg.group(1)}"] = m_arg.group(2)
+            continue
+        m_io = re.match(r"^(lhs|rhs|ret_a|ret_b)\s*[:=]\s*(0x[0-9a-fA-F]+|-?[0-9]+)$", s)
+        if m_io:
+            cex[m_io.group(1)] = m_io.group(2)
+    return cex or None
+
+
+def prove_mutant_pair(
+    orig_source: Path,
+    orig_fn: str,
+    mutant_source: Path,
+    mutant_fn: str,
+    tc: Toolchain,
+    *,
+    width_bytes: int = 0,
+    footprint: str = "lhs-implied",
+    include_dirs: list[Path] | None = None,
+    out_dir: Path | None = None,
+    force: bool = False,
+    timeout: int = 60,
+) -> dict:
+    """Classify a mutant pair `(orig_fn, mutant_fn)` as `equivalent`, `non_equivalent` (with CEX), or `unknown`."""
+    validate_c_identifier(orig_fn, "orig_fn")
+    validate_c_identifier(mutant_fn, "mutant_fn")
+    if width_bytes < 0 or width_bytes > 64:
+        raise ValueError(f"width_bytes must be in [0, 64], got {width_bytes}")
+
+    orig_p = orig_source.resolve()
+    mut_p = mutant_source.resolve()
+    if not orig_p.is_file() or not mut_p.is_file():
+        raise FileNotFoundError("orig or mutant source file not found")
+    if out_dir is not None:
+        _check_no_symlinks_in_path(out_dir)
+        out_dir = out_dir.parent.resolve() / out_dir.name
+        if out_dir.exists() and not force:
+            raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
+
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    if not bundle_tool.is_file():
+        raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
+
+    inc_flags = [f"-I{orig_p.parent}", f"-I{mut_p.parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+    fuel = max(64, width_bytes * 4) if width_bytes > 0 else 64
+
+    with tempfile.TemporaryDirectory(prefix="popt-mutant-") as tmp_str:
+        tmp = Path(tmp_str)
+        a_ll = tmp / "orig.ll"
+        b_ll = tmp / "mutant.ll"
+        base = tc.clang_base_flags() + inc_flags
+        for src_p, ll_p in ((orig_p, a_ll), (mut_p, b_ll)):
+            if src_p.suffix == ".ll":
+                ll_p.write_bytes(src_p.read_bytes())
+            else:
+                r_cc = _run_bounded(base + ["-S", "-emit-llvm", str(src_p), "-o", str(ll_p)], timeout=20)
+                if r_cc.timed_out or r_cc.returncode != 0:
+                    return {
+                        "schema": MUTANT_SCHEMA,
+                        "classification": "unknown",
+                        "reason": f"compile_error: {r_cc.stderr.strip()[:200]}",
+                        "counterexample": None,
+                        "bundle_dir": None,
+                    }
+
+        stage = tmp / "bundle"
+        cmd = [
+            sys.executable,
+            str(bundle_tool),
+            "--root",
+            str(tc.pulse_equiv_root),
+            "prove-pair",
+            "--a",
+            str(a_ll),
+            orig_fn,
+            "--b",
+            str(b_ll),
+            mutant_fn,
+            "--bytes",
+            str(width_bytes),
+            "--fuel",
+            str(fuel),
+        ]
+        if width_bytes > 0:
+            cmd.extend(["--footprint", footprint])
+        cmd.extend(["--emit-bundle", str(stage)])
+
+        p_res = _run_bounded(cmd, timeout=timeout)
+        out_txt = (p_res.stdout + "\n" + p_res.stderr).strip()
+
+        if p_res.timed_out:
+            return {
+                "schema": MUTANT_SCHEMA,
+                "classification": "unknown",
+                "reason": "timeout",
+                "counterexample": None,
+                "bundle_dir": None,
+            }
+
+        if p_res.returncode == 0 and "verdict: Equal (checked)" in out_txt:
+            env_ns = dict(os.environ)
+            env_ns["PATH"] = "/usr/bin:/bin"
+            r_v = _run_bounded(
+                [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(stage)],
+                env=env_ns,
+                timeout=30,
+            )
+            if r_v.timed_out or r_v.returncode != 0 or "verdict: Equal (replayed)" not in r_v.stdout:
+                return {
+                    "schema": MUTANT_SCHEMA,
+                    "classification": "unknown",
+                    "reason": "replay_failed",
+                    "counterexample": None,
+                    "bundle_dir": None,
+                }
+            manifest = json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
+            published = None
+            if out_dir is not None:
+                publish_bundle_dir(stage, out_dir, force=force)
+                published = str(out_dir)
+            return {
+                "schema": MUTANT_SCHEMA,
+                "classification": "equivalent",
+                "proof_verdict": "Equal (checked+replayed)",
+                "bundle_digest": manifest.get("bundle_digest"),
+                "counterexample": None,
+                "bundle_dir": published,
+            }
+
+        if "NotEqual" in out_txt:
+            return {
+                "schema": MUTANT_SCHEMA,
+                "classification": "non_equivalent",
+                "proof_verdict": "NotEqual (killable mutant)",
+                "counterexample": _parse_counterexample(out_txt),
+                "raw_excerpt": out_txt[:400],
+                "bundle_dir": None,
+            }
+
+        return {
+            "schema": MUTANT_SCHEMA,
+            "classification": "unknown",
+            "reason": out_txt.splitlines()[-1] if out_txt else f"exit={p_res.returncode}",
+            "counterexample": None,
+            "bundle_dir": None,
+        }

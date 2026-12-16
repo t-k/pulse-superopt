@@ -48,6 +48,7 @@ test: doctor verify-formal
 	$(PYTHON) test/test_v03_span_general.py
 	$(PYTHON) test/test_v03_build_upgrade.py
 	$(PYTHON) test/test_v03_k2_rewrite.py
+	$(PYTHON) test/test_v04_carbon_features.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

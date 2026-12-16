@@ -202,7 +202,7 @@ def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) ->
             prefix += inc + "\n"
 
     sig_head = src_text[m.start(1) : m.end(1)]
-    pm = re.search(r"const\s+uint8_t\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)", sig_head)
+    pm = re.search(r"const\s+uint8_t\s*\*(?:\s*(?:restrict|__restrict|__restrict__|const))*\s*([A-Za-z_][A-Za-z0-9_]*)", sig_head)
     if pm and pm.group(1) != "p":
         orig_param = pm.group(1)
         cand_body = re.sub(r"\bp\b", orig_param, cand_body)
@@ -680,6 +680,7 @@ def run_build_driver(
 
     with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
         tmp = Path(tmp_str)
+        extra_iquotes: list[str] = []
         if not passthrough_only:
             for arg_idx, src_path in c_indices:
                 src_text = src_path.read_text(encoding="utf-8")
@@ -866,7 +867,12 @@ def run_build_driver(
                         cmp = compare_artifacts(lhs_art, rhs_art)
                         if cmp["backend_undo"]:
                             continue
-                        if cmp["insn_delta"] < 0 or cmp["code_bytes_delta"] < 0 or cmp["vec_gpr_xfer_delta"] < 0:
+                        if (
+                            cmp["insn_delta"] < 0
+                            or cmp["code_bytes_delta"] < 0
+                            or cmp["vec_gpr_xfer_delta"] < 0
+                            or cmp.get("branch_delta", 0) < 0
+                        ):
                             shortlist.append((cand, rhs_art, cmp))
 
                     shortlist.sort(key=lambda x: (x[2]["insn_delta"], x[2]["code_bytes_delta"], x[2]["vec_gpr_xfer_delta"]))
@@ -991,10 +997,15 @@ def run_build_driver(
                     escaped_orig = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
                     patched_src.write_text(f'#line 1 "{escaped_orig}"\n' + cur_text, encoding="utf-8")
                     patched_cmd[arg_idx] = str(patched_src)
-                    patched_cmd.insert(1, f"-iquote{src_path.parent}")
+                    iq = f"-iquote{src_path.parent}"
+                    if iq not in extra_iquotes:
+                        extra_iquotes.append(iq)
                     # If `-c` without `-o`, preserve default `<stem>.o` output filename
                     if has_compile_only and not has_output_flag and len(c_indices) == 1:
                         patched_cmd.extend(["-o", f"{src_path.stem}.o"])
+
+            if extra_iquotes:
+                patched_cmd[1:1] = extra_iquotes
 
         # Execute the wrapped user compiler command without arbitrary short timeout
         if passthrough_io:

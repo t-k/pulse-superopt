@@ -16,6 +16,8 @@ USE_SITE_EXPRESSIONS: dict[str, str] = {
     "ne16": "({fn}(p) != 16U ? 1U : 0U)",
     "lt16": "({fn}(p) < 16U ? 1U : 0U)",
     "eq16": "({fn}(p) == 16U ? 1U : 0U)",
+    "ne0": "({fn}(p) != 0U ? 1U : 0U)",
+    "eq0": "({fn}(p) == 0U ? 1U : 0U)",
 }
 
 C_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

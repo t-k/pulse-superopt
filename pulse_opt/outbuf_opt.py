@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .cegis_plug import _run_bounded, publish_bundle_dir
-from .g1_synth import AVX512_CPUS, CandidateSpec
+from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec
 from .ir_pipeline import compare_artifacts, compile_kernel, validate_c_identifier
 from .toolchain import Toolchain
 
@@ -298,6 +298,75 @@ def synthesize_transform_candidates(
                 + "\n}\n"
             )
             cands.append(CandidateSpec(f"{tag}_multi_range_add", "multi_range_add", "avx512_mask_add", code))
+
+    # Pure SSE2 (16B) / AVX2 (32B) output-buffer transforms (no AVX-512 required; works on x86-64-v3)
+    if arch == "x86_64" and width_bytes in (16, 32):
+        if width_bytes == 32 and cpu is not None and cpu not in AVX2_CPUS:
+            return cands
+        if width_bytes == 16:
+            pref, vty, suf = "_mm", "__m128i", "si128"
+            ld = "_mm_loadu_si128((const __m128i *)in)"
+            st = "_mm_storeu_si128((__m128i *)out, res)"
+            tag = "sse2_xmm16"
+        else:
+            pref, vty, suf = "_mm256", "__m256i", "si256"
+            ld = "_mm256_loadu_si256((const __m256i *)in)"
+            st = "_mm256_storeu_si256((__m256i *)out, res)"
+            tag = "avx2_ymm32"
+
+        if spec.kind == "const_fill":
+            k = spec.params["k"]
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                f"  (void)in;\n  {vty} res = {pref}_set1_epi8((char){k}U);\n  {st};\n}}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_const_fill", "const_fill", f"{tag}_store", code))
+        elif spec.kind in ("xor_mask", "or_mask", "and_mask"):
+            k = spec.params["k"]
+            op_n = {"xor_mask": "xor", "or_mask": "or", "and_mask": "and"}[spec.kind]
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                f"  {vty} v = {ld};\n"
+                f"  {vty} res = {pref}_{op_n}_{suf}(v, {pref}_set1_epi8((char){k}U));\n"
+                f"  {st};\n}}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_{spec.kind}", spec.kind, f"{tag}_store", code))
+        elif spec.kind == "range_add":
+            lo, hi, delta = spec.params["lo"], spec.params["hi"], spec.params["delta"]
+            span = hi - lo
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                f"  {vty} v = {ld};\n"
+                f"  {vty} shifted = {pref}_sub_epi8(v, {pref}_set1_epi8((char){lo}U));\n"
+                f"  {vty} vspan = {pref}_set1_epi8((char){span}U);\n"
+                f"  {vty} m = {pref}_cmpeq_epi8({pref}_max_epu8(shifted, vspan), vspan);\n"
+                f"  {vty} res = {pref}_add_epi8(v, {pref}_and_{suf}(m, {pref}_set1_epi8((char){delta}U)));\n"
+                f"  {st};\n}}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_range_add", "range_add", f"{tag}_store", code))
+        elif spec.kind == "multi_range_add":
+            ranges = spec.params["ranges"]
+            lines = [f"  {vty} v = {ld};", f"  {vty} res = v;"]
+            for r_idx, (lo, hi, delta) in enumerate(ranges):
+                lines.append(f"  {vty} s{r_idx} = {pref}_sub_epi8(v, {pref}_set1_epi8((char){lo}U));")
+                lines.append(f"  {vty} sp{r_idx} = {pref}_set1_epi8((char){hi - lo}U);")
+                lines.append(f"  {vty} m{r_idx} = {pref}_cmpeq_epi8({pref}_max_epu8(s{r_idx}, sp{r_idx}), sp{r_idx});")
+                lines.append(f"  res = {pref}_add_epi8(res, {pref}_and_{suf}(m{r_idx}, {pref}_set1_epi8((char){delta}U)));")
+            lines.append(f"  {st};")
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                + "\n".join(lines)
+                + "\n}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_multi_range_add", "multi_range_add", f"{tag}_store", code))
     return cands
 
 
