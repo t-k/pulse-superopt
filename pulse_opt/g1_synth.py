@@ -189,22 +189,66 @@ def solve_nibble_cmeq_lut(hit_set: set[int]) -> tuple[list[int], str] | None:
     return lut, code
 
 
-def _x86_interval_expr(lo: int, hi: int) -> str | None:
+def solve_two_nibble_lut(hit_set: set[int]) -> tuple[list[int], list[int], str] | None:
+    """Solve simdjson-style 2-nibble bitmask LUT `vtstq_u8(tbl(lo_lut, v & 0xf), tbl(hi_lut, v >> 4))`.
+
+    Handles arbitrary byte sets (e.g. hex, isalnum, URL/CSV/base64, JSON structural chars)
+    whose 16 high-nibble rows contain at most 8 distinct non-empty low-nibble patterns.
+    """
+    if not hit_set or len(hit_set) == 256:
+        return None
+    row_patterns: dict[frozenset[int], int] = {}
+    hi_lut = [0] * 16
+    lo_lut = [0] * 16
+    for hi in range(16):
+        row = frozenset(lo for lo in range(16) if ((hi << 4) | lo) in hit_set)
+        if not row:
+            continue
+        bit_idx = row_patterns.get(row)
+        if bit_idx is None:
+            if len(row_patterns) >= 8:
+                return None
+            bit_idx = len(row_patterns)
+            row_patterns[row] = bit_idx
+            bit = 1 << bit_idx
+            for lo in row:
+                lo_lut[lo] |= bit
+        hi_lut[hi] = 1 << bit_idx
+    # Exhaustive 256-entry verification before emitting candidate
+    for b in range(256):
+        pred = ((lo_lut[b & 0x0F] & hi_lut[b >> 4]) != 0)
+        if pred != (b in hit_set):
+            return None
+    lo_vals = ", ".join(f"{x}U" for x in lo_lut)
+    hi_vals = ", ".join(f"{x}U" for x in hi_lut)
+    code = (
+        f"  static const uint8_t lo_lut[16] = {{{lo_vals}}};\n"
+        f"  static const uint8_t hi_lut[16] = {{{hi_vals}}};\n"
+        "  uint8x16_t mlo = vqtbl1q_u8(vld1q_u8(lo_lut), vandq_u8(v, vdupq_n_u8(0x0FU)));\n"
+        "  uint8x16_t mhi = vqtbl1q_u8(vld1q_u8(hi_lut), vshrq_n_u8(v, 4));\n"
+        "  uint8x16_t hits = vtstq_u8(mlo, mhi);\n"
+    )
+    return lo_lut, hi_lut, code
+
+
+def _x86_interval_expr(lo: int, hi: int, prefix: str = "_mm") -> str:
+    zero = f"{prefix}_setzero_si256()" if prefix == "_mm256" else f"{prefix}_setzero_si128()"
     if lo == hi:
         if lo == 0:
-            return "_mm_cmpeq_epi8(v, _mm_setzero_si128())"
-        return f"_mm_cmpeq_epi8(v, _mm_set1_epi8((char){lo}U))"
+            return f"{prefix}_cmpeq_epi8(v, {zero})"
+        return f"{prefix}_cmpeq_epi8(v, {prefix}_set1_epi8((char){lo}U))"
     if lo == 0 and hi == 0x1F:
-        return "_mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0U)), _mm_setzero_si128())"
+        return f"{prefix}_cmpeq_epi8({prefix}_and_si256(v, {prefix}_set1_epi8((char)0xE0U)), {zero})" if prefix == "_mm256" else f"{prefix}_cmpeq_epi8({prefix}_and_si128(v, {prefix}_set1_epi8((char)0xE0U)), {zero})"
     if lo == 0x80 and hi == 0xFF:
-        return "v"  # MSB already set -> _mm_movemask_epi8 directly reads bit 7
+        return "v"  # MSB already set -> movemask directly reads bit 7
     if lo == 0 and hi < 255:
-        # unsigned v <= hi  <=>  max_epu8(v, hi) == hi
-        return f"_mm_cmpeq_epi8(_mm_max_epu8(v, _mm_set1_epi8((char){hi}U)), _mm_set1_epi8((char){hi}U))"
+        return f"{prefix}_cmpeq_epi8({prefix}_max_epu8(v, {prefix}_set1_epi8((char){hi}U)), {prefix}_set1_epi8((char){hi}U))"
     if hi == 255 and lo > 0:
-        # unsigned v >= lo  <=>  min_epu8(v, lo) == lo
-        return f"_mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8((char){lo}U)), _mm_set1_epi8((char){lo}U))"
-    return None
+        return f"{prefix}_cmpeq_epi8({prefix}_min_epu8(v, {prefix}_set1_epi8((char){lo}U)), {prefix}_set1_epi8((char){lo}U))"
+    # Arbitrary unsigned interval [lo, hi] <=> (uint8_t)(v - lo) <= (hi - lo)
+    span = hi - lo
+    shifted = f"{prefix}_sub_epi8(v, {prefix}_set1_epi8((char){lo}U))"
+    return f"{prefix}_cmpeq_epi8({prefix}_max_epu8({shifted}, {prefix}_set1_epi8((char){span}U)), {prefix}_set1_epi8((char){span}U))"
 
 
 def _synthesize_x86_candidates(kind: str, hit_set: set[int], fn_name: str) -> list[CandidateSpec]:
@@ -252,7 +296,7 @@ def _synthesize_x86_candidates(kind: str, hit_set: set[int], fn_name: str) -> li
 AVX512_CPUS = {"znver5", "znver4", "x86-64-v4", "sapphirerapids", "icelake-server", "skylake-avx512"}
 
 
-def _x86_avx512_interval_mask_expr(lo: int, hi: int) -> str | None:
+def _x86_avx512_interval_mask_expr(lo: int, hi: int) -> str:
     if lo == hi:
         return f"_mm_cmpeq_epi8_mask(v, _mm_set1_epi8((char){lo}U))"
     if lo == 0 and hi < 255:
@@ -261,7 +305,8 @@ def _x86_avx512_interval_mask_expr(lo: int, hi: int) -> str | None:
         if lo == 0x80:
             return "_mm_movepi8_mask(v)"
         return f"_mm_cmpge_epu8_mask(v, _mm_set1_epi8((char){lo}U))"
-    return None
+    span = hi - lo
+    return f"_mm_cmple_epu8_mask(_mm_sub_epi8(v, _mm_set1_epi8((char){lo}U)), _mm_set1_epi8((char){span}U))"
 
 
 def _synthesize_x86_avx512_candidates(kind: str, hit_set: set[int], fn_name: str) -> list[CandidateSpec]:
@@ -301,7 +346,7 @@ def _synthesize_x86_avx512_candidates(kind: str, hit_set: set[int], fn_name: str
     return cands
 
 
-def _x86_avx512_wide_interval_mask_expr(lo: int, hi: int, prefix: str) -> str | None:
+def _x86_avx512_wide_interval_mask_expr(lo: int, hi: int, prefix: str) -> str:
     if lo == hi:
         return f"{prefix}_cmpeq_epi8_mask(v, {prefix}_set1_epi8((char){lo}U))"
     if lo == 0 and hi < 255:
@@ -310,7 +355,8 @@ def _x86_avx512_wide_interval_mask_expr(lo: int, hi: int, prefix: str) -> str | 
         if lo == 0x80:
             return f"{prefix}_movepi8_mask(v)"
         return f"{prefix}_cmpge_epu8_mask(v, {prefix}_set1_epi8((char){lo}U))"
-    return None
+    span = hi - lo
+    return f"{prefix}_cmple_epu8_mask({prefix}_sub_epi8(v, {prefix}_set1_epi8((char){lo}U)), {prefix}_set1_epi8((char){span}U))"
 
 
 def _synthesize_wide_candidates(
@@ -337,9 +383,9 @@ def _synthesize_wide_candidates(
         )
         cands.append(CandidateSpec(name=f"swar{width_bytes}_msb__any_swar", template=f"swar{width_bytes}_msb", reduction="any_swar", c_code=code))
 
-    if arch == "x86_64" and (cpu in AVX512_CPUS or cpu is None):
+    if arch == "x86_64":
         ivs = _intervals_of_set(hit_set)
-        if ivs and len(ivs) <= 3:
+        if (cpu in AVX512_CPUS or cpu is None) and ivs and len(ivs) <= 4:
             if width_bytes == 32:
                 prefix, vtype, mtype, load_fn, zero_lit = "_mm256", "__m256i", "__mmask32", "_mm256_loadu_si256((const __m256i *)p)", "0U"
                 tag = "avx512_ymm32"
@@ -347,19 +393,36 @@ def _synthesize_wide_candidates(
                 prefix, vtype, mtype, load_fn, zero_lit = "_mm512", "__m512i", "__mmask64", "_mm512_loadu_si512((const void *)p)", "0ULL"
                 tag = "avx512_zmm64"
             exprs = [_x86_avx512_wide_interval_mask_expr(lo, hi, prefix) for lo, hi in ivs]
-            if all(e is not None for e in exprs):
-                acc = " | ".join(e for e in exprs if e is not None)
-                cmp_op = f"!= {zero_lit}" if kind == "any_true" else f"== {zero_lit}"
-                code = (
-                    "#include <immintrin.h>\n"
-                    "#include <stdint.h>\n"
-                    f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
-                    f"  {vtype} v = {load_fn};\n"
-                    f"  {mtype} m = ({mtype})({acc});\n"
-                    f"  return (m {cmp_op}) ? 1U : 0U;\n"
-                    "}\n"
-                )
-                cands.append(CandidateSpec(name=f"{tag}__kortest", template=tag, reduction="avx512_kortest", c_code=code))
+            acc = " | ".join(exprs)
+            cmp_op = f"!= {zero_lit}" if kind == "any_true" else f"== {zero_lit}"
+            code = (
+                "#include <immintrin.h>\n"
+                "#include <stdint.h>\n"
+                f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+                f"  {vtype} v = {load_fn};\n"
+                f"  {mtype} m = ({mtype})({acc});\n"
+                f"  return (m {cmp_op}) ? 1U : 0U;\n"
+                "}\n"
+            )
+            cands.append(CandidateSpec(name=f"{tag}__kortest", template=tag, reduction="avx512_kortest", c_code=code))
+
+        # Pure AVX2 (no AVX-512 required, works on x86-64-v3 / znver3+) for 32-byte width
+        if width_bytes == 32 and ivs and len(ivs) <= 4:
+            avx2_exprs = [_x86_interval_expr(lo, hi, prefix="_mm256") for lo, hi in ivs]
+            acc2 = avx2_exprs[0]
+            for e2 in avx2_exprs[1:]:
+                acc2 = f"_mm256_or_si256({acc2}, {e2})"
+            cmp_op2 = "!= 0" if kind == "any_true" else "== 0"
+            code2 = (
+                "#include <immintrin.h>\n"
+                "#include <stdint.h>\n"
+                f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+                "  __m256i v = _mm256_loadu_si256((const __m256i *)p);\n"
+                f"  __m256i hits = {acc2};\n"
+                f"  return (_mm256_movemask_epi8(hits) {cmp_op2}) ? 1U : 0U;\n"
+                "}\n"
+            )
+            cands.append(CandidateSpec(name="x86_avx2_ymm32__movemask", template="x86_avx2_ymm32", reduction="x86_movemask", c_code=code2))
         return cands
 
     if arch == "aarch64":
@@ -455,6 +518,9 @@ def synthesize_candidates(
     lut_res = solve_nibble_cmeq_lut(hit_set)
     if lut_res is not None:
         classifiers.append(("nibble_lut", lut_res[1]))
+    two_nib = solve_two_nibble_lut(hit_set)
+    if two_nib is not None:
+        classifiers.append(("two_nibble_lut", two_nib[2]))
 
     # Pair each lane classifier with reductions appropriate for `kind`
     for cname, cbody in classifiers:

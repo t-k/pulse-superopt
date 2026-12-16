@@ -100,6 +100,29 @@ def classify_byte_transform(table: list[int]) -> TransformSpec | None:
             delta = (table[lo] - lo) & 0xFF
             if all(((b + delta) & 0xFF) == table[b] for b in changed):
                 return TransformSpec("range_add", {"lo": lo, "hi": hi, "delta": delta})
+
+        # Check multi-range affine add (up to 4 disjoint ranges, e.g. swapcase / ROT13)
+        ranges: list[tuple[int, int, int]] = []
+        r_lo = changed[0]
+        r_hi = changed[0]
+        r_delta = (table[r_lo] - r_lo) & 0xFF
+        for b in changed[1:]:
+            d = (table[b] - b) & 0xFF
+            if b == r_hi + 1 and d == r_delta:
+                r_hi = b
+            else:
+                ranges.append((r_lo, r_hi, r_delta))
+                r_lo = r_hi = b
+                r_delta = d
+        ranges.append((r_lo, r_hi, r_delta))
+        if 2 <= len(ranges) <= 4:
+            return TransformSpec("multi_range_add", {"ranges": ranges})
+
+    # Check 16-entry nibble LUT (low nibble `b & 0x0F` or high nibble `b >> 4`)
+    if all(table[b] == table[b & 0x0F] for b in range(256)):
+        return TransformSpec("low_nibble_lut16", {"lut": [table[i] for i in range(16)]})
+    if all(table[b] == table[b & 0xF0] for b in range(256)):
+        return TransformSpec("high_nibble_lut16", {"lut": [table[i << 4] for i in range(16)]})
     return None
 
 
@@ -161,6 +184,50 @@ def synthesize_transform_candidates(
                 + "\n}\n"
             )
             cands.append(CandidateSpec(f"neon{width_bytes}_range_add", "range_add", "neon_store", code))
+        elif spec.kind == "multi_range_add":
+            ranges = spec.params["ranges"]
+            lines: list[str] = []
+            for r_idx, (lo, hi, delta) in enumerate(ranges):
+                lines.append(f"  uint8x16_t vlo{r_idx} = vdupq_n_u8({lo}U);")
+                lines.append(f"  uint8x16_t vspan{r_idx} = vdupq_n_u8({hi - lo}U);")
+                lines.append(f"  uint8x16_t vdelta{r_idx} = vdupq_n_u8({delta}U);")
+            for i in range(n_vecs):
+                lines.append(f"  uint8x16_t v{i} = vld1q_u8(in + {i * 16});")
+                lines.append(f"  uint8x16_t acc{i} = v{i};")
+                for r_idx in range(len(ranges)):
+                    lines.append(f"  uint8x16_t m{i}_{r_idx} = vcleq_u8(vsubq_u8(v{i}, vlo{r_idx}), vspan{r_idx});")
+                    lines.append(f"  acc{i} = vaddq_u8(acc{i}, vandq_u8(m{i}_{r_idx}, vdelta{r_idx}));")
+                lines.append(f"  vst1q_u8(out + {i * 16}, acc{i});")
+            code = (
+                "#include <arm_neon.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                + "\n".join(lines)
+                + "\n}\n"
+            )
+            cands.append(CandidateSpec(f"neon{width_bytes}_multi_range_add", "multi_range_add", "neon_store", code))
+        elif spec.kind in ("low_nibble_lut16", "high_nibble_lut16"):
+            lut_vals = ", ".join(f"{x}U" for x in spec.params["lut"])
+            idx_expr = (
+                lambda vname: f"vandq_u8({vname}, vdupq_n_u8(0x0FU))"
+                if spec.kind == "low_nibble_lut16"
+                else f"vshrq_n_u8({vname}, 4)"
+            )
+            lines = [
+                f"  static const uint8_t lut_data[16] = {{{lut_vals}}};",
+                "  uint8x16_t lut = vld1q_u8(lut_data);",
+            ]
+            for i in range(n_vecs):
+                lines.append(f"  uint8x16_t v{i} = vld1q_u8(in + {i * 16});")
+                lines.append(f"  vst1q_u8(out + {i * 16}, vqtbl1q_u8(lut, {idx_expr(f'v{i}')}));")
+            code = (
+                "#include <arm_neon.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                + "\n".join(lines)
+                + "\n}\n"
+            )
+            cands.append(CandidateSpec(f"neon{width_bytes}_{spec.kind}", spec.kind, "neon_tbl", code))
         return cands
 
     if arch == "x86_64" and (cpu in AVX512_CPUS or cpu is None):
@@ -216,6 +283,21 @@ def synthesize_transform_candidates(
                 f"  {st};\n}}\n"
             )
             cands.append(CandidateSpec(f"{tag}_range_add", "range_add", "avx512_mask_add", code))
+        elif spec.kind == "multi_range_add":
+            ranges = spec.params["ranges"]
+            lines = [f"  {vty} v = {ld};", f"  {vty} res = v;"]
+            for r_idx, (lo, hi, delta) in enumerate(ranges):
+                lines.append(f"  {mty} m{r_idx} = {pref}_cmple_epu8_mask({pref}_sub_epi8(v, {pref}_set1_epi8((char){lo}U)), {pref}_set1_epi8((char){hi - lo}U));")
+                lines.append(f"  res = {pref}_mask_add_epi8(res, m{r_idx}, res, {pref}_set1_epi8((char){delta}U));")
+            lines.append(f"  {st};")
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                + "\n".join(lines)
+                + "\n}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_multi_range_add", "multi_range_add", "avx512_mask_add", code))
     return cands
 
 
