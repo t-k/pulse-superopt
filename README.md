@@ -166,7 +166,15 @@ pulse-opt k2-prove-rule --lhs '(x & 255)' --rhs 'x' --params x --width 32 \
   --precond 'x <= 255' --verify-precond-necessity --store build/k2.json
 pulse-opt egraph --expr '((a & b) + (a ^ b))' --width 32 --k2-store build/k2.json
 
-# 12. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete)
+# 12. Multi-ISA multiversioning, mutant equivalence, Span-Index/Transform, ternlog & narrow-div
+pulse-opt multiversion test/fixtures/portable_scalar16.h --fn portable_any_json_special16 --cpus x86-64,x86-64-v3,znver5 --evidence user-asserted
+pulse-opt prove-mutant --orig orig.c fn --mutant mut.c fn --bytes 16
+pulse-opt suggest-span-index my_scan.h --fn first_non_ascii_span --bytes 32 --cpu x86-64-v3
+pulse-opt suggest-span-transform my_xform.h --fn tolower_span --bytes 16 --cpu apple-m5
+pulse-opt ternlog --expr '((a & b) | ((~a) & c))' --params a,b,c --cpu apple-m5
+pulse-opt narrow-div --divisor 10 --max-val 65535
+
+# 13. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete)
 pulse-opt refine --a signed_vs_wrap.c signed_add2 --b signed_vs_wrap.c wrap_add2 --out build/r1_cert
 z3 -smt2 build/r1_cert/miter.smt2   # prints `unsat` and exits 0
 ```
@@ -188,7 +196,7 @@ pulse-opt suggest my_kernels.h --fn my_scalar_scan \
 
 ```sh
 make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make test    # doctor + PICT (8 models) + TLA+ TLC + all 19 test suites
+make test    # doctor + PICT (8 models) + TLA+ TLC + all 21 test suites
 make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
 

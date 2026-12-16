@@ -715,6 +715,12 @@ def suggest_span_transform(
             "source": str(src_resolved),
             "fn": fn_name,
             "transform_kind": spec.kind,
+            "proof_scope": "block_level_fstar_lrat",
+            "assumption_notice": (
+                f"Block-level F* LRAT proof covers {width_bytes}-byte chunks only; arbitrary-length loop "
+                "assumes source transform is separable (T(x++y)=T(x)++T(y)), disjoint restrict, and 16B-aligned out."
+            ),
+            "block_verified_candidates": verified,
             "verified_candidates": verified,
         }
         if out_dir is not None:

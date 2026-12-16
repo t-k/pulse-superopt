@@ -206,16 +206,26 @@ def main() -> int:
     from pulse_opt.reprove import reprove_bundle
     from pulse_opt.toolchain import load_toolchain
 
-    try:
-        _patch_use_site_calls(
-            "int f(const uint8_t *p) { return first_non_ascii16(p) != 16 + k; }",
-            "first_non_ascii16",
-            "ne16",
-            "static inline uint32_t pulse_opt_cand(const uint8_t *p) { return 0U; }",
-        )
-        raise AssertionError("must not rewrite `fn(p) != 16 + k`")
-    except ValueError:
-        pass
+    for bad_c in (
+        "int f(const uint8_t *p) { return first_non_ascii16(p) != 16 + k; }",
+        "int f(const uint8_t *p) { return x < first_non_ascii16(p) != 16; }",
+        "int f(const uint8_t *p) { return x == first_non_ascii16(p) != 16; }",
+        "int f(const uint8_t *p) { return obj.first_non_ascii16(p) != 16; }",
+    ):
+        try:
+            _patch_use_site_calls(
+                bad_c,
+                "first_non_ascii16",
+                "ne16",
+                "static inline uint32_t pulse_opt_cand(const uint8_t *p) { return 0U; }",
+            )
+            raise AssertionError(f"must not rewrite unsafe expression: {bad_c}")
+        except ValueError:
+            pass
+
+    from pulse_opt.build_driver import _parse_compiler_argv
+    _, _, pp_u, _, _, _ = _parse_compiler_argv(["clang", "-O3", "-funsigned-char", "-std=c11", "-c", "a.c"])
+    assert "-funsigned-char" in pp_u and "-std=c11" in pp_u, f"semantic flags missing: {pp_u}"
 
     patched_ok = _patch_use_site_calls(
         "int f(const uint8_t *p) { if (first_non_ascii16(p) != 16U) return 1; return 0; }",

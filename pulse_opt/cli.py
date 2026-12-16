@@ -691,6 +691,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             cached_only=args.cached_only,
             require_proof=args.require_proof,
             require_perf=args.require_perf,
+            perf_policy=args.perf_policy,
             objective=args.objective,
             evidence=args.evidence,
             width_bytes=args.bytes,
@@ -1158,6 +1159,12 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--profile", default=None, help="Hot-function profile (JSON or `perf report --stdio`)")
     p_bld.add_argument("--cpu", default=None, help="Target CPU microarchitecture (e.g. apple-m5, znver5)")
     p_bld.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64], help="Fixed-width kernel window in bytes (16, 32, or 64)")
+    p_bld.add_argument(
+        "--perf-policy",
+        default="reject-regression",
+        choices=["reject-regression", "non-inferior", "win"],
+        help="Acceptance policy for --require-perf (default: reject-regression)",
+    )
     p_bld.add_argument("--objective", default="latency", choices=["latency", "size", "pareto"])
     p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "pal-derived"])
     p_bld.add_argument("--pgs-cert", default=None, help="PGS v3 certificate path for --evidence pal-derived")

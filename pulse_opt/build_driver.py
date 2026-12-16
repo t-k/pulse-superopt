@@ -55,6 +55,16 @@ _FLAGS_WITH_ARG = frozenset({
     "-D", "-U", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-x", "-Xclang", "-mllvm",
 })
 _PASSTHROUGH_ONLY_FLAGS = frozenset({"-E", "-M", "-MM", "-fsyntax-only"})
+_SEMANTIC_FLAGS = frozenset({
+    "-funsigned-char",
+    "-fsigned-char",
+    "-fwrapv",
+    "-fno-wrapv",
+    "-fstrict-aliasing",
+    "-fno-strict-aliasing",
+    "-fshort-enums",
+    "-fshort-wchar",
+})
 
 
 def parse_duration(spec: str) -> float:
@@ -245,17 +255,22 @@ def _patch_use_site_calls(src_text: str, fn_name: str, use_site: str, cand_c_cod
         m = call_pat.search(masked, pos)
         if not m:
             break
-        # Reject member access (`a.fn`, `a->fn`) or higher-precedence prefix ops (`!fn(p) != 16`, `~fn(p) != 16`, `+`, `-`, `*`, `/`, `&`, `|`, `^`)
+        # Strict left-boundary allowlist so higher-precedence or chained expressions
+        # (e.g. `x < fn(p) != 16`, `x == fn(p) != 16`, `obj.fn(p) != 16`, `!fn(p) != 16`)
+        # are never mis-rewritten.
         prev_idx = m.start() - 1
         while prev_idx >= 0 and masked[prev_idx].isspace():
             prev_idx -= 1
         if prev_idx >= 0:
             prev_ch = masked[prev_idx]
             two_prev = masked[max(0, prev_idx - 1) : prev_idx + 1]
-            if prev_ch in (".", "!", "~", "+", "-", "*", "/", "%", "^") or two_prev == "->":
-                pos = m.end()
-                continue
-            if prev_ch in ("&", "|") and two_prev not in ("&&", "||"):
+            left_ok = (
+                prev_ch in ("(", "{", ";", ",", "?", ":")
+                or two_prev in ("&&", "||")
+                or (prev_ch == "=" and two_prev not in ("==", "!=", "<=", ">="))
+                or bool(re.search(r"\breturn\s*$", masked[: m.start()]))
+            )
+            if not left_ok:
                 pos = m.end()
                 continue
         open_p = m.end() - 1
@@ -303,6 +318,8 @@ def _quick_perf_gate(
     eff_includes: list[Path],
     tc: Toolchain,
     work_dir: Path,
+    extra_flags: list[str] | None = None,
+    perf_policy: str = "reject-regression",
 ) -> tuple[bool, str]:
     """Run an ABBA/BAAB hardware confirmation gate; fail closed on cross-arch, regression, or INCONCLUSIVE."""
     host_arch = "x86_64" if os.uname().machine.lower() in ("x86_64", "amd64") else "aarch64"
@@ -310,6 +327,10 @@ def _quick_perf_gate(
         return False, "perf_cross_arch_unavailable"
     safe_byte = next((b for b in range(0x41, 0x7F) if b not in hit_set), 0x41)
     hit_byte = next(iter(sorted(hit_set)), 0x80)
+    if use_site in ("eq16", "eq0"):
+        # For negated predicates (`== 16` / `== 0`), non-hit bytes return truthy and hit bytes return 0;
+        # swap so the scan loop exercises full-buffer traversal instead of exiting on block 0.
+        safe_byte, hit_byte = hit_byte, safe_byte
     lhs_expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
     cand_h = work_dir / "perf_cand.h"
     cand_h.write_text(cand_c_code, encoding="utf-8")
@@ -323,7 +344,11 @@ def _quick_perf_gate(
     if not (perf_inc / "perf_linux.h").is_file():
         perf_inc = Path(__file__).resolve().parent / "data"
     inc_flags = [f"-I{d}" for d in eff_includes] + [f"-I{perf_inc}"]
-    cmd = tc.clang_base_flags() + ["-D_GNU_SOURCE", *inc_flags, "-include", str(src_shadow), "-include", str(cand_h), str(drv_c), "-o", str(drv_bin)]
+    cmd = (
+        tc.clang_base_flags()
+        + list(extra_flags or [])
+        + ["-D_GNU_SOURCE", *inc_flags, "-include", str(src_shadow), "-include", str(cand_h), str(drv_c), "-o", str(drv_bin)]
+    )
     c_res = _run_bounded(cmd, timeout=20)
     if c_res.timed_out or c_res.returncode != 0:
         return False, "perf_compile_failed"
@@ -332,9 +357,17 @@ def _quick_perf_gate(
         return False, f"perf_run_failed(rc={r_res.returncode})"
     stats = _analyze_tsv(r_res.stdout, seed=1337)
     status = stats.get("status", "INCONCLUSIVE")
+    ci_lo = float(stats.get("ci95_lo_pct", -100.0))
     ci_hi = float(stats.get("ci95_hi_pct", -100.0))
-    if status == "INCONCLUSIVE" or ci_hi < 0.0:
-        return False, f"perf_rejected({status}, ci95_hi={ci_hi:+.2f}%)"
+    if perf_policy == "win":
+        if status != "WIN" or ci_lo <= 0.0:
+            return False, f"perf_rejected({status}, ci95=[{ci_lo:+.2f}%, {ci_hi:+.2f}%])"
+    elif perf_policy == "non-inferior":
+        if status == "INCONCLUSIVE" or ci_lo < -1.0:
+            return False, f"perf_rejected({status}, ci95=[{ci_lo:+.2f}%, {ci_hi:+.2f}%])"
+    else:
+        if status == "INCONCLUSIVE" or ci_hi < 0.0:
+            return False, f"perf_rejected({status}, ci95_hi={ci_hi:+.2f}%)"
     return True, f"{status}({stats.get('speedup_pct', 0.0):+.2f}%)"
 
 
@@ -595,6 +628,10 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
             pp_flags.append(tok)
             i += 1
             continue
+        if tok in _SEMANTIC_FLAGS or tok.startswith("-std="):
+            pp_flags.append(tok)
+            i += 1
+            continue
         if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
             i += 2
             continue
@@ -608,17 +645,19 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
 
 
 def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain) -> str:
-    """Hash the preprocessed translation unit (binds headers + `-D`/`-U` into the cache key)."""
+    """Hash the preprocessed translation unit + semantic flags (binds headers, `-D`/`-U`, `-funsigned-char`, `-std=...`)."""
     cmd = [str(tc.clang)]
     if tc.sdk_path:
         cmd.extend(["-isysroot", tc.sdk_path])
     cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
-        return hashlib.sha256(res.stdout.encode("utf-8")).hexdigest()
+        h = hashlib.sha256(res.stdout.encode("utf-8"))
+        h.update(b"\0flags\0" + "\0".join(pp_flags).encode("utf-8"))
+        return h.hexdigest()
     # Fallback to raw source + pp_flags hash
     h = hashlib.sha256(src_path.read_bytes())
-    h.update("\0".join(pp_flags).encode("utf-8"))
+    h.update(b"\0flags\0" + "\0".join(pp_flags).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -630,6 +669,7 @@ def run_build_driver(
     cached_only: bool = False,
     require_proof: bool = True,
     require_perf: bool = False,
+    perf_policy: str = "reject-regression",
     objective: str = "latency",
     evidence: str = "lhs-implied",
     width_bytes: int = 16,
@@ -777,16 +817,23 @@ def run_build_driver(
                                 proof_ok = False
                         if proof_ok:
                             if require_perf and not cached.get("perf_verified"):
+                                cached_hit_set = (
+                                    set(int(b) for b in cached["hit_set"])
+                                    if isinstance(cached.get("hit_set"), list) and cached["hit_set"]
+                                    else {0x80}
+                                )
                                 p_ok, _p_note = _quick_perf_gate(
                                     src_shadow,
                                     fn_name,
                                     use_site,
                                     str(cached.get("c_code", "")),
-                                    {0x80},
+                                    cached_hit_set,
                                     width_bytes,
                                     eff_includes,
                                     tc,
                                     fn_tmp,
+                                    extra_flags=pp_flags,
+                                    perf_policy=perf_policy,
                                 )
                                 if not p_ok:
                                     decisions.append(
@@ -962,6 +1009,8 @@ def run_build_driver(
                             eff_includes,
                             tc,
                             fn_tmp,
+                            extra_flags=pp_flags,
+                            perf_policy=perf_policy,
                         )
                         if not perf_ok:
                             decisions.append(
@@ -978,6 +1027,7 @@ def run_build_driver(
                             "objective": objective,
                             "evidence": evidence,
                             "width_bytes": width_bytes,
+                            "hit_set": sorted(hit_set),
                             "perf_verified": bool(require_perf),
                             "candidate": w_cand.name,
                             "c_code": w_cand.c_code,

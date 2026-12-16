@@ -5,6 +5,33 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-16
+
+### Added
+- **Pure SSE2 16B & AVX2 32B output-buffer transforms** (`pulse_opt/outbuf_opt.py`):
+  - Synthesizes pure SSE2 (`__m128i`) and pure AVX2 (`__m256i`, `avx512_insns == 0`) SIMD output-buffer transforms (`range_add`, `multi_range_add`, `xor_const`, `low_nibble_lut16`, `high_nibble_lut16`) proved via F\* LRAT `--out-param 1 --out-bytes 16|32 --out-init poison`.
+- **Verified Multi-ISA Function Multiversioning** (`pulse_opt/multiversion.py`, `pulse-opt multiversion`):
+  - Synthesizes & F\* LRAT-proves SSE2 / AVX2 / AVX-512 clones from a single portable scalar C kernel and emits a self-contained portable runtime dispatcher (`__builtin_cpu_supports`) with per-ISA solver-free proof bundles.
+- **Conditional K2 E-Graph Rewriting** (`pulse_opt/egraph.py`, `pulse_opt/cli.py`):
+  - `pulse-opt egraph --k2-store ... --precond 'x <= 255'` fires precondition-guarded K2 rules only with identity variable binding and proves the final rewrite under the exact `--precond` contract.
+- **TMT-C Mutant Equivalence Prover & Counterexample Extractor** (`pulse_opt/mutant_prove.py`, `pulse-opt prove-mutant`):
+  - Proves mutant equivalence via F\* LRAT (emitting a replayable bundle) or extracts a minimal concrete counterexample (`bytes_hex` + raw seed file) directly consumable by `targeted-fuzzing`.
+- **Span-Index & Span-Transform Synthesis** (`pulse_opt/span_opt.py`, `pulse-opt suggest-span-index`, `pulse-opt suggest-span-transform`):
+  - Arbitrary-length `size_t fn(const uint8_t *p, size_t len)` index scans (16B/32B/64B `first_pos` across NEON, SSE2, AVX2, AVX-512) and `void fn(const uint8_t *in, uint8_t *out, size_t len)` output-buffer transforms with F\* LRAT fixed-width block proofs and explicit `proof_scope` / `assumption_notice` / `block_verified_candidates`.
+- **Ternary Logic & Narrow Division Synthesis** (`pulse_opt/ternlog_opt.py`, `pulse-opt ternlog`, `pulse-opt narrow-div`):
+  - 3-input Boolean truth-table synthesis (`imm8` for `vpternlog` + NEON `vbslq_u8` `Ch`/`Maj` with F\* LRAT proof) and bounded unsigned division `x / d => (x * m) >> s` for `x <= max_val` proved via F\* LRAT.
+- **PGS Bridge Derived Certificate & PMU-Feedback K2 Store** (`pulse_opt/pgs_bridge.py`, `pulse_opt/k2_store.py`):
+  - `pulse-opt build --evidence pal-derived --emit-pgs-derived-cert` chains verified PAL contracts with F\* LRAT bundle hashes (`popt-pgs-bridge-v1`) for downstream `pgs-cc`.
+  - `k2-learn --perf` records hardware speedup/IPC/branch-miss PMU metrics and ranks K2 rules by empirical win rate.
+- **Performance gate policy** (`pulse-opt build --perf-policy reject-regression|non-inferior|win`).
+
+### Fixed
+- **Use-site call-site patching precedence safety** (`pulse_opt/build_driver.py`): replaced left-boundary blacklist with a strict syntactic allowlist so chained/higher-precedence expressions such as `x < fn(p) != 16`, `x == fn(p) != 16`, or `obj.fn(p) != 16` are never mis-rewritten.
+- **Semantic compiler flag propagation & cache binding** (`pulse_opt/build_driver.py`): capture `-funsigned-char`, `-fsigned-char`, `-fwrapv`, `-fno-wrapv`, `-fstrict-aliasing`, `-fno-strict-aliasing`, `-fshort-enums`, `-fshort-wchar`, and `-std=...` into `pp_flags`, hash them into the preprocessed source cache key, and forward them to `_quick_perf_gate`.
+- **Performance gate cache-hit distribution & negated use-site consistency** (`pulse_opt/build_driver.py`): persist `hit_set` in `ProofCache` and restore it on cache-hit `--require-perf`, and swap `safe_byte`/`hit_byte` for negated predicates (`eq16`/`eq0`).
+- **Span-Transform proof-scope clarity** (`pulse_opt/span_opt.py`): explicitly label fixed-width block proof scope (`block_verified_candidates` + `assumption_notice`) so arbitrary-length separability assumptions are never overstated.
+- **Multi-TU `-iquote` index shift, 64B `n_bytes` bench UB, `ne0`/`eq0` use-site wiring, `restrict` parameter matching, and atomic `reprove` publishing** (`pulse_opt/build_driver.py`, `pulse_opt/cli.py`, `pulse_opt/ir_pipeline.py`, `pulse_opt/reprove.py`, `pulse_opt/toolchain.py`).
+
 ## [0.3.0] - 2026-12-16
 
 ### Added
