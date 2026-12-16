@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulse-superopt"
-version = "0.1.1"
+version = "0.2.0"
 description = "Formally verified targeted superoptimizer with F* LRAT proofs, solver-free CI replay, and hardware-confirmed benchmarking"
 readme = "README.md"
 license = "Apache-2.0"
@@ -41,6 +41,7 @@ dependencies = []
 Homepage = "https://github.com/t-k/pulse-superopt"
 Repository = "https://github.com/t-k/pulse-superopt"
 Issues = "https://github.com/t-k/pulse-superopt/issues"
+Changelog = "https://github.com/t-k/pulse-superopt/blob/main/CHANGELOG.md"
 
 [project.scripts]
 pulse-superopt = "pulse_opt.cli:main"
