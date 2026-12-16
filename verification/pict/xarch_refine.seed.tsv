@@ -1,0 +1,7 @@
+TargetCPU	KernelKind	OutcomeLHS	OutcomeRHS
+apple-m5	ascii16	concrete	concrete_same
+znver5	ascii16	concrete	concrete_same
+apple-m5	json_special16	poison	concrete_same
+znver5	json_special16	poison	immediate_ub
+apple-m5	ascii16	concrete	poison
+znver5	ascii16	timeout	concrete_same

@@ -1,4 +1,4 @@
-"""Toolchain loader backed by toolchain.lock."""
+"""Toolchain loader backed by toolchain.lock with AArch64 (apple-m5) & x86-64 (znver5) cross support."""
 
 from __future__ import annotations
 
@@ -8,6 +8,14 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+X86_CPUS = {"znver5", "znver4", "znver3", "x86-64", "x86-64-v3", "x86-64-v4", "skylake", "sapphirerapids"}
+
+
+def arch_for_cpu(cpu: str) -> str:
+    if cpu in X86_CPUS or cpu.startswith("znver") or cpu.startswith("x86"):
+        return "x86_64"
+    return "aarch64"
+
 
 @dataclass(frozen=True)
 class Toolchain:
@@ -15,6 +23,7 @@ class Toolchain:
     clang: Path
     objdump: Path
     cpu: str
+    arch: str
     sdk_path: str | None
     pulse_equiv_root: Path
 
@@ -22,7 +31,21 @@ class Toolchain:
         flags = [str(self.clang)]
         if self.sdk_path:
             flags.extend(["-isysroot", self.sdk_path])
-        flags.extend(["-O3", "-fno-strict-aliasing", f"-mcpu={self.cpu}"])
+        is_darwin = os.uname().sysname == "Darwin"
+        if self.arch == "x86_64":
+            triple = "x86_64-apple-macosx14.0" if is_darwin else "x86_64-unknown-linux-gnu"
+            flags.extend(["-target", triple, "-O3", "-fno-strict-aliasing", f"-march={self.cpu}"])
+        else:
+            triple = "arm64-apple-macosx14.0" if is_darwin else "aarch64-unknown-linux-gnu"
+            flags.extend(["-target", triple, "-O3", "-fno-strict-aliasing", f"-mcpu={self.cpu}"])
+        return flags
+
+    def clang_host_flags(self) -> list[str]:
+        """Native host compiler flags for running concrete truth-table probes."""
+        flags = [str(self.clang)]
+        if self.sdk_path:
+            flags.extend(["-isysroot", self.sdk_path])
+        flags.extend(["-O2", "-fno-strict-aliasing"])
         return flags
 
 
@@ -38,6 +61,7 @@ def load_toolchain(lock_path: Path | None = None, cpu_override: str | None = Non
         objdump = Path("/usr/bin/objdump")
 
     cpu = cpu_override or pc.get("expected_cpu", "apple-m5")
+    arch = arch_for_cpu(cpu)
 
     sdk_path: str | None = None
     if os.uname().sysname == "Darwin":
@@ -53,6 +77,7 @@ def load_toolchain(lock_path: Path | None = None, cpu_override: str | None = Non
         clang=clang,
         objdump=objdump,
         cpu=cpu,
+        arch=arch,
         sdk_path=sdk_path,
         pulse_equiv_root=pe_root,
     )

@@ -1,0 +1,7 @@
+# PICT model for Phase 3 cross-architecture synthesis & R1 refinement matrix
+TargetCPU:  apple-m5, znver5
+KernelKind: ascii16, json_special16
+OutcomeLHS: concrete, poison, immediate_ub, timeout
+OutcomeRHS: concrete_same, concrete_diff, poison, immediate_ub
+
+IF [OutcomeLHS] = "timeout" THEN [OutcomeRHS] IN {"concrete_same", "immediate_ub"};

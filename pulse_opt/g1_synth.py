@@ -57,7 +57,7 @@ def extract_byte_truth_table(
         for d in include_dirs or []:
             inc_flags.append(f"-I{d.resolve()}")
         cmd = (
-            toolchain.clang_base_flags()
+            toolchain.clang_host_flags()
             + inc_flags
             + ["-include", str(source_path.resolve()), str(src_c), "-o", str(bin_p)]
         )
@@ -183,8 +183,70 @@ def solve_nibble_cmeq_lut(hit_set: set[int]) -> tuple[list[int], str] | None:
     return lut, code
 
 
-def synthesize_candidates(kind: str, hit_set: set[int], fn_name: str = "pulse_opt_cand") -> list[CandidateSpec]:
-    """Generate candidate C implementations from (semantics kind, 256-entry hit set)."""
+def _x86_interval_expr(lo: int, hi: int) -> str | None:
+    if lo == hi:
+        if lo == 0:
+            return "_mm_cmpeq_epi8(v, _mm_setzero_si128())"
+        return f"_mm_cmpeq_epi8(v, _mm_set1_epi8((char){lo}U))"
+    if lo == 0 and hi == 0x1F:
+        return "_mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0U)), _mm_setzero_si128())"
+    if lo == 0x80 and hi == 0xFF:
+        return "v"  # MSB already set -> _mm_movemask_epi8 directly reads bit 7
+    if lo == 0 and hi < 255:
+        # unsigned v <= hi  <=>  max_epu8(v, hi) == hi
+        return f"_mm_cmpeq_epi8(_mm_max_epu8(v, _mm_set1_epi8((char){hi}U)), _mm_set1_epi8((char){hi}U))"
+    if hi == 255 and lo > 0:
+        # unsigned v >= lo  <=>  min_epu8(v, lo) == lo
+        return f"_mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8((char){lo}U)), _mm_set1_epi8((char){lo}U))"
+    return None
+
+
+def _synthesize_x86_candidates(kind: str, hit_set: set[int], fn_name: str) -> list[CandidateSpec]:
+    cands: list[CandidateSpec] = []
+    ivs = _intervals_of_set(hit_set)
+    if not ivs or len(ivs) > 3:
+        return cands
+    exprs = [_x86_interval_expr(lo, hi) for lo, hi in ivs]
+    if any(e is None for e in exprs):
+        return cands
+    acc = exprs[0]
+    assert acc is not None
+    for e in exprs[1:]:
+        assert e is not None
+        acc = f"_mm_or_si128({acc}, {e})"
+
+    cname = "x86_single_cmp" if len(ivs) == 1 else "x86_multi_cmp_or"
+    if kind in ("any_true", "all_false"):
+        cmp_op = "!= 0" if kind == "any_true" else "== 0"
+        code = (
+            "#include <emmintrin.h>\n"
+            "#include <stdint.h>\n"
+            f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+            "  __m128i v = _mm_loadu_si128((const __m128i *)p);\n"
+            f"  __m128i hits = {acc};\n"
+            f"  return (_mm_movemask_epi8(hits) {cmp_op}) ? 1U : 0U;\n"
+            "}\n"
+        )
+        cands.append(CandidateSpec(name=f"{cname}__x86_movemask", template=cname, reduction="x86_movemask", c_code=code))
+    elif kind == "first_pos":
+        code = (
+            "#include <emmintrin.h>\n"
+            "#include <stdint.h>\n"
+            f"static inline uint32_t {fn_name}(const uint8_t *p) {{\n"
+            "  __m128i v = _mm_loadu_si128((const __m128i *)p);\n"
+            f"  __m128i hits = {acc};\n"
+            "  int m = _mm_movemask_epi8(hits);\n"
+            "  return m == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)m);\n"
+            "}\n"
+        )
+        cands.append(CandidateSpec(name=f"{cname}__x86_first_pos", template=cname, reduction="x86_first_pos", c_code=code))
+    return cands
+
+
+def synthesize_candidates(
+    kind: str, hit_set: set[int], fn_name: str = "pulse_opt_cand", arch: str = "aarch64"
+) -> list[CandidateSpec]:
+    """Generate candidate C implementations from (semantics kind, 256-entry hit set, target arch)."""
     validate_c_identifier(fn_name, "fn_name")
     cands: list[CandidateSpec] = []
     # 0. Constant-result candidates for empty / full hit sets
@@ -204,7 +266,7 @@ def synthesize_candidates(kind: str, hit_set: set[int], fn_name: str = "pulse_op
 
     is_msb_only = hit_set == set(range(0x80, 0x100))
 
-    # 1. Pure GPR SWAR for MSB-only presence checks (eliminates NEON->GPR transfer and ctz)
+    # 1. Pure GPR SWAR for MSB-only presence checks (portable across AArch64 & x86-64)
     if is_msb_only and kind in ("any_true", "all_false"):
         cmp_op = "!= 0ULL" if kind == "any_true" else "== 0ULL"
         code = (
@@ -218,6 +280,10 @@ def synthesize_candidates(kind: str, hit_set: set[int], fn_name: str = "pulse_op
             "}\n"
         )
         cands.append(CandidateSpec(name="swar_msb__any_swar", template="swar_msb", reduction="any_swar", c_code=code))
+
+    if arch == "x86_64":
+        cands.extend(_synthesize_x86_candidates(kind, hit_set, fn_name))
+        return cands
 
     # Collect lane-classifier snippets (each defines `uint8x16_t hits`)
     classifiers: list[tuple[str, str]] = []

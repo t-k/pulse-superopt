@@ -21,7 +21,12 @@ USE_SITE_EXPRESSIONS: dict[str, str] = {
 C_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 GPR_REG_RE = re.compile(r"\b(?:[wx](?:[0-9]|[12][0-9]|30|zr)|sp)\b", re.IGNORECASE)
 VEC_REG_RE = re.compile(r"\b(?:[bhsdqv](?:[0-9]|[12][0-9]|3[01]))\b", re.IGNORECASE)
-BRANCH_OPS = {"b", "bl", "br", "blr", "cbz", "cbnz", "tbz", "tbnz"}
+X86_GPR_RE = re.compile(
+    r"%?(?:r(?:ax|bx|cx|dx|si|di|bp|sp|(?:[89]|1[0-5])[dwb]?)|e(?:ax|bx|cx|dx|si|di|bp|sp))\b",
+    re.IGNORECASE,
+)
+X86_VEC_RE = re.compile(r"%?(?:xmm|ymm|zmm)(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
+BRANCH_OPS = {"b", "bl", "br", "blr", "cbz", "cbnz", "tbz", "tbnz", "jmp", "jmpq", "call", "callq"}
 
 
 @dataclass(frozen=True)
@@ -109,8 +114,8 @@ def _extract_machine_fingerprint(
     lines = res.stdout.splitlines()
     sym_pat = re.compile(rf"^([0-9a-fA-F]+)\s+<_?{re.escape(wrapper_sym)}>:$")
     other_sym_pat = re.compile(r"^[0-9a-fA-F]+\s+<[^>]+>:$")
-    # Format: "       0: 3dc00000     ldr q0, [x0]"
-    insn_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F ]+?)\s{2,}(.+)$")
+    # Format: "0: 3dc00000     ldr q0, [x0]" (AArch64) or "0: 48 b8 ... \tmovabsq ..." (x86-64 single tab)
+    insn_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]+(?:\s+[0-9a-fA-F]+)*)(?:\t+|\s{2,})(.+)$")
     reloc_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([A-Z0-9_]+)\s+(.+)$")
 
     in_fn = False
@@ -166,7 +171,11 @@ def _extract_machine_fingerprint(
         if op in ("fmov", "umov", "smov", "ins"):
             if GPR_REG_RE.search(operands) and VEC_REG_RE.search(operands):
                 vec_gpr += 1
-        if op in BRANCH_OPS or op.startswith("b."):
+        elif op in ("vmovd", "movd", "vmovq", "movq", "vpmovmskb", "pmovmskb", "vmovmskps", "vmovmskpd"):
+            reg_ops = re.sub(r"\([^)]*\)", "", operands)
+            if X86_GPR_RE.search(reg_ops) and X86_VEC_RE.search(reg_ops):
+                vec_gpr += 1
+        if op in BRANCH_OPS or op.startswith("b.") or (op.startswith("j") and len(op) >= 2):
             branches += 1
 
     if not norm_disasm:

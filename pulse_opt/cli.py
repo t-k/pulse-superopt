@@ -128,7 +128,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         )
 
         kind, hit_set = extract_byte_truth_table(src_path, args.fn, args.use_site, tc, inc_dirs)
-        raw_cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand")
+        raw_cands = synthesize_candidates(kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch)
 
         seen_mc = {lhs.machine_code_sha256}
         ranked: list[tuple[tuple[int, int, int], object, object, dict]] = []
