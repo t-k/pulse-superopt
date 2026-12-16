@@ -18,7 +18,15 @@ from .checker_setup import setup_checkers
 from .egraph import EGraph, expr_vars, parse_expr
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel, validate_c_identifier
-from .k2_store import classify_hit_set, instantiate_k2_candidates, learn_rules_from_result, load_k2_store, pareto_frontier
+from .k2_store import (
+    classify_hit_set,
+    instantiate_k2_candidates,
+    learn_rules_from_result,
+    load_k2_store,
+    load_rewrite_rules,
+    pareto_frontier,
+    prove_and_store_rewrite_rule,
+)
 from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
@@ -485,7 +493,18 @@ def cmd_egraph(args: argparse.Namespace) -> int:
         internal_params = [var_map[p] for p in params]
         eg = EGraph(width=args.width)
         root = eg.add_expr(expr)
+        k2_applied = 0
+        if getattr(args, "k2_store", None):
+            rw_rules = [
+                (parse_expr(r.lhs_expr), parse_expr(r.rhs_expr))
+                for r in load_rewrite_rules(Path(args.k2_store), require_exists=True)
+                if r.width == args.width and not r.preconds
+            ]
+            if rw_rules:
+                k2_applied = eg.apply_proved_rules(rw_rules)
         iters = eg.saturate(max_iters=args.max_iters)
+        if getattr(args, "k2_store", None) and rw_rules:
+            k2_applied += eg.apply_proved_rules(rw_rules)
         cost, best = eg.extract_best(root)
         lhs_c = expr.to_c(width=args.width)
         rhs_c = best.to_c(width=args.width)
@@ -505,6 +524,33 @@ def cmd_egraph(args: argparse.Namespace) -> int:
         force=args.force,
     )
 
+    # Check whether clang -O3 already lowers LHS and RHS to identical machine code (Backend-Undo)
+    backend_undo: bool | None = None
+    insn_delta: int | None = None
+    bytes_delta: int | None = None
+    try:
+        from .ir_pipeline import _extract_machine_fingerprint
+
+        ctype = "uint64_t" if args.width == 64 else "uint32_t"
+        sig_c = ", ".join(f"{ctype} {p}" for p in internal_params)
+        helpers_c = (
+            "#include <stdint.h>\n"
+            f"static inline {ctype} _popt_rol({ctype} x, {ctype} s) {{ unsigned sh = (unsigned)(s & {args.width - 1}U); return sh == 0U ? x : ({ctype})((x << sh) | (x >> ({args.width}U - sh))); }}\n"
+            f"static inline {ctype} _popt_ror({ctype} x, {ctype} s) {{ unsigned sh = (unsigned)(s & {args.width - 1}U); return sh == 0U ? x : ({ctype})((x >> sh) | (x << ({args.width}U - sh))); }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="popt-eg-bu-") as bu_tmp:
+            bp = Path(bu_tmp)
+            for tag, body in (("lhs", lhs_c_int), ("rhs", rhs_c_int)):
+                (bp / f"{tag}.c").write_text(f"{helpers_c}{ctype} popt_eg_fn({sig_c}) {{ return {body}; }}\n", encoding="utf-8")
+                subprocess.run(tc.clang_base_flags() + ["-c", str(bp / f"{tag}.c"), "-o", str(bp / f"{tag}.o")], check=True, timeout=20)
+            _, f_lhs, fp_lhs = _extract_machine_fingerprint(tc.objdump, bp / "lhs.o", "popt_eg_fn")
+            _, f_rhs, fp_rhs = _extract_machine_fingerprint(tc.objdump, bp / "rhs.o", "popt_eg_fn")
+            backend_undo = fp_lhs == fp_rhs
+            insn_delta = f_rhs.insn_count - f_lhs.insn_count
+            bytes_delta = f_rhs.code_bytes - f_lhs.code_bytes
+    except Exception:
+        pass
+
     payload = {
         "schema": "popt-egraph-v1",
         "width": args.width,
@@ -513,7 +559,11 @@ def cmd_egraph(args: argparse.Namespace) -> int:
         "rhs_c": rhs_c,
         "extracted_cost": cost,
         "saturation_iters": iters,
+        "k2_rules_applied": k2_applied,
         "eclasses": len(eg.classes),
+        "backend_undo": backend_undo,
+        "insn_delta": insn_delta,
+        "code_bytes_delta": bytes_delta,
         "verified": verified,
         "verdict": verdict,
         "bundle_dir": str(published) if published else None,
@@ -772,6 +822,33 @@ def cmd_reprove(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_k2_prove_rule(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    params = [p.strip() for p in args.params.split(",") if p.strip()]
+    try:
+        rule = prove_and_store_rewrite_rule(
+            lhs_str=args.lhs,
+            rhs_str=args.rhs,
+            params=params,
+            width=args.width,
+            preconds=list(args.precond),
+            store_path=Path(args.store),
+            tc=tc,
+            bundles_dir=Path(args.out_bundles) if args.out_bundles else None,
+            verify_precond_necessity=args.verify_precond_necessity,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(rule.to_dict(), indent=2))
+    else:
+        print(f"Proved & stored K2 rewrite rule {rule.rule_id}: {rule.lhs_expr} => {rule.rhs_expr}")
+        if rule.preconds:
+            print(f"  preconds={rule.preconds} necessary={rule.preconds_necessary}")
+    return 0
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     tc = load_toolchain()
     tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -851,10 +928,26 @@ def main(argv: list[str] | None = None) -> int:
     p_k2.add_argument("--store", required=True, help="Path to K2 rule store JSON")
     p_k2.add_argument("--json", action="store_true")
 
+    p_k2p = sub.add_parser(
+        "k2-prove-rule",
+        help="Prove a (possibly PGS-precondition-guarded) rewrite rule via F* LRAT and store in K2 store",
+    )
+    p_k2p.add_argument("--lhs", required=True, help="LHS bitvector expression")
+    p_k2p.add_argument("--rhs", required=True, help="RHS bitvector expression")
+    p_k2p.add_argument("--params", required=True, help="Comma-separated parameter names")
+    p_k2p.add_argument("--width", type=int, default=32, choices=[32, 64])
+    p_k2p.add_argument("--precond", action="append", default=[], help="Precondition guard (e.g. 'x <= 65535' or 'x <= y')")
+    p_k2p.add_argument("--verify-precond-necessity", action="store_true", help="Verify dropping any single precondition invalidates the rule")
+    p_k2p.add_argument("--store", required=True, help="Path to K2 rule store JSON")
+    p_k2p.add_argument("--out-bundles", default=None, help="Optional directory to store proof bundle")
+    p_k2p.add_argument("--cpu", default=None)
+    p_k2p.add_argument("--json", action="store_true")
+
     p_eg = sub.add_parser("egraph", help="Simplify bitwise/hash expression via E-Graph and prove with F* LRAT")
     p_eg.add_argument("--expr", required=True, help="Bitwise expression (e.g. '((x | y) - (x & y))')")
     p_eg.add_argument("--width", type=int, default=32, choices=[32, 64])
     p_eg.add_argument("--max-iters", type=int, default=8)
+    p_eg.add_argument("--k2-store", default=None, help="Optional K2 store JSON with proved rewrite rules")
     p_eg.add_argument("--cpu", default=None)
     p_eg.add_argument("--out", default=None, help="Optional bundle output directory")
     p_eg.add_argument("--force", action="store_true", help="Overwrite existing --out directory")
@@ -959,6 +1052,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_replay_span(args)
     if args.cmd == "k2-learn":
         return cmd_k2_learn(args)
+    if args.cmd == "k2-prove-rule":
+        return cmd_k2_prove_rule(args)
     if args.cmd == "egraph":
         return cmd_egraph(args)
     if args.cmd == "cegis":

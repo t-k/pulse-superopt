@@ -511,3 +511,58 @@ class EGraph:
 
         rr = self.find(root_id)
         return best_cost[rr], build(rr, set())
+
+    def apply_proved_rules(self, rules: list[tuple[Expr, Expr]], max_rounds: int = 2) -> int:
+        """Apply externally proved rewrite rules `(lhs_pattern, rhs_pattern)` via structural e-matching."""
+        applied = 0
+
+        def match_pat(pat: Expr, eid: int, env: dict[str, int]) -> list[dict[str, int]]:
+            r = self.find(eid)
+            if pat.op == "var":
+                vname = str(pat.args[0])
+                if vname in env:
+                    return [env] if self.find(env[vname]) == r else []
+                nxt = dict(env)
+                nxt[vname] = r
+                return [nxt]
+            if pat.op == "const":
+                cval = int(pat.args[0]) & self.mask
+                for n in self.classes.get(r, set()):
+                    if n[0] == "const" and n[1] == cval:
+                        return [env]
+                return []
+            out_envs: list[dict[str, int]] = []
+            for n in list(self.classes.get(r, set())):
+                if n[0] != pat.op:
+                    continue
+                if pat.op == "not":
+                    out_envs.extend(match_pat(pat.args[0], n[1], env))
+                else:
+                    for env1 in match_pat(pat.args[0], n[1], env):
+                        out_envs.extend(match_pat(pat.args[1], n[2], env1))
+            return out_envs
+
+        def instantiate(pat: Expr, env: dict[str, int]) -> int:
+            if pat.op == "var":
+                return self.find(env[str(pat.args[0])])
+            if pat.op == "const":
+                return self.add(("const", int(pat.args[0]) & self.mask))
+            if pat.op == "not":
+                return self.add(("not", instantiate(pat.args[0], env)))
+            return self.add((pat.op, instantiate(pat.args[0], env), instantiate(pat.args[1], env)))
+
+        for _ in range(max_rounds):
+            merges: list[tuple[int, int]] = []
+            for lhs_p, rhs_p in rules:
+                for cid in list(self.classes.keys()):
+                    for env in match_pat(lhs_p, cid, {}):
+                        rhs_id = instantiate(rhs_p, env)
+                        if self.find(cid) != self.find(rhs_id):
+                            merges.append((cid, rhs_id))
+            if not merges:
+                break
+            for a, b in merges:
+                self.union(a, b)
+                applied += 1
+            self.rebuild()
+        return applied

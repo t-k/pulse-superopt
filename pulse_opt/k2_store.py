@@ -8,13 +8,19 @@ solver-free replay before adoption.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
+import re
 import stat
+import subprocess
+import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .cegis_plug import _run_bounded, publish_bundle_dir
+from .egraph import Expr, expr_vars, parse_expr
 from .g1_synth import CandidateSpec, synthesize_candidates
 from .pal_contract import ScalarPrecond
 from .precond_prove import prove_guarded_u32_pair
@@ -36,6 +42,23 @@ class K2Rule:
     hit_set_class: str
     origin_fn: str
     avg_insn_delta: int
+    samples: int = 1
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ProvedRewriteRule:
+    rule_id: str
+    lhs_expr: str
+    rhs_expr: str
+    params: list[str]
+    width: int
+    preconds: list[str]
+    bundle_dir: str | None
+    bundle_digest: str | None
+    preconds_necessary: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -112,6 +135,9 @@ def _validate_rule_dict(item: object) -> K2Rule:
     delta = item["avg_insn_delta"]
     if not isinstance(delta, int) or isinstance(delta, bool):
         raise ValueError(f"K2 avg_insn_delta must be an int, got {delta!r}")
+    samples = item.get("samples", 1)
+    if not isinstance(samples, int) or isinstance(samples, bool) or samples < 1:
+        raise ValueError(f"K2 samples must be a positive int, got {samples!r}")
     return K2Rule(
         rule_id=item["rule_id"],
         arch=item["arch"],
@@ -121,6 +147,7 @@ def _validate_rule_dict(item: object) -> K2Rule:
         hit_set_class=item["hit_set_class"],
         origin_fn=item["origin_fn"],
         avg_insn_delta=delta,
+        samples=samples,
     )
 
 
@@ -144,7 +171,11 @@ def load_k2_store(store_path: Path, require_exists: bool = True) -> list[K2Rule]
     return [_validate_rule_dict(item) for item in raw_rules]
 
 
-def save_k2_store(store_path: Path, rules: list[K2Rule]) -> None:
+def save_k2_store(
+    store_path: Path,
+    rules: list[K2Rule],
+    rewrite_rules: list[ProvedRewriteRule] | None = None,
+) -> None:
     if store_path.is_symlink():
         raise ValueError(f"refusing to write K2 store to symlink: {store_path}")
     parent = store_path.parent.resolve()
@@ -152,10 +183,14 @@ def save_k2_store(store_path: Path, rules: list[K2Rule]) -> None:
     target = parent / store_path.name
     if target.is_symlink():
         raise ValueError(f"refusing to write K2 store to symlink: {target}")
-    payload = {
+    if rewrite_rules is None and target.is_file():
+        rewrite_rules = load_rewrite_rules(target, require_exists=False)
+    payload: dict = {
         "schema": K2_SCHEMA,
         "rules": [r.to_dict() for r in sorted(rules, key=lambda x: x.rule_id)],
     }
+    if rewrite_rules:
+        payload["rewrite_rules"] = [r.to_dict() for r in sorted(rewrite_rules, key=lambda x: x.rule_id)]
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-k2-", dir=str(parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -164,6 +199,203 @@ def save_k2_store(store_path: Path, rules: list[K2Rule]) -> None:
     except Exception:
         Path(tmp_name).unlink(missing_ok=True)
         raise
+
+
+def load_rewrite_rules(store_path: Path, require_exists: bool = False) -> list[ProvedRewriteRule]:
+    """Load proved algebraic/conditional rewrite rules from a K2 store JSON."""
+    if store_path.is_symlink():
+        raise ValueError(f"refusing symlink K2 store: {store_path}")
+    if not store_path.exists():
+        if require_exists:
+            raise ValueError(f"K2 store not found: {store_path}")
+        return []
+    raw = _read_regular_nofollow_path(store_path)
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != K2_SCHEMA:
+        raise ValueError(f"unsupported K2 store schema in {store_path}")
+    out: list[ProvedRewriteRule] = []
+    for item in data.get("rewrite_rules", []):
+        if not isinstance(item, dict):
+            continue
+        out.append(
+            ProvedRewriteRule(
+                rule_id=str(item["rule_id"]),
+                lhs_expr=str(item["lhs_expr"]),
+                rhs_expr=str(item["rhs_expr"]),
+                params=list(item["params"]),
+                width=int(item["width"]),
+                preconds=list(item.get("preconds", [])),
+                bundle_dir=item.get("bundle_dir"),
+                bundle_digest=item.get("bundle_digest"),
+                preconds_necessary=bool(item.get("preconds_necessary", False)),
+            )
+        )
+    return out
+
+
+_PRECOND_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(<=|<|>=|>|==|!=)\s*([A-Za-z_][A-Za-z0-9_]*|0x[0-9a-fA-F]+|[0-9]+)\s*$"
+)
+
+
+def _precond_to_c(cond: str, valid_params: set[str], width: int) -> str:
+    m = _PRECOND_RE.match(cond)
+    if not m:
+        raise ValueError(f"invalid precondition syntax (expected `<param> <op> <const|param>`): {cond!r}")
+    lhs, op, rhs = m.group(1), m.group(2), m.group(3)
+    if lhs not in valid_params:
+        raise ValueError(f"unknown parameter in precondition: {lhs!r}")
+    if rhs[0].isalpha() or rhs[0] == "_":
+        if rhs not in valid_params:
+            raise ValueError(f"unknown RHS parameter in precondition: {rhs!r}")
+        rhs_c = rhs
+    else:
+        val = int(rhs, 0)
+        max_v = (1 << width) - 1
+        if val < 0 or val > max_v:
+            raise ValueError(f"precondition constant out of {width}-bit range: {rhs!r}")
+        rhs_c = f"{val}ULL" if width == 64 else f"{val}U"
+    return f"({lhs} {op} {rhs_c})"
+
+
+def _prove_conditional_expr_pair(
+    lhs: Expr,
+    rhs: Expr,
+    params: list[str],
+    width: int,
+    preconds: list[str],
+    tc: Toolchain,
+    bundle_out: Path | None = None,
+) -> tuple[bool, str | None]:
+    """Prove `preconds => (lhs == rhs)` via PulseEquiv F* LRAT + solver-free replay."""
+    ctype = "uint64_t" if width == 64 else "uint32_t"
+    zero_lit = "0ULL" if width == 64 else "0U"
+    valid_p = set(params)
+    guard_parts = [_precond_to_c(c, valid_p, width) for c in preconds]
+    guard_c = f"  if (!({' && '.join(guard_parts)})) return {zero_lit};\n" if guard_parts else ""
+    sig = ", ".join(f"{ctype} {p}" for p in params)
+    helpers = (
+        "#include <stdint.h>\n"
+        f"static inline {ctype} _popt_rol({ctype} x, {ctype} s) {{ unsigned sh = (unsigned)(s & {width - 1}U); return sh == 0U ? x : ({ctype})((x << sh) | (x >> ({width}U - sh))); }}\n"
+        f"static inline {ctype} _popt_ror({ctype} x, {ctype} s) {{ unsigned sh = (unsigned)(s & {width - 1}U); return sh == 0U ? x : ({ctype})((x >> sh) | (x << ({width}U - sh))); }}\n"
+    )
+    a_c = f"{helpers}{ctype} popt_rule_fn({sig}) {{\n{guard_c}  return {lhs.to_c(width=width)};\n}}\n"
+    b_c = f"{helpers}{ctype} popt_rule_fn({sig}) {{\n{guard_c}  return {rhs.to_c(width=width)};\n}}\n"
+
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    with tempfile.TemporaryDirectory(prefix="popt-k2rule-") as tmp_str:
+        tmp = Path(tmp_str)
+        (tmp / "a.c").write_text(a_c, encoding="utf-8")
+        (tmp / "b.c").write_text(b_c, encoding="utf-8")
+        base = tc.clang_base_flags()
+        for tag in ("a", "b"):
+            r_cc = _run_bounded(base + ["-S", "-emit-llvm", str(tmp / f"{tag}.c"), "-o", str(tmp / f"{tag}.ll")], timeout=20)
+            if r_cc.timed_out or r_cc.returncode != 0:
+                return False, None
+        stage = tmp / "bundle"
+        r_p = _run_bounded(
+            [
+                sys.executable,
+                str(bundle_tool),
+                "--root",
+                str(tc.pulse_equiv_root),
+                "prove-pair",
+                "--a",
+                str(tmp / "a.ll"),
+                "popt_rule_fn",
+                "--b",
+                str(tmp / "b.ll"),
+                "popt_rule_fn",
+                "--bytes",
+                "0",
+                "--fuel",
+                "64",
+                "--emit-bundle",
+                str(stage),
+            ],
+            timeout=60,
+        )
+        if r_p.timed_out or r_p.returncode != 0 or "verdict: Equal (checked)" not in r_p.stdout:
+            return False, None
+        env_ns = dict(os.environ)
+        env_ns["PATH"] = "/usr/bin:/bin"
+        r_v = _run_bounded(
+            [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(stage)],
+            env=env_ns,
+            timeout=30,
+        )
+        if r_v.timed_out or r_v.returncode != 0 or "verdict: Equal (replayed)" not in r_v.stdout:
+            return False, None
+        digest = json.loads((stage / "manifest.json").read_text(encoding="utf-8")).get("bundle_digest")
+        if bundle_out is not None:
+            publish_bundle_dir(stage, bundle_out, force=True)
+        return True, digest
+
+
+def prove_and_store_rewrite_rule(
+    lhs_str: str,
+    rhs_str: str,
+    params: list[str],
+    width: int,
+    preconds: list[str],
+    store_path: Path,
+    tc: Toolchain,
+    *,
+    bundles_dir: Path | None = None,
+    verify_precond_necessity: bool = False,
+) -> ProvedRewriteRule:
+    """Prove a (possibly conditional) bitvector rewrite rule via F* LRAT and store in K2 store."""
+    if width not in (32, 64):
+        raise ValueError(f"width must be 32 or 64, got {width}")
+    lhs = parse_expr(lhs_str)
+    rhs = parse_expr(rhs_str)
+    used = expr_vars(lhs) | expr_vars(rhs)
+    if not used.issubset(set(params)):
+        raise ValueError(f"expression uses undeclared params: {sorted(used - set(params))}")
+
+    rid_raw = f"{width}|{','.join(params)}|{';'.join(preconds)}|{lhs_str}=>{rhs_str}"
+    rid = "rw_" + hashlib.sha256(rid_raw.encode("utf-8")).hexdigest()[:16]
+    b_out = (bundles_dir / rid) if bundles_dir is not None else None
+    ok, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out)
+    if not ok:
+        raise ValueError(f"rewrite rule could not be proved equal under F* LRAT: {lhs_str} => {rhs_str}")
+
+    necessary = False
+    if verify_precond_necessity and preconds:
+        necessary = True
+        for i in range(len(preconds)):
+            dropped = preconds[:i] + preconds[i + 1 :]
+            ok_drop, _ = _prove_conditional_expr_pair(lhs, rhs, params, width, dropped, tc, bundle_out=None)
+            if ok_drop:
+                necessary = False
+                break
+
+    rule = ProvedRewriteRule(
+        rule_id=rid,
+        lhs_expr=lhs_str,
+        rhs_expr=rhs_str,
+        params=list(params),
+        width=width,
+        preconds=list(preconds),
+        bundle_dir=str(b_out) if b_out is not None else None,
+        bundle_digest=digest,
+        preconds_necessary=necessary,
+    )
+
+    if store_path.is_symlink():
+        raise ValueError(f"refusing symlink K2 store: {store_path}")
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = store_path.parent.resolve() / f".{store_path.name}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            existing_k2 = load_k2_store(store_path, require_exists=False)
+            existing_rw = {r.rule_id: r for r in load_rewrite_rules(store_path, require_exists=False)}
+            existing_rw[rid] = rule
+            save_k2_store(store_path, existing_k2, list(existing_rw.values()))
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    return rule
 
 
 def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2Rule]:
@@ -214,6 +446,13 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
                 if not isinstance(tmpl, str) or not isinstance(red, str) or not isinstance(delta, int) or isinstance(delta, bool):
                     raise ValueError("malformed candidate template/reduction/insn_delta")
                 rid = f"{arch}:{sem_kind}:{hclass}:{tmpl}:{red}"
+                prev = existing.get(rid)
+                if prev is not None:
+                    new_samples = prev.samples + 1
+                    avg_delta = round((prev.avg_insn_delta * prev.samples + delta) / new_samples)
+                else:
+                    new_samples = 1
+                    avg_delta = delta
                 rule = K2Rule(
                     rule_id=rid,
                     arch=arch,
@@ -222,7 +461,8 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
                     reduction=red,
                     hit_set_class=hclass,
                     origin_fn=origin_fn,
-                    avg_insn_delta=delta,
+                    avg_insn_delta=avg_delta,
+                    samples=new_samples,
                 )
                 existing[rid] = rule
                 added.append(rule)
