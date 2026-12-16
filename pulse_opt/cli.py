@@ -10,6 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import __version__
 from .bench import confirm_bench_dir
 from .build_driver import parse_duration, run_build_driver
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
@@ -665,6 +666,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pulse-opt", description="Formally verified targeted superoptimizer")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ins = sub.add_parser("inspect", help="Inspect kernel IR, asm features, and optional Backend-Undo comparison")

@@ -1,74 +1,179 @@
 # pulse-opt
 
-**pulse-opt** is a formally verified, targeted superoptimizer built on top of [PulseEquiv](https://github.com/t-k/pulse-equiv) and [Proof-Guided Sanitizer](https://github.com/t-k/proof-guided-sanitizer).
+**Formally verified targeted superoptimizer with F\* LRAT proofs, solver-free CI replay, and hardware-confirmed benchmarking.**
 
-It synthesizes faster or smaller implementations for hot 16-byte kernels, use-site fused predicates, and arbitrary-length early-exit loops across **Apple Silicon (AArch64/NEON)** and **AMD Zen 5 (x86-64/SSE2/AVX2)**, verifies soundness with F*-extracted machine-checked LRAT proofs (`PEquiv.Footprint`, `PEquiv.Refine`, and Span strong induction for `len < 2^63`), confirms real hardware speedups via statistical ABBA/BAAB benchmarking, and transfers generalized optimization knowledge across projects (`K2`).
+`pulse-opt` discovers faster and smaller machine code beyond `-O3` for hot C kernels, use-site fused predicates, arbitrary-length early-exit loops, and bitwise/hash expressions across **Apple Silicon (AArch64/NEON)** and **AMD Zen 5 (x86-64/SSE2/AVX2/AVX-512)**. Every accepted optimization is proved by an F\*-extracted proof checker (or auditable QF_BV refinement miter) and can be re-verified in CI **without running any SAT solver**.
 
-## CLI Workflow
+---
+
+## Architecture & Trust Boundary
+
+All candidate search (G1 SIMD/SWAR synthesis, G3 arithmetic mutation, E-Graph equality saturation, CEGIS adapters, and K2 cross-project transfer) lives **strictly outside the Trusted Computing Base (TCB)**. Nothing is adopted unless it passes machine-checked verification and (for performance claims) statistical hardware confirmation.
+
+```mermaid
+flowchart LR
+    subgraph Untrusted["Untrusted Search & Cache (Outside TCB)"]
+        SRC["Hot C Kernel / Loop / Expr"]
+        G1["G1 SIMD & SWAR Synth<br/>(AArch64 NEON / Zen 5 AVX-512)"]
+        EG["E-Graph & CEGIS<br/>(32/64-bit Bitvectors)"]
+        K2["K2 Cross-Project Rules<br/>& Persistent ProofCache"]
+        SRC --> G1
+        SRC --> EG
+        SRC --> K2
+    end
+
+    subgraph TCB["Minimal TCB (Machine-Checked Verification)"]
+        IR["Pinned Clang -> LLVM IR"]
+        FP["F* Footprint & Alignment Gate<br/>(PEquiv.Footprint.fst)"]
+        LRAT["F* LRAT Proof & Span Induction<br/>(pair-checker / span-checker)"]
+        R1["R1 Directional Refinement<br/>(PEquiv.Refine.fst / QF_BV)"]
+        G1 --> IR
+        EG --> IR
+        K2 --> IR
+        IR --> FP --> LRAT
+        IR --> R1
+    end
+
+    subgraph Output["Verified Artifacts & CI"]
+        BND["Proof Bundle<br/>(Solver-Free CI Replay)"]
+        BNC["Statistical Hardware Gate<br/>(ABBA/BAAB + Linux perf_event_open)"]
+        LRAT --> BND
+        R1 --> BND
+        BND --> BNC
+    end
+```
+
+### Drop-in `pulse-opt build` & Persistent ProofCache
+
+```mermaid
+flowchart TD
+    CMD["pulse-opt build --budget 10s --profile perf.txt -- clang -O3 app.c -o app"]
+    PP["Hash Preprocessed TU<br/>(-D / -I / headers bound into key)"]
+    HIT{"ProofCache Hit?"}
+    BIND["Solver-Free F* LRAT Replay<br/>+ Verify LHS/RHS IR == bundle a.ll/b.ll"]
+    SYNTH["Synthesize & Prove within --budget<br/>(Skipped under --cached-only)"]
+    PATCH["Apply Verified Patch to Temp Copy<br/>(#line + -iquote; original file untouched)"]
+    CC["Run Wrapped Compiler"]
+
+    CMD --> PP --> HIT
+    HIT -- Yes --> BIND
+    BIND -- Valid --> PATCH
+    BIND -- Tampered/Mismatch --> SYNTH
+    HIT -- No --> SYNTH
+    SYNTH -- Proved --> PATCH
+    SYNTH -- Budget/Miss --> CC
+    PATCH --> CC
+```
+
+---
+
+## Measured Results
+
+All numbers below are from formally verified (`Equal (checked+replayed)`) optimizations:
+
+| Kernel / Workload | Target CPU | Speedup (M5 Max 4KB) | Instructions | Code Size (`code_bytes`) | Proof Class |
+|---|---|---:|---:|---:|---|
+| `pulsetok` `ptok_simd_first_non_ascii16 != 16` | Apple M5 Max | **+8.32% WIN** | 6 -> 5 | 24 B -> 20 B (-16.7%) | Class U (Use-site fusion) |
+| `any_non_ascii16` (NEON -> SWAR) | Apple M5 Max | **+20.80% WIN** | 9 -> 5 | 36 B -> 20 B (-44.4%) | Class U (Use-site fusion) |
+| `any_json_special16` | Apple M5 Max | **+5.25% WIN** | 16 -> 13 | 64 B -> 52 B (-18.8%) | Class U (Use-site fusion) |
+| `scalar_any_non_ascii16` (PAL window) | Apple M5 Max | **+394.27% WIN** | 35 -> 5 | 140 B -> 20 B (-85.7%) | Class S (PAL-derived) |
+| `portable_any_non_ascii16` (Scalar -> AVX-512) | AMD Zen 5 (`znver5`) | Cross-compiled | 37 -> 9 | 107 B -> 21 B (-80.4%) | F\* LRAT (x86-64) |
+| `portable_any_json_special16` (Scalar -> AVX-512) | AMD Zen 5 (`znver5`) | Cross-compiled | 134 -> 12 | 486 B -> 54 B (-88.9%) | F\* LRAT (`avx512_insns=5`) |
+| `scalar_is_pure_ascii` (arbitrary length) | Apple M5 Max | Span loop | Scalar -> SWAR | — | F\* Span (`len < 2^63`) |
+
+---
+
+## Installation
+
+`pulse-opt` has **zero third-party Python dependencies** (Python 3.10+ stdlib only).
 
 ```sh
-# 1. Verify pinned toolchain (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make doctor
+# Install from PyPI (recommended)
+pip install pulse-opt
 
-# 2. Inspect a kernel or check for Backend-Undo against a candidate
-./bin/pulse-opt inspect benchmarks/spike/spike_kernels.h \
+# Or with uv / pipx
+uv tool install pulse-opt
+pipx install pulse-opt
+
+# Verify CLI
+pulse-opt --version
+```
+
+### External Verification Tools
+
+Depending on which subcommands you use:
+- **`clang` / `llvm-objdump`** (LLVM 22 recommended) — IR lowering and machine-code inspection
+- **[PulseEquiv](https://github.com/t-k/pulse-equiv)** (`PULSE_EQUIV_ROOT=/path/to/pulse-equiv`) + **CaDiCaL** — F\*-extracted LRAT equivalence & Span induction proofs (`suggest`, `suggest-span`, `build`, `egraph`, `cegis`)
+- **Z3** — R1 directional refinement miter (`refine`) and CEGIS formal counterexample extraction
+
+---
+
+## Quick Start
+
+```sh
+# 1. Inspect a kernel or check for Backend-Undo against a candidate
+pulse-opt inspect benchmarks/spike/spike_kernels.h \
   --fn baseline_first_non_ascii16 --use-site ne16
 
-# 3. Automatically synthesize, filter, and prove optimizations (AArch64 or x86-64)
-./bin/pulse-opt suggest benchmarks/spike/spike_kernels.h \
+# 2. Synthesize & prove optimizations (Apple Silicon or AMD Zen 5 AVX-512)
+pulse-opt suggest benchmarks/spike/spike_kernels.h \
   --fn baseline_first_non_ascii16 --use-site ne16 --objective pareto --out build/out_u1
 
-./bin/pulse-opt suggest test/fixtures/portable_scalar16.h \
+pulse-opt suggest test/fixtures/portable_scalar16.h \
   --fn portable_any_json_special16 --evidence user-asserted --cpu znver5 --out build/out_z5
 
-# 4. Run independent hardware confirmation benchmarks (writes perf_record.json)
-./bin/pulse-opt bench build/out_u1 --confirm
+# 3. Confirm real hardware speedup (writes independent perf_record.json; supports Linux perf_event_open)
+pulse-opt bench build/out_u1 --confirm
 
-# 5. Replay a proof bundle in CI without any SAT solver
-PATH=/usr/bin:/bin ./bin/pulse-opt replay \
-  --bundle build/out_u1/bundle_00_swar_msb__any_swar
+# 4. Replay a proof bundle in CI without any SAT solver
+PATH=/usr/bin:/bin pulse-opt replay --bundle build/out_u1/bundle_00_swar_msb__any_swar
 
-# 6. Automatically SIMD-vectorize arbitrary-length early-exit loops (proved for len < 2^63)
-./bin/pulse-opt suggest-span my_loops.h --fn scalar_is_pure_ascii --out build/out_span
-PATH=/usr/bin:/bin ./bin/pulse-opt replay-span --bundle build/out_span/span_bundle_00_swar_msb__any_swar
+# 5. Drop-in verified build wrapper (budget, profile, persistent ProofCache, --cached-only)
+pulse-opt build --budget 10s --profile perf.txt --cpu znver5 --objective size -- \
+  clang -O3 -march=znver5 app.c -o app
+PATH=/usr/bin:/bin pulse-opt build --cached-only --require-proof -- \
+  clang -O3 -march=znver5 app.c -o app
 
-# 7. Cross-project K2 knowledge learning & transfer (every match re-proved by F* LRAT)
-./bin/pulse-opt k2-learn build/out_u1 --store build/k2.json
-./bin/pulse-opt suggest unseen_project.h --fn unseen_scan --evidence user-asserted \
+# 6. Auto-vectorize arbitrary-length early-exit loops (proved for all len < 2^63)
+pulse-opt suggest-span my_loops.h --fn scalar_is_pure_ascii --out build/out_span
+PATH=/usr/bin:/bin pulse-opt replay-span --bundle build/out_span/span_bundle_00_swar_msb__any_swar
+
+# 7. Cross-project K2 knowledge transfer (every match re-proved by F* LRAT)
+pulse-opt k2-learn build/out_u1 --store build/k2.json
+pulse-opt suggest unseen_project.h --fn unseen_scan --evidence user-asserted \
   --k2-store build/k2.json --k2-only --objective size --out build/out_k2
 
-# 8. E-Graph equality saturation for 32/64-bit bitvector & hash expressions (F* LRAT-proved)
-./bin/pulse-opt egraph --expr '((x | y) - (x & y))' --width 32 --out build/out_eg
-
-# 9. CEGIS loop with a pluggable local generator adapter (JSON stdin/stdout, F* LRAT-gated)
-./bin/pulse-opt cegis --expr '((x & m) | (y & (~m)))' --params x,y,m \
+# 8. E-Graph equality saturation & pluggable CEGIS loop
+pulse-opt egraph --expr '((x | y) - (x & y))' --width 32 --out build/out_eg
+pulse-opt cegis --expr '((x & m) | (y & (~m)))' --params x,y,m \
   --generator './my_local_adapter.py' --max-rounds 4 --out build/out_cegis
 
-# 10. Drop-in verified superoptimization build wrapper (persistent ProofCache, budget, profile, Zen 5 AVX-512)
-./bin/pulse-opt build --budget 10s --profile perf.txt --cpu znver5 --objective pareto -- \
-  clang -O3 -march=znver5 app.c -o app
-PATH=/usr/bin:/bin ./bin/pulse-opt build --cached-only --require-proof -- \
-  clang -O3 -march=znver5 app.c -o app
-
-# 11. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete, emits auditable miter.smt2)
-./bin/pulse-opt refine --a signed_vs_wrap.c signed_add2 --b signed_vs_wrap.c wrap_add2 --out build/r1_cert
+# 9. R1 directional refinement miter (PEquiv.Refine.fst: UB / poison / concrete)
+pulse-opt refine --a signed_vs_wrap.c signed_add2 --b signed_vs_wrap.c wrap_add2 --out build/r1_cert
 z3 -smt2 build/r1_cert/miter.smt2   # prints `unsat` and exits 0
 ```
 
-> **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered on concrete inputs, and gated by F*-extracted PulseEquiv LRAT proof + solver-free replay in an isolated staging directory before any bundle is published.
+> **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered concretely, and gated by F\*-extracted LRAT proof + solver-free replay in an isolated staging directory before publishing.
 
 ### PAL / Proof-Guided Optimization (`--evidence pal-derived`)
 
-When a Proof-Guided Sanitizer v3 certificate (`pgs.cert.json`, optionally HMAC-SHA256 signed) certifies a constant read window, `pulse-opt` unlocks optimizations that standard `-O3` cannot legally emit:
+When a [Proof-Guided Sanitizer](https://github.com/t-k/proof-guided-sanitizer) v3 certificate (`pgs.cert.json`, optionally HMAC-SHA256 signed) certifies a constant read window, `pulse-opt` unlocks optimizations that `-O3` cannot legally emit:
 
 ```sh
-./bin/pulse-opt suggest my_kernels.h --fn my_scalar_scan \
+pulse-opt suggest my_kernels.h --fn my_scalar_scan \
   --evidence pal-derived --pgs-cert build/kernels.cert.json --pgs-key-file pgs.key --out build/out_pal
 ```
 
-## Verification & Testing
+---
+
+## Development & Verification
 
 ```sh
-make test   # doctor + PICT (8 models) + TLA+ TLC + all 13 test suites (Phase 0..4 + Ext 1..5)
-make spike  # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
+make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
+make test    # doctor + PICT (8 models) + TLA+ TLC + all 13 test suites
+make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
+
+## License
+
+[MIT](LICENSE)

@@ -3,6 +3,8 @@ docs.local/
 
 # Build and benchmark outputs
 build/
+dist/
+*.egg-info/
 .worktree/
 *.o
 *.ll

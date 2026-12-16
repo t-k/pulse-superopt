@@ -360,11 +360,14 @@ def confirm_bench_dir(
                 DRIVER_TEMPLATE.format(lhs_expr=lhs_expr, safe_byte=safe_byte, hit_byte=hit_byte),
                 encoding="utf-8",
             )
+            perf_inc = tc.repo_root / "benchmarks"
+            if not (perf_inc / "perf_linux.h").is_file():
+                perf_inc = Path(__file__).resolve().parent / "data"
             cmd = (
                 tc.clang_base_flags()
                 + [
                     f"-I{source.parent}",
-                    f"-I{tc.repo_root / 'benchmarks'}",
+                    f"-I{perf_inc}",
                     "-include",
                     str(source),
                     "-include",

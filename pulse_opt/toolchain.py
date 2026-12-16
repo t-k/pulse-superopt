@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import platform
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,18 +51,41 @@ class Toolchain:
         return flags
 
 
+def _default_host_cpu() -> str:
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "x86-64-v3"
+    return "apple-m5" if os.uname().sysname == "Darwin" else "native"
+
+
 def load_toolchain(lock_path: Path | None = None, cpu_override: str | None = None) -> Toolchain:
     repo_root = Path(__file__).resolve().parent.parent
     lock_file = lock_path or (repo_root / "toolchain.lock")
-    data = json.loads(lock_file.read_text(encoding="utf-8"))
+    if lock_file.is_file():
+        data = json.loads(lock_file.read_text(encoding="utf-8"))
+        pc = data["primary_compiler"]
+        clang = Path(os.environ.get(pc["env_override"], pc["default_path"]))
+        if not clang.is_file():
+            found = shutil.which("clang")
+            if found:
+                clang = Path(found)
+        default_cpu = pc.get("expected_cpu", _default_host_cpu())
+        pe = data["pulse_equiv"]
+        pe_root = Path(os.environ.get(pe["env_override"], pe["default_root"]))
+    else:
+        # Installed package (e.g. via pip / uv tool) without a repo-local toolchain.lock
+        env_clang = os.environ.get("PULSE_OPT_CLANG")
+        found_clang = env_clang or shutil.which("clang") or "/usr/bin/clang"
+        clang = Path(found_clang)
+        default_cpu = _default_host_cpu()
+        pe_root = Path(os.environ.get("PULSE_EQUIV_ROOT", str(Path.home() / "work" / "pulse-equiv")))
 
-    pc = data["primary_compiler"]
-    clang = Path(os.environ.get(pc["env_override"], pc["default_path"]))
     objdump = clang.parent / "llvm-objdump"
     if not objdump.is_file():
-        objdump = Path("/usr/bin/objdump")
+        found_od = shutil.which("llvm-objdump") or shutil.which("objdump") or "/usr/bin/objdump"
+        objdump = Path(found_od)
 
-    cpu = cpu_override or pc.get("expected_cpu", "apple-m5")
+    cpu = cpu_override or default_cpu
     arch = arch_for_cpu(cpu)
 
     sdk_path: str | None = None
@@ -68,9 +93,6 @@ def load_toolchain(lock_path: Path | None = None, cpu_override: str | None = Non
         res = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True, check=False)
         if res.returncode == 0 and res.stdout.strip():
             sdk_path = res.stdout.strip()
-
-    pe = data["pulse_equiv"]
-    pe_root = Path(os.environ.get(pe["env_override"], pe["default_root"]))
 
     return Toolchain(
         repo_root=repo_root,

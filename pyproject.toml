@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pulse-opt"
+version = "0.1.0"
+description = "Formally verified targeted superoptimizer with F* LRAT proofs, solver-free CI replay, and hardware-confirmed benchmarking"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+  { name = "Tatsuo Kaniwa" },
+]
+keywords = [
+  "superoptimizer",
+  "formal-verification",
+  "llvm",
+  "simd",
+  "neon",
+  "avx512",
+  "e-graph",
+  "cegis",
+  "lrat",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Compilers",
+  "Topic :: Security",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/t-k/pulse-opt"
+Repository = "https://github.com/t-k/pulse-opt"
+Issues = "https://github.com/t-k/pulse-opt/issues"
+
+[project.scripts]
+pulse-opt = "pulse_opt.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pulse_opt*"]
+
+[tool.setuptools.package-data]
+pulse_opt = ["data/*.h"]
