@@ -107,7 +107,7 @@ int32_t dot64_sdot4_bug(const int8_t *a, const int8_t *b) {
             )
             ir = ll_path.read_text(encoding="utf-8")
             good = verify_sdot_llvm_ir(ir, "dot64_sdot4", 64)
-            self.assertTrue(good.verified)
+            self.assertTrue(good.verified, f"{good.status}: {good.detail}")
             self.assertEqual(good.status, "VERIFIED_RING")
             self.assertEqual(good.ways, 4)
 

@@ -386,6 +386,10 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
 
     try:
         for stmt in body:
+            # Strip trailing LLVM metadata (, !tbaa !6, !dbg !12) and attribute group refs (#1)
+            stmt = re.sub(r"(?:,\s*![A-Za-z0-9_.]+\s+![0-9]+)+\s*$", "", stmt).strip()
+            stmt = re.sub(r"\s+#\d+\s*$", "", stmt).strip()
+
             # Ignore debug/lifetime metadata calls
             if stmt.startswith("call void @llvm.dbg.") or stmt.startswith("call void @llvm.lifetime."):
                 continue
@@ -449,7 +453,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
 
             # call [tail] <4 x i32> @llvm.aarch64.neon.sdot.v4i32.v16i8(<4 x i32> %acc, <16 x i8> %a, <16 x i8> %b)
             m_sdot4 = re.match(
-                r"^(?:tail\s+)?call\s+<4\s*x\s*i32>\s+@llvm\.aarch64\.neon\.sdot\.v4i32\.v16i8\("
+                r"^(?:tail\s+)?call\s+(?:noundef\s+)?<4\s*x\s*i32>\s+@llvm\.aarch64\.neon\.sdot\.v4i32\.v16i8\("
                 r"<4\s*x\s*i32>\s+(?:noundef\s+)?([^,]+),\s*"
                 r"<16\s*x\s*i8>\s+(?:noundef\s+)?([^,]+),\s*"
                 r"<16\s*x\s*i8>\s+(?:noundef\s+)?([^)]+)\)",
@@ -467,7 +471,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
 
             # call [tail] <2 x i32> @llvm.aarch64.neon.sdot.v2i32.v8i8(...)
             m_sdot2 = re.match(
-                r"^(?:tail\s+)?call\s+<2\s*x\s*i32>\s+@llvm\.aarch64\.neon\.sdot\.v2i32\.v8i8\("
+                r"^(?:tail\s+)?call\s+(?:noundef\s+)?<2\s*x\s*i32>\s+@llvm\.aarch64\.neon\.sdot\.v2i32\.v8i8\("
                 r"<2\s*x\s*i32>\s+(?:noundef\s+)?([^,]+),\s*"
                 r"<8\s*x\s*i8>\s+(?:noundef\s+)?([^,]+),\s*"
                 r"<8\s*x\s*i8>\s+(?:noundef\s+)?([^)]+)\)",
@@ -517,15 +521,16 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 env[dst] = vx * vy
                 continue
 
-            # call [tail] i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %x)
+            # call [tail] i32 @llvm.vector.reduce.add.v4i32 / @llvm.aarch64.neon.{s,}addv.i32.v4i32(<4 x i32> %x)
             m_red = re.match(
-                r"^(?:tail\s+)?call\s+i32\s+@llvm\.vector\.reduce\.add\.v(\d+)i32\("
+                r"^(?:tail\s+)?call\s+(?:noundef\s+)?i32\s+"
+                r"@llvm\.(?:vector\.reduce\.add\.v(\d+)i32|aarch64\.neon\.s?addv\.i32\.v(\d+)i32)\("
                 r"<\d+\s*x\s*i32>\s+(?:noundef\s+)?([^)]+)\)",
                 rhs,
             )
             if m_red:
-                lanes = int(m_red.group(1))
-                vx = eval_val(m_red.group(2), lanes=lanes)
+                lanes = int(m_red.group(1) or m_red.group(2))
+                vx = eval_val(m_red.group(3), lanes=lanes)
                 if not isinstance(vx, list):
                     raise ValueError(f"Type mismatch in reduce.add: {stmt}")
                 env[dst] = _vaddvq_s32(vx)
