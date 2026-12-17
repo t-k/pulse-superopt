@@ -5,6 +5,19 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-17
+
+### Fixed
+- **Clean `suggest-span` diagnostics & exit codes** (`pulse_opt/span_opt.py`, `pulse_opt/cli.py`):
+  - Non-`bool` arbitrary-length targets (e.g. `size_t`-returning index scans) now exit cleanly with code `4` and an actionable message instead of a raw Python traceback.
+  - `suggest-span` now records `emit_ll` / `prove-span` / `replay-span` failures in `verifier_errors` and exits with code `2` when 0 candidates verify due to verifier errors.
+- **Cold-start `clang --version` probe timeout** (`pulse_opt/toolchain.py`):
+  - Raised `_probe_executable` timeout from `5s` to `20s` to prevent false `no working clang found` failures on cold-start CI containers.
+
+### Added
+- **Reproducible External OSS Benchmark Challenge** (`benchmarks/oss_challenge/`, `README.md`):
+  - Added pinned, visually audited kernel extractions and ABBA/BAAB head-to-head benchmarks for `cJSON`, `picohttpparser`, and `simdjson` (including F\* LRAT-proved 32B NEON `+44.14%` over `simdjson`'s hand-written ARM64 `vpaddq_u8` bitmask fast path and `+393.16%` over `picohttpparser`'s 8x-unrolled ARM64 scalar loop).
+
 ## [0.6.1] - 2026-12-17
 
 ### Added
