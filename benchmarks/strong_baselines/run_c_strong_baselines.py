@@ -93,31 +93,39 @@ static void q4_0_llamacpp_neon(const uint8_t *restrict qs, uint8_t *restrict out
   }
 }
 
-// --- 3. llama.cpp Q8_0 dot product (1024 int8 pairs): popt 4-elem F* LRAT vs upstream vdotq_s32 ---
-typedef int8_t i8x4 __attribute__((vector_size(4)));
-typedef int16_t i16x4 __attribute__((vector_size(8)));
-static inline int32_t popt_dot_i8x4(const int8_t *a, const int8_t *b) {
-  i8x4 va, vb;
-  __builtin_memcpy(&va, a, 4);
-  __builtin_memcpy(&vb, b, 4);
-  i16x4 p = __builtin_convertvector(va, i16x4) * __builtin_convertvector(vb, i16x4);
-  return ((int32_t)p[0] + (int32_t)p[1]) + ((int32_t)p[2] + (int32_t)p[3]);
-}
-
+// --- 3. llama.cpp Q8_0 dot product (1024 int8 pairs): popt 4-way vdotq_s32 (Z/2^32Z proved) vs upstream 2-way vdotq_s32 ---
 __attribute__((noinline))
-static int32_t q8_0_popt_4way(const int8_t *a, const int8_t *b, size_t n) {
-  // 4 independent accumulators executing the F* LRAT-proved 4-elem kernel in parallel (16 elems/iter)
-  int32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+static int32_t q8_0_popt_sdot4(const int8_t *a, const int8_t *b, size_t n) {
+  // 4 independent vdotq_s32 accumulators (64 bytes/iter), proved via Z/2^32Z polynomial normal form
+  int32x4_t s0 = vdupq_n_s32(0);
+  int32x4_t s1 = vdupq_n_s32(0);
+  int32x4_t s2 = vdupq_n_s32(0);
+  int32x4_t s3 = vdupq_n_s32(0);
   size_t i = 0;
-  for (; i + 16 <= n; i += 16) {
-    acc0 += popt_dot_i8x4(a + i + 0,  b + i + 0);
-    acc1 += popt_dot_i8x4(a + i + 4,  b + i + 4);
-    acc2 += popt_dot_i8x4(a + i + 8,  b + i + 8);
-    acc3 += popt_dot_i8x4(a + i + 12, b + i + 12);
+  for (; i + 64 <= n; i += 64) {
+    int8x16_t a0 = vld1q_s8(a + i);
+    int8x16_t b0 = vld1q_s8(b + i);
+    int8x16_t a1 = vld1q_s8(a + i + 16);
+    int8x16_t b1 = vld1q_s8(b + i + 16);
+    int8x16_t a2 = vld1q_s8(a + i + 32);
+    int8x16_t b2 = vld1q_s8(b + i + 32);
+    int8x16_t a3 = vld1q_s8(a + i + 48);
+    int8x16_t b3 = vld1q_s8(b + i + 48);
+    s0 = vdotq_s32(s0, a0, b0);
+    s1 = vdotq_s32(s1, a1, b1);
+    s2 = vdotq_s32(s2, a2, b2);
+    s3 = vdotq_s32(s3, a3, b3);
   }
-  int32_t acc = (acc0 + acc1) + (acc2 + acc3);
-  for (; i + 4 <= n; i += 4) acc += popt_dot_i8x4(a + i, b + i);
-  return acc;
+  int32x4_t sum = vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3));
+  if (__builtin_expect(i < n, 0)) {
+    for (; i + 16 <= n; i += 16) {
+      sum = vdotq_s32(sum, vld1q_s8(a + i), vld1q_s8(b + i));
+    }
+    int32_t acc = vaddvq_s32(sum);
+    for (; i < n; i++) acc += (int32_t)((int16_t)a[i] * (int16_t)b[i]);
+    return acc;
+  }
+  return vaddvq_s32(sum);
 }
 
 __attribute__((noinline))
@@ -277,21 +285,23 @@ static uint32_t b64_simdutf_neon64(const uint8_t *p, size_t n) {
 
 int main(void) {
   static uint8_t buf[4096], out_a[8192], out_b[8192];
-  static int8_t qa[1024], qb[1024];
+  static int8_t qa[4096], qb[4096];
   for (int i = 0; i < 4096; i++) buf[i] = (uint8_t)('A' + (i % 26));
-  for (int i = 0; i < 1024; i++) { qa[i] = (int8_t)((i * 7) - 64); qb[i] = (int8_t)((i * 13) - 64); }
+  for (int i = 0; i < 4096; i++) { qa[i] = (int8_t)((i * 7) - 64); qb[i] = (int8_t)((i * 13) - 64); }
 
   if (crc32c_popt_u64_4k(buf, 4096) != crc32c_hw_u64_4k(buf, 4096)) { fprintf(stderr, "CRC MISMATCH\n"); return 2; }
   q4_0_popt_neon(buf, out_a, 256);
   q4_0_llamacpp_neon(buf, out_b, 256);
   if (memcmp(out_a, out_b, 8192) != 0) { fprintf(stderr, "Q4_0 MISMATCH\n"); return 2; }
-  if (q8_0_popt_4way(qa, qb, 1024) != q8_0_llamacpp_sdot(qa, qb, 1024)) { fprintf(stderr, "Q8_0 MISMATCH\n"); return 2; }
+  if (q8_0_popt_sdot4(qa, qb, 1024) != q8_0_llamacpp_sdot(qa, qb, 1024)) { fprintf(stderr, "Q8_0 MISMATCH\n"); return 2; }
+  if (q8_0_popt_sdot4(qa, qb, 4096) != q8_0_llamacpp_sdot(qa, qb, 4096)) { fprintf(stderr, "Q8_0 4K MISMATCH\n"); return 2; }
   if (utf8_popt_hybrid(buf, 4096) != 1U || utf8_simdutf_neon64(buf, 4096) != 1U) { fprintf(stderr, "UTF8 MISMATCH\n"); return 2; }
   if (b64_popt_neon64(buf, 4096) != 1U || b64_simdutf_neon64(buf, 4096) != 1U) { fprintf(stderr, "B64 MISMATCH\n"); return 2; }
 
   RUN_ABBA("crc32c_vs_hw_u64_4k", 25, 10000, crc32c_hw_u64_4k(buf, 4096), crc32c_popt_u64_4k(buf, 4096));
   RUN_ABBA("q4_0_vs_llamacpp_neon", 25, 20000, (q4_0_llamacpp_neon(buf, out_a, 256), out_a[0]), (q4_0_popt_neon(buf, out_b, 256), out_b[0]));
-  RUN_ABBA("q8_0_vs_llamacpp_sdot", 25, 40000, q8_0_llamacpp_sdot(qa, qb, 1024), q8_0_popt_4way(qa, qb, 1024));
+  RUN_ABBA("q8_0_1k_vs_llamacpp_sdot", 25, 40000, q8_0_llamacpp_sdot(qa, qb, 1024), q8_0_popt_sdot4(qa, qb, 1024));
+  RUN_ABBA("q8_0_4k_vs_llamacpp_sdot", 25, 15000, q8_0_llamacpp_sdot(qa, qb, 4096), q8_0_popt_sdot4(qa, qb, 4096));
   RUN_ABBA("utf8_32B_vs_simdutf64", 25, 200000, utf8_simdutf_neon64(buf, 32), utf8_popt_hybrid(buf, 32));
   RUN_ABBA("utf8_64B_vs_simdutf64", 25, 150000, utf8_simdutf_neon64(buf, 64), utf8_popt_hybrid(buf, 64));
   RUN_ABBA("utf8_4096B_vs_simdutf64", 25, 20000, utf8_simdutf_neon64(buf, 4096), utf8_popt_hybrid(buf, 4096));

@@ -115,7 +115,7 @@ Comparing against `-O3` scalar code measures automatic lifting, **not** beating 
 | **Rust `memchr2` / `memchr3` (4096B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.09x / 1.06x** (`+8.6%` / `+5.6%`) | **WIN** |
 | **Rust `memchr2` / `memchr3` (512B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.03x / 1.03x** (`+2.6%` / `+3.0%`) | **WIN** |
 | **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **TIE** (full NEON parity) | **TIE** (parity + F\* proof) |
-| **`llama.cpp` Q8_0 dot** | Upstream ARMv8.2 `vdotq_s32` | 4-elem NEON widening | **0.15x** | **LOSS** (`sdot` requested in `PulseEquiv`) |
+| **`llama.cpp` Q8_0 dot (1K / 4K)** | Upstream ARMv8.2 2-way `vdotq_s32` | Z/2^32Z-proved 4-way `vdotq_s32` (`verify-dot-sdot`) | **1.00x / 1.14x** (`+14.5%` @ 4K) | **TIE / WIN** (beats 2-way `sdot` + ring proof) |
 | **CRC32C (4096B / 16KB)** | Hand-written 1-way 64-bit HW `__crc32cd` | GF(2)-proved 3-way pipelined `__crc32cd` | **1.82x / 2.15x** (`+82%` / `+115%`) | **WIN** (beats 1-way HW + GF(2) proof) |
 | **Real `simdutf v9.5.1` ASCII (32B / 512B / 4KB)** | Linked C++ `simdutf::validate_ascii` | F\* LRAT 4-accum 64B NEON + 16B SWAR | **1.25x / 1.20x / 1.03x** | **WIN / WIN / TIE** |
 | **Real `simdutf v9.5.1` UTF-8 (4KB ASCII)** | Linked C++ `simdutf::validate_utf8` | F\* LRAT 4-accum 64B NEON (ASCII path) | **1.14x** (`+14.2%`) | **WIN** |

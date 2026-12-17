@@ -1,0 +1,649 @@
+"""Symbolic Z/2^32Z polynomial normal-form verifier for ARM64 SDOT / Q8_0 dot products.
+
+CDCL/SAT bit-blasting struggles with wide integer dot products (`llvm.aarch64.neon.sdot`)
+because 8-bit x 8-bit multipliers and differently-associated 32-bit addition trees explode
+CNF size. However, an int8 dot product modulo 2^32:
+
+    f(a, b) = sum_{i=0}^{N-1} sext(a[i]) * sext(b[i])   (mod 2^32)
+
+is an exact bilinear polynomial in the commutative ring Z/2^32Z[a_0..a_{N-1}, b_0..b_{N-1}].
+Two ring-preserving implementations (loads, sign-extensions, 16/32-bit multiplies,
+additions, `sdot`, vector lane additions, and horizontal reductions) are bit-exact for
+ALL 2^(16*N) inputs if and only if their canonical sparse polynomials in Z/2^32Z are
+identical.
+
+This module provides:
+  1. Exhaustive verification of the 8-bit -> 16-bit -> 32-bit widening lemma (all 65,536 pairs).
+  2. Symbolic polynomial equivalence checking for N-element multi-way `vdotq_s32` kernels.
+  3. Direct LLVM IR symbolic polynomial verification of clang-compiled `sdot` functions
+     (fail-closed on any unmodeled instruction, memory offset, or non-ring op).
+  4. C code emission for the proved 4-way parallel ARM64 `vdotq_s32` Q8_0 dot product.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+MASK32 = 0xFFFFFFFF
+
+# Monomial key: sorted tuple of variable names (e.g. (), ("a0",), ("a0", "b0"))
+Monomial = tuple[str, ...]
+
+
+class Poly32:
+    """Canonical sparse polynomial over Z / 2^32 Z."""
+
+    __slots__ = ("terms",)
+
+    def __init__(self, terms: dict[Monomial, int] | None = None) -> None:
+        cleaned: dict[Monomial, int] = {}
+        if terms:
+            for k, v in terms.items():
+                mv = v & MASK32
+                if mv:
+                    cleaned[k] = mv
+        self.terms = cleaned
+
+    @classmethod
+    def const(cls, c: int) -> "Poly32":
+        v = c & MASK32
+        return cls({(): v} if v else {})
+
+    @classmethod
+    def var(cls, name: str) -> "Poly32":
+        return cls({(name,): 1})
+
+    def __add__(self, other: "Poly32") -> "Poly32":
+        out = dict(self.terms)
+        for k, v in other.terms.items():
+            nv = (out.get(k, 0) + v) & MASK32
+            if nv:
+                out[k] = nv
+            else:
+                out.pop(k, None)
+        return Poly32(out)
+
+    def __sub__(self, other: "Poly32") -> "Poly32":
+        out = dict(self.terms)
+        for k, v in other.terms.items():
+            nv = (out.get(k, 0) - v) & MASK32
+            if nv:
+                out[k] = nv
+            else:
+                out.pop(k, None)
+        return Poly32(out)
+
+    def __mul__(self, other: "Poly32") -> "Poly32":
+        out: dict[Monomial, int] = {}
+        for k1, v1 in self.terms.items():
+            for k2, v2 in other.terms.items():
+                mk = tuple(sorted(k1 + k2))
+                nv = (out.get(mk, 0) + v1 * v2) & MASK32
+                if nv:
+                    out[mk] = nv
+                else:
+                    out.pop(mk, None)
+        return Poly32(out)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Poly32):
+            return NotImplemented
+        return self.terms == other.terms
+
+    def diff_witness(self, other: "Poly32") -> str | None:
+        delta = self - other
+        if not delta.terms:
+            return None
+        k = sorted(delta.terms.keys())[0]
+        return f"monomial {k} differs by {delta.terms[k]} (mod 2^32)"
+
+
+def verify_i8_mul_widening_lemma(*, signed: bool = True) -> bool:
+    """Exhaustively prove that i8*i8 via i16 widening equals i32 widening for all 65,536 pairs."""
+    lo, hi = (-128, 128) if signed else (0, 256)
+    for x in range(lo, hi):
+        for y in range(lo, hi):
+            p16 = x * y
+            if signed:
+                if not (-32768 <= p16 <= 32767):
+                    return False
+            else:
+                if not (0 <= p16 <= 65535):
+                    return False
+            if (p16 & MASK32) != ((x * y) & MASK32):
+                return False
+    return True
+
+
+def _dot_ref_poly(n_elems: int) -> Poly32:
+    terms: dict[Monomial, int] = {}
+    for i in range(n_elems):
+        terms[(f"a{i}", f"b{i}")] = 1
+    return Poly32(terms)
+
+
+def _sdot_v4i32(acc: list[Poly32], va: list[Poly32], vb: list[Poly32]) -> list[Poly32]:
+    """Exact semantics of ARMv8.2-A `vdotq_s32` (`llvm.aarch64.neon.sdot.v4i32.v16i8`)."""
+    if len(acc) != 4 or len(va) != 16 or len(vb) != 16:
+        raise ValueError("vdotq_s32 requires acc:4, va:16, vb:16")
+    out: list[Poly32] = []
+    for lane in range(4):
+        s = acc[lane]
+        base = lane * 4
+        for j in range(4):
+            s = s + (va[base + j] * vb[base + j])
+        out.append(s)
+    return out
+
+
+def _sdot_v2i32(acc: list[Poly32], va: list[Poly32], vb: list[Poly32]) -> list[Poly32]:
+    """Exact semantics of ARMv8.2-A `vdot_s32` (`llvm.aarch64.neon.sdot.v2i32.v8i8`)."""
+    if len(acc) != 2 or len(va) != 8 or len(vb) != 8:
+        raise ValueError("vdot_s32 requires acc:2, va:8, vb:8")
+    out: list[Poly32] = []
+    for lane in range(2):
+        s = acc[lane]
+        base = lane * 4
+        for j in range(4):
+            s = s + (va[base + j] * vb[base + j])
+        out.append(s)
+    return out
+
+
+def _vaddq_s32(x: list[Poly32], y: list[Poly32]) -> list[Poly32]:
+    return [a + b for a, b in zip(x, y)]
+
+
+def _vaddvq_s32(x: list[Poly32]) -> Poly32:
+    s = Poly32.const(0)
+    for lane in x:
+        s = s + lane
+    return s
+
+
+@dataclass(frozen=True)
+class DotVerifyResult:
+    verified: bool
+    status: str  # "VERIFIED_RING" | "REFUTED_RING" | "UNSUPPORTED_IR"
+    n_elems: int
+    ways: int
+    input_bits_proved: int
+    monomials_checked: int
+    widening_lemma_proved: bool
+    ir_verified: bool
+    detail: str
+
+
+def verify_q8_0_sdot_equivalence(
+    n_elems: int = 1024,
+    ways: int = 4,
+    *,
+    inject_bug: bool = False,
+) -> DotVerifyResult:
+    """Prove bit-exact equivalence of `ways`-way parallel ARM64 `vdotq_s32` vs scalar int8 dot product."""
+    if n_elems < 0:
+        raise ValueError("n_elems must be >= 0")
+    if ways not in (1, 2, 4):
+        raise ValueError("ways must be 1, 2, or 4")
+
+    widening_ok = verify_i8_mul_widening_lemma(signed=True)
+    if not widening_ok:
+        return DotVerifyResult(
+            verified=False,
+            status="REFUTED_RING",
+            n_elems=n_elems,
+            ways=ways,
+            input_bits_proved=0,
+            monomials_checked=0,
+            widening_lemma_proved=False,
+            ir_verified=False,
+            detail="Exhaustive i8*i8 widening lemma failed",
+        )
+
+    a_syms = [Poly32.var(f"a{i}") for i in range(n_elems)]
+    b_syms = [Poly32.var(f"b{i}") for i in range(n_elems)]
+
+    # Execute ways-way parallel vdotq_s32
+    accs = [[Poly32.const(0) for _ in range(4)] for _ in range(ways)]
+    step = 16 * ways
+    i = 0
+    while i + step <= n_elems:
+        for w in range(ways):
+            off = i + w * 16
+            va = a_syms[off : off + 16]
+            vb = b_syms[off : off + 16]
+            if inject_bug and i == 0 and w == 0:
+                vb = list(vb)
+                vb[0], vb[1] = vb[1], vb[0]
+            accs[w] = _sdot_v4i32(accs[w], va, vb)
+        i += step
+
+    # Combine accumulators via tree reduction
+    while len(accs) > 1:
+        nxt: list[list[Poly32]] = []
+        for k in range(0, len(accs), 2):
+            if k + 1 < len(accs):
+                nxt.append(_vaddq_s32(accs[k], accs[k + 1]))
+            else:
+                nxt.append(accs[k])
+        accs = nxt
+
+    vec_acc = accs[0]
+    while i + 16 <= n_elems:
+        vec_acc = _sdot_v4i32(vec_acc, a_syms[i : i + 16], b_syms[i : i + 16])
+        i += 16
+
+    total = _vaddvq_s32(vec_acc)
+    while i < n_elems:
+        total = total + (a_syms[i] * b_syms[i])
+        i += 1
+
+    ref = _dot_ref_poly(n_elems)
+    witness = total.diff_witness(ref)
+    if witness is not None:
+        return DotVerifyResult(
+            verified=False,
+            status="REFUTED_RING",
+            n_elems=n_elems,
+            ways=ways,
+            input_bits_proved=0,
+            monomials_checked=len(ref.terms),
+            widening_lemma_proved=True,
+            ir_verified=False,
+            detail=f"Polynomial mismatch over Z/2^32Z: {witness}",
+        )
+
+    return DotVerifyResult(
+        verified=True,
+        status="VERIFIED_RING",
+        n_elems=n_elems,
+        ways=ways,
+        input_bits_proved=16 * n_elems,
+        monomials_checked=len(ref.terms),
+        widening_lemma_proved=True,
+        ir_verified=False,
+        detail=(
+            f"Exact Z/2^32Z bilinear polynomial identity proved over all 2^{16 * n_elems} inputs "
+            f"({n_elems} int8 pairs, {ways}-way vdotq_s32, 65,536-pair i8->i16->i32 widening lemma checked)"
+        ),
+    )
+
+
+def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[str], list[str]] | None:
+    """Extract (param_names, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
+    header_re = re.compile(rf"^\s*define\b.*@{re.escape(fn_name)}\s*\(")
+    lines = ir_text.splitlines()
+    start = None
+    params_raw = ""
+    for idx, line in enumerate(lines):
+        m = header_re.match(line)
+        if m:
+            open_pos = m.end() - 1
+            depth = 0
+            close_pos = None
+            for pos in range(open_pos, len(line)):
+                ch = line[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        close_pos = pos
+                        break
+            if close_pos is None:
+                continue
+            params_raw = line[open_pos + 1 : close_pos]
+            start = idx + 1
+            break
+    if start is None:
+        return None
+    params: list[str] = []
+    # Split top-level comma-separated parameters (ignoring commas inside attributes like captures(...))
+    depth = 0
+    cur: list[str] = []
+    for ch in params_raw:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            part = "".join(cur).strip()
+            pm = re.search(r"(%[A-Za-z0-9_.$]+)\s*$", part)
+            if pm:
+                params.append(pm.group(1))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        part = "".join(cur).strip()
+        pm = re.search(r"(%[A-Za-z0-9_.$]+)\s*$", part)
+        if pm:
+            params.append(pm.group(1))
+    body: list[str] = []
+    for line in lines[start:]:
+        s = line.strip()
+        if s == "}":
+            break
+        if not s or s.startswith(";") or s.endswith(":"):
+            continue
+        body.append(s)
+    return params, body
+
+
+def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyResult:
+    """Directly verify a straight-line (unrolled) LLVM IR `sdot` function via Z/2^32Z symbolic execution.
+
+    Fail-closed: returns UNSUPPORTED_IR on any unmodeled opcode, control flow, or unknown pointer.
+    Returns VERIFIED_RING iff the returned i32 polynomial is identically equal to
+    sum_{i=0}^{n_elems-1} a_i * b_i (mod 2^32).
+    """
+    extracted = _extract_ir_function(ir_text, fn_name)
+    if extracted is None:
+        return DotVerifyResult(
+            verified=False,
+            status="UNSUPPORTED_IR",
+            n_elems=n_elems,
+            ways=0,
+            input_bits_proved=0,
+            monomials_checked=0,
+            widening_lemma_proved=False,
+            ir_verified=False,
+            detail=f"Function @{fn_name} not found in LLVM IR",
+        )
+    params, body = extracted
+    if len(params) < 2:
+        return DotVerifyResult(
+            verified=False,
+            status="UNSUPPORTED_IR",
+            n_elems=n_elems,
+            ways=0,
+            input_bits_proved=0,
+            monomials_checked=0,
+            widening_lemma_proved=False,
+            ir_verified=False,
+            detail=f"Expected at least 2 pointer parameters (a, b), got {params}",
+        )
+
+    # Environment maps SSA register -> either ("ptr", base_name, byte_offset), Poly32, or list[Poly32]
+    env: dict[str, object] = {
+        params[0]: ("ptr", "a", 0),
+        params[1]: ("ptr", "b", 0),
+    }
+
+    def eval_val(tok: str, lanes: int = 1) -> object:
+        tok = tok.strip()
+        if tok == "zeroinitializer":
+            return [Poly32.const(0) for _ in range(lanes)] if lanes > 1 else Poly32.const(0)
+        if re.fullmatch(r"-?\d+", tok):
+            return Poly32.const(int(tok))
+        if tok in env:
+            return env[tok]
+        raise ValueError(f"Unknown operand: {tok}")
+
+    sdot_count = 0
+    ret_poly: Poly32 | None = None
+
+    try:
+        for stmt in body:
+            # Ignore debug/lifetime metadata calls
+            if stmt.startswith("call void @llvm.dbg.") or stmt.startswith("call void @llvm.lifetime."):
+                continue
+
+            # ret i32 %val
+            m_ret = re.match(r"^ret\s+i32\s+(%[A-Za-z0-9_.$]+|-?\d+)\s*$", stmt)
+            if m_ret:
+                v = eval_val(m_ret.group(1))
+                if not isinstance(v, Poly32):
+                    raise ValueError("ret i32 operand is not scalar Poly32")
+                ret_poly = v
+                break
+
+            # Assignment: %dst = ...
+            m_asn = re.match(r"^(%[A-Za-z0-9_.$]+)\s*=\s*(.+)$", stmt)
+            if not m_asn:
+                raise ValueError(f"Unsupported statement: {stmt}")
+            dst, rhs = m_asn.group(1), m_asn.group(2)
+
+            # getelementptr [inbounds] [nuw] i8, ptr %base, i64 <offset>
+            m_gep = re.match(
+                r"^getelementptr\b.*?\bi8,\s*ptr\s+(%[A-Za-z0-9_.$]+),\s*i(?:32|64)\s+(-?\d+)\s*$",
+                rhs,
+            )
+            if m_gep:
+                base_val = env.get(m_gep.group(1))
+                if not (isinstance(base_val, tuple) and len(base_val) == 3 and base_val[0] == "ptr"):
+                    raise ValueError(f"GEP on non-pointer: {stmt}")
+                env[dst] = ("ptr", base_val[1], int(base_val[2]) + int(m_gep.group(2)))
+                continue
+
+            # load <16 x i8>, ptr %p  OR  load <8 x i8>, ptr %p  OR  load i8, ptr %p
+            m_vload = re.match(r"^load\s+<(\d+)\s*x\s*i8>,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b", rhs)
+            if m_vload:
+                n_lanes = int(m_vload.group(1))
+                ptr_val = env.get(m_vload.group(2))
+                if not (isinstance(ptr_val, tuple) and len(ptr_val) == 3 and ptr_val[0] == "ptr"):
+                    raise ValueError(f"Vector load from non-pointer: {stmt}")
+                base_name, off = ptr_val[1], int(ptr_val[2])
+                if off < 0 or off + n_lanes > n_elems:
+                    raise ValueError(f"Out-of-bounds vector load [{off}..{off + n_lanes}) for N={n_elems}")
+                env[dst] = [Poly32.var(f"{base_name}{off + j}") for j in range(n_lanes)]
+                continue
+
+            m_sload = re.match(r"^load\s+i8,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b", rhs)
+            if m_sload:
+                ptr_val = env.get(m_sload.group(1))
+                if not (isinstance(ptr_val, tuple) and len(ptr_val) == 3 and ptr_val[0] == "ptr"):
+                    raise ValueError(f"Scalar load from non-pointer: {stmt}")
+                base_name, off = ptr_val[1], int(ptr_val[2])
+                if off < 0 or off >= n_elems:
+                    raise ValueError(f"Out-of-bounds scalar load {off} for N={n_elems}")
+                env[dst] = Poly32.var(f"{base_name}{off}")
+                continue
+
+            # sext i8 %x to i16/i32  OR  sext i16 %x to i32 (exact for i8 and i8*i8 values)
+            m_sext = re.match(r"^sext\s+i(?:8|16)\s+(%[A-Za-z0-9_.$]+)\s+to\s+i(?:16|32)\s*$", rhs)
+            if m_sext:
+                env[dst] = eval_val(m_sext.group(1))
+                continue
+
+            # call [tail] <4 x i32> @llvm.aarch64.neon.sdot.v4i32.v16i8(<4 x i32> %acc, <16 x i8> %a, <16 x i8> %b)
+            m_sdot4 = re.match(
+                r"^(?:tail\s+)?call\s+<4\s*x\s*i32>\s+@llvm\.aarch64\.neon\.sdot\.v4i32\.v16i8\("
+                r"<4\s*x\s*i32>\s+(?:noundef\s+)?([^,]+),\s*"
+                r"<16\s*x\s*i8>\s+(?:noundef\s+)?([^,]+),\s*"
+                r"<16\s*x\s*i8>\s+(?:noundef\s+)?([^)]+)\)",
+                rhs,
+            )
+            if m_sdot4:
+                acc_v = eval_val(m_sdot4.group(1), lanes=4)
+                va_v = eval_val(m_sdot4.group(2), lanes=16)
+                vb_v = eval_val(m_sdot4.group(3), lanes=16)
+                if not (isinstance(acc_v, list) and isinstance(va_v, list) and isinstance(vb_v, list)):
+                    raise ValueError(f"Type mismatch in sdot.v4i32: {stmt}")
+                env[dst] = _sdot_v4i32(acc_v, va_v, vb_v)
+                sdot_count += 1
+                continue
+
+            # call [tail] <2 x i32> @llvm.aarch64.neon.sdot.v2i32.v8i8(...)
+            m_sdot2 = re.match(
+                r"^(?:tail\s+)?call\s+<2\s*x\s*i32>\s+@llvm\.aarch64\.neon\.sdot\.v2i32\.v8i8\("
+                r"<2\s*x\s*i32>\s+(?:noundef\s+)?([^,]+),\s*"
+                r"<8\s*x\s*i8>\s+(?:noundef\s+)?([^,]+),\s*"
+                r"<8\s*x\s*i8>\s+(?:noundef\s+)?([^)]+)\)",
+                rhs,
+            )
+            if m_sdot2:
+                acc_v = eval_val(m_sdot2.group(1), lanes=2)
+                va_v = eval_val(m_sdot2.group(2), lanes=8)
+                vb_v = eval_val(m_sdot2.group(3), lanes=8)
+                if not (isinstance(acc_v, list) and isinstance(va_v, list) and isinstance(vb_v, list)):
+                    raise ValueError(f"Type mismatch in sdot.v2i32: {stmt}")
+                env[dst] = _sdot_v2i32(acc_v, va_v, vb_v)
+                sdot_count += 1
+                continue
+
+            # add [nsw|nuw] <4 x i32> %x, %y
+            m_vadd = re.match(
+                r"^add\s+(?:(?:nsw|nuw)\s+)*<(\d+)\s*x\s*i32>\s+([^,]+),\s*([^,]+)\s*$",
+                rhs,
+            )
+            if m_vadd:
+                lanes = int(m_vadd.group(1))
+                vx = eval_val(m_vadd.group(2), lanes=lanes)
+                vy = eval_val(m_vadd.group(3), lanes=lanes)
+                if not (isinstance(vx, list) and isinstance(vy, list)):
+                    raise ValueError(f"Type mismatch in vector add: {stmt}")
+                env[dst] = _vaddq_s32(vx, vy)
+                continue
+
+            # add [nsw|nuw] i32 %x, %y
+            m_sadd = re.match(r"^add\s+(?:(?:nsw|nuw)\s+)*i32\s+([^,]+),\s*([^,]+)\s*$", rhs)
+            if m_sadd:
+                vx = eval_val(m_sadd.group(1))
+                vy = eval_val(m_sadd.group(2))
+                if not (isinstance(vx, Poly32) and isinstance(vy, Poly32)):
+                    raise ValueError(f"Type mismatch in scalar add: {stmt}")
+                env[dst] = vx + vy
+                continue
+
+            # mul [nsw|nuw] i16|i32 %x, %y
+            m_smul = re.match(r"^mul\s+(?:(?:nsw|nuw)\s+)*i(?:16|32)\s+([^,]+),\s*([^,]+)\s*$", rhs)
+            if m_smul:
+                vx = eval_val(m_smul.group(1))
+                vy = eval_val(m_smul.group(2))
+                if not (isinstance(vx, Poly32) and isinstance(vy, Poly32)):
+                    raise ValueError(f"Type mismatch in scalar mul: {stmt}")
+                env[dst] = vx * vy
+                continue
+
+            # call [tail] i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %x)
+            m_red = re.match(
+                r"^(?:tail\s+)?call\s+i32\s+@llvm\.vector\.reduce\.add\.v(\d+)i32\("
+                r"<\d+\s*x\s*i32>\s+(?:noundef\s+)?([^)]+)\)",
+                rhs,
+            )
+            if m_red:
+                lanes = int(m_red.group(1))
+                vx = eval_val(m_red.group(2), lanes=lanes)
+                if not isinstance(vx, list):
+                    raise ValueError(f"Type mismatch in reduce.add: {stmt}")
+                env[dst] = _vaddvq_s32(vx)
+                continue
+
+            # extractelement <4 x i32> %v, i64 <idx>
+            m_ext = re.match(
+                r"^extractelement\s+<\d+\s*x\s*i32>\s+([^,]+),\s*i(?:32|64)\s+(\d+)\s*$",
+                rhs,
+            )
+            if m_ext:
+                vx = eval_val(m_ext.group(1))
+                idx = int(m_ext.group(2))
+                if not isinstance(vx, list) or idx >= len(vx):
+                    raise ValueError(f"Bad extractelement: {stmt}")
+                env[dst] = vx[idx]
+                continue
+
+            raise ValueError(f"Unmodeled LLVM IR instruction: {stmt}")
+
+    except ValueError as e:
+        return DotVerifyResult(
+            verified=False,
+            status="UNSUPPORTED_IR",
+            n_elems=n_elems,
+            ways=sdot_count,
+            input_bits_proved=0,
+            monomials_checked=0,
+            widening_lemma_proved=False,
+            ir_verified=False,
+            detail=str(e),
+        )
+
+    if ret_poly is None:
+        return DotVerifyResult(
+            verified=False,
+            status="UNSUPPORTED_IR",
+            n_elems=n_elems,
+            ways=sdot_count,
+            input_bits_proved=0,
+            monomials_checked=0,
+            widening_lemma_proved=False,
+            ir_verified=False,
+            detail="No `ret i32` found in function",
+        )
+
+    widening_ok = verify_i8_mul_widening_lemma(signed=True)
+    ref = _dot_ref_poly(n_elems)
+    witness = ret_poly.diff_witness(ref)
+    if witness is not None:
+        return DotVerifyResult(
+            verified=False,
+            status="REFUTED_RING",
+            n_elems=n_elems,
+            ways=sdot_count,
+            input_bits_proved=0,
+            monomials_checked=len(ref.terms),
+            widening_lemma_proved=widening_ok,
+            ir_verified=True,
+            detail=f"Compiled LLVM IR polynomial mismatch: {witness}",
+        )
+
+    return DotVerifyResult(
+        verified=True,
+        status="VERIFIED_RING",
+        n_elems=n_elems,
+        ways=sdot_count,
+        input_bits_proved=16 * n_elems,
+        monomials_checked=len(ref.terms),
+        widening_lemma_proved=widening_ok,
+        ir_verified=True,
+        detail=(
+            f"Compiled LLVM IR @{fn_name} ({sdot_count} sdot ops) proved bit-exact over all "
+            f"2^{16 * n_elems} inputs via Z/2^32Z polynomial normal form"
+        ),
+    )
+
+
+def emit_q8_0_sdot_4way_c(fn_name: str = "q8_0_dot_sdot_4way") -> str:
+    """Emit proved 4-way parallel ARM64 vdotq_s32 Q8_0 int8 dot product C implementation."""
+    return f"""/* Auto-generated by pulse-superopt (proved via Z/2^32Z polynomial normal form).
+ * 4-way independent ARMv8.2-A NEON SDOT (`vdotq_s32`) dot product (64 bytes/iter).
+ */
+#include <arm_neon.h>
+#include <stddef.h>
+#include <stdint.h>
+
+int32_t {fn_name}(const int8_t *a, const int8_t *b, size_t n) {{
+    int32x4_t s0 = vdupq_n_s32(0);
+    int32x4_t s1 = vdupq_n_s32(0);
+    int32x4_t s2 = vdupq_n_s32(0);
+    int32x4_t s3 = vdupq_n_s32(0);
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {{
+        int8x16_t a0 = vld1q_s8(a + i);
+        int8x16_t b0 = vld1q_s8(b + i);
+        int8x16_t a1 = vld1q_s8(a + i + 16);
+        int8x16_t b1 = vld1q_s8(b + i + 16);
+        int8x16_t a2 = vld1q_s8(a + i + 32);
+        int8x16_t b2 = vld1q_s8(b + i + 32);
+        int8x16_t a3 = vld1q_s8(a + i + 48);
+        int8x16_t b3 = vld1q_s8(b + i + 48);
+        s0 = vdotq_s32(s0, a0, b0);
+        s1 = vdotq_s32(s1, a1, b1);
+        s2 = vdotq_s32(s2, a2, b2);
+        s3 = vdotq_s32(s3, a3, b3);
+    }}
+    int32x4_t sum = vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3));
+    if (__builtin_expect(i < n, 0)) {{
+        for (; i + 16 <= n; i += 16) {{
+            sum = vdotq_s32(sum, vld1q_s8(a + i), vld1q_s8(b + i));
+        }}
+        int32_t acc = vaddvq_s32(sum);
+        for (; i < n; i++) {{
+            acc += (int32_t)((int16_t)a[i] * (int16_t)b[i]);
+        }}
+        return acc;
+    }}
+    return vaddvq_s32(sum);
+}}
+"""

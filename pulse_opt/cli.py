@@ -2310,6 +2310,39 @@ def cmd_verify_crc32c_3way(args: argparse.Namespace) -> int:
     return 0 if res.verified else 1
 
 
+def cmd_verify_dot_sdot(args: argparse.Namespace) -> int:
+    from .dot_verify import emit_q8_0_sdot_4way_c, verify_q8_0_sdot_equivalence, verify_sdot_llvm_ir
+
+    if args.ir:
+        ir_text = Path(args.ir).read_text(encoding="utf-8")
+        res = verify_sdot_llvm_ir(ir_text, args.fn, int(args.elems))
+    else:
+        res = verify_q8_0_sdot_equivalence(int(args.elems), ways=int(args.ways))
+    c_out: str | None = None
+    if args.emit_c:
+        c_code = emit_q8_0_sdot_4way_c()
+        Path(args.emit_c).write_text(c_code, encoding="utf-8")
+        c_out = str(args.emit_c)
+    d = {
+        "schema": "popt-dot-verify-v1",
+        "status": res.status,
+        "verified": res.verified,
+        "n_elems": res.n_elems,
+        "ways": res.ways,
+        "input_bits_proved": res.input_bits_proved,
+        "monomials_checked": res.monomials_checked,
+        "widening_lemma_proved": res.widening_lemma_proved,
+        "ir_verified": res.ir_verified,
+        "detail": res.detail,
+        "emitted_c": c_out,
+    }
+    if args.json:
+        print(json.dumps(d, indent=2))
+    else:
+        print(f"verify-dot-sdot ({res.n_elems} elems, ways={res.ways}): {res.status} — {res.detail}")
+    return 0 if res.verified else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pulse-opt", description="Formally verified targeted superoptimizer")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -2823,6 +2856,17 @@ def main(argv: list[str] | None = None) -> int:
     p_gf2.add_argument("--emit-c", default=None, help="Optional path to write proved ARM64 3-way __crc32cd C kernel")
     p_gf2.add_argument("--json", action="store_true")
 
+    p_dot = sub.add_parser(
+        "verify-dot-sdot",
+        help="Prove ARM64 SDOT (vdotq_s32) Q8_0 int8 dot product via Z/2^32Z polynomial normal form",
+    )
+    p_dot.add_argument("--elems", type=int, default=1024, help="Number of int8 pairs to prove over all 2^(16*N) inputs")
+    p_dot.add_argument("--ways", type=int, default=4, choices=[1, 2, 4], help="Parallel vdotq_s32 accumulator ways")
+    p_dot.add_argument("--ir", default=None, help="Optional LLVM IR file to symbolically verify directly")
+    p_dot.add_argument("--fn", default="dot64_sdot4", help="Function name inside --ir")
+    p_dot.add_argument("--emit-c", default=None, help="Optional path to write proved ARM64 4-way vdotq_s32 C kernel")
+    p_dot.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "inspect":
@@ -2897,6 +2941,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_emit_llvm_manifest(args)
         if args.cmd == "verify-crc32c-3way":
             return cmd_verify_crc32c_3way(args)
+        if args.cmd == "verify-dot-sdot":
+            return cmd_verify_dot_sdot(args)
         return cmd_replay(args)
     except ToolchainError as exc:
         print(f"error: {exc}", file=sys.stderr)

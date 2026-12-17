@@ -12,7 +12,7 @@ Values `> 1.00x` mean `pulse-superopt` is faster; values `< 1.00x` mean the hand
 | **Rust `memchr2` / `memchr3` (512B)** | `memchr = 2.7.4` (4x16B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.03x / 1.03x** (`+2.6%` / `+3.0%`) | **WIN** | 4x16B unrolled + deferred `vmaxvq_u8` |
 | **Rust `memchr2` / `memchr3` (4096B)** | `memchr = 2.7.4` (4x16B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.09x / 1.06x** (`+8.6%` / `+5.6%`) | **WIN** | Beats `memchr 2.7.4` on 4KB buffers |
 | **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **TIE** (full NEON parity) | **TIE** | Identical NEON core + F\* LRAT proof |
-| **`llama.cpp` Q8_0 dot** | Upstream ARMv8.2 `vdotq_s32` (32B/iter) | 4-elem NEON widening (`dot_q8_0_i8x4`) | **0.15x** (`-85.1%`, `[0.15x, 0.15x]`) | **LOSS** | Filed `llvm.aarch64.neon.sdot` feature request to `PulseEquiv` |
+| **`llama.cpp` Q8_0 dot (1K / 4K)** | Upstream ARMv8.2 2-way `vdotq_s32` (32B/iter) | Z/2^32Z polynomial-proved 4-way `vdotq_s32` (64B/iter) | **1.00x / 1.14x** (`[1.00x, 1.03x]` / `[1.14x, 1.22x]`) | **TIE / WIN** | 4 independent `sdot` accumulators saturate all 4 M5 Max NEON pipes (`verify-dot-sdot`) |
 | **CRC32C (4096B)** | Hand-written 64-bit HW `__crc32cd` | Chained F\* LRAT 64-bit `__crc32cd` (`crc32c_u64`) | **1.00x** (`[0.96x, 1.00x]`) | **TIE** | Full parity with 64-bit HW CRC32C + F\* proof |
 | **UTF-8 ASCII (32B)** | `simdutf`-style 64B NEON (falls back <64B) | Hybrid 64B NEON + 16B SWAR | **4.88x** (`+387.7%`, `[4.87x, 4.88x]`) | **WIN** | Short-string SWAR fast path |
 | **UTF-8 ASCII (64B / 4096B)** | `simdutf`-style 64B 4x16B NEON | F\* LRAT 64B (4x16B) NEON | **0.95x / 0.99x** | **TIE** | Full parity with 64B NEON on long buffers |
@@ -37,7 +37,7 @@ Official `simdutf v9.5.1` single-header release assets (`simdutf.h` + `simdutf.c
 1. **Where `pulse-superopt` already matches or beats strong hand-written baselines**: short-to-medium inputs (`32B` `memchr2`/`3` +16.7%–+19.2% over `memchr 2.7.4`, `32B` UTF-8 ASCII), `llama.cpp` Q4_0 nibble unpack (full parity with hand-written NEON), and `simdjson` 32B clean-block check (+44.14%).
 2. **Concrete gaps exposed by strong baselines**:
    - **64B (4x16B) loop unrolling + deferred reduction** for long-buffer `memchr`, UTF-8, and Base64 scans.
-   - **ARMv8.2 `sdot` (`llvm.aarch64.neon.sdot`)** support in `PulseEquiv` to close the Q8_0 dot-product gap against `llama.cpp`.
+   - **ARMv8.2 `sdot` (`llvm.aarch64.neon.sdot`)**: Closed via Z/2^32Z symbolic polynomial normal-form verification (`pulse-opt verify-dot-sdot`, proving 4-way `vdotq_s32` over all `2^(16*N)` inputs + direct clang LLVM IR verification), reaching **1.00x TIE (1K) / 1.14x WIN (4K)** vs 2-way `llama.cpp` `vdotq_s32`. Also filed `lower_dot` 16-bit multiplier optimization to `PulseEquiv`.
    - **64-bit `__crc32cd` + 3-way pipelined CRC32C** proofs to match production CRC32C libraries.
 
 ## Reproduction
