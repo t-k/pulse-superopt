@@ -42,6 +42,17 @@ All benchmarks below ran on Apple M5 Max (`clang -O3 -mcpu=apple-m5`, ABBA/BAAB 
 | `simdjson_structural_ws_mask16` (`simdjson`) | `--reduction mask --bytes 16` | `two_nibble_lut__match_mask_shrn` | `1128 B -> 88 B` (**-92.2%**) | **+569.83%** (`[+540.44%, +603.52%]`, 6.70x) | **+666.79%** mixed (7.67x) |
 | `yyjson_hex_conv16` (`yyjson`) | `suggest-transform --bytes 16` | `neon16_piecewise_affine_default` | `205 B -> 96 B` (**-53.2%** + eliminates 256B LUT) | **+300.80%** (`[+300.04%, +301.43%]`, 4.01x) | Table-free branchless NEON `vbslq_u8` |
 
+### 4. AMD Ryzen 9 9950X (`znver5`, AVX-512) Native Confirmation (`run_zen5_bench.py`)
+
+Cross-synthesized and F\* LRAT proved with `--cpu znver5`, then natively benchmarked on **AMD Ryzen 9 9950X** (`Ubuntu clang 21.1.8 -O3 -march=znver5`, ABBA/BAAB 35 blocks, **0.0% drop rate**, 2000-resample bootstrap 95% CI):
+
+| Target Kernel | Mode / Reduction | Best F\* LRAT Winner | Instructions / Code Size | 4096B Clean Speedup (95% CI) | Status |
+| --- | --- | --- | --- | --- | --- |
+| `cjson_count_escapes32` (`cJSON`) | `--reduction count --bytes 32` | `avx512_ymm32__avx512_count_popcnt` (`avx512=6`) | `301 -> 13` / `801 B -> 62 B` (**-92.3%**) | **+1006.68%** (`[+998.41%, +1013.52%]`, 11.07x) | `WIN` |
+| `cjson_first_escape16` (`cJSON`) | `--reduction first --bytes 16` | `x86_avx512_multi_mask__avx512_first_pos` (`avx512=6`) | `244 -> 13` / `893 B -> 62 B` (**-93.1%**) | **+686.51%** (`[+675.56%, +703.53%]`, 7.87x) | `WIN` |
+| `yyjson_hex_conv16` (`yyjson`) | `suggest-transform --bytes 16` | `avx512_xmm16_piecewise_affine_default` (`avx512=6`) | `53 -> 17` / `187 B -> 107 B` (**-42.8%**) | **+373.60%** (`[+365.74%, +380.38%]`, 4.74x) | `WIN` |
+| `stateful_xor16` (`v0.8.0`) | `suggest-stateful --bytes 16` | AVX-512 / XMM `stateful_xor16` (`vpxord` + 16B reduce) | Scalar loop -> vectorized XOR | **+327.78%** (`[+323.65%, +332.76%]`, 4.28x) | `WIN` |
+
 ## Reproduce
 
 ```bash

@@ -101,6 +101,10 @@ Head-to-head ABBA/BAAB confirmation benchmarks on Apple M5 Max (`clang -O3 -mcpu
 | **`cJSON`** `print_string_ptr` first escape 16B (`6d9f2443`) | `-O3` scalar (`--reduction first`) | NEON `multi_cmp_or__first_pos` | **+1446.59%** (15.47x) | `>= 0 B` (`+35.3%` at 0B) | 1020 B -> 56 B (-94.5%) |
 | **`simdjson`** structural+WS mask 16B (`f46c7b0d`) | `-O3` scalar (`--reduction mask`) | NEON `two_nibble_lut__match_mask_shrn` | **+569.83%** (6.70x) | `+666.79%` mixed | 1128 B -> 88 B (-92.2%) |
 | **`yyjson`** `hex_conv_table[256]` 16B (`2dce7471`) | `-O3` 256B table lookup (`suggest-transform`) | NEON `piecewise_affine_default` (`vbslq_u8`) | **+300.80%** (4.01x) | Table-free | 205 B -> 96 B (-53.2%) |
+| **`cJSON`** escape count 32B (**Ryzen 9 9950X**) | `-O3 -march=znver5` scalar (`--reduction count`) | AVX-512 `avx512_ymm32__avx512_count_popcnt` | **+1006.68%** (11.07x) | 0.0% drop | 801 B -> 62 B (-92.3%) |
+| **`cJSON`** first escape 16B (**Ryzen 9 9950X**) | `-O3 -march=znver5` scalar (`--reduction first`) | AVX-512 `x86_avx512_multi_mask__avx512_first_pos` | **+686.51%** (7.87x) | 0.0% drop | 893 B -> 62 B (-93.1%) |
+| **`yyjson`** `hex_conv_table[256]` 16B (**Ryzen 9 9950X**) | `-O3 -march=znver5` 256B LUT (`suggest-transform`) | AVX-512 `avx512_xmm16_piecewise_affine_default` | **+373.60%** (4.74x) | Table-free | 187 B -> 107 B (-42.8%) |
+| **`stateful_xor16`** carry-state scan (**Ryzen 9 9950X**) | `-O3 -march=znver5` scalar (`suggest-stateful`) | AVX-512/XMM vectorized XOR reduce | **+327.78%** (4.28x) | 0.0% drop | Scalar -> AVX-512 |
 
 ---
 
