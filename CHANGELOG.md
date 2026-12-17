@@ -5,6 +5,27 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-17
+
+### Fixed
+- **P1 `build --require-perf` crash (`KeyError: 'scan_lhs_body'`)** (`pulse_opt/build_driver.py`):
+  - Unified benchmark driver rendering in `build_driver.py` onto `bench.render_driver_c()` instead of formatting `DRIVER_TEMPLATE` directly with legacy arguments; added cold and warm-cache CLI regression tests.
+- **P1 `suggest-span-count` guarantee scope & `--assume-additive`** (`pulse_opt/span_opt.py`, `pulse_opt/cli.py`):
+  - Default output now clearly reports `BLOCK-VERIFIED ONLY (full-length additivity UNPROVED)` with `guarantee_scope: "block_only"`, `full_length_verified: false`, and explicit `UNPROVED` assumptions in `assurance` so saturating or non-additive counters are never misreported as full-length verified.
+  - Added `--assume-additive` for callers that explicitly assert arbitrary-length count additivity.
+- **Clang-free & solver-free `replay` / `replay-span` in CI** (`pulse_opt/toolchain.py`, `pulse_opt/cli.py`, `README.md`):
+  - Pure bundle replay (`replay` without `--source` and `replay-span`) now resolves `PulseEquiv` via `resolve_pulse_equiv_root()` without probing for `clang` or `llvm-objdump`, and isolates child `PATH=/usr/bin:/bin` internally; updated `README.md` so venv installations are not shadowed.
+- **Portable relative paths & sanitized LLVM `source_filename`** (`pulse_opt/ir_pipeline.py`, `pulse_opt/cli.py`, `pulse_opt/bench.py`):
+  - Normalized `ModuleID` and `source_filename` in emitted `.ll` files to logical names (`pulse_opt_target.c`) and made on-disk `result.json` / `perf_record.json` store output-relative paths and compiler basenames so committed bundles never leak host/home/temp paths.
+
+### Added
+- **Semantic drift verification (`pulse-opt replay --source ... --fn ... --prove-drift`)** (`pulse_opt/cli.py`):
+  - When `--source` IR hash differs due to a semantics-preserving refactor (e.g. extracting an inline `ctz` helper), `--prove-drift` proves F\* LRAT equivalence against the bundle IR (`source_bound_mode: "semantic_lrat"`), while still rejecting non-equivalent edits fail-closed.
+- **Short-run regression detection in `bench` & `any`-vs-`first` guidance** (`pulse_opt/bench.py`, `pulse_opt/cli.py`):
+  - Added `short_runs_1_16B` (`--short-runs`) to default `bench` scenarios and added `caller_guidance` for `any` kernels advising `--reduction first` + `bench-caller` for short-string callers.
+- **R1 fail-closed regression matrix, `suggest` `timings_ms`, Astral `ty` CI type checking, & Zen 5 AVX-512 native confirmation** (`pulse_opt/`, `.github/workflows/ci.yml`, `benchmarks/oss_challenge/`):
+  - Added 11-case R1 unsupported-IR fail-closed matrix, per-phase `timings_ms` in `suggest`, `ty check` (0 errors) in CI, `tmtpy` mutation coverage (0 survivors on `r1_refine`/`k2_store`/`tv_validate`), native AMD Ryzen 9 9950X AVX-512 confirmation benchmarks, and clarified the `simdjson` 32B clean-block comparison scope.
+
 ## [0.8.1] - 2026-12-17
 
 ### Changed
