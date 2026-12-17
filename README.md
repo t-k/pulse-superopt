@@ -87,6 +87,17 @@ All numbers below are from formally verified (`Equal (checked+replayed)`) optimi
 | `fuse-scans` 3-scan (`ascii`+`quote`+`newline`, 16B) | Apple M5 Max | Single-pass NEON | 193 -> 30 (-84.5%) | 772 B -> 120 B | F\* LRAT (3 projections) |
 | `fuse-scans` 2-scan (`ascii`+`quote`, 64B) | AMD Ryzen 9 9950X (`znver5`) | Single-pass AVX-512 | 267 -> 14 (-94.8%) | — | F\* LRAT (2 projections) |
 
+### External OSS Challenge (`cJSON`, `picohttpparser`, `simdjson`)
+
+Head-to-head ABBA/BAAB confirmation benchmarks on Apple M5 Max (`clang -O3 -mcpu=apple-m5`, 35 blocks, 95% bootstrap CI) against pinned upstream kernels — see [`benchmarks/oss_challenge/README.md`](benchmarks/oss_challenge/README.md) for exact SHAs and reproduction steps:
+
+| Upstream OSS Kernel | Baseline | `pulse-superopt` F\* LRAT Winner | Clean 4KB Speedup | Break-Even / Short-Hit | Code Size |
+|---|---|---|---:|---:|---:|
+| **`cJSON`** `print_string_ptr` (`6d9f2443`) | `-O3` scalar | NEON `multi_cmp_or__any_shrn` | **+893.18%** (9.93x) | `>= 8 B` (`+150.4%` at 8B) | 532 B -> 52 B (-90.2%) |
+| **`picohttpparser`** `get_token_to_eol` (`dd573d8f`) | Upstream 8x-unrolled ARM64 scalar | NEON `multi_cmp_or__any_umaxv` | **+393.16%** (4.93x) | **`+71.39%` at 16B** | 716 B -> 60 B (-91.6%) |
+| **`picohttpparser`** `ADVANCE_TOKEN` (`dd573d8f`) | `-O3` scalar | NEON `multi_cmp_or__any_umaxv` | **+735.14%** (8.35x) | `>= 8 B` (`+106.5%` at 8B) | 332 B -> 40 B (-88.0%) |
+| **`simdjson`** `backslash_and_quote` 32B (`f46c7b0d`) | Upstream hand-written ARM64 NEON (`vpaddq_u8`) | NEON `neon32_multi__any_umaxv` (`vmaxvq_u8`) | **+44.14%** (1.44x) | `+22.74%` at 32B | 80 B -> 56 B (-30.0%) |
+
 ---
 
 ## Installation

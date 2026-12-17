@@ -1,0 +1,46 @@
+# External OSS Benchmark Challenge (`cJSON`, `picohttpparser`, `simdjson`)
+
+This directory contains minimal, self-contained, visually audited extractions of hot byte-scanning kernels from three widely used C/C++ OSS projects, verified with `pulse-superopt` (`v0.6.1`) F* LRAT equivalence proofs and benchmarked on Apple M5 Max (`clang -O3 -mcpu=apple-m5`, ABBA/BAAB 35 blocks, canary-gated, 2000-resample bootstrap 95% CI).
+
+## Pinned Upstream Sources
+
+| Project | License | Pinned Commit | Extracted Hot Kernel |
+| --- | --- | --- | --- |
+| `DaveGamble/cJSON` | MIT | `6d9f2443ab071f86e5d9b43025a40929ec41c46c` | `cJSON.c` (`print_string_ptr` L982-1004: `c < 32 \|\| c == '"' \|\| c == '\\'`) |
+| `h2o/picohttpparser` | MIT | `dd573d8fa9264c646a400e96ce9f07dea6f156e4` | `picohttpparser.c` (`get_token_to_eol` L142-187, `ADVANCE_TOKEN` L79-102) |
+| `simdjson/simdjson` | Apache-2.0 | `f46c7b0dfd6dc76c6acbd40d6523c93d72808757` | `arm64/stringparsing_defs.h` L31-47 + `arm64/simd.h` L494-512 (32B NEON `backslash_and_quote`) |
+
+## Results (Apple M5 Max, `apple-m5`, `clang -O3`)
+
+### 1. Direct `pulse-opt suggest` + `pulse-opt bench --confirm --sweep-runs`
+
+| Target Kernel | Best F* LRAT Winner | Code Size | Clean 4096B Speedup (95% CI) | Mixed 4096B Speedup | Break-Even Run |
+| --- | --- | --- | --- | --- | --- |
+| `cjson_needs_escape16` (`cJSON`) | `multi_cmp_or__any_shrn` | `532 B -> 52 B` (**-90.2%**) | **+893.18%** (`[+844.08%, +962.78%]`, 9.93x) | **+754.52%** (8.55x) | `>= 8 B` (`+150.4%` at 8B) |
+| `phr_eol_ctl16` (`picohttpparser`) | `two_nibble_lut__any_umaxv` | `716 B -> 60 B` (**-91.6%**) | **+476.19%** (`[+474.95%, +478.41%]`, 5.76x) | **+319.91%** (4.20x) | `>= 8 B` (`+125.1%` at 8B) |
+| `phr_advance_token_stop16` (`picohttpparser`) | `multi_cmp_or__any_umaxv` | `332 B -> 40 B` (**-88.0%**) | **+735.14%** (`[+680.78%, +813.30%]`, 8.35x) | **+628.35%** (7.28x) | `>= 8 B` (`+106.5%` at 8B) |
+| `simdjson_scalar_bs_or_quote32` (32B spec) | `neon32_multi__any_umaxv` | `652 B -> 56 B` (**-91.4%**) | **+915.59%** (`[+814.51%, +1073.65%]`, 10.16x) | **+741.54%** (8.42x) | `>= 8 B` (`+100.2%` at 8B) |
+
+### 2. Head-to-Head vs Upstream Hand-Tuned Paths (`run_head_to_head.py`)
+
+| Upstream Hand-Tuned Path | `pulse-superopt` F* LRAT Path | Clean 4096B Speedup (95% CI) | Short-String Hit Speedup |
+| --- | --- | --- | --- |
+| `simdjson` hand-written ARM64 NEON 32B (`vpaddq_u8` bitmask, 20 insns / 80 B) | `neon32_multi__any_umaxv` (14 insns / 56 B, **-30%**) | **+44.14%** (`[+43.94%, +44.33%]`, 1.44x) | `+22.74%` at 32B, `+23.24%` at 64B, `+42.87%` at 256B |
+| `picohttpparser` actual 8x-unrolled ARM64 scalar loop (`get_token_to_eol`) | `multi_cmp_or__any_umaxv` + scalar tail | **+393.16%** (`[+392.58%, +393.88%]`, 4.93x) | **`+71.39%` at 16B**, `+195.02%` at 32B, `+282.94%` at 64B |
+
+> **Fairness note on `simdjson`**: `simdjson`'s `to_bitmask()` computes a 64-bit bitmask that directly yields the exact match index via `ctz` on hit, whereas `pulse-superopt`'s `vmaxvq_u8` fast path detects clean 32-byte blocks without bitmask packing and defers index extraction to the cold hit path. For clean runs (`>= 32 B`), avoiding the 4-instruction `vpaddq_u8` chain yields +23% to +44% higher throughput with 30% smaller code and a machine-checked F* LRAT equivalence proof against the 32-byte scalar spec.
+
+## Reproduce
+
+```bash
+# 1. Synthesize & F* LRAT prove
+pulse-opt suggest benchmarks/oss_challenge/oss_kernels.h --fn cjson_needs_escape16 --use-site ne0 --evidence user-asserted --out /tmp/cjson_16 --force
+pulse-opt suggest benchmarks/oss_challenge/oss_kernels.h --fn phr_eol_ctl16 --use-site ne0 --evidence user-asserted --out /tmp/phr_eol16 --force
+pulse-opt suggest benchmarks/oss_challenge/oss_kernels.h --fn simdjson_scalar_bs_or_quote32 --use-site ne0 --bytes 32 --evidence user-asserted --out /tmp/simdjson_32 --force
+
+# 2. Run ABBA/BAAB confirmation + break-even sweep
+pulse-opt bench /tmp/cjson_16 --confirm --blocks 35 --len 4096 --sweep-runs 0,8,16,32,64,256,4096
+
+# 3. Run head-to-head comparison vs simdjson hand-written NEON & picohttpparser 8x scalar
+python3 benchmarks/oss_challenge/run_head_to_head.py
+```
