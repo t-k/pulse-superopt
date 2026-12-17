@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -42,7 +43,7 @@ from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop,
 from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
-from .toolchain import ToolchainError, _probe_executable, load_toolchain
+from .toolchain import ToolchainError, _probe_executable, load_toolchain, resolve_pulse_equiv_root
 from .tv_validate import validate_tu_patch
 
 RESULT_SCHEMA = "popt-result-v1"
@@ -500,10 +501,41 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             "skipped_backend_undo": skipped_backend_undo,
             "verifier_errors": verifier_errors,
             "verified_candidates": verified_winners,
+            "caller_guidance": (
+                "For callers that advance 1 byte at a time on hit (e.g. short strings of 1-16B), "
+                "an `any_*` kernel can regress end-to-end throughput; synthesize a position-returning "
+                "kernel with `--reduction first` instead and verify with `pulse-opt bench-caller`."
+                if (verified_winners and kind in ("any_true", "all_false"))
+                else None
+            ),
         }
 
         if out_dir is not None:
-            (stage_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            # Write repository-portable relative paths into on-disk result.json (never leak host/home paths).
+            disk_winners = []
+            for w in verified_winners:
+                dw = dict(w)
+                if isinstance(dw.get("bundle_dir"), str):
+                    dw["bundle_dir"] = os.path.relpath(Path(dw["bundle_dir"]), out_dir)
+                if isinstance(dw.get("patch_file"), str):
+                    dw["patch_file"] = os.path.relpath(Path(dw["patch_file"]), out_dir)
+                disk_winners.append(dw)
+            disk_pal = None
+            raw_pal = result.get("pal_contract")
+            if isinstance(raw_pal, dict):
+                disk_pal = dict(raw_pal)
+                for pkey in ("cert_path", "source_path"):
+                    pval = disk_pal.get(pkey)
+                    if isinstance(pval, str) and pval:
+                        disk_pal[pkey] = os.path.relpath(Path(pval), out_dir)
+            disk_result = {
+                **result,
+                "compiler": tc.clang.name,
+                "source": os.path.relpath(src_path, out_dir),
+                "pal_contract": disk_pal,
+                "verified_candidates": disk_winners,
+            }
+            (stage_dir / "result.json").write_text(json.dumps(disk_result, indent=2) + "\n", encoding="utf-8")
             out_dir.parent.mkdir(parents=True, exist_ok=True)
             pub_stage = Path(tempfile.mkdtemp(prefix=".tmp-popt-out-", dir=str(out_dir.parent)))
             pub_stage.rmdir()
@@ -562,11 +594,11 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     f"vec_gpr_xfers={wf['vec_gpr_xfers']} ({wc['vec_gpr_xfer_delta']:+d}) "
                     f"code_bytes={wf['code_bytes']} ({wc['code_bytes_delta']:+d}) [{w['proof_verdict']}]"
                 )
-            if args.use_site != "none":
+            if kind in ("any_true", "all_false"):
                 print(
-                    "  Note: for callers that need the match index on hit (e.g. short strings), "
-                    "keep `any_*` on the clean fast-path and call `first_*` only on hit; "
-                    "verify end-to-end with `pulse-opt bench-caller`."
+                    "  Note: for callers that advance 1 byte at a time on hit (e.g. short strings of 1-16B), "
+                    "an `any_*` kernel can regress end-to-end throughput; consider `--reduction first` "
+                    "(position-returning) and verify end-to-end with `pulse-opt bench-caller`."
                 )
     if not verified_winners and verifier_errors:
         return 2
@@ -720,13 +752,16 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
 
 
 def cmd_replay_span(args: argparse.Namespace) -> int:
-    tc = load_toolchain()
-    tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    pe_root = resolve_pulse_equiv_root()
+    tool = pe_root / "tools" / "pequiv-bundle.py"
     if not tool.is_file():
         print(f"error: pequiv-bundle.py not found at {tool}", file=sys.stderr)
         return 4
+    env_ns = dict(os.environ)
+    env_ns["PATH"] = "/usr/bin:/bin"
     res = subprocess.run(
-        [sys.executable, str(tool), "--root", str(tc.pulse_equiv_root), "replay-span", "--bundle", args.bundle],
+        [sys.executable, str(tool), "--root", str(pe_root), "replay-span", "--bundle", args.bundle],
+        env=env_ns,
         check=False,
     )
     return res.returncode
@@ -1406,6 +1441,7 @@ def cmd_suggest_span_count(args: argparse.Namespace) -> int:
             out_dir=Path(args.out) if args.out else None,
             force=args.force,
             max_verify=args.max_verify,
+            assume_additive=bool(getattr(args, "assume_additive", False)),
         )
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1415,15 +1451,21 @@ def cmd_suggest_span_count(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2))
         return 2 if (not res["verified_candidates"] and v_errs) else 0
     print(f"Span-Count Target: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, |S|={res['hit_set_size']})")
+    print(f"Scope: {res['assumption_notice']}")
     if not res["verified_candidates"]:
         if v_errs:
             summary = "; ".join(f"{e['candidate']} ({e['stage']}): {e['detail']}" for e in v_errs[:3])
             print(f"Result: 0 verified candidates due to verifier error(s): {summary}")
             return 2
-        print("Result: no verified arbitrary-length count candidates found.")
+        print("Result: no verified count candidates found.")
     else:
+        tag = (
+            "VERIFIED (user-assumed additivity)"
+            if res.get("assume_additive")
+            else "BLOCK-VERIFIED ONLY (full-length additivity UNPROVED)"
+        )
         for w in res["verified_candidates"]:
-            print(f"  VERIFIED {w['name']}: [{w['block_proof_verdict']}] | add2=[{w['additivity_2block_verdict']}]")
+            print(f"  {tag} {w['name']}: [{w['block_proof_verdict']}] | add2=[{w['additivity_2block_verdict']}]")
     return 0
 
 
@@ -1490,13 +1532,13 @@ def cmd_maintain(args: argparse.Namespace) -> int:
 
 def cmd_replay(args: argparse.Namespace) -> int:
     import hashlib
-    import os
     import re as _re
 
     from .build_driver import _open_nofollow
 
-    tc = load_toolchain(cpu_override=getattr(args, "cpu", None))
-    tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    # Pure bundle replay does NOT need Clang or llvm-objdump; resolve PulseEquiv root directly.
+    pe_root = resolve_pulse_equiv_root()
+    tool = pe_root / "tools" / "pequiv-bundle.py"
     if not tool.is_file():
         print(f"error: pequiv-bundle.py not found at {tool}", file=sys.stderr)
         return 4
@@ -1531,7 +1573,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
     env_ns = dict(os.environ)
     env_ns["PATH"] = "/usr/bin:/bin"
     res = subprocess.run(
-        [sys.executable, str(tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(bundle_dir)],
+        [sys.executable, str(tool), "--root", str(pe_root), "replay-pair", "--bundle", str(bundle_dir)],
         capture_output=True,
         text=True,
         env=env_ns,
@@ -1558,7 +1600,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
             if orig_manifest.get("bundle_digest") != expected_dig:
                 print("verdict: Rejected (original bundle_digest mismatch)", file=sys.stderr)
                 return 2
-            chk_info = inspect_checker_root(tc.pulse_equiv_root)
+            chk_info = inspect_checker_root(pe_root)
             if not chk_info.get("pequiv_sha256") or not chk_info.get("pair_checker_sha256"):
                 print("error: current PulseEquiv root is missing pequiv or pair-checker", file=sys.stderr)
                 return 2
@@ -1580,7 +1622,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 ).hexdigest()
                 (tmp_b / "manifest.json").write_text(json.dumps(patched_m, indent=2) + "\n", encoding="utf-8")
                 res2 = subprocess.run(
-                    [sys.executable, str(tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(tmp_b)],
+                    [sys.executable, str(tool), "--root", str(pe_root), "replay-pair", "--bundle", str(tmp_b)],
                     capture_output=True,
                     text=True,
                     env=env_ns,
@@ -1606,15 +1648,19 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
     # Optional source-drift verification against the EXACT snapshotted IR & manifest target symbol
     source_bound: bool | None = None
+    source_bound_mode: str | None = None
     if getattr(args, "source", None):
         if not getattr(args, "fn", None):
             print("error: --source requires --fn <function_name>", file=sys.stderr)
             return 4
+        tc = load_toolchain(cpu_override=getattr(args, "cpu", None))
         inc_dirs = [Path(p) for p in getattr(args, "include", [])]
         side = getattr(args, "bind_side", "rhs")
         target_sym = str(orig_manifest.get("fn_a" if side == "lhs" else "fn_b") or "pulse_opt_target")
         snap_ll_bytes = a_ll_raw if side == "lhs" else b_ll_raw
         target_name = "a.ll" if side == "lhs" else "b.ll"
+        prove_drift = bool(getattr(args, "prove_drift", False))
+        semantic_err: str | None = None
         with tempfile.TemporaryDirectory(prefix="popt-replay-src-") as tmp_str:
             tmp_p = Path(tmp_str)
             cur_art = compile_kernel(
@@ -1631,11 +1677,76 @@ def cmd_replay(args: argparse.Namespace) -> int:
             assert cur_art.ll_path is not None
             cur_sha = _canonical_ir_sha256(Path(cur_art.ll_path))
             bnd_sha = _canonical_ir_sha256(snap_ll_p)
-            source_bound = cur_sha == bnd_sha
+            if cur_sha == bnd_sha:
+                source_bound = True
+                source_bound_mode = "ir_sha256"
+            elif prove_drift:
+                drift_bytes = int(orig_manifest.get("bytes") or 16)
+                drift_fp = str(orig_manifest.get("footprint") or "implied")
+                drift_bnd = tmp_p / "drift_bundle"
+                p_drift = subprocess.run(
+                    [
+                        sys.executable,
+                        str(tool),
+                        "--root",
+                        str(tc.pulse_equiv_root),
+                        "prove-pair",
+                        "--a",
+                        str(snap_ll_p),
+                        target_sym,
+                        "--b",
+                        str(cur_art.ll_path),
+                        target_sym,
+                        "--bytes",
+                        str(drift_bytes),
+                        "--fuel",
+                        str(max(256, drift_bytes * 8)),
+                        "--footprint",
+                        drift_fp,
+                        "--emit-bundle",
+                        str(drift_bnd),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if p_drift.returncode == 0 and "verdict: Equal (checked)" in p_drift.stdout:
+                    r_drift = subprocess.run(
+                        [
+                            sys.executable,
+                            str(tool),
+                            "--root",
+                            str(tc.pulse_equiv_root),
+                            "replay-pair",
+                            "--bundle",
+                            str(drift_bnd),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        env=env_ns,
+                        check=False,
+                    )
+                    if r_drift.returncode == 0 and "verdict: Equal (replayed)" in r_drift.stdout:
+                        source_bound = True
+                        source_bound_mode = "semantic_lrat"
+                    else:
+                        source_bound = False
+                        semantic_err = (r_drift.stderr or r_drift.stdout).strip()
+                else:
+                    source_bound = False
+                    semantic_err = (p_drift.stderr or p_drift.stdout).strip()
+            else:
+                source_bound = False
         if not source_bound:
             msg = (
                 f"SOURCE DRIFT: current IR for {args.fn} ({args.source}, sym={target_sym}) "
                 f"does not match snapshotted bundle {target_name}"
+            )
+            hint = (
+                "If this is a semantics-preserving refactor (e.g. extracting an inline helper), "
+                "re-run with --prove-drift to verify F* LRAT equivalence against the bundle IR."
+                if not prove_drift
+                else f"Semantic F* LRAT drift proof failed: {semantic_err.splitlines()[-1] if semantic_err else 'not equivalent'}"
             )
             if getattr(args, "json", False):
                 print(
@@ -1647,18 +1758,23 @@ def cmd_replay(args: argparse.Namespace) -> int:
                             "replayed": True,
                             "checker_id_differs": checker_differs,
                             "source_bound": False,
+                            "source_bound_mode": None,
                             "error": msg,
+                            "hint": hint,
                         },
                         indent=2,
                     )
                 )
             else:
                 print(f"verdict: Rejected ({msg})", file=sys.stderr)
+                print(f"hint: {hint}", file=sys.stderr)
             return 3
 
     verdict_str = (
         "Equal (replayed; checker_id differs from bundle)" if checker_differs else "Equal (replayed)"
     )
+    if source_bound_mode == "semantic_lrat":
+        verdict_str += " + source semantically proved (F* LRAT)"
     if getattr(args, "json", False):
         print(
             json.dumps(
@@ -1673,6 +1789,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                     "replayed": True,
                     "checker_id_differs": checker_differs,
                     "source_bound": source_bound,
+                    "source_bound_mode": source_bound_mode,
                     "verdict": verdict_str,
                     "assurance": make_assurance(
                         "certificate_checked",
@@ -1857,6 +1974,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rep.add_argument("--fn", default=None, help="Function name in --source for drift check")
     p_rep.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
     p_rep.add_argument("--bind-side", default="rhs", choices=["rhs", "lhs"], help="Which bundle IR side to compare --source against (default: rhs)")
+    p_rep.add_argument(
+        "--prove-drift",
+        action="store_true",
+        help="If --source IR hash differs (e.g. helper refactor), verify F* LRAT equivalence against the bundle IR",
+    )
     p_rep.add_argument("-I", "--include", action="append", default=[])
     p_rep.add_argument("--cpu", default=None)
     p_rep.add_argument("--json", action="store_true")
@@ -2178,6 +2300,11 @@ def main(argv: list[str] | None = None) -> int:
     p_scnt.add_argument("--fn", required=True)
     p_scnt.add_argument("--bytes", type=int, default=16, choices=[16, 32])
     p_scnt.add_argument("--max-verify", type=int, default=2)
+    p_scnt.add_argument(
+        "--assume-additive",
+        action="store_true",
+        help="Explicitly assert arbitrary-length count additivity (count(x++y) == count(x) + count(y))",
+    )
     p_scnt.add_argument("-I", "--include", action="append", default=[])
     p_scnt.add_argument("--cpu", default=None)
     p_scnt.add_argument("--out", default=None)

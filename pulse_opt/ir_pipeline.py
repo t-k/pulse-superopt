@@ -254,6 +254,12 @@ def compile_kernel(
     # Pass target source via compiler argv (`-include`) instead of interpolating into C `#include`.
     base = toolchain.clang_base_flags() + inc_flags + (extra_flags or []) + ["-include", str(src_resolved)]
     subprocess.run(base + ["-S", "-emit-llvm", str(wrapper_c), "-o", str(ll_path)], check=True)
+    # Normalize ModuleID and source_filename so proof bundles never leak temporary/host paths.
+    logical_src = f"{wrapper_sym}.c"
+    ll_txt = ll_path.read_text(encoding="utf-8")
+    ll_txt = re.sub(r"^; ModuleID = '.*'$", f"; ModuleID = '{logical_src}'", ll_txt, count=1, flags=re.MULTILINE)
+    ll_txt = re.sub(r'^source_filename = ".*"$', f'source_filename = "{logical_src}"', ll_txt, count=1, flags=re.MULTILINE)
+    ll_path.write_text(ll_txt, encoding="utf-8")
     subprocess.run(base + ["-S", str(wrapper_c), "-o", str(asm_path)], check=True)
     # Compile the exact emitted LLVM IR through the backend so IR and machine code stay bound.
     subprocess.run(toolchain.clang_base_flags() + ["-c", str(ll_path), "-o", str(obj_path)], check=True)

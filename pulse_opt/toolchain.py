@@ -116,9 +116,33 @@ def _default_host_cpu() -> str:
     return "apple-m5" if os.uname().sysname == "Darwin" else "native"
 
 
+def resolve_pulse_equiv_root(lock_path: Path | None = None) -> Path:
+    """Resolve the PulseEquiv root directory without requiring Clang or llvm-objdump (for solver/Clang-free replay)."""
+    repo_root = Path(__file__).resolve().parent.parent
+    lock_file = lock_path or (repo_root / "toolchain.lock")
+    if lock_file.is_file():
+        data = json.loads(lock_file.read_text(encoding="utf-8"))
+        pe = data["pulse_equiv"]
+        env_pe = os.environ.get(pe["env_override"])
+        if env_pe:
+            return Path(env_pe)
+        if Path(pe["default_root"]).is_dir():
+            return Path(pe["default_root"])
+        if default_checker_cache_dir().is_dir():
+            return default_checker_cache_dir()
+        return Path(pe["default_root"])
+    env_pe = os.environ.get("PULSE_EQUIV_ROOT")
+    if env_pe:
+        return Path(env_pe)
+    if default_checker_cache_dir().is_dir():
+        return default_checker_cache_dir()
+    return Path.home() / "work" / "pulse-equiv"
+
+
 def load_toolchain(lock_path: Path | None = None, cpu_override: str | None = None) -> Toolchain:
     repo_root = Path(__file__).resolve().parent.parent
     lock_file = lock_path or (repo_root / "toolchain.lock")
+    pe_root = resolve_pulse_equiv_root(lock_path=lock_file)
     clang_candidates: list[Path] = []
     if os.environ.get("PULSE_OPT_CLANG"):
         clang_candidates.append(Path(os.environ["PULSE_OPT_CLANG"]))
@@ -133,25 +157,8 @@ def load_toolchain(lock_path: Path | None = None, cpu_override: str | None = Non
         host_cpu = _default_host_cpu()
         # Only default to toolchain.lock's expected_cpu when running on a matching host arch
         default_cpu = lock_cpu if arch_for_cpu(lock_cpu) == arch_for_cpu(host_cpu) else host_cpu
-        pe = data["pulse_equiv"]
-        env_pe = os.environ.get(pe["env_override"])
-        if env_pe:
-            pe_root = Path(env_pe)
-        elif Path(pe["default_root"]).is_dir():
-            pe_root = Path(pe["default_root"])
-        elif default_checker_cache_dir().is_dir():
-            pe_root = default_checker_cache_dir()
-        else:
-            pe_root = Path(pe["default_root"])
     else:
         default_cpu = _default_host_cpu()
-        env_pe = os.environ.get("PULSE_EQUIV_ROOT")
-        if env_pe:
-            pe_root = Path(env_pe)
-        elif default_checker_cache_dir().is_dir():
-            pe_root = default_checker_cache_dir()
-        else:
-            pe_root = Path.home() / "work" / "pulse-equiv"
 
     # Well-known Homebrew LLVM & system fallbacks (avoids broken PATH shims such as ~/.swiftly/bin/clang)
     for well_known in (

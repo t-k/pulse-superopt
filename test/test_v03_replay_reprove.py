@@ -51,7 +51,7 @@ def main() -> int:
         env=env_nosolver,
         check=False,
     )
-    assert r_rep.returncode == 0 and "Equal (replayed)" in r_rep.stdout, f"golden replay failed: {r_rep.stdout} {r_rep.stderr}"
+    assert r_rep.returncode == 0 and "Equal (replayed" in r_rep.stdout, f"golden replay failed: {r_rep.stdout} {r_rep.stderr}"
     print("OK   golden/pair_replay: solver-free replay of verification/golden_bundles/pair_ascii16_swar")
 
     with tempfile.TemporaryDirectory(prefix="popt-v03-e1-") as tmp_str:
@@ -99,6 +99,8 @@ def main() -> int:
             good_tar,
             [
                 ("pe-v0.5.0/bin/pequiv", b"#!/bin/sh\necho pequiv\n", "file"),
+                ("pe-v0.5.0/bin/pair-checker", b"#!/bin/sh\necho pair-checker\n", "file"),
+                ("pe-v0.5.0/bin/span-checker", b"#!/bin/sh\necho span-checker\n", "file"),
                 ("pe-v0.5.0/tools/pequiv-bundle.py", b"# stub\n", "file"),
             ],
         )
@@ -132,6 +134,220 @@ def main() -> int:
         except ValueError as exc:
             assert "link" in str(exc).lower()
         print("OK   setup-checkers    : SHA-256 pin, safe extract, traversal/symlink rejection verified")
+
+        # 5. Relative paths & sanitized source_filename in suggest --out + caller_guidance
+        src_hdr = tmp / "ascii16.h"
+        src_hdr.write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t any_hi16(const uint8_t *p) {\n"
+            "  for (unsigned i = 0; i < 16U; i++) if (p[i] >= 0x80U) return 1U;\n"
+            "  return 0U;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        sug_out = tmp / "sug_out"
+        r_sug = subprocess.run(
+            [
+                sys.executable,
+                str(BIN),
+                "suggest",
+                str(src_hdr),
+                "--fn",
+                "any_hi16",
+                "--use-site",
+                "none",
+                "--evidence",
+                "user-asserted",
+                "--out",
+                str(sug_out),
+                "--force",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_sug.returncode == 0, f"suggest failed: {r_sug.stdout}{r_sug.stderr}"
+        disk_res = json.loads((sug_out / "result.json").read_text(encoding="utf-8"))
+        assert not Path(disk_res["source"]).is_absolute(), f"result.json source must be relative: {disk_res['source']}"
+        assert not Path(disk_res["compiler"]).is_absolute(), f"result.json compiler must not leak abs path: {disk_res['compiler']}"
+        assert disk_res.get("caller_guidance") and "--reduction first" in disk_res["caller_guidance"]
+        assert disk_res["verified_candidates"]
+        bnd_dir = sug_out / disk_res["verified_candidates"][0]["bundle_dir"]
+        for dw in disk_res["verified_candidates"]:
+            assert not Path(dw["bundle_dir"]).is_absolute(), f"bundle_dir must be relative: {dw['bundle_dir']}"
+            assert not Path(dw["patch_file"]).is_absolute(), f"patch_file must be relative: {dw['patch_file']}"
+            for ll_name in ("a.ll", "b.ll"):
+                ll_txt = (sug_out / dw["bundle_dir"] / ll_name).read_text(encoding="utf-8")
+                assert 'source_filename = "pulse_opt_target.c"' in ll_txt
+                assert "/var/folders/" not in ll_txt and "/Users/" not in ll_txt
+
+        # 6. replay --source --prove-drift: semantically equivalent refactor passes, broken refactor still fails
+        equiv_hdr = tmp / "equiv_refactor.h"
+        equiv_hdr.write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t _helper_hi(const uint8_t *p) {\n"
+            "  uint32_t acc = 0U;\n"
+            "  for (unsigned i = 0; i < 16U; i++) acc |= (uint32_t)(p[i] >> 7U);\n"
+            "  return acc;\n"
+            "}\n"
+            "static inline uint32_t pulse_opt_cand(const uint8_t *p) { return _helper_hi(p) != 0U; }\n",
+            encoding="utf-8",
+        )
+        # Without --prove-drift: exit 3 + hint mentioning --prove-drift
+        r_d0 = subprocess.run(
+            [
+                sys.executable,
+                str(BIN),
+                "replay",
+                "--bundle",
+                str(bnd_dir),
+                "--source",
+                str(equiv_hdr),
+                "--fn",
+                "pulse_opt_cand",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_d0.returncode == 3, f"expected SOURCE DRIFT exit 3 without --prove-drift: {r_d0.stdout}{r_d0.stderr}"
+        d0_json = json.loads(r_d0.stdout)
+        assert "--prove-drift" in d0_json.get("hint", "")
+
+        # With --prove-drift: semantically equivalent helper refactor passes via F* LRAT
+        r_d1 = subprocess.run(
+            [
+                sys.executable,
+                str(BIN),
+                "replay",
+                "--bundle",
+                str(bnd_dir),
+                "--source",
+                str(equiv_hdr),
+                "--fn",
+                "pulse_opt_cand",
+                "--prove-drift",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_d1.returncode == 0, f"expected --prove-drift pass: {r_d1.stdout}{r_d1.stderr}"
+        d1_json = json.loads(r_d1.stdout)
+        assert d1_json["source_bound"] is True and d1_json["source_bound_mode"] == "semantic_lrat"
+
+        # Genuinely non-equivalent edit MUST still be rejected even with --prove-drift
+        bad_hdr = tmp / "bad_refactor.h"
+        bad_hdr.write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t pulse_opt_cand(const uint8_t *p) { return (uint32_t)(p[0] >= 0x40U); }\n",
+            encoding="utf-8",
+        )
+        r_d2 = subprocess.run(
+            [
+                sys.executable,
+                str(BIN),
+                "replay",
+                "--bundle",
+                str(bnd_dir),
+                "--source",
+                str(bad_hdr),
+                "--fn",
+                "pulse_opt_cand",
+                "--prove-drift",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_d2.returncode == 3, f"expected non-equivalent --prove-drift to fail closed: {r_d2.stdout}{r_d2.stderr}"
+
+        # 7. P1 regression: `build --require-perf` MUST not crash with KeyError('scan_lhs_body') on cold or cached runs
+        app_c = tmp / "perf_app.c"
+        app_c.write_text(
+            "#include <stdint.h>\n"
+            "static uint32_t any_non_ascii16(const uint8_t *p) {\n"
+            "  for (unsigned i = 0; i < 16U; i++) if (p[i] >= 0x80U) return 1U;\n"
+            "  return 0U;\n"
+            "}\n"
+            "int main(void) {\n"
+            "  uint8_t buf[16] = {0};\n"
+            "  return (int)any_non_ascii16(buf);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        from pulse_opt.toolchain import load_toolchain
+
+        tc_local = load_toolchain()
+        clang_path = str(tc_local.clang)
+        sdk_flags = ["-isysroot", tc_local.sdk_path] if tc_local.sdk_path else []
+        cache_dir = tmp / "perf_cache"
+        out_obj = tmp / "perf_app.o"
+        for run_lbl in ("cold", "warm_cache"):
+            r_bp = subprocess.run(
+                [
+                    sys.executable,
+                    str(BIN),
+                    "build",
+                    "--budget",
+                    "20s",
+                    "--evidence",
+                    "user-asserted",
+                    "--target-fn",
+                    "any_non_ascii16",
+                    "--require-perf",
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--",
+                    clang_path,
+                    *sdk_flags,
+                    "-O3",
+                    "-c",
+                    str(app_c),
+                    "-o",
+                    str(out_obj),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r_bp.returncode == 0, f"build --require-perf ({run_lbl}) failed: {r_bp.stdout}{r_bp.stderr}"
+            assert "KeyError" not in (r_bp.stdout + r_bp.stderr)
+
+        # 8. P1 regression: `suggest-span-count` defaults to BLOCK-VERIFIED ONLY (not unqualified VERIFIED)
+        cnt_h = tmp / "sat_cnt.h"
+        cnt_h.write_text(
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            "static inline size_t sat_count_hi(const uint8_t *p, size_t len) {\n"
+            "  size_t n = 0;\n"
+            "  for (size_t i = 0; i < len; i++) if (p[i] >= 0x80U && n < 32U) n++;\n"
+            "  return n;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_sc = subprocess.run(
+            [sys.executable, str(BIN), "suggest-span-count", str(cnt_h), "--fn", "sat_count_hi", "--bytes", "16"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_sc.returncode == 0, f"suggest-span-count failed: {r_sc.stdout}{r_sc.stderr}"
+        assert "BLOCK-VERIFIED ONLY" in r_sc.stdout and "UNPROVED" in r_sc.stdout
+        r_sc_j = subprocess.run(
+            [sys.executable, str(BIN), "suggest-span-count", str(cnt_h), "--fn", "sat_count_hi", "--bytes", "16", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        sc_data = json.loads(r_sc_j.stdout)
+        assert sc_data["guarantee_scope"] == "block_only" and sc_data["full_length_verified"] is False
+        assert "block_only" in sc_data["assurance"]["scope"]
+        assert any("UNPROVED" in a for a in sc_data["assurance"]["assumptions"])
+        print("OK   issues/2026-12-17 : relative result.json, sanitized source_filename, caller_guidance, --prove-drift, build --require-perf, and span-count scope verified")
 
     print("PASS test_v03_replay_reprove: all Extension 1 tests passed")
     return 0

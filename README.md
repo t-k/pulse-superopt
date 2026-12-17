@@ -96,7 +96,7 @@ Head-to-head ABBA/BAAB confirmation benchmarks on Apple M5 Max (`clang -O3 -mcpu
 | **`cJSON`** `print_string_ptr` (`6d9f2443`) | `-O3` scalar | NEON `multi_cmp_or__any_shrn` | **+893.18%** (9.93x) | `>= 8 B` (`+150.4%` at 8B) | 532 B -> 52 B (-90.2%) |
 | **`picohttpparser`** `get_token_to_eol` (`dd573d8f`) | Upstream 8x-unrolled ARM64 scalar | NEON `multi_cmp_or__any_umaxv` | **+393.16%** (4.93x) | **`+71.39%` at 16B** | 716 B -> 60 B (-91.6%) |
 | **`picohttpparser`** `ADVANCE_TOKEN` (`dd573d8f`) | `-O3` scalar | NEON `multi_cmp_or__any_umaxv` | **+735.14%** (8.35x) | `>= 8 B` (`+106.5%` at 8B) | 332 B -> 40 B (-88.0%) |
-| **`simdjson`** `backslash_and_quote` 32B (`f46c7b0d`) | Upstream hand-written ARM64 NEON (`vpaddq_u8`) | NEON `neon32_multi__any_umaxv` (`vmaxvq_u8`) | **+44.14%** (1.44x) | `+22.74%` at 32B | 80 B -> 56 B (-30.0%) |
+| **`simdjson`** 32B clean-block check (`f46c7b0d`) | Upstream NEON `vpaddq_u8` bitmask (clean-block path only; not full `stringparsing_defs.h` copy+mask) | NEON `neon32_multi__any_umaxv` (`vmaxvq_u8`) | **+44.14%** (1.44x) | `+22.74%` at 32B | 80 B -> 56 B (-30.0%) |
 | **`cJSON`** `print_string_ptr` escape count 32B (`6d9f2443`) | `-O3` scalar (`--reduction count`) | NEON `neon32_multi__count_addv` | **+957.87%** (10.58x) | `+845.03%` mixed | 1194 B -> 80 B (-93.3%) |
 | **`cJSON`** `print_string_ptr` first escape 16B (`6d9f2443`) | `-O3` scalar (`--reduction first`) | NEON `multi_cmp_or__first_pos` | **+1446.59%** (15.47x) | `>= 0 B` (`+35.3%` at 0B) | 1020 B -> 56 B (-94.5%) |
 | **`simdjson`** structural+WS mask 16B (`f46c7b0d`) | `-O3` scalar (`--reduction mask`) | NEON `two_nibble_lut__match_mask_shrn` | **+569.83%** (6.70x) | `+666.79%` mixed | 1128 B -> 88 B (-92.2%) |
@@ -158,18 +158,18 @@ pulse-opt suggest test/fixtures/portable_scalar16.h \
 pulse-opt bench build/out_u1 --confirm --sweep-runs
 pulse-opt emit-suite native/runtime/my_simd.h --all-fns --out verification/pequiv.json
 
-# 4. Replay a proof bundle in CI without any SAT solver
-PATH=/usr/bin:/bin pulse-opt replay --bundle build/out_u1/bundle_00_swar_msb__any_swar
+# 4. Replay a proof bundle in CI without any SAT solver or Clang (`replay` isolates child PATH internally)
+pulse-opt replay --bundle build/out_u1/bundle_00_swar_msb__any_swar
 
 # 5. Drop-in verified build wrapper (budget, profile, persistent ProofCache, --cached-only)
 pulse-opt build --budget 10s --profile perf.txt --cpu znver5 --objective size -- \
   clang -O3 -march=znver5 app.c -o app
-PATH=/usr/bin:/bin pulse-opt build --cached-only --require-proof -- \
+pulse-opt build --cached-only --require-proof -- \
   clang -O3 -march=znver5 app.c -o app
 
 # 6. Auto-vectorize arbitrary-length early-exit loops (proved for all len < 2^63)
 pulse-opt suggest-span my_loops.h --fn scalar_is_pure_ascii --out build/out_span
-PATH=/usr/bin:/bin pulse-opt replay-span --bundle build/out_span/span_bundle_00_swar_msb__any_swar
+pulse-opt replay-span --bundle build/out_span/span_bundle_00_swar_msb__any_swar
 
 # 7. Cross-project K2 knowledge transfer (every match re-proved by F* LRAT)
 pulse-opt k2-learn build/out_u1 --store build/k2.json

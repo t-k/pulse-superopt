@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import statistics
 import subprocess
@@ -101,6 +102,7 @@ int main(int argc, char **argv) {{
   uint8_t safe_byte = (uint8_t){safe_byte}U;
   uint8_t hit_byte = (uint8_t){hit_byte}U;
   int mixed = 0;
+  int short_runs = 0;
   long long hit_pos_override = -1;
 
   for (int i = 1; i < argc; i++) {{
@@ -108,6 +110,7 @@ int main(int argc, char **argv) {{
     else if (strcmp(argv[i], "--blocks") == 0 && i + 1 < argc) blocks = (uint32_t)strtoul(argv[++i], NULL, 10);
     else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], NULL, 10);
     else if (strcmp(argv[i], "--mixed") == 0) mixed = 1;
+    else if (strcmp(argv[i], "--short-runs") == 0) short_runs = 1;
     else if (strcmp(argv[i], "--hit-pos") == 0 && i + 1 < argc) hit_pos_override = strtoll(argv[++i], NULL, 10);
   }}
 
@@ -133,6 +136,20 @@ int main(int argc, char **argv) {{
       memset(buf + blk, (int)hit_byte, {step_bytes}U);
     }} else {{
       buf[(size_t)hit_pos_override] = hit_byte;
+    }}
+  }} else if (short_runs && buf_len >= 16U) {{
+    size_t p = 0;
+    while (p < buf_len) {{
+      size_t rlen = 1U + (size_t)(xorshift64(&rng) % 16U);
+      p += rlen;
+      if (p < buf_len) {{
+        if ({fill_hit_block} && p + {step_bytes}U <= buf_len) {{
+          memset(buf + p, (int)hit_byte, {step_bytes}U);
+          p += {step_bytes}U;
+        }} else {{
+          buf[p++] = hit_byte;
+        }}
+      }}
     }}
   }} else if (mixed && buf_len >= 32U) {{
     size_t hit_pos = (buf_len * 70U) / 100U + (size_t)(xorshift64(&rng) % ((buf_len * 15U) / 100U + 1U));
@@ -437,7 +454,8 @@ def confirm_bench_dir(
     result = json.loads(res_file.read_text(encoding="utf-8"))
     if result.get("schema") != "popt-result-v1":
         raise ValueError(f"unsupported result schema: {result.get('schema')!r}")
-    source = Path(result["source"]).resolve()
+    raw_source = Path(result["source"])
+    source = (raw_source if raw_source.is_absolute() else (out_resolved / raw_source)).resolve()
     if not source.is_file():
         raise FileNotFoundError(f"source file not found: {source}")
     fn_name = validate_c_identifier(result["fn"], "fn")
@@ -457,7 +475,7 @@ def confirm_bench_dir(
         patch_raw = cand.get("patch_file")
         if not isinstance(patch_raw, str):
             continue
-        patch_p = Path(patch_raw)
+        patch_p = Path(patch_raw) if Path(patch_raw).is_absolute() else (out_resolved / patch_raw)
         if patch_p.is_symlink():
             raise ValueError(f"refusing symlink patch_file: {patch_p}")
         patch_resolved = patch_p.resolve()
@@ -505,15 +523,17 @@ def confirm_bench_dir(
 
             scenarios = []
             for s_idx, length in enumerate(lens):
-                for pat_idx, mixed in enumerate((False, True)):
+                for pat_idx, (pat_name, pat_flag) in enumerate(
+                    (("clean", None), ("mixed", "--mixed"), ("short_runs_1_16B", "--short-runs"))
+                ):
                     seed = seed_base + idx * 100 + s_idx * 10 + pat_idx
                     run_cmd = [str(drv_bin), "--len", str(length), "--blocks", str(blocks), "--seed", str(seed)]
-                    if mixed:
-                        run_cmd.append("--mixed")
+                    if pat_flag:
+                        run_cmd.append(pat_flag)
                     out = subprocess.check_output(run_cmd, text=True, timeout=60)
                     stats = _analyze_tsv(out, seed=seed ^ 0x5A5A)
                     stats["len"] = length
-                    stats["pattern"] = "mixed" if mixed else "clean"
+                    stats["pattern"] = pat_name
                     scenarios.append(stats)
 
             sweep_results: list[dict] = []
@@ -538,9 +558,15 @@ def confirm_bench_dir(
                     st_sw["pattern"] = f"hit_at_{run_len}B"
                     sweep_results.append(st_sw)
 
+            raw_bdir = cand.get("bundle_dir")
+            rel_bdir = (
+                os.path.relpath(Path(raw_bdir).resolve(), out_resolved)
+                if isinstance(raw_bdir, str) and Path(raw_bdir).is_absolute()
+                else raw_bdir
+            )
             rec = {
                 "name": cand["name"],
-                "bundle_dir": cand.get("bundle_dir"),
+                "bundle_dir": rel_bdir,
                 "scenarios": scenarios,
             }
             if sweep_results:
@@ -551,14 +577,13 @@ def confirm_bench_dir(
     perf = {
         "schema": PERF_SCHEMA,
         "cpu": tc.cpu,
-        "compiler": str(tc.clang),
-        "source": str(source),
+        "compiler": tc.clang.name,
+        "source": os.path.relpath(source, out_resolved),
         "fn": fn_name,
         "use_site": use_site,
         "blocks": blocks,
         "candidates": records,
     }
-    import os
 
     perf_path = out_resolved / "perf_record.json"
     if perf_path.is_symlink():

@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .ast_usesite import patch_use_site_calls_ast
-from .bench import DRIVER_TEMPLATE, _analyze_tsv
+from .bench import _analyze_tsv, render_driver_c
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import (
@@ -338,7 +338,14 @@ def _quick_perf_gate(
     cand_h.write_text(cand_c_code, encoding="utf-8")
     drv_c = work_dir / "perf_drv.c"
     drv_c.write_text(
-        DRIVER_TEMPLATE.format(lhs_expr=lhs_expr, safe_byte=safe_byte, hit_byte=hit_byte, step_bytes=width_bytes),
+        render_driver_c(
+            lhs_expr=lhs_expr,
+            safe_byte=safe_byte,
+            hit_byte=hit_byte,
+            step_bytes=width_bytes,
+            kind="any_true",
+            fill_hit_block=0,
+        ),
         encoding="utf-8",
     )
     drv_bin = work_dir / "perf_drv"

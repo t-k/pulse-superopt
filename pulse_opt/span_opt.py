@@ -856,6 +856,7 @@ def suggest_span_count(
     out_dir: Path | None = None,
     force: bool = False,
     max_verify: int = 2,
+    assume_additive: bool = False,
 ) -> dict:
     """Synthesize arbitrary-length byte-class counting loop (`size_t fn(const uint8_t *p, size_t len)`)
     with F* LRAT block equivalence + 2-block additivity proof (`count(x++y) == count(x) + count(y)`)."""
@@ -1073,6 +1074,20 @@ def suggest_span_count(
             )
 
         any_add = any(v.get("additivity_2block_proved") for v in verified)
+        guarantee_scope = "full_length_user_assumed" if assume_additive else "block_only"
+        assumptions = [
+            "lhs_ir_mode=scalar_no_vectorize (proved against -fno-vectorize -fno-slp-vectorize LHS IR)",
+            "arbitrary-length tail delegates to original function",
+        ]
+        if assume_additive:
+            assumptions.append(
+                "USER-ASSERTED ASSUMPTION: arbitrary-length count additivity (count(x++y) == count(x) + count(y))"
+            )
+        else:
+            assumptions.append(
+                f"UNPROVED: arbitrary-length count additivity beyond {two_w if any_add else width_bytes}B "
+                "(e.g. saturating counters can diverge on longer inputs; pass --assume-additive only if additivity is guaranteed)"
+            )
         result = {
             "schema": "popt-span-count-v1",
             "cpu": tc.cpu,
@@ -1082,21 +1097,33 @@ def suggest_span_count(
             "fn": fn_name,
             "hit_set_size": len(hit_set),
             "proof_scope": "block_and_2block_additivity_fstar_lrat" if any_add else "block_level_fstar_lrat",
+            "guarantee_scope": guarantee_scope,
+            "full_length_verified": False,
+            "assume_additive": assume_additive,
             "assurance": (
                 make_assurance(
                     "certificate_checked",
-                    f"fixed_width_{width_bytes}B_and_{two_w}B_additivity" if any_add else f"fixed_width_{width_bytes}B_block",
-                    [
-                        "lhs_ir_mode=scalar_no_vectorize (proved against -fno-vectorize -fno-slp-vectorize LHS IR)",
-                        "arbitrary-length tail delegates to original function",
-                    ],
+                    (
+                        f"arbitrary_length_under_user_assumed_additivity({width_bytes}B)"
+                        if assume_additive
+                        else (
+                            f"fixed_width_{width_bytes}B_and_{two_w}B_block_only"
+                            if any_add
+                            else f"fixed_width_{width_bytes}B_block_only"
+                        )
+                    ),
+                    assumptions,
                 )
                 if verified
                 else None
             ),
             "assumption_notice": (
                 f"Block-level ({width_bytes}B) and 2-block additivity ({two_w}B) are F* LRAT proved over full size_t width; "
-                "arbitrary-length loop assumes general additivity (count(x++y) == count(x) + count(y)) of the source function."
+                + (
+                    "full-length loop relies on USER-ASSERTED arbitrary-length additivity (--assume-additive)."
+                    if assume_additive
+                    else "BLOCK-VERIFIED ONLY: arbitrary-length additivity is NOT proved (saturating/non-additive counters are not ruled out)."
+                )
             ),
             "verified_candidates": verified,
             "verifier_errors": verifier_errors,
