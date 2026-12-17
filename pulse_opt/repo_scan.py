@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .build_driver import _mask_c_comments_and_strings
 
 SCAN_SCHEMA = "popt-scan-v1"
+MAX_SCAN_FILE_BYTES = 1024 * 1024  # 1 MiB safety limit for static scanning
 
 DEFAULT_EXCLUDE_DIRS = frozenset(
     {
@@ -72,10 +75,15 @@ class ScanFinding:
     score: int
     already_simd: bool
     signals: list[str]
+    recommended_argv: list[str]
     recommended_cmd: str
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _safe_cli_path(rel_path: str) -> str:
+    return f"./{rel_path}" if rel_path.startswith("-") else rel_path
 
 
 def _find_matching_brace(masked: str, open_idx: int) -> int:
@@ -254,24 +262,35 @@ def _analyze_c_file(path: Path, rel_path: str) -> list[ScanFinding]:
             score = max(10, score - 25)
             signals.append("already_uses_simd")
 
-        # Build concrete recommended command
+        # Build concrete recommended argv & safely quoted shell command
+        cli_path = _safe_cli_path(rel_path)
         if has_out_ptr and has_len_param:
-            cmd = f"pulse-opt suggest-span-transform {rel_path} --fn {fn_name} --bytes 16"
+            argv = ["pulse-opt", "suggest-span-transform", cli_path, "--fn", fn_name, "--bytes", "16"]
         elif has_out_ptr:
-            cmd = f"pulse-opt suggest-transform {rel_path} --fn {fn_name} --bytes 16"
+            argv = ["pulse-opt", "suggest-transform", cli_path, "--fn", fn_name, "--bytes", "16"]
         elif has_len_param:
             if is_count and not is_memchr_multi and "return i" not in body_raw and "return pos" not in body_raw:
-                cmd = f"pulse-opt suggest-span-count {rel_path} --fn {fn_name} --bytes 16"
+                argv = ["pulse-opt", "suggest-span-count", cli_path, "--fn", fn_name, "--bytes", "16"]
             elif "return i" in body_raw or "return pos" in body_raw or is_memchr_multi:
-                cmd = f"pulse-opt suggest-span-index {rel_path} --fn {fn_name} --bytes 16"
+                argv = ["pulse-opt", "suggest-span-index", cli_path, "--fn", fn_name, "--bytes", "16"]
             else:
-                cmd = f"pulse-opt suggest-span {rel_path} --fn {fn_name} --bytes 16"
+                argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
         else:
             red = "first" if ("return i" in body_raw or is_memchr_multi) else "auto"
-            cmd = (
-                f"pulse-opt suggest {rel_path} --fn {fn_name} --reduction {red} "
-                "--evidence user-asserted --emit-cbmc-harness --out build/popt_out"
-            )
+            argv = [
+                "pulse-opt",
+                "suggest",
+                cli_path,
+                "--fn",
+                fn_name,
+                "--reduction",
+                red,
+                "--evidence",
+                "user-asserted",
+                "--emit-cbmc-harness",
+                "--out",
+                "build/popt_out",
+            ]
 
         findings.append(
             ScanFinding(
@@ -283,7 +302,8 @@ def _analyze_c_file(path: Path, rel_path: str) -> list[ScanFinding]:
                 score=min(100, score),
                 already_simd=already_simd,
                 signals=signals,
-                recommended_cmd=cmd,
+                recommended_argv=argv,
+                recommended_cmd=shlex.join(argv),
             )
         )
     return findings
@@ -334,7 +354,8 @@ def _analyze_rust_file(path: Path, rel_path: str) -> list[ScanFinding]:
         if already_simd:
             score = max(10, score - 25)
             signals.append("already_uses_simd")
-        cmd = f"pulse-opt suggest-rust {rel_path} --fn {fn_name} --out build/popt_rust"
+        cli_path = _safe_cli_path(rel_path)
+        argv = ["pulse-opt", "suggest-rust", cli_path, "--fn", fn_name, "--out", "build/popt_rust"]
         findings.append(
             ScanFinding(
                 path=rel_path,
@@ -345,7 +366,8 @@ def _analyze_rust_file(path: Path, rel_path: str) -> list[ScanFinding]:
                 score=min(100, score),
                 already_simd=already_simd,
                 signals=signals,
-                recommended_cmd=cmd,
+                recommended_argv=argv,
+                recommended_cmd=shlex.join(argv),
             )
         )
     return findings
@@ -365,18 +387,37 @@ def scan_repository(
         raise FileNotFoundError(f"scan target not found: {root}")
 
     files: list[Path] = []
+    skipped_files = 0
     if root.is_file():
+        if root.is_symlink():
+            raise ValueError(f"refusing symlink scan target: {root}")
         files.append(root)
         base_dir = root.parent
     else:
         base_dir = root
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d not in DEFAULT_EXCLUDE_DIRS and not d.startswith("."))
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in DEFAULT_EXCLUDE_DIRS and not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
+            )
             for fname in sorted(filenames):
                 fp = Path(dirpath) / fname
                 ext = fp.suffix.lower()
-                if (lang in ("auto", "c") and ext in C_EXTENSIONS) or (lang in ("auto", "rust") and ext in RUST_EXTENSIONS):
-                    files.append(fp)
+                if not (
+                    (lang in ("auto", "c") and ext in C_EXTENSIONS)
+                    or (lang in ("auto", "rust") and ext in RUST_EXTENSIONS)
+                ):
+                    continue
+                try:
+                    st = fp.lstat()
+                except OSError:
+                    skipped_files += 1
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SCAN_FILE_BYTES:
+                    skipped_files += 1
+                    continue
+                files.append(fp)
 
     all_findings: list[ScanFinding] = []
     for fp in files:
@@ -397,8 +438,10 @@ def scan_repository(
     return {
         "schema": SCAN_SCHEMA,
         "target": str(target_path),
+        "cwd": str(base_dir),
         "lang": lang,
         "files_scanned": len(files),
+        "skipped_files": skipped_files,
         "total_matches": len(filtered),
         "findings": [f.to_dict() for f in shown],
     }

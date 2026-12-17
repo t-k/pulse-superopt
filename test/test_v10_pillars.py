@@ -176,7 +176,7 @@ def main() -> int:
         ]
         refuted = verify_asm_against_spec(
             disasm=mutated_disasm,
-            machine_code_sha256="mutated",
+            raw_code_sha256="mutated",
             symbol="pulse_opt_target",
             arch="aarch64",
             width_bytes=16,
@@ -188,7 +188,7 @@ def main() -> int:
         # 4c. Fail-closed check: unmodeled instruction MUST return UNSUPPORTED_ASM
         unsup = verify_asm_against_spec(
             disasm=["svc #0", "ret"],
-            machine_code_sha256="unsup",
+            raw_code_sha256="unsup",
             symbol="pulse_opt_target",
             arch="aarch64",
             width_bytes=16,

@@ -19,13 +19,16 @@ NON_DIGIT_BYTES: frozenset[int] = frozenset(range(256)) - frozenset(range(ord("0
 
 
 def render_swar_parse_8digits_c(fn_name: str = "pulse_opt_cand") -> str:
-    """Render `simdjson`-style branchless SWAR 8-digit ASCII -> uint64_t parser.
+    """Render `simdjson`-style branchless SWAR 8-digit ASCII -> uint64_t parser (little-endian).
 
-    Equivalent to `for (i=0..7) acc = acc*10 + (p[i] - '0')` for all `p[i] in ['0'..'9']`.
+    Precondition: caller must validate all 8 bytes are in `'0'..'9'` (e.g. via `render_swar_is_8digits_c`).
     """
     return (
         "#include <stdint.h>\n"
         "#include <string.h>\n"
+        "#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+        '#error "render_swar_parse_8digits_c requires little-endian byte order"\n'
+        "#endif\n"
         f"static inline uint64_t {fn_name}(const uint8_t *p) {{\n"
         "  uint64_t val = 0;\n"
         "  memcpy(&val, p, 8U);\n"
@@ -53,8 +56,8 @@ def render_swar_is_8digits_c(fn_name: str = "pulse_opt_cand") -> str:
     )
 
 
-def render_utf8_ascii16_neon_c(fn_name: str = "pulse_opt_cand") -> str:
-    """Render 16B UTF-8 ASCII fast-path check (`1` iff all 16 bytes < 0x80)."""
+def render_utf8_ascii16_swar_c(fn_name: str = "pulse_opt_cand") -> str:
+    """Render 16B UTF-8 ASCII fast-path check via 64-bit SWAR (`1` iff all 16 bytes < 0x80)."""
     return (
         "#include <stdint.h>\n"
         "#include <string.h>\n"

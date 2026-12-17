@@ -1,9 +1,10 @@
 """Machine-code level translation verification (`pulse-opt verify-asm`) via Z3 QF_BV.
 
 Closes the LLVM IR -> machine-code backend trust gap for straight-line AArch64 kernels
-by lifting actual `llvm-objdump -d` disassembly into QF_BV bitvector semantics and proving
-equivalence against the byte-level specification over all 2^(8*W) inputs (fail-closed on
-any unmodeled instruction).
+by lifting actual `llvm-objdump -d` disassembly (with strict 4-byte address contiguity,
+zero-unparsed-line, and zero-relocation checks) into QF_BV bitvector semantics and proving
+equivalence against a byte-class specification over all 2^(8*W) inputs (fail-closed on
+any unmodeled instruction, uninitialized register/flag read, or ABI violation).
 """
 
 from __future__ import annotations
@@ -16,14 +17,17 @@ import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .ir_pipeline import _extract_machine_fingerprint, compile_kernel, validate_c_identifier
+from .ir_pipeline import compile_kernel, validate_c_identifier
 from .toolchain import Toolchain
 
 ASM_VERIFY_SCHEMA = "popt-asm-verify-v1"
 
+# Callee-saved registers in AAPCS64 (x19..x28, x29/fp, x30/lr) must not be clobbered by leaf kernels.
+_CALLEE_SAVED_REGS = frozenset(f"x{i}" for i in range(19, 31))
+
 
 class UnsupportedAsmInsn(ValueError):
-    """Fail-closed error raised whenever an unmodeled machine instruction is encountered."""
+    """Fail-closed error raised whenever an unmodeled machine instruction or unsafe state occurs."""
 
 
 @dataclass(frozen=True)
@@ -34,13 +38,104 @@ class AsmVerifyResult:
     symbol: str
     width_bytes: int
     insn_count: int
-    machine_code_sha256: str
+    raw_code_sha256: str
     smt2_sha256: str | None
+    spec_origin: str
+    spec_kind: str
+    hit_set_size: int
+    use_site: str
     detail: str
     disasm: list[str]
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _extract_strict_aarch64_disasm(objdump: Path, obj_path: Path, sym_name: str) -> tuple[list[str], str]:
+    """Proof-grade strict AArch64 disassembly extractor for a single symbol.
+
+    Fail-closed guarantees:
+    - Rejects any unresolved relocations in the object file (`llvm-objdump -r`).
+    - Rejects any unparsed instruction/data line inside the target symbol body.
+    - Verifies every AArch64 instruction is 4 bytes and addresses are strictly contiguous.
+    - Returns `(normalized_disasm, raw_code_sha256)` over the raw instruction bytes.
+    """
+    # 1. Fail-closed relocation check: code section (`.text` / `__text`) must have zero relocations
+    rel = subprocess.run([str(objdump), "-r", str(obj_path)], capture_output=True, text=True, check=False)
+    if rel.returncode != 0:
+        raise UnsupportedAsmInsn(f"failed to inspect relocations in {obj_path}: {rel.stderr.strip()[:200]}")
+    in_code_reloc_sec = False
+    for rline in rel.stdout.splitlines():
+        rs = rline.strip()
+        m_sec = re.match(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:", rs)
+        if m_sec:
+            sec_name = m_sec.group(1)
+            in_code_reloc_sec = sec_name in ("__text", ".text") or sec_name.startswith(".text.")
+            continue
+        if in_code_reloc_sec and re.match(r"^[0-9a-fA-F]+\s+[A-Z0-9_]+\s+", rs):
+            raise UnsupportedAsmInsn(f"unresolved code relocation in {obj_path.name} (not supported by verify-asm): {rs}")
+
+    # 2. Strict disassembly of the exact symbol (handle Mach-O `_sym` prefix and ELF `sym`)
+    out_txt = ""
+    matched_sym = sym_name
+    for cand_sym in (f"_{sym_name}", sym_name):
+        res = subprocess.run(
+            [str(objdump), "-d", f"--disassemble-symbols={cand_sym}", str(obj_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and f"<{cand_sym}>:" in res.stdout:
+            out_txt = res.stdout
+            matched_sym = cand_sym
+            break
+    if not out_txt:
+        raise UnsupportedAsmInsn(f"symbol {sym_name!r} not found in {obj_path}")
+
+    sym_hdr_pat = re.compile(rf"^[0-9a-fA-F]+\s+<{re.escape(matched_sym)}>:")
+    any_sym_pat = re.compile(r"^[0-9a-fA-F]+\s+<[^>]+>:")
+    insn_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{8})\s+(.*)$")
+
+    in_sym = False
+    prev_addr: int | None = None
+    disasm: list[str] = []
+    raw_bytes = bytearray()
+
+    for line in out_txt.splitlines():
+        if sym_hdr_pat.match(line):
+            if in_sym:
+                raise UnsupportedAsmInsn(f"duplicate symbol header for {sym_name!r}")
+            in_sym = True
+            continue
+        if not in_sym:
+            continue
+        if any_sym_pat.match(line):
+            break
+        stripped = line.strip()
+        if not stripped:
+            # Blank line marks end of symbol section in objdump output
+            if disasm:
+                break
+            continue
+        m = insn_pat.match(line)
+        if not m:
+            raise UnsupportedAsmInsn(f"unparsed disassembly line inside symbol {sym_name!r}: {stripped}")
+        addr = int(m.group(1), 16)
+        word_hex = m.group(2).lower()
+        body = m.group(3).split("//", 1)[0].split(";", 1)[0].strip()
+        body_norm = re.sub(r"\s+", " ", body)
+        if prev_addr is not None and addr != prev_addr + 4:
+            raise UnsupportedAsmInsn(
+                f"non-contiguous AArch64 instruction address in {sym_name!r}: 0x{prev_addr:x} -> 0x{addr:x}"
+            )
+        prev_addr = addr
+        raw_bytes.extend(bytes.fromhex(word_hex))
+        disasm.append(body_norm)
+
+    if not disasm:
+        raise UnsupportedAsmInsn(f"symbol {sym_name!r} not found or empty in {obj_path}")
+
+    return disasm, hashlib.sha256(bytes(raw_bytes)).hexdigest()
 
 
 def _reg_info(tok: str) -> tuple[str, int] | None:
@@ -103,20 +198,36 @@ def _mem_bytes_expr(byte_vars: list[str], offset: int, nbytes: int) -> str:
     return expr
 
 
+def _parse_mov_wide_shift(shift_tok: str, width: int) -> int:
+    """Strictly parse `lsl #N` for AArch64 `movz`/`movk`/`movn` (N in {0, 16} for 32-bit; {0, 16, 32, 48} for 64-bit)."""
+    m = re.fullmatch(r"lsl\s+#(0x[0-9a-fA-F]+|\d+)", shift_tok.strip().lower())
+    if not m:
+        raise UnsupportedAsmInsn(f"unsupported movz/movk/movn shift modifier: {shift_tok!r}")
+    sh = int(m.group(1), 0)
+    allowed = (0, 16) if width == 32 else (0, 16, 32, 48)
+    if sh not in allowed:
+        raise UnsupportedAsmInsn(f"invalid movz/movk/movn shift amount {sh} for {width}-bit register")
+    return sh
+
+
 def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str], str]:
     """Symbolically execute straight-line AArch64 disassembly into QF_BV SMT2 definitions.
 
-    Returns `(smt2_defs, ret_w0_expr)` where `b0..b{width_bytes-1}` are the symbolic input bytes.
-    Raises `UnsupportedAsmInsn` fail-closed on any unmodeled opcode or addressing mode.
+    Fail-closed invariants:
+    - Only `x0` is initialized at entry (`base_ptr`); reading any undefined register (`x1..x30`)
+      or undefined NZCV flag raises `UnsupportedAsmInsn`.
+    - Loading from `[x0, #imm]` requires `regs["x0"] == "base_ptr"` (overwriting `x0`/`w0` invalidates it).
+    - Callee-saved registers (`x19..x30`) cannot be written.
+    - Immediate shift modifiers (`lsl #0` / `lsl #12` on `add`/`sub`/`cmp`) are strictly modeled or rejected.
+    - Only bare `ret` (no explicit register operand) is accepted.
     """
     byte_vars = [f"b{i}" for i in range(width_bytes)]
-    regs: dict[str, str] = {f"x{i}": _bv_const(0, 64) for i in range(31)}
-    regs["x0"] = "base_ptr"  # sentinel for `[x0, #imm]`
-    # NZCV flags (as Bool SMT2 expressions)
-    flag_z = "false"
-    flag_n = "false"
-    flag_c = "false"
-    flag_v = "false"
+    # P0-1: Only x0 is defined at entry; x1..x30 and NZCV start uninitialized (None / absent).
+    regs: dict[str, str] = {"x0": "base_ptr"}
+    flag_z: str | None = None
+    flag_n: str | None = None
+    flag_c: str | None = None
+    flag_v: str | None = None
 
     defs: list[str] = []
     step = 0
@@ -142,6 +253,8 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
         cname, w = info
         if cname == "zr":
             return (_bv_const(0, w), w)
+        if cname not in regs:
+            raise UnsupportedAsmInsn(f"read of uninitialized register {tok!r}")
         val64 = regs[cname]
         if val64 == "base_ptr":
             raise UnsupportedAsmInsn(f"pointer register {tok!r} used in non-address context")
@@ -156,6 +269,8 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
         cname, rw = info
         if cname == "zr":
             return
+        if cname in _CALLEE_SAVED_REGS:
+            raise UnsupportedAsmInsn(f"write to callee-saved register {tok!r} is not supported")
         v = bind(expr, w)
         if rw == 32 or w == 32:
             # AArch64 writing to wD zero-extends to xD
@@ -164,16 +279,21 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             regs[cname] = v
 
     def parse_addr(addr_tok: str) -> int:
+        # P0-2: Ensure x0 still holds the untouched input buffer base pointer.
+        if regs.get("x0") != "base_ptr":
+            raise UnsupportedAsmInsn("input base register x0 was overwritten before memory load")
         m = re.fullmatch(r"\[\s*x0\s*(?:,\s*(#-?(?:0x[0-9a-fA-F]+|\d+)))?\s*\]", addr_tok.strip())
         if not m:
             raise UnsupportedAsmInsn(f"unsupported memory addressing mode: {addr_tok!r}")
         return _parse_imm(m.group(1)) if m.group(1) else 0
 
-    def apply_shift(expr: str, w: int, shift_tok: str) -> str:
-        sm = re.fullmatch(r"(lsl|lsr|asr)\s+(#(?:0x[0-9a-fA-F]+|\d+))", shift_tok.strip().lower())
+    def apply_reg_shift(expr: str, w: int, shift_tok: str) -> str:
+        sm = re.fullmatch(r"(lsl|lsr|asr)\s+#(0x[0-9a-fA-F]+|\d+)", shift_tok.strip().lower())
         if not sm:
             raise UnsupportedAsmInsn(f"unsupported shift modifier: {shift_tok!r}")
-        sop, simm = sm.group(1), _parse_imm(sm.group(2))
+        sop, simm = sm.group(1), int(sm.group(2), 0)
+        if simm < 0 or simm >= w:
+            raise UnsupportedAsmInsn(f"shift amount {simm} out of range for {w}-bit operand")
         sv = _bv_const(simm, w)
         if sop == "lsl":
             return f"(bvshl {expr} {sv})"
@@ -181,39 +301,51 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             return f"(bvlshr {expr} {sv})"
         return f"(bvashr {expr} {sv})"
 
-    def eval_rhs(tok: str, w: int, shift_tok: str | None = None) -> str:
+    def eval_rhs(tok: str, w: int, shift_tok: str | None = None, *, allow_imm_lsl12: bool = False) -> str:
         t = tok.strip()
         if t.startswith("#"):
-            return _bv_const(_parse_imm(t), w)
+            imm = _parse_imm(t)
+            # P0-3: Never ignore shift_tok on immediate operands!
+            if shift_tok is not None:
+                if not allow_imm_lsl12:
+                    raise UnsupportedAsmInsn(f"unsupported immediate shift modifier {shift_tok!r} on {tok!r}")
+                sm = re.fullmatch(r"lsl\s+#(0x[0-9a-fA-F]+|\d+)", shift_tok.strip().lower())
+                if not sm:
+                    raise UnsupportedAsmInsn(f"unsupported immediate shift modifier: {shift_tok!r}")
+                sh = int(sm.group(1), 0)
+                if sh not in (0, 12):
+                    raise UnsupportedAsmInsn(f"unsupported immediate lsl shift amount #{sh} (expected #0 or #12)")
+                imm = imm << sh
+            return _bv_const(imm, w)
         val, rw = read_reg(t)
         if rw != w:
             raise UnsupportedAsmInsn(f"operand width mismatch: {tok!r} ({rw}) vs {w}")
         if shift_tok:
-            val = apply_shift(val, w, shift_tok)
+            val = apply_reg_shift(val, w, shift_tok)
         return val
 
     def cond_expr(cond: str) -> str:
         c = cond.strip().lower()
-        if c == "eq":
-            return flag_z
-        if c == "ne":
-            return f"(not {flag_z})"
-        if c in ("hs", "cs"):
-            return flag_c
-        if c in ("lo", "cc"):
-            return f"(not {flag_c})"
-        if c == "hi":
-            return f"(and {flag_c} (not {flag_z}))"
-        if c == "ls":
-            return f"(or (not {flag_c}) {flag_z})"
-        if c == "lt":
-            return f"(not (= {flag_n} {flag_v}))"
-        if c == "ge":
-            return f"(= {flag_n} {flag_v})"
-        if c == "gt":
-            return f"(and (not {flag_z}) (= {flag_n} {flag_v}))"
-        if c == "le":
-            return f"(or {flag_z} (not (= {flag_n} {flag_v})))"
+        if c in ("eq", "ne"):
+            if flag_z is None:
+                raise UnsupportedAsmInsn(f"condition {cond!r} reads uninitialized Z flag")
+            return flag_z if c == "eq" else f"(not {flag_z})"
+        if c in ("hs", "cs", "lo", "cc"):
+            if flag_c is None:
+                raise UnsupportedAsmInsn(f"condition {cond!r} reads uninitialized C flag")
+            return flag_c if c in ("hs", "cs") else f"(not {flag_c})"
+        if c in ("hi", "ls"):
+            if flag_c is None or flag_z is None:
+                raise UnsupportedAsmInsn(f"condition {cond!r} reads uninitialized C/Z flag")
+            return f"(and {flag_c} (not {flag_z}))" if c == "hi" else f"(or (not {flag_c}) {flag_z})"
+        if c in ("lt", "ge"):
+            if flag_n is None or flag_v is None:
+                raise UnsupportedAsmInsn(f"condition {cond!r} reads uninitialized N/V flag")
+            return f"(not (= {flag_n} {flag_v}))" if c == "lt" else f"(= {flag_n} {flag_v})"
+        if c in ("gt", "le"):
+            if flag_z is None or flag_n is None or flag_v is None:
+                raise UnsupportedAsmInsn(f"condition {cond!r} reads uninitialized Z/N/V flag")
+            return f"(and (not {flag_z}) (= {flag_n} {flag_v}))" if c == "gt" else f"(or {flag_z} (not (= {flag_n} {flag_v})))"
         raise UnsupportedAsmInsn(f"unsupported condition code: {cond!r}")
 
     saw_ret = False
@@ -226,9 +358,11 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
         ops = _split_operands(parts[1]) if len(parts) > 1 else []
 
         if op == "ret":
+            if ops:
+                raise UnsupportedAsmInsn(f"ret with explicit target register is not supported: {line}")
             saw_ret = True
             break
-        elif op == "nop":
+        elif op == "nop" and not ops:
             continue
         elif op == "ldp" and len(ops) == 3:
             off = parse_addr(ops[2])
@@ -237,8 +371,11 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             if i1 is None or i2 is None or i1[1] != i2[1]:
                 raise UnsupportedAsmInsn(f"unsupported ldp registers: {line}")
             nb = i1[1] // 8
-            write_reg(ops[0], _mem_bytes_expr(byte_vars, off, nb), i1[1])
-            write_reg(ops[1], _mem_bytes_expr(byte_vars, off + nb, nb), i2[1])
+            # Evaluate both loads before writing in case one destination is x0
+            e1 = _mem_bytes_expr(byte_vars, off, nb)
+            e2 = _mem_bytes_expr(byte_vars, off + nb, nb)
+            write_reg(ops[0], e1, i1[1])
+            write_reg(ops[1], e2, i2[1])
         elif op == "ldr" and len(ops) == 2:
             off = parse_addr(ops[1])
             i1 = _reg_info(ops[0])
@@ -260,16 +397,17 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             dst_i = _reg_info(ops[0])
             if dst_i is None:
                 raise UnsupportedAsmInsn(f"unsupported movz dst: {line}")
-            imm = _parse_imm(ops[1])
-            sh = _parse_imm(ops[2].split()[-1]) if len(ops) == 3 else 0
+            imm = _parse_imm(ops[1]) & 0xFFFF
+            sh = _parse_mov_wide_shift(ops[2], dst_i[1]) if len(ops) == 3 else 0
             write_reg(ops[0], _bv_const(imm << sh, dst_i[1]), dst_i[1])
         elif op == "movk" and len(ops) in (2, 3):
             dst_i = _reg_info(ops[0])
             if dst_i is None:
                 raise UnsupportedAsmInsn(f"unsupported movk dst: {line}")
+            # P0-1: movk reads existing register value -> fails if uninitialized!
             cur, w = read_reg(ops[0])
             imm = _parse_imm(ops[1]) & 0xFFFF
-            sh = _parse_imm(ops[2].split()[-1]) if len(ops) == 3 else 0
+            sh = _parse_mov_wide_shift(ops[2], w) if len(ops) == 3 else 0
             clear_mask = ~((0xFFFF) << sh)
             expr = f"(bvor (bvand {cur} {_bv_const(clear_mask, w)}) {_bv_const(imm << sh, w)})"
             write_reg(ops[0], expr, w)
@@ -277,8 +415,8 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             dst_i = _reg_info(ops[0])
             if dst_i is None:
                 raise UnsupportedAsmInsn(f"unsupported movn dst: {line}")
-            imm = _parse_imm(ops[1])
-            sh = _parse_imm(ops[2].split()[-1]) if len(ops) == 3 else 0
+            imm = _parse_imm(ops[1]) & 0xFFFF
+            sh = _parse_mov_wide_shift(ops[2], dst_i[1]) if len(ops) == 3 else 0
             write_reg(ops[0], _bv_const(~(imm << sh), dst_i[1]), dst_i[1])
         elif op in ("orr", "and", "eor", "bic", "orn", "add", "sub", "mul", "lsl", "lsr", "asr", "umin", "umax", "smin", "smax") and len(ops) in (3, 4):
             dst_i = _reg_info(ops[0])
@@ -288,7 +426,7 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             a, aw = read_reg(ops[1])
             if aw != w:
                 raise UnsupportedAsmInsn(f"width mismatch in {line}")
-            b = eval_rhs(ops[2], w, ops[3] if len(ops) == 4 else None)
+            b = eval_rhs(ops[2], w, ops[3] if len(ops) == 4 else None, allow_imm_lsl12=op in ("add", "sub"))
             if op == "orr":
                 e = f"(bvor {a} {b})"
             elif op == "and":
@@ -336,7 +474,7 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             flag_v = "false"
         elif op == "cmp" and len(ops) in (2, 3):
             a, w = read_reg(ops[0])
-            b = eval_rhs(ops[1], w, ops[2] if len(ops) == 3 else None)
+            b = eval_rhs(ops[1], w, ops[2] if len(ops) == 3 else None, allow_imm_lsl12=True)
             res = bind(f"(bvsub {a} {b})", w)
             flag_z = bind_bool(f"(= {res} {_bv_const(0, w)})")
             flag_n = bind_bool(f"(= ((_ extract {w - 1} {w - 1}) {res}) #b1)")
@@ -379,7 +517,6 @@ def _spec_smt2_for_byte_class(hit_set: set[int], width_bytes: int, kind: str) ->
             return "true"
         if hit_set == set(range(0x80, 0x100)):
             return f"(bvuge {bvar} (_ bv128 8))"
-        # Compact range disjunction
         vals = sorted(hit_set)
         ranges: list[tuple[int, int]] = []
         lo = hi = vals[0]
@@ -414,18 +551,26 @@ def _spec_smt2_for_byte_class(hit_set: set[int], width_bytes: int, kind: str) ->
         for t in terms[1:]:
             acc = f"(bvadd {acc} {t})"
         return acc
-    raise ValueError(f"unsupported spec kind for verify-asm: {kind!r}")
+    if kind == "match_mask" and width_bytes <= 32:
+        terms = [f"(ite {h} (_ bv{1 << i} 32) (_ bv0 32))" for i, h in enumerate(hits)]
+        acc = terms[0]
+        for t in terms[1:]:
+            acc = f"(bvor {acc} {t})"
+        return acc
+    raise UnsupportedAsmInsn(f"unsupported spec kind/width for verify-asm: kind={kind!r}, width={width_bytes}")
 
 
 def verify_asm_against_spec(
     *,
     disasm: list[str],
-    machine_code_sha256: str,
+    raw_code_sha256: str,
     symbol: str,
     arch: str,
     width_bytes: int,
     hit_set: set[int],
     kind: str,
+    spec_origin: str = "explicit_spec",
+    use_site: str = "none",
 ) -> AsmVerifyResult:
     """Verify AArch64 machine code disassembly against a byte-class specification using Z3 QF_BV."""
     if arch != "aarch64":
@@ -436,8 +581,12 @@ def verify_asm_against_spec(
             symbol=symbol,
             width_bytes=width_bytes,
             insn_count=len(disasm),
-            machine_code_sha256=machine_code_sha256,
+            raw_code_sha256=raw_code_sha256,
             smt2_sha256=None,
+            spec_origin=spec_origin,
+            spec_kind=kind,
+            hit_set_size=len(hit_set),
+            use_site=use_site,
             detail=f"machine-code QF_BV lifting currently supports aarch64 (got {arch})",
             disasm=disasm,
         )
@@ -447,6 +596,7 @@ def verify_asm_against_spec(
 
     try:
         defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes)
+        spec_expr = _spec_smt2_for_byte_class(hit_set, width_bytes, kind)
     except UnsupportedAsmInsn as exc:
         return AsmVerifyResult(
             schema=ASM_VERIFY_SCHEMA,
@@ -455,13 +605,16 @@ def verify_asm_against_spec(
             symbol=symbol,
             width_bytes=width_bytes,
             insn_count=len(disasm),
-            machine_code_sha256=machine_code_sha256,
+            raw_code_sha256=raw_code_sha256,
             smt2_sha256=None,
+            spec_origin=spec_origin,
+            spec_kind=kind,
+            hit_set_size=len(hit_set),
+            use_site=use_site,
             detail=str(exc),
             disasm=disasm,
         )
 
-    spec_expr = _spec_smt2_for_byte_class(hit_set, width_bytes, kind)
     smt_lines = [
         "(set-logic QF_BV)",
         *[f"(declare-const b{i} (_ BitVec 8))" for i in range(width_bytes)],
@@ -485,9 +638,16 @@ def verify_asm_against_spec(
             symbol=symbol,
             width_bytes=width_bytes,
             insn_count=len(disasm),
-            machine_code_sha256=machine_code_sha256,
+            raw_code_sha256=raw_code_sha256,
             smt2_sha256=smt_sha,
-            detail=f"Z3 QF_BV proved all 2^{8 * width_bytes} inputs match specification ({len(disasm)} AArch64 insns)",
+            spec_origin=spec_origin,
+            spec_kind=kind,
+            hit_set_size=len(hit_set),
+            use_site=use_site,
+            detail=(
+                f"Z3 QF_BV proved all 2^{8 * width_bytes} inputs match {spec_origin} "
+                f"({kind}, |S|={len(hit_set)}, {len(disasm)} AArch64 insns)"
+            ),
             disasm=disasm,
         )
     if res.returncode == 0 and first == "sat":
@@ -498,8 +658,12 @@ def verify_asm_against_spec(
             symbol=symbol,
             width_bytes=width_bytes,
             insn_count=len(disasm),
-            machine_code_sha256=machine_code_sha256,
+            raw_code_sha256=raw_code_sha256,
             smt2_sha256=smt_sha,
+            spec_origin=spec_origin,
+            spec_kind=kind,
+            hit_set_size=len(hit_set),
+            use_site=use_site,
             detail="Z3 QF_BV found counterexample where emitted machine code disagrees with specification",
             disasm=disasm,
         )
@@ -510,8 +674,12 @@ def verify_asm_against_spec(
         symbol=symbol,
         width_bytes=width_bytes,
         insn_count=len(disasm),
-        machine_code_sha256=machine_code_sha256,
+        raw_code_sha256=raw_code_sha256,
         smt2_sha256=smt_sha,
+        spec_origin=spec_origin,
+        spec_kind=kind,
+        hit_set_size=len(hit_set),
+        use_site=use_site,
         detail=f"z3 solver error: {out[:200]}",
         disasm=disasm,
     )
@@ -526,7 +694,7 @@ def verify_asm_from_source(
     use_site: str = "none",
     include_dirs: list[Path] | None = None,
 ) -> AsmVerifyResult:
-    """Compile C kernel to object code, disassemble, and verify machine code via Z3 QF_BV."""
+    """Compile C kernel to object code, strictly disassemble, and verify machine code via Z3 QF_BV."""
     from .g1_synth import extract_byte_truth_table
 
     validate_c_identifier(fn_name, "fn_name")
@@ -548,12 +716,47 @@ def verify_asm_from_source(
             include_dirs=include_dirs,
             wrapper_sym="pulse_opt_target",
         )
+        if tc.arch != "aarch64" or art.obj_path is None:
+            return verify_asm_against_spec(
+                disasm=art.normalized_disasm,
+                raw_code_sha256=art.machine_code_sha256,
+                symbol=art.wrapper_symbol,
+                arch=tc.arch,
+                width_bytes=width_bytes,
+                hit_set=hit_set,
+                kind=kind,
+                spec_origin="probed_byte_truth_table",
+                use_site=use_site,
+            )
+        try:
+            strict_disasm, raw_sha = _extract_strict_aarch64_disasm(
+                tc.objdump, Path(art.obj_path), art.wrapper_symbol
+            )
+        except UnsupportedAsmInsn as exc:
+            return AsmVerifyResult(
+                schema=ASM_VERIFY_SCHEMA,
+                status="UNSUPPORTED_ASM",
+                arch=tc.arch,
+                symbol=art.wrapper_symbol,
+                width_bytes=width_bytes,
+                insn_count=len(art.normalized_disasm),
+                raw_code_sha256="",
+                smt2_sha256=None,
+                spec_origin="probed_byte_truth_table",
+                spec_kind=kind,
+                hit_set_size=len(hit_set),
+                use_site=use_site,
+                detail=str(exc),
+                disasm=[],
+            )
         return verify_asm_against_spec(
-            disasm=art.normalized_disasm,
-            machine_code_sha256=art.machine_code_sha256,
+            disasm=strict_disasm,
+            raw_code_sha256=raw_sha,
             symbol=art.wrapper_symbol,
             arch=tc.arch,
             width_bytes=width_bytes,
             hit_set=hit_set,
             kind=kind,
+            spec_origin="probed_byte_truth_table",
+            use_site=use_site,
         )

@@ -8,6 +8,7 @@ equivalence using the exact same F*-extracted LRAT checker + solver-free replay 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -38,9 +39,8 @@ class RustCandidate:
 def _detect_rust_sig(src_text: str, fn_name: str) -> tuple[str, str]:
     """Detect `(param_kind, ret_kind)` for `fn <fn_name>(...)` in Rust source.
 
-    Returns:
-      param_kind: `"slice"` (`&[u8]`) or `"ptr"` (`*const u8`)
-      ret_kind  : `"bool"` | `"option_usize"` | `"int"`
+    Strictly limits return types to `bool`, `u32`, or `Option<usize>` so 64-bit return
+    values (`u64`/`i64`/`usize`) are never silently truncated to `u32`.
     """
     m = re.search(
         rf"\bfn\s+{re.escape(fn_name)}\s*\(([^)]*)\)\s*(?:->\s*([^{{]+))?\{{",
@@ -53,10 +53,15 @@ def _detect_rust_sig(src_text: str, fn_name: str) -> tuple[str, str]:
     param_kind = "ptr" if "*const u8" in params else "slice"
     if ret_raw == "bool":
         ret_kind = "bool"
-    elif "Option" in ret_raw:
+    elif ret_raw == "u32":
+        ret_kind = "u32"
+    elif re.fullmatch(r"Option\s*<\s*usize\s*>", ret_raw):
         ret_kind = "option_usize"
     else:
-        ret_kind = "int"
+        raise ValueError(
+            f"unsupported Rust return type {ret_raw!r} for `{fn_name}` "
+            "(supported: bool, u32, Option<usize>; refusing silent u64/usize truncation)"
+        )
     return param_kind, ret_kind
 
 
@@ -66,8 +71,8 @@ def _rust_call_expr(fn_name: str, param_kind: str, ret_kind: str, width_bytes: i
     if ret_kind == "bool":
         return f"if {call} {{ 1u32 }} else {{ 0u32 }}"
     if ret_kind == "option_usize":
-        return f"match {call} {{ Some(i) => i as u32, None => {width_bytes}u32 }}"
-    return f"({call}) as u32"
+        return f"match {call} {{ Some(i) if i < {width_bytes} => i as u32, _ => {width_bytes}u32 }}"
+    return call
 
 
 def _synthesize_rust_candidates(kind: str, hit_set: set[int], width_bytes: int, arch: str) -> list[RustCandidate]:
@@ -257,29 +262,67 @@ def _synthesize_rust_candidates(kind: str, hit_set: set[int], width_bytes: int, 
     return cands
 
 
-def _sanitize_rustc_ll(ll_path: Path) -> None:
-    """Normalize rustc ModuleID/source_filename and benign LLVM metadata for PulseEquiv."""
-    txt = ll_path.read_text(encoding="utf-8")
-    txt = re.sub(r"^; ModuleID = '.*'$", "; ModuleID = 'pulse_opt_target.rs'", txt, count=1, flags=re.MULTILINE)
+_EH_INSN_RE = re.compile(r"\b(?:invoke|landingpad|resume|catchswitch|catchpad|cleanuppad)\b")
+
+
+def _sanitize_rustc_ll(ll_path: Path) -> tuple[str, str, list[str]]:
+    """Normalize rustc ModuleID/source_filename and benign LLVM metadata for PulseEquiv.
+
+    Fail-closed checks:
+    - Refuses any IR containing exception-handling instructions (`invoke`, `landingpad`, etc.).
+    - Refuses label rewriting if a fresh block name collides with existing labels.
+    - Matches `%start` / `%0` strictly on whole LLVM identifier boundaries.
+    Returns `(raw_sha256, sanitized_sha256, applied_transforms)`.
+    """
+    raw_txt = ll_path.read_text(encoding="utf-8")
+    raw_sha = hashlib.sha256(raw_txt.encode("utf-8")).hexdigest()
+    if _EH_INSN_RE.search(raw_txt):
+        raise ValueError("refusing rustc LLVM IR containing exception-handling instructions (invoke/landingpad/resume)")
+
+    applied: list[str] = []
+    txt = re.sub(r"^; ModuleID = '.*'$", "; ModuleID = 'pulse_opt_target.rs'", raw_txt, count=1, flags=re.MULTILINE)
     txt = re.sub(r'^source_filename = ".*"$', 'source_filename = "pulse_opt_target.rs"', txt, count=1, flags=re.MULTILINE)
-    # Strip benign `nofree`, `personality ptr @...`, and trailing `!guid !N` metadata on `define` headers
-    txt = re.sub(r"^(define\b[^\n]*\([^)\n]*)\bnofree\s+", r"\1", txt, flags=re.MULTILINE)
-    txt = re.sub(r"^(define\b[^\n]*?)\s+personality\s+ptr\s+@[^\s]+", r"\1", txt, flags=re.MULTILINE)
-    txt = re.sub(r"^(define\b[^\n]*?)\s+!guid\s+!\d+(\s*\{)", r"\1\2", txt, flags=re.MULTILINE)
-    txt = re.sub(r",\s*!(?:alias\.scope|noalias|noundef)\s+!\d+", "", txt)
+    # Strip benign `nofree`, `personality ptr @...` (safe only because EH insns were rejected above), and `!guid !N`
+    t2 = re.sub(r"^(define\b[^\n]*\([^)\n]*\bptr\s+[^)\n]*)\bnofree\s+", r"\1", txt, flags=re.MULTILINE)
+    if t2 != txt:
+        applied.append("strip_ptr_nofree")
+        txt = t2
+    t2 = re.sub(r"^(define\b[^\n]*?)\s+personality\s+ptr\s+@[^\s]+", r"\1", txt, flags=re.MULTILINE)
+    if t2 != txt:
+        applied.append("strip_personality_no_eh")
+        txt = t2
+    t2 = re.sub(r"^(define\b[^\n]*?)\s+!guid\s+!\d+(\s*\{)", r"\1\2", txt, flags=re.MULTILINE)
+    if t2 != txt:
+        applied.append("strip_guid_md")
+        txt = t2
+    t2 = re.sub(r",\s*!(?:alias\.scope|noalias|noundef)\s+!\d+", "", txt)
+    if t2 != txt:
+        applied.append("strip_alias_noundef_md")
+        txt = t2
+
     # rustc emits `start:` immediately after `{`; PulseEquiv creates an implicit `%0` entry block.
-    # Remove `start:` and rename any colliding `0:` / `%0` label inside functions that had `start:`.
     out_blocks: list[str] = []
+    renamed_start = False
     for chunk in re.split(r"(?=^define\b)", txt, flags=re.MULTILINE):
         if chunk.startswith("define") and re.search(r"\{\nstart:\n", chunk):
-            chunk = re.sub(r"^0:", "bb_rust0:", chunk, flags=re.MULTILINE)
-            chunk = re.sub(r"\blabel %0\b", "label %bb_rust0", chunk)
-            chunk = re.sub(r",\s*%0\s*\]", ", %bb_rust0 ]", chunk)
+            renamed_start = True
+            has_label_0 = bool(re.search(r"^0:", chunk, flags=re.MULTILINE))
+            if has_label_0:
+                if re.search(r"(?:^bb_rust0:|%bb_rust0(?![A-Za-z0-9_.$-]))", chunk, flags=re.MULTILINE):
+                    raise ValueError("label collision on `bb_rust0` while normalizing rustc entry block")
+                chunk = re.sub(r"^0:", "bb_rust0:", chunk, flags=re.MULTILINE)
+                chunk = re.sub(r"\blabel %0(?![A-Za-z0-9_.$-])", "label %bb_rust0", chunk)
+                chunk = re.sub(r",\s*%0(?![A-Za-z0-9_.$-])\s*\]", ", %bb_rust0 ]", chunk)
             chunk = re.sub(r"\{\nstart:\n", "{\n", chunk, count=1)
-            chunk = re.sub(r"\blabel %start\b", "label %0", chunk)
-            chunk = re.sub(r",\s*%start\s*\]", ", %0 ]", chunk)
+            chunk = re.sub(r"\blabel %start(?![A-Za-z0-9_.$-])", "label %0", chunk)
+            chunk = re.sub(r",\s*%start(?![A-Za-z0-9_.$-])\s*\]", ", %0 ]", chunk)
         out_blocks.append(chunk)
-    ll_path.write_text("".join(out_blocks), encoding="utf-8")
+    if renamed_start:
+        applied.append("normalize_start_entry_label")
+    txt = "".join(out_blocks)
+    san_sha = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+    ll_path.write_text(txt, encoding="utf-8")
+    return raw_sha, san_sha, applied
 
 
 def suggest_rust_kernel(
@@ -399,7 +442,7 @@ def suggest_rust_kernel(
         )
         if c_lhs.returncode != 0:
             raise RuntimeError(f"rustc LHS IR emission failed: {c_lhs.stderr.strip()[:300]}")
-        _sanitize_rustc_ll(lhs_ll)
+        lhs_raw_sha, lhs_san_sha, lhs_transforms = _sanitize_rustc_ll(lhs_ll)
 
         # 3. Synthesize & prove Rust candidates
         cands = _synthesize_rust_candidates(kind, hit_set, width_bytes, tc.arch)
@@ -493,11 +536,19 @@ def suggest_rust_kernel(
             "width_bytes": width_bytes,
             "semantics_kind": kind,
             "hit_set_size": len(hit_set),
+            "lhs_ir_sha256_raw": lhs_raw_sha,
+            "lhs_ir_sha256_sanitized": lhs_san_sha,
+            "ir_sanitized_transforms": lhs_transforms,
             "assurance": (
                 make_assurance(
                     "certificate_checked",
                     f"rust_fixed_width_{width_bytes}B_kernel({tc.arch})",
-                    ["footprint_mode=window (user-asserted 16B slice/pointer length)", "rustc_lhs_no_vectorize"],
+                    [
+                        f"footprint_mode=window (user-asserted {width_bytes}B slice/pointer length)",
+                        f"return_projection={ret_kind}->u32"
+                        + (f" (Option<usize> Some(i<W)->i, None/out-of-range->{width_bytes})" if ret_kind == "option_usize" else ""),
+                        f"rustc_ir_sanitized_tcb={','.join(lhs_transforms) or 'none'}",
+                    ],
                 )
                 if verified
                 else None

@@ -317,6 +317,108 @@ def test_caller_harness_and_checklist() -> None:
         assert "assert(got == ref);" in h
 
 
+def test_v10_p0_p1_negative_guards() -> None:
+    import shutil as _shutil
+    import tempfile as _tf
+    from pulse_opt.asm_verify import UnsupportedAsmInsn, lift_aarch64_to_smt2, verify_asm_against_spec
+    from pulse_opt.repo_scan import scan_repository
+    from pulse_opt.rust_frontend import _detect_rust_sig, _sanitize_rustc_ll
+
+    # P0-1: uninitialized register, uninitialized NZCV flag, uninitialized movk MUST fail closed
+    for bad_seq in (
+        ["mov w0, w1", "ret"],
+        ["cset w0, eq", "ret"],
+        ["movk w0, #1", "ret"],
+        ["mov x0, #0", "ldrb w0, [x0]", "ret"],  # P0-2: overwritten x0 base pointer
+        ["mov x19, #0", "mov w0, #0", "ret"],  # callee-saved clobber
+        ["mov w0, #0", "ret x8"],  # explicit ret target
+        ["mov w8, #1", "orr w0, w8, #1, lsl #12", "ret"],  # illegal imm shift on orr
+        ["movz w0, #1, lsl #32", "ret"],  # invalid shift for 32-bit movz
+    ):
+        try:
+            lift_aarch64_to_smt2(bad_seq, 16)
+            raise AssertionError(f"expected UnsupportedAsmInsn for {bad_seq}")
+        except UnsupportedAsmInsn:
+            pass
+
+    # P0-3: cmp w8, #1, lsl #12 must compare 1 vs 4096 (yields 0, NOT 1)
+    if _shutil.which("z3"):
+        r_eq0 = verify_asm_against_spec(
+            disasm=["mov w8, #1", "cmp w8, #1, lsl #12", "cset w0, eq", "ret"],
+            raw_code_sha256="test",
+            symbol="t",
+            arch="aarch64",
+            width_bytes=16,
+            hit_set=set(),  # constant 0 for any_true
+            kind="any_true",
+        )
+        assert r_eq0.status == "VERIFIED_ASM", f"lsl #12 should yield 0: {r_eq0}"
+        r_eq1 = verify_asm_against_spec(
+            disasm=["mov w8, #1", "cmp w8, #1, lsl #12", "cset w0, eq", "ret"],
+            raw_code_sha256="test",
+            symbol="t",
+            arch="aarch64",
+            width_bytes=16,
+            hit_set=set(range(256)),  # constant 1 for any_true
+            kind="any_true",
+        )
+        assert r_eq1.status == "REFUTED_ASM", f"lsl #12 must NOT match constant 1: {r_eq1}"
+
+        # P2-2: match_mask spec supported cleanly without ValueError
+        r_mm = verify_asm_against_spec(
+            disasm=["mov w0, #0", "ret"],
+            raw_code_sha256="test",
+            symbol="t",
+            arch="aarch64",
+            width_bytes=16,
+            hit_set=set(),
+            kind="match_mask",
+        )
+        assert r_mm.status == "VERIFIED_ASM"
+
+    # P1-3: Rust u64 return type must be rejected (no silent truncation to u32)
+    try:
+        _detect_rust_sig("pub fn bad_u64(s: &[u8]) -> u64 { 0 }\n", "bad_u64")
+        raise AssertionError("expected ValueError for u64 Rust return type")
+    except ValueError:
+        pass
+
+    # P1-2: Rust IR sanitizer rejects EH instructions and bb_rust0 collisions
+    with _tf.TemporaryDirectory(prefix="popt-rs-neg-") as td:
+        eh_ll = Path(td) / "eh.ll"
+        eh_ll.write_text("define i32 @f() personality ptr @rust_eh_personality {\n  invoke void @g() to label %a unwind label %b\n}\n", encoding="utf-8")
+        try:
+            _sanitize_rustc_ll(eh_ll)
+            raise AssertionError("expected ValueError on EH invoke")
+        except ValueError:
+            pass
+        col_ll = Path(td) / "col.ll"
+        col_ll.write_text("define i32 @f() {\nstart:\n  br label %0\n0:\n  br label %bb_rust0\nbb_rust0:\n  ret i32 0\n}\n", encoding="utf-8")
+        try:
+            _sanitize_rustc_ll(col_ll)
+            raise AssertionError("expected ValueError on bb_rust0 collision")
+        except ValueError:
+            pass
+
+        # P1-5 & P1-6: repo_scan skips symlinks and safely quotes spaces / leading '-'
+        scan_dir = Path(td) / "scan_root"
+        scan_dir.mkdir()
+        weird = scan_dir / "-weird file.h"
+        weird.write_text(
+            "static inline uint32_t scan16(const uint8_t *p) {\n"
+            "  for (unsigned i = 0; i < 16U; i++) if (p[i] >= 0x80U) return 1U;\n"
+            "  return 0U;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        sym = scan_dir / "link.h"
+        sym.symlink_to(weird)
+        sc = scan_repository(scan_dir)
+        assert sc["skipped_files"] == 1 and len(sc["findings"]) == 1
+        assert sc["findings"][0]["recommended_argv"][2] == "./-weird file.h"
+        assert "'./-weird file.h'" in sc["findings"][0]["recommended_cmd"]
+
+
 def main() -> int:
     test_egraph_identities_32_and_64()
     test_egraph_parser_and_to_c_guards()
@@ -325,6 +427,7 @@ def main() -> int:
     test_r1_parser_fail_closed()
     test_tv_validate_pure_helpers()
     test_caller_harness_and_checklist()
+    test_v10_p0_p1_negative_guards()
     # 7. Bench DRIVER_TEMPLATE syntax check (catches undeclared vars / bad C template formatting)
     import shutil
     import subprocess as _sp

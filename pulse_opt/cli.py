@@ -2505,7 +2505,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rs = sub.add_parser(
         "suggest-rust",
-        help="Synthesize & F* LRAT prove Rust byte-scan kernels via rustc --emit=llvm-ir",
+        help="Synthesize & F* LRAT prove Rust byte-scan kernels via rustc --emit=llvm-ir (executes trusted local probe binary)",
     )
     p_rs.add_argument("source", help="Path to .rs source file")
     p_rs.add_argument("--fn", required=True, help="Target Rust function name")
@@ -2519,7 +2519,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_va = sub.add_parser(
         "verify-asm",
-        help="Verify emitted AArch64 machine code against byte-class specification via Z3 QF_BV",
+        help="Verify emitted AArch64 machine code against probed byte-class spec via Z3 QF_BV (executes trusted local probe binary)",
     )
     p_va.add_argument("source", help="Path to C source or header")
     p_va.add_argument("--fn", required=True)
