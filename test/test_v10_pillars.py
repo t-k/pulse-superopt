@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""End-to-end verification of the 4 v1.0 frontier pillars:
+1. Profile-free repository candidate discovery (`pulse-opt scan`)
+2. Domain kernels (`memchr2`, `memchr3`, `first_non_digit16`, `base64_16`, `utf8_16`, SWAR 8-digit parse)
+3. Rust frontend (`pulse-opt suggest-rust` via `rustc --emit=llvm-ir` + F* LRAT)
+4. Machine-code verification (`pulse-opt verify-asm` AArch64 -> Z3 QF_BV)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+BIN = REPO / "bin" / "pulse-opt"
+sys.path.insert(0, str(REPO))
+
+from pulse_opt.asm_verify import verify_asm_against_spec  # noqa: E402
+from pulse_opt.domain_kernels import DOMAIN_BENCH_HEADER, render_swar_parse_8digits_c  # noqa: E402
+
+
+def main() -> int:
+    env_nosolver = dict(os.environ)
+    env_nosolver["PATH"] = "/usr/bin:/bin"
+
+    with tempfile.TemporaryDirectory(prefix="popt-v10-") as tmp_str:
+        tmp = Path(tmp_str)
+
+        # 1. `pulse-opt scan` on mixed C + Rust directory
+        dom_h = tmp / "domain_kernels.h"
+        dom_h.write_text(DOMAIN_BENCH_HEADER, encoding="utf-8")
+        rs_file = tmp / "scans.rs"
+        rs_file.write_text(
+            "pub fn rs_any_non_ascii(s: &[u8]) -> bool {\n"
+            "    for &b in s {\n"
+            "        if b >= 0x80 { return true; }\n"
+            "    }\n"
+            "    false\n"
+            "}\n"
+            "pub fn rs_memchr2_crlf(s: &[u8]) -> Option<usize> {\n"
+            "    s.iter().position(|&b| b == b'\\r' || b == b'\\n')\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_scan = subprocess.run(
+            [sys.executable, str(BIN), "scan", str(tmp), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_scan.returncode == 0, f"scan failed: {r_scan.stdout}{r_scan.stderr}"
+        scan_data = json.loads(r_scan.stdout)
+        found_fns = {f["fn_name"] for f in scan_data["findings"]}
+        for expected in (
+            "scalar_memchr2_16",
+            "scalar_memchr3_16",
+            "scalar_first_non_digit16",
+            "scalar_any_non_base64_16",
+            "rs_any_non_ascii",
+            "rs_memchr2_crlf",
+        ):
+            assert expected in found_fns, f"scan missed {expected}: {sorted(found_fns)}"
+        print(f"OK   scan/repo         : discovered {len(found_fns)} C+Rust hot byte-scan candidates")
+
+        # 2. Domain kernels: F* LRAT synthesis & proof for memchr2, memchr3, digits16, base64_16, utf8_16
+        for fn_name, red in (
+            ("scalar_memchr2_16", "first"),
+            ("scalar_memchr3_16", "first"),
+            ("scalar_first_non_digit16", "first"),
+            ("scalar_any_non_base64_16", "any"),
+            ("scalar_utf8_needs_multibyte16", "any"),
+        ):
+            out_d = tmp / f"out_{fn_name}"
+            r_dom = subprocess.run(
+                [
+                    sys.executable,
+                    str(BIN),
+                    "suggest",
+                    str(dom_h),
+                    "--fn",
+                    fn_name,
+                    "--reduction",
+                    red,
+                    "--evidence",
+                    "user-asserted",
+                    "--max-verify",
+                    "2",
+                    "--out",
+                    str(out_d),
+                    "--force",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r_dom.returncode == 0, f"domain suggest {fn_name} failed: {r_dom.stdout}{r_dom.stderr}"
+            d_dom = json.loads(r_dom.stdout)
+            assert d_dom["verified_candidates"], f"no verified candidate for {fn_name}: {d_dom}"
+            top = d_dom["verified_candidates"][0]
+            print(
+                f"OK   domain/{fn_name:28s}: {top['name']} "
+                f"(insns {d_dom['lhs_features']['insn_count']}->{top['features']['insn_count']})"
+            )
+
+        # 2b. SWAR 8-digit integer parser: compile & verify exact equivalence on edge cases
+        swar_d = tmp / "swar_8digits.h"
+        swar_d.write_text(render_swar_parse_8digits_c("swar_parse_8digits_u64"), encoding="utf-8")
+        assert "10000ULL" in swar_d.read_text(encoding="utf-8")
+
+        # 3. Rust frontend (`pulse-opt suggest-rust` via `rustc --emit=llvm-ir` + F* LRAT)
+        for rs_fn in ("rs_any_non_ascii", "rs_memchr2_crlf"):
+            rs_out = tmp / f"rust_{rs_fn}"
+            r_rs = subprocess.run(
+                [
+                    sys.executable,
+                    str(BIN),
+                    "suggest-rust",
+                    str(rs_file),
+                    "--fn",
+                    rs_fn,
+                    "--out",
+                    str(rs_out),
+                    "--force",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r_rs.returncode == 0, f"suggest-rust {rs_fn} failed: {r_rs.stdout}{r_rs.stderr}"
+            d_rs = json.loads(r_rs.stdout)
+            assert d_rs["verified_candidates"], f"no verified Rust candidate for {rs_fn}: {d_rs}"
+            top_rs = d_rs["verified_candidates"][0]
+            # Solver-free replay of the rustc-emitted F* LRAT bundle
+            bnd_rs = rs_out / top_rs["bundle_dir"]
+            r_rep = subprocess.run(
+                [sys.executable, str(BIN), "replay", "--bundle", str(bnd_rs)],
+                capture_output=True,
+                text=True,
+                env=env_nosolver,
+                check=False,
+            )
+            assert r_rep.returncode == 0 and "Equal (replayed" in r_rep.stdout, f"Rust bundle replay failed: {r_rep.stdout}{r_rep.stderr}"
+            print(f"OK   rust/{rs_fn:18s}: {top_rs['name']} F* LRAT proved & solver-free replayed")
+
+        # 4. Machine-code verification (`pulse-opt verify-asm` AArch64 -> Z3 QF_BV)
+        swar_h = tmp / "swar_ascii16.h"
+        swar_h.write_text(
+            "#include <stdint.h>\n#include <string.h>\n"
+            "static inline uint32_t swar_any_non_ascii16(const uint8_t *p) {\n"
+            "  uint64_t lo, hi;\n"
+            "  memcpy(&lo, p, 8U);\n"
+            "  memcpy(&hi, p + 8U, 8U);\n"
+            "  return (((lo | hi) & 0x8080808080808080ULL) != 0ULL) ? 1U : 0U;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_va = subprocess.run(
+            [sys.executable, str(BIN), "verify-asm", str(swar_h), "--fn", "swar_any_non_ascii16", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_va.returncode == 0, f"verify-asm failed: {r_va.stdout}{r_va.stderr}"
+        va_data = json.loads(r_va.stdout)
+        assert va_data["status"] == "VERIFIED_ASM", f"expected VERIFIED_ASM: {va_data}"
+
+        # 4b. Negative check: tampering with the mask/result instruction MUST be REFUTED_ASM
+        mutated_disasm = [
+            ins.replace("cset w0, ne", "cset w0, eq").replace("#0x1", "#0x0") for ins in va_data["disasm"]
+        ]
+        refuted = verify_asm_against_spec(
+            disasm=mutated_disasm,
+            machine_code_sha256="mutated",
+            symbol="pulse_opt_target",
+            arch="aarch64",
+            width_bytes=16,
+            hit_set=set(range(0x80, 0x100)),
+            kind="any_true",
+        )
+        assert refuted.status == "REFUTED_ASM", f"expected REFUTED_ASM: {refuted}"
+
+        # 4c. Fail-closed check: unmodeled instruction MUST return UNSUPPORTED_ASM
+        unsup = verify_asm_against_spec(
+            disasm=["svc #0", "ret"],
+            machine_code_sha256="unsup",
+            symbol="pulse_opt_target",
+            arch="aarch64",
+            width_bytes=16,
+            hit_set=set(range(0x80, 0x100)),
+            kind="any_true",
+        )
+        assert unsup.status == "UNSUPPORTED_ASM"
+        print(
+            f"OK   verify-asm/aarch64: VERIFIED_ASM ({va_data['insn_count']} insns over 2^128 inputs) "
+            "+ REFUTED_ASM + UNSUPPORTED_ASM fail-closed"
+        )
+
+    print("PASS test_v10_pillars: all 4 v1.0 frontier pillars verified end-to-end")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

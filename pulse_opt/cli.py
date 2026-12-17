@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from . import __version__
+from .asm_verify import verify_asm_from_source
 from .assurance import make_assurance
 from .bench import confirm_bench_dir
 from .build_driver import _canonical_ir_sha256, discover_ptr16_functions, parse_duration, run_build_driver
@@ -39,7 +40,9 @@ from .mutant_prove import prove_mutant_pair
 from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
+from .repo_scan import scan_repository
 from .reprove import reprove_bundle
+from .rust_frontend import suggest_rust_kernel
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
 from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
@@ -1974,6 +1977,101 @@ def cmd_bench_caller(args: argparse.Namespace) -> int:
     return 0 if status != "REGRESSION" else 2
 
 
+def cmd_scan(args: argparse.Namespace) -> int:
+    try:
+        res = scan_repository(
+            Path(args.target),
+            lang=args.lang,
+            min_score=args.min_score,
+            top=args.top,
+            include_simd=args.include_simd,
+        )
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(
+        f"pulse-opt scan ({res['target']}): scanned {res['files_scanned']} files, "
+        f"found {res['total_matches']} candidate(s) (showing {len(res['findings'])})"
+    )
+    if not res["findings"]:
+        print("  No high-potential byte-scan loops found (try --min-score 20 or --include-simd).")
+        return 0
+    for idx, f in enumerate(res["findings"], start=1):
+        simd_tag = " [SIMD]" if f["already_simd"] else ""
+        sigs = ", ".join(f["signals"])
+        print(f"  {idx:2d}. [{f['score']:3d}] {f['path']}:{f['line']} `{f['fn_name']}` ({f['category']}){simd_tag}")
+        print(f"      signals: {sigs}")
+        print(f"      try    : {f['recommended_cmd']}")
+    return 0
+
+
+def cmd_suggest_rust(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    try:
+        res = suggest_rust_kernel(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            tc=tc,
+            width_bytes=args.bytes,
+            reduction=args.reduction,
+            out_dir=Path(args.out) if args.out else None,
+            force=args.force,
+            max_verify=args.max_verify,
+        )
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["verified_candidates"] or not res["verifier_errors"] else 2
+    print(
+        f"Rust Target: {args.fn} (arch={res['arch']}, width={res['width_bytes']}B, "
+        f"kind={res['semantics_kind']}, |S|={res['hit_set_size']})"
+    )
+    if not res["verified_candidates"]:
+        if res["verifier_errors"]:
+            print(f"Result: 0 verified candidates due to verifier error(s): {res['verifier_errors'][0]}", file=sys.stderr)
+            return 2
+        print("Result: no verified Rust candidates found.")
+        return 0
+    for w in res["verified_candidates"]:
+        print(f"  VERIFIED {w['name']} ({w['template']}): [{w['proof_verdict']}]")
+    return 0
+
+
+def cmd_verify_asm(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        res = verify_asm_from_source(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            tc=tc,
+            width_bytes=args.bytes,
+            use_site=args.use_site,
+            include_dirs=inc_dirs,
+        )
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    d = res.to_dict()
+    if args.json:
+        print(json.dumps(d, indent=2))
+    else:
+        print(
+            f"verify-asm ({res.arch}, {res.symbol}, {res.width_bytes}B, {res.insn_count} insns): "
+            f"{res.status} — {res.detail}"
+        )
+    if res.status == "VERIFIED_ASM":
+        return 0
+    if res.status == "REFUTED_ASM":
+        return 1
+    return 3
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pulse-opt", description="Formally verified targeted superoptimizer")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -2394,6 +2492,43 @@ def main(argv: list[str] | None = None) -> int:
     p_mt.add_argument("--cpu", default=None)
     p_mt.add_argument("--json", action="store_true")
 
+    p_scan = sub.add_parser(
+        "scan",
+        help="Statically scan a C/C++/Rust repository for high-potential byte-scan loops (profile-free)",
+    )
+    p_scan.add_argument("target", help="File or directory to scan")
+    p_scan.add_argument("--lang", default="auto", choices=["auto", "c", "rust"])
+    p_scan.add_argument("--min-score", type=int, default=35)
+    p_scan.add_argument("--top", type=int, default=25)
+    p_scan.add_argument("--include-simd", action="store_true", help="Include functions that already use SIMD intrinsics")
+    p_scan.add_argument("--json", action="store_true")
+
+    p_rs = sub.add_parser(
+        "suggest-rust",
+        help="Synthesize & F* LRAT prove Rust byte-scan kernels via rustc --emit=llvm-ir",
+    )
+    p_rs.add_argument("source", help="Path to .rs source file")
+    p_rs.add_argument("--fn", required=True, help="Target Rust function name")
+    p_rs.add_argument("--bytes", type=int, default=16, choices=[16])
+    p_rs.add_argument("--reduction", default="auto", choices=["auto", "any", "first", "count", "mask"])
+    p_rs.add_argument("--max-verify", type=int, default=4)
+    p_rs.add_argument("--cpu", default=None)
+    p_rs.add_argument("--out", default=None)
+    p_rs.add_argument("--force", action="store_true")
+    p_rs.add_argument("--json", action="store_true")
+
+    p_va = sub.add_parser(
+        "verify-asm",
+        help="Verify emitted AArch64 machine code against byte-class specification via Z3 QF_BV",
+    )
+    p_va.add_argument("source", help="Path to C source or header")
+    p_va.add_argument("--fn", required=True)
+    p_va.add_argument("--bytes", type=int, default=16, choices=[16, 32])
+    p_va.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
+    p_va.add_argument("-I", "--include", action="append", default=[])
+    p_va.add_argument("--cpu", default=None)
+    p_va.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "inspect":
@@ -2454,6 +2589,12 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_fuse_scans(args)
         if args.cmd == "maintain":
             return cmd_maintain(args)
+        if args.cmd == "scan":
+            return cmd_scan(args)
+        if args.cmd == "suggest-rust":
+            return cmd_suggest_rust(args)
+        if args.cmd == "verify-asm":
+            return cmd_verify_asm(args)
         return cmd_replay(args)
     except ToolchainError as exc:
         print(f"error: {exc}", file=sys.stderr)
