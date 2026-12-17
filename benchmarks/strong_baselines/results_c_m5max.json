@@ -1,0 +1,66 @@
+[
+  {
+    "name": "crc32c_vs_hw_u64_4k",
+    "ratio_vs_strong_baseline_x": 0.55,
+    "pct": -45.4,
+    "ci95_lo_x": 0.47,
+    "ci95_hi_x": 0.57,
+    "verdict": "LOSS"
+  },
+  {
+    "name": "q4_0_vs_llamacpp_neon",
+    "ratio_vs_strong_baseline_x": 1.06,
+    "pct": 6.5,
+    "ci95_lo_x": 0.99,
+    "ci95_hi_x": 1.16,
+    "verdict": "TIE"
+  },
+  {
+    "name": "q8_0_vs_llamacpp_sdot",
+    "ratio_vs_strong_baseline_x": 0.15,
+    "pct": -85.4,
+    "ci95_lo_x": 0.14,
+    "ci95_hi_x": 0.15,
+    "verdict": "LOSS"
+  },
+  {
+    "name": "utf8_32B_vs_simdutf64",
+    "ratio_vs_strong_baseline_x": 6.6,
+    "pct": 560.4,
+    "ci95_lo_x": 6.43,
+    "ci95_hi_x": 6.96,
+    "verdict": "WIN"
+  },
+  {
+    "name": "utf8_64B_vs_simdutf64",
+    "ratio_vs_strong_baseline_x": 0.63,
+    "pct": -37.5,
+    "ci95_lo_x": 0.63,
+    "ci95_hi_x": 0.63,
+    "verdict": "LOSS"
+  },
+  {
+    "name": "utf8_4096B_vs_simdutf64",
+    "ratio_vs_strong_baseline_x": 0.6,
+    "pct": -39.9,
+    "ci95_lo_x": 0.6,
+    "ci95_hi_x": 0.6,
+    "verdict": "LOSS"
+  },
+  {
+    "name": "b64_64B_vs_simdutf64",
+    "ratio_vs_strong_baseline_x": 0.9,
+    "pct": -10.1,
+    "ci95_lo_x": 0.9,
+    "ci95_hi_x": 0.9,
+    "verdict": "LOSS"
+  },
+  {
+    "name": "b64_4096B_vs_simdutf64",
+    "ratio_vs_strong_baseline_x": 0.84,
+    "pct": -16.3,
+    "ci95_lo_x": 0.84,
+    "ci95_hi_x": 0.84,
+    "verdict": "LOSS"
+  }
+]

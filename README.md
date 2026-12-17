@@ -106,32 +106,31 @@ Head-to-head ABBA/BAAB confirmation benchmarks on Apple M5 Max (`clang -O3 -mcpu
 | **`yyjson`** `hex_conv_table[256]` 16B (**Ryzen 9 9950X**) | `-O3 -march=znver5` 256B LUT (`suggest-transform`) | AVX-512 `avx512_xmm16_piecewise_affine_default` | **+373.60%** (4.74x) | Table-free | 187 B -> 107 B (-42.8%) |
 | **`stateful_xor16`** carry-state scan (**Ryzen 9 9950X**) | `-O3 -march=znver5` scalar (`suggest-stateful`) | AVX-512/XMM vectorized XOR reduce | **+327.78%** (4.28x) | 0.0% drop | Scalar -> AVX-512 |
 
-### Domain Kernel Challenge (C & Rust — `memchr2`/`3`, Digits, Base64, UTF-8)
+### Head-to-Head vs Strong Hand-Written Baselines (Rust `memchr`, `llama.cpp`, `simdutf`, HW CRC32C)
 
-Reproducible Apple M5 Max ABBA/BAAB benchmarks (`35` blocks, 95% bootstrap CI) — see [`benchmarks/domain_challenge/README.md`](benchmarks/domain_challenge/README.md):
+Comparing against `-O3` scalar code measures automatic lifting, **not** beating hand-tuned production libraries. Below are direct Apple M5 Max ABBA/BAAB comparisons against strong hand-written baselines (including **wins, ties, and losses**) — see [`benchmarks/strong_baselines/README.md`](benchmarks/strong_baselines/README.md) for full details and reproduction:
 
-| Kernel | Language | `pulse-superopt` F\* LRAT Winner | 4KB Speedup | Machine-Code Verification |
+| Workload | Strong Hand-Written Baseline | `pulse-superopt` (F\* LRAT) | Ratio vs Baseline | Verdict |
 |---|---|---|---:|---|
-| `memchr2_16` | C | NEON `multi_cmp_or__first_pos` | **8.10x** (`+709.9%`) | `verify-asm`: `VERIFIED_ASM` (11 NEON insns) |
-| `memchr3_16` | C | NEON `multi_cmp_or__first_pos` | **18.81x** (`+1781.2%`) | F\* LRAT + solver-free replay |
-| `first_non_digit16` | C | NEON `range_cmp__first_pos` | **5.73x** (`+473.0%`) | F\* LRAT + solver-free replay |
-| `any_non_base64_16` | C | NEON `two_nibble_lut__any_umaxv` | **10.02x** (`+901.7%`) | F\* LRAT + solver-free replay |
-| `utf8_needs_multibyte16` | C | SWAR `swar_msb__any_swar` | **4.95x** (`+394.6%`) | F\* LRAT + solver-free replay |
-| `memchr2_16` | Rust (`suggest-rust`) | NEON `multi_cmp_or__first_pos` | **7.53x** (`+652.7%`) | F\* LRAT + solver-free replay |
-| `utf8_needs_multibyte16` | Rust (`suggest-rust`) | SWAR `swar_msb__any_swar` | **4.66x** (`+366.1%`) | F\* LRAT + solver-free replay |
+| **Rust `memchr2` / `memchr3` (32B)** | `memchr = 2.7.4` (NEON) | 16B NEON | **1.17x / 1.19x** (`+16.7%` / `+19.2%`) | **WIN** |
+| **Rust `memchr2` / `memchr3` (4096B)** | `memchr = 2.7.4` (64B unrolled NEON) | 16B NEON loop | **0.76x / 0.88x** | **LOSS** (64B unroll gap) |
+| **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **1.06x** (`[0.99x, 1.16x]`) | **TIE** (parity + F\* proof) |
+| **`llama.cpp` Q8_0 dot** | Upstream ARMv8.2 `vdotq_s32` | 4-elem NEON widening | **0.15x** | **LOSS** (`sdot` not yet in verifier) |
+| **CRC32C (4096B)** | Hand-written 64-bit HW `__crc32cd` | 32-bit HW `__crc32cw` | **0.55x** | **LOSS** (32b vs 64b HW width) |
+| **UTF-8 ASCII (32B / 4096B)** | `simdutf`-style 64B NEON | 16B SWAR | **6.60x** (32B) / **0.60x** (4KB) | **WIN** (32B) / **LOSS** (4KB) |
+| **Base64 (64B / 4096B)** | `simdutf`-style 64B `vqtbl1q_u8` | 16B NEON `vqtbl1q_u8` | **0.90x / 0.84x** | **LOSS** (per-16B vs 64B reduce) |
 
-### Compute Kernel Challenge (Compression, `llama.cpp` Quantization, CRC32C/Hash/Crypto — v2.0)
+### Scalar `-O3` Lifting Benchmarks (Domain & Compute Kernels)
 
-Reproducible Apple M5 Max ABBA/BAAB benchmarks (`25` blocks, 95% bootstrap CI, all 12 kernels `Equal (checked+replayed)` via `PulseEquiv v0.8.0`) — see [`benchmarks/compute_challenge/README.md`](benchmarks/compute_challenge/README.md):
+These tables measure automatic lifting from **portable scalar `-O3` C/Rust** (not production hand-written SIMD/HW libraries) — see [`benchmarks/domain_challenge/README.md`](benchmarks/domain_challenge/README.md) and [`benchmarks/compute_challenge/README.md`](benchmarks/compute_challenge/README.md):
 
-| Kernel | Domain | Instructions (LHS -> RHS) | M5 Max Speedup (95% CI) | Verdict |
+| Kernel | Domain | Instructions (LHS -> RHS) | vs Scalar `-O3` (M5 Max) | Proof |
 |---|---|---:|---:|---|
-| **`crc32c_u32`** (Castagnoli `0x82F63B78`) | CRC | **106 -> 2** (-98.1%) | **21.15x** (`+2015.1%`) | **WIN** |
-| **`dot_q8_0_i8x4`** (`llama.cpp` Q8_0 SDOT lane) | Quant | **7 -> 5** (-28.6%) | **3.27x** (`+226.8%`) | **WIN** |
-| **`bitunpack_4bit_16`** (8B -> 16B 4-bit unpack) | Bitpack | **41 -> 8** (-80.5%) | **2.69x** (`+168.7%`) | **WIN** |
-| **`varint_len_u32`** (LEB128 length) | Varint | 11 -> 10 | **2.51x** (`+150.5%`) | **WIN** |
-| **`unpack_q4_k_scales`** (`llama.cpp` Q4_K scales) | Quant | **42 -> 16** (-61.9%) | **1.53x** (`+53.2%`) | **WIN** |
-| **`dequant_q4_0_i8x32`** (`llama.cpp` Q4_0 unpack) | Quant | 8 -> 8 | **1.34x** (`+34.0%`) | **WIN** |
+| `crc32c_u32` (vs 1-bit scalar loop) | CRC | **106 -> 2** (-98.1%) | **21.15x** (`+2015.1%`) | F\* LRAT (`__crc32cw`) |
+| `memchr3_16` / `memchr2_16` (C & Rust) | Scan | — | **18.81x / 8.10x** (C), **7.53x** (Rust) | F\* LRAT + `verify-asm` |
+| `any_non_base64_16` / `first_non_digit16` | Scan | — | **10.02x / 5.73x** | F\* LRAT + replay |
+| `dot_q8_0_i8x4` / `unpack_q4_k_scales` / `dequant_q4_0_i8x32` | Quant | 7->5 / 42->16 / 8->8 | **3.27x / 1.53x / 1.34x** | F\* LRAT + replay |
+| `bitunpack_4bit_16` / `varint_len_u32` | Compress | 41->8 / 11->10 | **2.69x / 2.51x** | F\* LRAT + replay |
 
 ---
 

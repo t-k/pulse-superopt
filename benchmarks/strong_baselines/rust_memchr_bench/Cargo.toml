@@ -1,0 +1,12 @@
+[package]
+name = "rust_memchr_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+memchr = "=2.7.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
