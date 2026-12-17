@@ -291,6 +291,32 @@ def test_tv_validate_pure_helpers() -> None:
     assert set(fns_o.keys()) == {"lastline"}
 
 
+def test_caller_harness_and_checklist() -> None:
+    from pulse_opt.caller_harness import build_caller_checklist, render_caller_cbmc_harness
+
+    chk = build_caller_checklist(
+        fn_name="any_json16",
+        width_bytes=16,
+        kind="any_true",
+        evidence="user-asserted",
+        cbmc_harness_rel="caller_cbmc_harness.c",
+    )
+    assert "Fixed-width 16-byte" in chk["proved_scope"]
+    assert len(chk["caller_obligations"]) == 3
+    assert "--cmd-old" in chk["bench_caller_cmd"] and "--cmd-new" in chk["bench_caller_cmd"]
+    assert "caller_cbmc_harness.c" in chk["cbmc_cmd"]
+
+    for kind in ("any_true", "first_pos", "count_match", "match_mask"):
+        h = render_caller_cbmc_harness(
+            fn_name="scan16",
+            width_bytes=16,
+            kind=kind,
+            hit_set=set(range(0x20)) | {ord('"'), ord("\\")},
+        )
+        assert "__CPROVER_assume" in h and "caller_scalar_ref" in h and "caller_fast_path" in h
+        assert "assert(got == ref);" in h
+
+
 def main() -> int:
     test_egraph_identities_32_and_64()
     test_egraph_parser_and_to_c_guards()
@@ -298,6 +324,7 @@ def main() -> int:
     test_k2_and_bench_helpers()
     test_r1_parser_fail_closed()
     test_tv_validate_pure_helpers()
+    test_caller_harness_and_checklist()
     # 7. Bench DRIVER_TEMPLATE syntax check (catches undeclared vars / bad C template formatting)
     import shutil
     import subprocess as _sp

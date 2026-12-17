@@ -15,6 +15,7 @@ from . import __version__
 from .assurance import make_assurance
 from .bench import confirm_bench_dir
 from .build_driver import _canonical_ir_sha256, discover_ptr16_functions, parse_duration, run_build_driver
+from .caller_harness import build_caller_checklist, render_caller_cbmc_harness
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
 from .checker_setup import inspect_checker_root, setup_checkers
 from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
@@ -446,6 +447,31 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             ]
             verified_winners = [payload for _, payload in pareto_frontier(p_in)]
 
+        cbmc_harness_rel: str | None = None
+        if getattr(args, "emit_cbmc_harness", False) and verified_winners:
+            cbmc_harness_rel = "caller_cbmc_harness.c"
+            (stage_dir / cbmc_harness_rel).write_text(
+                render_caller_cbmc_harness(
+                    fn_name=args.fn,
+                    width_bytes=args.bytes,
+                    kind=kind,
+                    hit_set=hit_set,
+                ),
+                encoding="utf-8",
+            )
+
+        caller_checklist = (
+            build_caller_checklist(
+                fn_name=args.fn,
+                width_bytes=args.bytes,
+                kind=kind,
+                evidence=args.evidence,
+                cbmc_harness_rel=cbmc_harness_rel if out_dir else None,
+            )
+            if verified_winners
+            else None
+        )
+
         ms_prove = round((_time.perf_counter() - t_prove0) * 1000.0, 2)
         ms_total = round((_time.perf_counter() - t_all0) * 1000.0, 2)
         result = {
@@ -508,6 +534,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 if (verified_winners and kind in ("any_true", "all_false"))
                 else None
             ),
+            "caller_checklist": caller_checklist,
         }
 
         if out_dir is not None:
@@ -600,6 +627,15 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     "an `any_*` kernel can regress end-to-end throughput; consider `--reduction first` "
                     "(position-returning) and verify end-to-end with `pulse-opt bench-caller`."
                 )
+            if caller_checklist is not None:
+                print(f"  Proved scope : {caller_checklist['proved_scope']}")
+                print("  Caller checks:")
+                for item in caller_checklist["caller_obligations"]:
+                    print(f"    - {item}")
+                print(f"  Caller bench : {caller_checklist['bench_caller_cmd']}")
+                if cbmc_harness_rel and out_dir is not None:
+                    print(f"  CBMC harness : {out_dir / cbmc_harness_rel}")
+                    print(f"  CBMC verify  : {caller_checklist['cbmc_cmd']}")
     if not verified_winners and verifier_errors:
         return 2
     if getattr(args, "fail_on_improvement", False) and verified_winners:
@@ -639,18 +675,25 @@ def cmd_bench(args: argparse.Namespace) -> int:
         print(f"  Candidate: {c['name']}")
         for sc in c["scenarios"]:
             if sc["status"] == "INCONCLUSIVE":
-                print(f"    len={sc['len']} {sc['pattern']}: INCONCLUSIVE (drop={sc['drop_rate']*100:.1f}%)")
+                print(
+                    f"    len={sc['len']} {sc['pattern']}: INCONCLUSIVE "
+                    f"(canary_drop={sc['drop_rate']*100:.1f}%: host CPU noisy/throttled; "
+                    "re-run under lower load or higher --blocks)"
+                )
             else:
                 print(
                     f"    len={sc['len']} {sc['pattern']}: {sc['speedup_pct']:+.2f}% "
                     f"[{sc['ci95_lo_pct']:+.2f}%, {sc['ci95_hi_pct']:+.2f}%] "
-                    f"(drop={sc['drop_rate']*100:.1f}%) [{sc['status']}]"
+                    f"(canary_drop={sc['drop_rate']*100:.1f}%) [{sc['status']}]"
                 )
         if c.get("sweep_results"):
             print("    Run-length sweep (hit position):")
             for sw in c["sweep_results"]:
                 if sw["status"] == "INCONCLUSIVE":
-                    print(f"      run={sw['run_len']:>5d} B: INCONCLUSIVE (drop={sw['drop_rate']*100:.1f}%)")
+                    print(
+                        f"      run={sw['run_len']:>5d} B: INCONCLUSIVE "
+                        f"(canary_drop={sw['drop_rate']*100:.1f}%: host CPU noisy/throttled)"
+                    )
                 else:
                     print(
                         f"      run={sw['run_len']:>5d} B: {sw['speedup_pct']:+.2f}% "
@@ -661,6 +704,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 f"    Tested break-even run length: "
                 f"{f'>= {be} bytes (all tested runs >= {be} B are WIN)' if be is not None else 'none (no consistent WIN)'}"
             )
+    print(
+        '  Note: single-kernel bench is a microbenchmark; confirm end-to-end gain on real inputs with '
+        '\'pulse-opt bench-caller --cmd-old "<old>" --cmd-new "<new>" --runs 15\'.'
+    )
     return 0
 
 
@@ -1770,8 +1817,15 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 print(f"hint: {hint}", file=sys.stderr)
             return 3
 
+    checker_differs_note = (
+        "Proof was fully re-verified by the current checker; binary hash difference is expected across OS/arch or checker upgrades."
+        if checker_differs
+        else None
+    )
     verdict_str = (
-        "Equal (replayed; checker_id differs from bundle)" if checker_differs else "Equal (replayed)"
+        "Equal (replayed; verified by current checker — binary differs from proving host, expected across OS/arch)"
+        if checker_differs
+        else "Equal (replayed)"
     )
     if source_bound_mode == "semantic_lrat":
         verdict_str += " + source semantically proved (F* LRAT)"
@@ -1788,6 +1842,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                     "footprint": orig_manifest.get("footprint"),
                     "replayed": True,
                     "checker_id_differs": checker_differs,
+                    "checker_id_differs_note": checker_differs_note,
                     "source_bound": source_bound,
                     "source_bound_mode": source_bound_mode,
                     "verdict": verdict_str,
@@ -1962,6 +2017,11 @@ def main(argv: list[str] | None = None) -> int:
     p_sug.add_argument("--k2-only", action="store_true", help="Only instantiate candidates matched by K2 store")
     p_sug.add_argument("--fuel", type=int, default=None, help="PulseEquiv symbolic fuel (default: 64 for 16B, bytes*6 for 32/64B)")
     p_sug.add_argument("--max-verify", type=int, default=6)
+    p_sug.add_argument(
+        "--emit-cbmc-harness",
+        action="store_true",
+        help="Emit caller_cbmc_harness.c into --out to verify caller buffer bounds and tail equivalence with CBMC",
+    )
     p_sug.add_argument("-I", "--include", action="append", default=[])
     p_sug.add_argument("--out", default=None, help="Optional directory to emit patches, bundles, and result.json")
     p_sug.add_argument("--force", action="store_true", help="Overwrite existing --out directory")

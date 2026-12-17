@@ -109,11 +109,36 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4.3.0
         with:
           name: release-dist
           path: dist/
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ["TAG_NAME"]
+          ver = tag[1:] if tag.startswith("v") else tag
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.MULTILINE | re.DOTALL)
+          if m and m.group(1).strip():
+              body = m.group(1).strip() + "\n"
+          else:
+              body = f"Release {tag}\n"
+          Path("RELEASE_NOTES.md").write_text(body, encoding="utf-8")
+          print(f"Extracted {len(body)} bytes of release notes for {tag}")
+          PY
 
       - name: Publish GitHub Release
         env:
@@ -123,4 +148,4 @@ jobs:
           (cd dist && sha256sum -- *.whl *.tar.gz > ../SHA256SUMS.txt)
           gh release create -R "$GITHUB_REPOSITORY" "$TAG_NAME" dist/*.whl dist/*.tar.gz SHA256SUMS.txt \
             --title "pulse-superopt $TAG_NAME" \
-            --generate-notes
+            --notes-file RELEASE_NOTES.md

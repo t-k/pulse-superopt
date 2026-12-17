@@ -5,6 +5,21 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-17
+
+### Added
+- **Caller-side verification checklist & `bench-caller` command in `suggest` output** (`pulse_opt/caller_harness.py`, `pulse_opt/cli.py`):
+  - `suggest` now emits `caller_checklist` (both in CLI output and `result.json`) explicitly stating the proved scope (fixed-width `W`-byte kernel only), caller obligations (remaining buffer length `>= W`, pointer advancement / tail handling, end-to-end perf confirmation), and a ready-to-run `pulse-opt bench-caller` command.
+- **CBMC caller harness generation (`pulse-opt suggest --emit-cbmc-harness`)** (`pulse_opt/caller_harness.py`, `pulse_opt/cli.py`):
+  - Emits a standalone, portable C11 `caller_cbmc_harness.c` tailored to the kernel's reduction kind (`any` / `first` / `count` / `mask`) with exact `malloc(len)` bounds so `cbmc --bounds-check --pointer-check --unwinding-assertions` verifies both over-read safety and scalar-tail equivalence.
+- **Automatic `CHANGELOG.md` release notes in GitHub Releases** (`.github/workflows/release.yml`):
+  - `release.yml` now extracts the version's section from `CHANGELOG.md` and publishes it directly as the GitHub Release body instead of an empty link-only note.
+
+### Changed
+- **Clearer `replay` and `bench` diagnostic messages** (`pulse_opt/cli.py`):
+  - `replay` cross-OS/arch message now explains clearly: `Equal (replayed; verified by current checker — binary differs from proving host, expected across OS/arch)` (plus `checker_id_differs_note` in `--json`).
+  - `bench` `INCONCLUSIVE` lines now explain `canary_drop=XX.X%: host CPU noisy/throttled; re-run under lower load or higher --blocks` and remind users to confirm end-to-end gains with `bench-caller`.
+
 ## [0.8.2] - 2026-12-17
 
 ### Fixed
