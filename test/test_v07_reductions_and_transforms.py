@@ -95,6 +95,8 @@ def main() -> int:
             "--out", str(out_first), "--json",
         ])
         assert d_first["semantics_kind"] == "first_pos" and len(d_first["verified_candidates"]) >= 1
+        tm = d_first.get("timings_ms")
+        assert isinstance(tm, dict) and all(k in tm and tm[k] >= 0 for k in ("compile_lhs", "probe", "synth_compile", "prove_and_replay", "total"))
         b_first = _run_json([
             "bench", str(out_first), "--blocks", "15", "--len", "1024", "--sweep-runs", "0,5,19", "--json",
         ])

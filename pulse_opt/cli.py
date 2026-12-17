@@ -208,8 +208,12 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 4
 
+    import time as _time
+
+    t_all0 = _time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="pulse-opt-suggest-") as tmp_str:
         tmp = Path(tmp_str)
+        t_lhs0 = _time.perf_counter()
         lhs = compile_kernel(
             source_path=src_path,
             fn_name=args.fn,
@@ -220,7 +224,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             sig="ptr16",
             wrapper_sym="pulse_opt_target",
         )
+        ms_lhs = round((_time.perf_counter() - t_lhs0) * 1000.0, 2)
 
+        t_probe0 = _time.perf_counter()
         try:
             kind, hit_set = extract_byte_truth_table(
                 src_path,
@@ -234,6 +240,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 4
+        ms_probe = round((_time.perf_counter() - t_probe0) * 1000.0, 2)
+        t_synth0 = _time.perf_counter()
         hit_set_class = classify_hit_set(hit_set)
         if args.k2_only:
             assert k2_rules is not None
@@ -292,6 +300,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 ranked.append((key, cand, art, cmp))
 
         ranked.sort(key=lambda item: item[0])
+        ms_synth = round((_time.perf_counter() - t_synth0) * 1000.0, 2)
+        t_prove0 = _time.perf_counter()
 
         out_dir = Path(args.out) if args.out else None
         if out_dir is not None:
@@ -433,6 +443,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             ]
             verified_winners = [payload for _, payload in pareto_frontier(p_in)]  # type: ignore[misc]
 
+        ms_prove = round((_time.perf_counter() - t_prove0) * 1000.0, 2)
+        ms_total = round((_time.perf_counter() - t_all0) * 1000.0, 2)
         result = {
             "schema": RESULT_SCHEMA,
             "compiler": str(tc.clang),
@@ -446,6 +458,13 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             "n_bytes": args.bytes,
             "evidence": args.evidence,
             "footprint_mode": footprint_mode,
+            "timings_ms": {
+                "compile_lhs": ms_lhs,
+                "probe": ms_probe,
+                "synth_compile": ms_synth,
+                "prove_and_replay": ms_prove,
+                "total": ms_total,
+            },
             "assurance": (
                 make_assurance(
                     "certificate_checked",

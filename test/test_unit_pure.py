@@ -397,6 +397,30 @@ def main() -> int:
         fc_m, _ = _generate_fused_masks_c(["m_q", "m_bs"], [{ord('"')}, {ord("\\")}], "fused_m", arch_t)
         assert "uint64_t fused_m" in fc_m
 
+    # R1 fail-closed unsupported-IR regression matrix (lessons from Souper / Alive2 #1242/#1251/#1295/#1374/#1377)
+    from pulse_opt.r1_refine import UnsupportedIR, _encode_fn_smt2, parse_llvm_scalar_fn
+
+    r1_must_reject = {
+        "phi": "define i32 @f(i32 %x) {\nentry:\n  %r = phi i32 [ %x, %entry ]\n  ret i32 %r\n}\n",
+        "branch": "define i32 @f(i1 %c, i32 %x) {\n  br i1 %c, label %a, label %b\na:\n  ret i32 %x\nb:\n  ret i32 0\n}\n",
+        "load": "define i32 @f(ptr %p) {\n  %v = load i32, ptr %p\n  ret i32 %v\n}\n",
+        "store": "define i32 @f(ptr %p, i32 %x) {\n  store i32 %x, ptr %p\n  ret i32 %x\n}\n",
+        "gep_nuw": "define i32 @f(ptr %p, i64 %i) {\n  %q = getelementptr nuw i8, ptr %p, i64 %i\n  ret i32 0\n}\n",
+        "byval": "define i32 @f(ptr byval(i32) %p) {\n  ret i32 0\n}\n",
+        "freeze": "define i32 @f(i32 %x) {\n  %y = freeze i32 %x\n  ret i32 %y\n}\n",
+        "undef": "define i32 @f(i32 %x) {\n  %y = add i32 %x, undef\n  ret i32 %y\n}\n",
+        "unknown_ret_attr": "define nonnull i32 @f(i32 %x) {\n  ret i32 %x\n}\n",
+        "unknown_param_attr": "define i32 @f(i32 swiftself %x) {\n  ret i32 %x\n}\n",
+        "unresolved_attr_group": "define i32 @f(i32 %x) #99 {\n  ret i32 %x\n}\n",
+    }
+    for label, ir_text in r1_must_reject.items():
+        try:
+            pfn = parse_llvm_scalar_fn(ir_text, "f")
+            _encode_fn_smt2(pfn, "a", [(f"arg{i}", w) for i, (_, w) in enumerate(pfn.params)])
+            raise AssertionError(f"R1 failed to reject unsupported IR case {label!r}")
+        except UnsupportedIR:
+            pass
+
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0
 
