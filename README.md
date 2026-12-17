@@ -116,7 +116,7 @@ pip install pulse-superopt
 uv tool install pulse-superopt
 pipx install pulse-superopt
 
-# Verify CLI & download SHA-256-pinned PulseEquiv v0.6.2 binaries (pequiv + pair-checker + span-checker)
+# Verify CLI & download SHA-256-pinned PulseEquiv v0.7.0 binaries (pequiv + pair-checker + span-checker)
 pulse-superopt --version
 pulse-superopt setup-checkers
 pulse-superopt doctor
