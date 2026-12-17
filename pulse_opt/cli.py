@@ -220,7 +220,19 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             wrapper_sym="pulse_opt_target",
         )
 
-        kind, hit_set = extract_byte_truth_table(src_path, args.fn, args.use_site, tc, inc_dirs, width_bytes=args.bytes)
+        try:
+            kind, hit_set = extract_byte_truth_table(
+                src_path,
+                args.fn,
+                args.use_site,
+                tc,
+                inc_dirs,
+                width_bytes=args.bytes,
+                reduction=getattr(args, "reduction", "auto"),
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 4
         hit_set_class = classify_hit_set(hit_set)
         if args.k2_only:
             assert k2_rules is not None
@@ -260,6 +272,12 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 or art.features.vec_gpr_xfers < lhs.features.vec_gpr_xfers
                 or art.features.code_bytes < lhs.features.code_bytes
                 or art.features.branch_count < lhs.features.branch_count
+                or (
+                    kind in ("count_match", "match_mask")
+                    and art.features.insn_count <= lhs.features.insn_count
+                    and art.features.code_bytes <= lhs.features.code_bytes
+                    and art.features.branch_count <= lhs.features.branch_count
+                )
             ):
                 if args.k2_only:
                     # Preserve K2 PMU-confirmed WIN ranking order ahead of static tie-breakers
@@ -291,32 +309,66 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         verified_winners: list[dict] = []
         verifier_errors: list[str] = []
 
+        lhs_novec = None
         for rank_idx, (_, cand, art, cmp) in enumerate(ranked[: args.max_verify]):
             b_rel = f"bundle_{rank_idx:02d}_{cand.name}"
             b_dir = stage_dir / b_rel
-            eff_fuel = args.fuel if args.fuel is not None else (64 if args.bytes == 16 else args.bytes * 6)
-            prove_cmd = [
-                sys.executable,
-                str(bundle_tool),
-                "--root",
-                str(tc.pulse_equiv_root),
-                "prove-pair",
-                "--a",
-                str(lhs.ll_path),
-                "pulse_opt_target",
-                "--b",
-                str(art.ll_path),
-                "pulse_opt_target",
-                "--bytes",
-                str(args.bytes),
-                "--fuel",
-                str(eff_fuel),
-                "--footprint",
-                footprint_mode,
-                "--emit-bundle",
-                str(b_dir),
-            ]
-            p_res = subprocess.run(prove_cmd, capture_output=True, text=True, check=False)
+            eff_fuel = args.fuel if args.fuel is not None else max(256, args.bytes * 8)
+            lhs_ll_used = lhs.ll_path
+            lhs_ir_mode = "o3"
+
+            def _run_prove(lhs_ll_arg: str) -> subprocess.CompletedProcess[str]:
+                shutil.rmtree(b_dir, ignore_errors=True)
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        str(bundle_tool),
+                        "--root",
+                        str(tc.pulse_equiv_root),
+                        "prove-pair",
+                        "--a",
+                        str(lhs_ll_arg),
+                        "pulse_opt_target",
+                        "--b",
+                        str(art.ll_path),
+                        "pulse_opt_target",
+                        "--bytes",
+                        str(args.bytes),
+                        "--fuel",
+                        str(eff_fuel),
+                        "--footprint",
+                        footprint_mode,
+                        "--emit-bundle",
+                        str(b_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            p_res = _run_prove(lhs_ll_used)
+            # If Clang -O3 auto-vectorized a scalar LHS loop with poison shufflevector operands,
+            # retry proof against the unvectorized scalar LHS IR (keeping -O3 machine-code metrics).
+            if (
+                p_res.returncode != 0
+                and "'poison' operands are not supported" in (p_res.stdout + p_res.stderr)
+                and "a.ll" in (p_res.stdout + p_res.stderr)
+            ):
+                if lhs_novec is None:
+                    lhs_novec = compile_kernel(
+                        source_path=src_path,
+                        fn_name=args.fn,
+                        use_site=args.use_site,
+                        out_dir=tmp / "lhs_novec",
+                        toolchain=tc,
+                        include_dirs=inc_dirs,
+                        sig="ptr16",
+                        wrapper_sym="pulse_opt_target",
+                        extra_flags=["-fno-vectorize", "-fno-slp-vectorize"],
+                    )
+                lhs_ll_used = lhs_novec.ll_path
+                lhs_ir_mode = "scalar_no_vectorize"
+                p_res = _run_prove(lhs_ll_used)
             if p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
                 err_txt = (p_res.stderr or p_res.stdout).strip()
                 if "binary not found" in err_txt or "No such file or directory" in err_txt or p_res.returncode not in (0, 1):
@@ -356,7 +408,12 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     "comparison": cmp,
                     "bundle_dir": str(out_dir / b_rel) if out_dir else None,
                     "patch_file": str(out_dir / patch_rel) if out_dir else None,
-                    "proof_verdict": "Equal (checked+replayed)",
+                    "proof_verdict": (
+                        "Equal (checked+replayed)"
+                        if lhs_ir_mode == "o3"
+                        else "Equal (checked+replayed, lhs=-fno-vectorize)"
+                    ),
+                    "lhs_ir_mode": lhs_ir_mode,
                 }
             )
 
@@ -392,7 +449,12 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 make_assurance(
                     "certificate_checked",
                     f"fixed_width_{args.bytes}B_kernel({tc.target_triple()}, cpu={tc.cpu})",
-                    [f"evidence={args.evidence}", f"footprint_mode={footprint_mode}"],
+                    [f"evidence={args.evidence}", f"footprint_mode={footprint_mode}"]
+                    + (
+                        ["lhs_ir_mode=scalar_no_vectorize (proved against -fno-vectorize -fno-slp-vectorize LHS IR)"]
+                        if any(w.get("lhs_ir_mode") == "scalar_no_vectorize" for w in verified_winners)
+                        else []
+                    ),
                 )
                 if verified_winners
                 else None
@@ -1660,6 +1722,12 @@ def main(argv: list[str] | None = None) -> int:
     p_sug.add_argument("--fn-regex", default=None, help="Discover and check functions matching this regex")
     p_sug.add_argument("--fail-on-improvement", action="store_true", help="Exit 10 when >=1 verified improvement is found (CI check)")
     p_sug.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
+    p_sug.add_argument(
+        "--reduction",
+        default="auto",
+        choices=["auto", "any", "first", "count", "mask"],
+        help="Target reduction semantics when --use-site none (default: auto via mixed-lane probe)",
+    )
     p_sug.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "pal-derived"])
     p_sug.add_argument("--pgs-cert", default=None, help="Path to PGS v3 certificate JSON (required for pal-derived)")
     p_sug.add_argument("--pgs-key-file", default=None, help="Optional HMAC-SHA256 key file to authenticate PGS cert")

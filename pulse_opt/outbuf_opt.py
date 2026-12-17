@@ -123,6 +123,45 @@ def classify_byte_transform(table: list[int]) -> TransformSpec | None:
         return TransformSpec("low_nibble_lut16", {"lut": [table[i] for i in range(16)]})
     if all(table[b] == table[b & 0xF0] for b in range(256)):
         return TransformSpec("high_nibble_lut16", {"lut": [table[i << 4] for i in range(16)]})
+
+    # Check piecewise-affine with constant default (up to 3 disjoint intervals, e.g. Hex char -> nibble)
+    counts: dict[int, int] = {}
+    for v in table:
+        counts[v] = counts.get(v, 0) + 1
+    default_val = max(counts, key=lambda k: counts[k])
+    non_def = [b for b in range(256) if table[b] != default_val]
+    if non_def:
+        pw_ranges: list[tuple[int, int, int]] = []
+        r_lo = r_hi = non_def[0]
+        r_delta = (table[r_lo] - r_lo) & 0xFF
+        for b in non_def[1:]:
+            d = (table[b] - b) & 0xFF
+            if (b == r_hi + 1 and d == r_delta) or (
+                b == r_hi + 2 and d == r_delta and ((r_hi + 1 + r_delta) & 0xFF) == default_val
+            ):
+                r_hi = b
+            else:
+                pw_ranges.append((r_lo, r_hi, r_delta))
+                r_lo = r_hi = b
+                r_delta = d
+        pw_ranges.append((r_lo, r_hi, r_delta))
+        if 1 <= len(pw_ranges) <= 3:
+            # Exhaustive 256-entry reconstruction check before accepting
+            ok = True
+            for b in range(256):
+                pred = default_val
+                for lo, hi, delta in pw_ranges:
+                    if lo <= b <= hi:
+                        pred = (b + delta) & 0xFF
+                        break
+                if pred != table[b]:
+                    ok = False
+                    break
+            if ok:
+                return TransformSpec(
+                    "piecewise_affine_default",
+                    {"default": default_val, "ranges": pw_ranges},
+                )
     return None
 
 
@@ -228,6 +267,29 @@ def synthesize_transform_candidates(
                 + "\n}\n"
             )
             cands.append(CandidateSpec(f"neon{width_bytes}_{spec.kind}", spec.kind, "neon_tbl", code))
+        elif spec.kind == "piecewise_affine_default":
+            default_val = spec.params["default"]
+            ranges = spec.params["ranges"]
+            lines = [f"  uint8x16_t vdef = vdupq_n_u8({default_val}U);"]
+            for r_idx, (lo, hi, delta) in enumerate(ranges):
+                lines.append(f"  uint8x16_t vlo{r_idx} = vdupq_n_u8({lo}U);")
+                lines.append(f"  uint8x16_t vspan{r_idx} = vdupq_n_u8({hi - lo}U);")
+                lines.append(f"  uint8x16_t vdelta{r_idx} = vdupq_n_u8({delta}U);")
+            for i in range(n_vecs):
+                lines.append(f"  uint8x16_t v{i} = vld1q_u8(in + {i * 16});")
+                lines.append(f"  uint8x16_t res{i} = vdef;")
+                for r_idx in range(len(ranges)):
+                    lines.append(f"  uint8x16_t m{i}_{r_idx} = vcleq_u8(vsubq_u8(v{i}, vlo{r_idx}), vspan{r_idx});")
+                    lines.append(f"  res{i} = vbslq_u8(m{i}_{r_idx}, vaddq_u8(v{i}, vdelta{r_idx}), res{i});")
+                lines.append(f"  vst1q_u8(out + {i * 16}, res{i});")
+            code = (
+                "#include <arm_neon.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                + "\n".join(lines)
+                + "\n}\n"
+            )
+            cands.append(CandidateSpec(f"neon{width_bytes}_piecewise_affine_default", "piecewise_affine_default", "neon_bsl", code))
         return cands
 
     if arch == "x86_64" and (cpu in AVX512_CPUS or cpu is None):
@@ -298,6 +360,24 @@ def synthesize_transform_candidates(
                 + "\n}\n"
             )
             cands.append(CandidateSpec(f"{tag}_multi_range_add", "multi_range_add", "avx512_mask_add", code))
+        elif spec.kind == "piecewise_affine_default":
+            default_val = spec.params["default"]
+            ranges = spec.params["ranges"]
+            lines = [f"  {vty} v = {ld};", f"  {vty} res = {pref}_set1_epi8((char){default_val}U);"]
+            for r_idx, (lo, hi, delta) in enumerate(ranges):
+                lines.append(
+                    f"  {mty} m{r_idx} = {pref}_cmple_epu8_mask({pref}_sub_epi8(v, {pref}_set1_epi8((char){lo}U)), {pref}_set1_epi8((char){hi - lo}U));"
+                )
+                lines.append(f"  res = {pref}_mask_add_epi8(res, m{r_idx}, v, {pref}_set1_epi8((char){delta}U));")
+            lines.append(f"  {st};")
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                + "\n".join(lines)
+                + "\n}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_piecewise_affine_default", "piecewise_affine_default", "avx512_mask_add", code))
 
     # Pure SSE2 (16B) / AVX2 (32B) output-buffer transforms (no AVX-512 required; works on x86-64-v3)
     if arch == "x86_64" and width_bytes in (16, 32):
@@ -367,6 +447,25 @@ def synthesize_transform_candidates(
                 + "\n}\n"
             )
             cands.append(CandidateSpec(f"{tag}_multi_range_add", "multi_range_add", f"{tag}_store", code))
+        elif spec.kind == "piecewise_affine_default":
+            default_val = spec.params["default"]
+            ranges = spec.params["ranges"]
+            lines = [f"  {vty} v = {ld};", f"  {vty} res = {pref}_set1_epi8((char){default_val}U);"]
+            for r_idx, (lo, hi, delta) in enumerate(ranges):
+                lines.append(f"  {vty} s{r_idx} = {pref}_sub_epi8(v, {pref}_set1_epi8((char){lo}U));")
+                lines.append(f"  {vty} sp{r_idx} = {pref}_set1_epi8((char){hi - lo}U);")
+                lines.append(f"  {vty} m{r_idx} = {pref}_cmpeq_epi8({pref}_max_epu8(s{r_idx}, sp{r_idx}), sp{r_idx});")
+                lines.append(f"  {vty} val{r_idx} = {pref}_add_epi8(v, {pref}_set1_epi8((char){delta}U));")
+                lines.append(f"  res = {pref}_or_{suf}({pref}_and_{suf}(m{r_idx}, val{r_idx}), {pref}_andnot_{suf}(m{r_idx}, res));")
+            lines.append(f"  {st};")
+            code = (
+                "#include <immintrin.h>\n#include <stdint.h>\n"
+                f"/* Contract: disjoint {width_bytes}-byte in/out buffers (restrict), 16-byte aligned out */\n"
+                f"static inline void {fn_name}(const uint8_t *in, uint8_t *out) {{\n"
+                + "\n".join(lines)
+                + "\n}\n"
+            )
+            cands.append(CandidateSpec(f"{tag}_piecewise_affine_default", "piecewise_affine_default", f"{tag}_select", code))
     return cands
 
 

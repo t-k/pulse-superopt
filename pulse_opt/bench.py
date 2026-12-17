@@ -63,26 +63,12 @@ static inline uint32_t popt_rhs_pred(const uint8_t *p) {{
 
 __attribute__((noinline))
 static size_t scan_lhs(const uint8_t *buf, size_t len) {{
-  size_t pos = 0;
-  while (pos + {step_bytes}U <= len) {{
-    if (popt_lhs_pred(buf + pos)) {{
-      return pos;
-    }}
-    pos += {step_bytes}U;
-  }}
-  return pos;
+{scan_lhs_body}
 }}
 
 __attribute__((noinline))
 static size_t scan_rhs(const uint8_t *buf, size_t len) {{
-  size_t pos = 0;
-  while (pos + {step_bytes}U <= len) {{
-    if (popt_rhs_pred(buf + pos)) {{
-      return pos;
-    }}
-    pos += {step_bytes}U;
-  }}
-  return pos;
+{scan_rhs_body}
 }}
 
 typedef size_t (*scan_fn_t)(const uint8_t *, size_t);
@@ -167,10 +153,18 @@ int main(int argc, char **argv) {{
     free(raw);
     return 4;
   }}
+  for (size_t chk = 0; chk + {step_bytes}U <= buf_len; chk += {step_bytes}U) {{
+    if (popt_lhs_pred(buf + chk) != popt_rhs_pred(buf + chk)) {{
+      fprintf(stderr, "BLOCK_MISMATCH at offset %zu\\n", chk);
+      popt_perf_close(&perf_ctx);
+      free(raw);
+      return 4;
+    }}
+  }}
   if (hit_pos_override >= 0) {{
-    size_t expected_blk = ((size_t)hit_pos_override / {step_bytes}U) * {step_bytes}U;
-    if (got_lhs != expected_blk) {{
-      fprintf(stderr, "SWEEP_HIT_MISS expected=%zu got=%zu\\n", expected_blk, got_lhs);
+    size_t expected_val = {sweep_expected_expr};
+    if (got_lhs != expected_val) {{
+      fprintf(stderr, "SWEEP_HIT_MISS expected=%zu got=%zu\\n", expected_val, got_lhs);
       popt_perf_close(&perf_ctx);
       free(raw);
       return 5;
@@ -308,20 +302,99 @@ def _analyze_tsv(tsv: str, seed: int) -> dict:
     return res_dict
 
 
+def _render_scan_body(kind: str, fn_call: str, step_bytes: int) -> str:
+    if kind == "first_pos":
+        return (
+            "  size_t pos = 0;\n"
+            f"  while (pos + {step_bytes}U <= len) {{\n"
+            f"    uint32_t r = {fn_call}(buf + pos);\n"
+            f"    if (r < {step_bytes}U) {{\n"
+            "      return pos + (size_t)r;\n"
+            "    }\n"
+            f"    pos += {step_bytes}U;\n"
+            "  }\n"
+            "  return pos;"
+        )
+    if kind in ("count_match", "match_mask"):
+        return (
+            "  size_t pos = 0;\n"
+            "  size_t acc = 0;\n"
+            f"  while (pos + {step_bytes}U <= len) {{\n"
+            f"    acc += (size_t){fn_call}(buf + pos);\n"
+            f"    pos += {step_bytes}U;\n"
+            "  }\n"
+            "  return acc;"
+        )
+    return (
+        "  size_t pos = 0;\n"
+        f"  while (pos + {step_bytes}U <= len) {{\n"
+        f"    if ({fn_call}(buf + pos)) {{\n"
+        "      return pos;\n"
+        "    }\n"
+        f"    pos += {step_bytes}U;\n"
+        "  }\n"
+        "  return pos;"
+    )
+
+
+def _sweep_expected_expr(kind: str, step_bytes: int) -> str:
+    if kind == "first_pos":
+        return "(size_t)hit_pos_override"
+    if kind == "count_match":
+        return "1U"
+    if kind == "match_mask":
+        return f"(size_t)(1ULL << ((size_t)hit_pos_override % {step_bytes}U))"
+    return f"((size_t)hit_pos_override / {step_bytes}U) * {step_bytes}U"
+
+
+def render_driver_c(
+    *,
+    lhs_expr: str,
+    safe_byte: int,
+    hit_byte: int,
+    step_bytes: int,
+    kind: str = "any_true",
+    fill_hit_block: int = 0,
+) -> str:
+    return DRIVER_TEMPLATE.format(
+        lhs_expr=lhs_expr,
+        safe_byte=safe_byte,
+        hit_byte=hit_byte,
+        step_bytes=step_bytes,
+        fill_hit_block=fill_hit_block,
+        scan_lhs_body=_render_scan_body(kind, "popt_lhs_pred", step_bytes),
+        scan_rhs_body=_render_scan_body(kind, "popt_rhs_pred", step_bytes),
+        sweep_expected_expr=_sweep_expected_expr(kind, step_bytes),
+    )
+
+
+def _kind_to_reduction(kind: str | None) -> str:
+    return {
+        "any_true": "any",
+        "all_false": "any",
+        "first_pos": "first",
+        "count_match": "count",
+        "match_mask": "mask",
+    }.get(kind or "", "auto")
+
+
 def _pick_probe_bytes(
-    source: Path, fn_name: str, use_site: str, tc: Toolchain, width_bytes: int = 16
-) -> tuple[int, int, bool]:
+    source: Path, fn_name: str, use_site: str, tc: Toolchain, width_bytes: int = 16, reduction: str = "auto"
+) -> tuple[str, int, int, bool, bool]:
     from .g1_synth import extract_byte_truth_table
 
-    kind, hit_set = extract_byte_truth_table(source, fn_name, use_site, tc, width_bytes=width_bytes)
+    kind, hit_set = extract_byte_truth_table(
+        source, fn_name, use_site, tc, width_bytes=width_bytes, reduction=reduction
+    )
+    is_constant = (not hit_set) or (len(hit_set) == 256)
     safe = next((b for b in range(ord("a"), ord("z") + 1) if b not in hit_set), None)
     if safe is None:
         safe = next((b for b in range(256) if b not in hit_set), 0)
     hit = next(iter(sorted(hit_set)), safe)
     if kind == "all_false":
         # In all_false, `pred(p) == 1` when NO byte hits; swap so clean scans full buffer
-        return hit, safe, True
-    return safe, hit, False
+        return kind, hit, safe, True, is_constant
+    return kind, safe, hit, False, is_constant
 
 
 def _compute_break_even_run(sweep_results: list[dict]) -> int | None:
@@ -373,7 +446,12 @@ def confirm_bench_dir(
     step_bytes = int(result.get("n_bytes", 16))
     if step_bytes not in (16, 32, 64):
         step_bytes = 16
-    safe_byte, hit_byte, is_all_false = _pick_probe_bytes(source, fn_name, use_site, tc, width_bytes=step_bytes)
+    saved_reduction = _kind_to_reduction(result.get("semantics_kind"))
+    kind, safe_byte, hit_byte, is_all_false, is_constant = _pick_probe_bytes(
+        source, fn_name, use_site, tc, width_bytes=step_bytes, reduction=saved_reduction
+    )
+    if norm_sweep and is_constant:
+        raise ValueError("--sweep-runs requires a non-constant predicate (cannot construct a single-hit transition)")
     records = []
     for idx, cand in enumerate(result.get("verified_candidates", [])):
         patch_raw = cand.get("patch_file")
@@ -395,11 +473,12 @@ def confirm_bench_dir(
             drv_c = tmp / "driver.c"
             drv_bin = tmp / "driver"
             drv_c.write_text(
-                DRIVER_TEMPLATE.format(
+                render_driver_c(
                     lhs_expr=lhs_expr,
                     safe_byte=safe_byte,
                     hit_byte=hit_byte,
                     step_bytes=step_bytes,
+                    kind=kind,
                     fill_hit_block=1 if is_all_false else 0,
                 ),
                 encoding="utf-8",

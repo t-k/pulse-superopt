@@ -5,6 +5,24 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-17
+
+### Added
+- **Unified reduction synthesis (`pulse-opt suggest --reduction auto|any|first|count|mask`)** (`pulse_opt/g1_synth.py`, `pulse_opt/cli.py`):
+  - Mixed-lane truth-table probing disambiguates `first(P)` vs `count(!P)` vs `match_mask(P)` vs `any_true(P)` / `all_false(P)` automatically.
+  - Added **byte-class counting (`count_match`)** SIMD synthesis for 16B/32B/64B: AArch64 NEON (`vandq_u8(..., 1) + vaddvq_u8` and `vshrn_n_u16 + popcountll >> 2`) and x86-64 SSE2/AVX2/AVX-512 (`popcount(movemask/k-mask)`), all F\* LRAT verified.
+  - Added **dense bitmask (`match_mask`)** SIMD synthesis for 16B/32B: AArch64 NEON (`vshrn_n_u16` bit-gather) and x86-64 (`movemask` / `k-mask`), all F\* LRAT verified.
+  - Expanded **32B/64B AArch64 NEON** synthesis with separated per-chunk classifiers (`single`, `multi`, `two_nibble_lut`) x reductions (`any_umaxv`, `any_shrn`, `first_pos`, `count_addv`, `count_shrn_popcnt`, `match_mask_shrn`) without premature OR-collapsing.
+  - Automatic `-fno-vectorize -fno-slp-vectorize` LHS IR fallback when Clang `-O3` auto-vectorization injects `poison` shufflevector operands into scalar LHS loops (preserving `-O3` machine-code metrics and recording `lhs_ir_mode`).
+- **Piecewise-affine + constant-default output-buffer transforms** (`pulse_opt/outbuf_opt.py`):
+  - `suggest-transform` now classifies and synthesizes up to 3 disjoint `(b + delta) mod 256` intervals with a constant default (e.g. Hex char -> nibble `0..15` / `0xFF`) via NEON `vbslq_u8`, AVX-512 `mask_add`, and pure SSE2/AVX2 bit-select, F\* LRAT verified.
+
+### Fixed
+- **Reduction-aware `bench` drivers (`any` / `first` / `count` / `mask`)** (`pulse_opt/bench.py`):
+  - Fixed `first_pos` benchmarking semantics (`if (r < W) return pos + r;` with exact-byte sweep assertion instead of boolean interpretation) and added full-buffer accumulation drivers for `count_match` and `match_mask`.
+- **Explicit constant-folding branches & higher default symbolic fuel** (`pulse_opt/g1_synth.py`, `pulse_opt/cli.py`):
+  - Constant-folding now handles all 5 reduction kinds explicitly and rejects unknown kinds; default `suggest` symbolic fuel raised to `max(256, bytes * 8)`.
+
 ## [0.6.2] - 2026-12-17
 
 ### Fixed

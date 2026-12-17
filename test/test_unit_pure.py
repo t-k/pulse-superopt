@@ -184,13 +184,14 @@ def main() -> int:
     if clang_bin:
         with _tf.TemporaryDirectory(prefix="popt-drv-syn-") as d_tmp:
             perf_inc = REPO / "pulse_opt" / "data"
-            for step_b in (16, 64):
-                stub_c = Path(d_tmp) / f"drv_{step_b}.c"
+            from pulse_opt.bench import render_driver_c
+            for step_b, knd in ((16, "any_true"), (64, "any_true"), (16, "first_pos"), (16, "count_match"), (16, "match_mask")):
+                stub_c = Path(d_tmp) / f"drv_{step_b}_{knd}.c"
                 stub_c.write_text(
                     "#include <stdint.h>\n"
                     "static inline uint32_t dummy_lhs(const uint8_t *p) { return p[0] >= 0x80U; }\n"
                     "static inline uint32_t pulse_opt_cand(const uint8_t *p) { return p[0] >= 0x80U; }\n"
-                    + DRIVER_TEMPLATE.format(lhs_expr="dummy_lhs(p)", safe_byte=0x41, hit_byte=0x80, step_bytes=step_b, fill_hit_block=0),
+                    + render_driver_c(lhs_expr="dummy_lhs(p)", safe_byte=0x41, hit_byte=0x80, step_bytes=step_b, kind=knd, fill_hit_block=0),
                     encoding="utf-8",
                 )
                 r_syn = _sp.run(
@@ -199,7 +200,7 @@ def main() -> int:
                     text=True,
                     check=False,
                 )
-                assert r_syn.returncode == 0, f"DRIVER_TEMPLATE syntax error (step={step_b}): {r_syn.stderr}{r_syn.stdout}"
+                assert r_syn.returncode == 0, f"DRIVER_TEMPLATE syntax error (step={step_b}, kind={knd}): {r_syn.stderr}{r_syn.stdout}"
 
     # 8. v0.3 review regression guards: use-site operator precedence, reprove ancestor guard, K2 running average
     from pulse_opt.build_driver import _patch_use_site_calls
@@ -321,6 +322,60 @@ def main() -> int:
         assert cfg["schema_version"] == 1
         assert len(cfg["builds"]) == 4 and len(cfg["checks"]) == 3
         assert out_json.is_file()
+
+    # v0.7.0 pure-Python checks: first(P) vs count(!P) disambiguation, explicit const fold, 32B NEON, Hex transform
+    from pulse_opt.g1_synth import _classify_mixed_probe, synthesize_candidates
+    from pulse_opt.outbuf_opt import classify_byte_transform, synthesize_transform_candidates
+
+    ambig_vals = [16 if b < 0x80 else 0 for b in range(256)]
+    k_first, hs_first = _classify_mixed_probe(
+        ambig_vals,
+        {"b0": 0, "b1": 0x80, "b1_at_0": 0, "b1_at_1": 1, "b1_at_02": 0, "b0_at_0": 0, "b0_at_1": 0, "b0_at_02": 0},
+        16,
+        "auto",
+    )
+    assert k_first == "first_pos" and hs_first == set(range(0x80, 256))
+    k_cnt, hs_cnt = _classify_mixed_probe(
+        ambig_vals,
+        {"b0": 0, "b1": 0x80, "b1_at_0": 15, "b1_at_1": 15, "b1_at_02": 14, "b0_at_0": 1, "b0_at_1": 1, "b0_at_02": 2},
+        16,
+        "auto",
+    )
+    assert k_cnt == "count_match" and hs_cnt == set(range(0, 0x80))
+
+    assert synthesize_candidates("count_match", set(), arch="aarch64", width_bytes=16)[0].name == "const_0U__const"
+    assert synthesize_candidates("count_match", set(range(256)), arch="aarch64", width_bytes=16)[0].name == "const_16U__const"
+    assert synthesize_candidates("first_pos", set(), arch="aarch64", width_bytes=16)[0].name == "const_16U__const"
+    assert synthesize_candidates("match_mask", set(range(256)), arch="aarch64", width_bytes=16)[0].name == "const_0xFFFFU__const"
+    try:
+        synthesize_candidates("bogus_kind", set(), arch="aarch64", width_bytes=16)
+        raise AssertionError("expected ValueError on unknown kind")
+    except ValueError:
+        pass
+
+    json_hs = set(range(32)) | {ord('"'), ord("\\")}
+    c32_any = {c.name for c in synthesize_candidates("any_true", json_hs, arch="aarch64", width_bytes=32)}
+    assert "neon32_multi__any_umaxv" in c32_any and "neon32_lut__any_umaxv" in c32_any and "neon32_multi__any_shrn" in c32_any
+    c32_cnt = {c.name for c in synthesize_candidates("count_match", json_hs, arch="aarch64", width_bytes=32)}
+    assert "neon32_multi__count_addv" in c32_cnt and "neon32_lut__count_shrn_popcnt" in c32_cnt
+    c32_msk = {c.name for c in synthesize_candidates("match_mask", json_hs, arch="aarch64", width_bytes=32)}
+    assert "neon32_multi__match_mask_shrn" in c32_msk
+
+    hex_tbl = []
+    for b in range(256):
+        if ord("0") <= b <= ord("9"):
+            hex_tbl.append(b - ord("0"))
+        elif ord("A") <= b <= ord("F"):
+            hex_tbl.append(b - ord("A") + 10)
+        elif ord("a") <= b <= ord("f"):
+            hex_tbl.append(b - ord("a") + 10)
+        else:
+            hex_tbl.append(0xFF)
+    hspec = classify_byte_transform(hex_tbl)
+    assert hspec is not None and hspec.kind == "piecewise_affine_default"
+    assert hspec.params["default"] == 0xFF and len(hspec.params["ranges"]) == 3
+    assert any("vbslq_u8" in c.c_code for c in synthesize_transform_candidates(hspec, 16, "aarch64"))
+    assert any("_mm_andnot_si128" in c.c_code for c in synthesize_transform_candidates(hspec, 16, "x86_64", "x86-64-v3"))
 
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0
