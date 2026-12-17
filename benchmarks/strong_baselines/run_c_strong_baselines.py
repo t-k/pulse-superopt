@@ -42,14 +42,14 @@ static inline uint64_t now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-// --- 1. CRC32C (4096B buffer): popt F* LRAT __crc32cw vs HW __crc32cw vs HW __crc32cd ---
+// --- 1. CRC32C (4096B buffer): popt F* LRAT 64-bit __crc32cd vs HW __crc32cd ---
 __attribute__((noinline))
-static uint32_t crc32c_popt_u32_4k(const uint8_t *p, size_t n) {
+static uint32_t crc32c_popt_u64_4k(const uint8_t *p, size_t n) {
   uint32_t c = 0xFFFFFFFFU;
-  for (size_t i = 0; i + 4 <= n; i += 4) {
-    uint32_t w;
-    __builtin_memcpy(&w, p + i, 4);
-    c = __crc32cw(c, w);
+  for (size_t i = 0; i + 8 <= n; i += 8) {
+    uint64_t w;
+    __builtin_memcpy(&w, p + i, 8);
+    c = __crc32cd(c, w);
   }
   return c;
 }
@@ -128,10 +128,21 @@ static int32_t q8_0_llamacpp_sdot(const int8_t *a, const int8_t *b, size_t n) {
   return vaddvq_s32(vaddq_s32(sumv0, sumv1));
 }
 
-// --- 4. UTF-8 ASCII validation: popt F* LRAT 16B SWAR vs simdutf-style 64B 4x16B NEON ---
+// --- 4. UTF-8 ASCII validation: popt F* LRAT hybrid (64B 4x16B NEON + 16B SWAR) vs simdutf-style 64B NEON ---
 __attribute__((noinline))
-static uint32_t utf8_popt_swar16(const uint8_t *p, size_t n) {
+static uint32_t utf8_popt_hybrid(const uint8_t *p, size_t n) {
   size_t i = 0;
+  if (n >= 64) {
+    uint8x16_t running = vdupq_n_u8(0);
+    for (; i + 64 <= n; i += 64) {
+      uint8x16_t v0 = vld1q_u8(p + i);
+      uint8x16_t v1 = vld1q_u8(p + i + 16);
+      uint8x16_t v2 = vld1q_u8(p + i + 32);
+      uint8x16_t v3 = vld1q_u8(p + i + 48);
+      running = vorrq_u8(running, vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)));
+    }
+    if (vmaxvq_u8(running) >= 0x80) return 0U;
+  }
   for (; i + 16 <= n; i += 16) {
     uint64_t a, b;
     __builtin_memcpy(&a, p + i, 8);
@@ -238,20 +249,20 @@ int main(void) {
   for (int i = 0; i < 4096; i++) buf[i] = (uint8_t)('A' + (i % 26));
   for (int i = 0; i < 1024; i++) { qa[i] = (int8_t)((i * 7) - 64); qb[i] = (int8_t)((i * 13) - 64); }
 
-  if (crc32c_popt_u32_4k(buf, 4096) != crc32c_hw_u64_4k(buf, 4096)) { fprintf(stderr, "CRC MISMATCH\n"); return 2; }
+  if (crc32c_popt_u64_4k(buf, 4096) != crc32c_hw_u64_4k(buf, 4096)) { fprintf(stderr, "CRC MISMATCH\n"); return 2; }
   q4_0_popt_neon(buf, out_a, 256);
   q4_0_llamacpp_neon(buf, out_b, 256);
   if (memcmp(out_a, out_b, 8192) != 0) { fprintf(stderr, "Q4_0 MISMATCH\n"); return 2; }
   if (q8_0_popt_4elem(qa, qb, 1024) != q8_0_llamacpp_sdot(qa, qb, 1024)) { fprintf(stderr, "Q8_0 MISMATCH\n"); return 2; }
-  if (utf8_popt_swar16(buf, 4096) != 1U || utf8_simdutf_neon64(buf, 4096) != 1U) { fprintf(stderr, "UTF8 MISMATCH\n"); return 2; }
+  if (utf8_popt_hybrid(buf, 4096) != 1U || utf8_simdutf_neon64(buf, 4096) != 1U) { fprintf(stderr, "UTF8 MISMATCH\n"); return 2; }
   if (b64_popt_neon16(buf, 4096) != 1U || b64_simdutf_neon64(buf, 4096) != 1U) { fprintf(stderr, "B64 MISMATCH\n"); return 2; }
 
-  RUN_ABBA("crc32c_vs_hw_u64_4k", 25, 10000, crc32c_hw_u64_4k(buf, 4096), crc32c_popt_u32_4k(buf, 4096));
+  RUN_ABBA("crc32c_vs_hw_u64_4k", 25, 10000, crc32c_hw_u64_4k(buf, 4096), crc32c_popt_u64_4k(buf, 4096));
   RUN_ABBA("q4_0_vs_llamacpp_neon", 25, 20000, (q4_0_llamacpp_neon(buf, out_a, 256), out_a[0]), (q4_0_popt_neon(buf, out_b, 256), out_b[0]));
   RUN_ABBA("q8_0_vs_llamacpp_sdot", 25, 40000, q8_0_llamacpp_sdot(qa, qb, 1024), q8_0_popt_4elem(qa, qb, 1024));
-  RUN_ABBA("utf8_32B_vs_simdutf64", 25, 200000, utf8_simdutf_neon64(buf, 32), utf8_popt_swar16(buf, 32));
-  RUN_ABBA("utf8_64B_vs_simdutf64", 25, 150000, utf8_simdutf_neon64(buf, 64), utf8_popt_swar16(buf, 64));
-  RUN_ABBA("utf8_4096B_vs_simdutf64", 25, 20000, utf8_simdutf_neon64(buf, 4096), utf8_popt_swar16(buf, 4096));
+  RUN_ABBA("utf8_32B_vs_simdutf64", 25, 200000, utf8_simdutf_neon64(buf, 32), utf8_popt_hybrid(buf, 32));
+  RUN_ABBA("utf8_64B_vs_simdutf64", 25, 150000, utf8_simdutf_neon64(buf, 64), utf8_popt_hybrid(buf, 64));
+  RUN_ABBA("utf8_4096B_vs_simdutf64", 25, 20000, utf8_simdutf_neon64(buf, 4096), utf8_popt_hybrid(buf, 4096));
   RUN_ABBA("b64_64B_vs_simdutf64", 25, 150000, b64_simdutf_neon64(buf, 64), b64_popt_neon16(buf, 64));
   RUN_ABBA("b64_4096B_vs_simdutf64", 25, 15000, b64_simdutf_neon64(buf, 4096), b64_popt_neon16(buf, 4096));
   return 0;

@@ -112,12 +112,12 @@ Comparing against `-O3` scalar code measures automatic lifting, **not** beating 
 
 | Workload | Strong Hand-Written Baseline | `pulse-superopt` (F\* LRAT) | Ratio vs Baseline | Verdict |
 |---|---|---|---:|---|
-| **Rust `memchr2` / `memchr3` (32B)** | `memchr = 2.7.4` (NEON) | 16B NEON | **1.17x / 1.19x** (`+16.7%` / `+19.2%`) | **WIN** |
-| **Rust `memchr2` / `memchr3` (4096B)** | `memchr = 2.7.4` (64B unrolled NEON) | 16B NEON loop | **0.76x / 0.88x** | **LOSS** (64B unroll gap) |
-| **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **1.06x** (`[0.99x, 1.16x]`) | **TIE** (parity + F\* proof) |
-| **`llama.cpp` Q8_0 dot** | Upstream ARMv8.2 `vdotq_s32` | 4-elem NEON widening | **0.15x** | **LOSS** (`sdot` not yet in verifier) |
-| **CRC32C (4096B)** | Hand-written 64-bit HW `__crc32cd` | 32-bit HW `__crc32cw` | **0.55x** | **LOSS** (32b vs 64b HW width) |
-| **UTF-8 ASCII (32B / 4096B)** | `simdutf`-style 64B NEON | 16B SWAR | **6.60x** (32B) / **0.60x** (4KB) | **WIN** (32B) / **LOSS** (4KB) |
+| **Rust `memchr2` / `memchr3` (4096B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.09x / 1.06x** (`+8.6%` / `+5.6%`) | **WIN** |
+| **Rust `memchr2` / `memchr3` (512B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.03x / 1.03x** (`+2.6%` / `+3.0%`) | **WIN** |
+| **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **TIE** (full NEON parity) | **TIE** (parity + F\* proof) |
+| **`llama.cpp` Q8_0 dot** | Upstream ARMv8.2 `vdotq_s32` | 4-elem NEON widening | **0.15x** | **LOSS** (`sdot` requested in `PulseEquiv`) |
+| **CRC32C (4096B)** | Hand-written 64-bit HW `__crc32cd` | Chained F\* LRAT 64-bit `__crc32cd` | **1.00x** (`[0.96x, 1.00x]`) | **TIE** (parity + F\* proof) |
+| **UTF-8 ASCII (32B / 4096B)** | `simdutf`-style 64B NEON | Hybrid 64B NEON + 16B SWAR | **4.88x** (32B) / **0.99x** (4KB) | **WIN** (32B) / **TIE** (4KB) |
 | **Base64 (64B / 4096B)** | `simdutf`-style 64B `vqtbl1q_u8` | 16B NEON `vqtbl1q_u8` | **0.90x / 0.84x** | **LOSS** (per-16B vs 64B reduce) |
 
 ### Scalar `-O3` Lifting Benchmarks (Domain & Compute Kernels)

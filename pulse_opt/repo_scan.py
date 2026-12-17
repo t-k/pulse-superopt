@@ -77,9 +77,25 @@ class ScanFinding:
     signals: list[str]
     recommended_argv: list[str]
     recommended_cmd: str
+    extraction_needed: bool = False
+    note: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _detect_include_dirs(base_dir: Path) -> list[str]:
+    """Detect common project include directories under `base_dir` (no symlinks)."""
+    found: list[str] = []
+    for name in ("include", "runtime", "src", "generated"):
+        cand = base_dir / name
+        try:
+            st = cand.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            found.append(name)
+    return found
 
 
 def _safe_cli_path(rel_path: str) -> str:
@@ -153,7 +169,7 @@ def _mask_rust_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
-def _analyze_c_file(path: Path, rel_path: str) -> list[ScanFinding]:
+def _analyze_c_file(path: Path, rel_path: str, include_dirs: list[str] | None = None) -> list[ScanFinding]:
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -264,10 +280,19 @@ def _analyze_c_file(path: Path, rel_path: str) -> list[ScanFinding]:
 
         # Build concrete recommended argv & safely quoted shell command
         cli_path = _safe_cli_path(rel_path)
+        param_count = len([p for p in params.split(",") if p.strip() and p.strip() != "void"])
+        extraction_needed = False
+        notes: list[str] = []
         if has_out_ptr and has_len_param:
             argv = ["pulse-opt", "suggest-span-transform", cli_path, "--fn", fn_name, "--bytes", "16"]
+            if param_count != 3:
+                extraction_needed = True
+                notes.append(f"signature has {param_count} params (expected 3: in, out, len); extract to standalone kernel")
         elif has_out_ptr:
             argv = ["pulse-opt", "suggest-transform", cli_path, "--fn", fn_name, "--bytes", "16"]
+            if param_count != 2:
+                extraction_needed = True
+                notes.append(f"signature has {param_count} params (expected 2: in, out); extract to standalone kernel")
         elif has_len_param:
             if is_count and not is_memchr_multi and "return i" not in body_raw and "return pos" not in body_raw:
                 argv = ["pulse-opt", "suggest-span-count", cli_path, "--fn", fn_name, "--bytes", "16"]
@@ -275,6 +300,9 @@ def _analyze_c_file(path: Path, rel_path: str) -> list[ScanFinding]:
                 argv = ["pulse-opt", "suggest-span-index", cli_path, "--fn", fn_name, "--bytes", "16"]
             else:
                 argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
+            if param_count != 2:
+                extraction_needed = True
+                notes.append(f"signature has {param_count} params (expected 2: p, len); extract to standalone kernel")
         else:
             red = "first" if ("return i" in body_raw or is_memchr_multi) else "auto"
             argv = [
@@ -291,6 +319,16 @@ def _analyze_c_file(path: Path, rel_path: str) -> list[ScanFinding]:
                 "--out",
                 "build/popt_out",
             ]
+            if param_count != 1:
+                extraction_needed = True
+                notes.append(f"signature has {param_count} params (expected 1: p); extract to standalone kernel")
+
+        for inc in include_dirs or []:
+            argv.extend(["-I", inc])
+        if path.suffix.lower() == ".c":
+            notes.append("if TU links external symbols, extract kernel into a self-contained header before running")
+        if extraction_needed:
+            signals.append("extraction_needed")
 
         findings.append(
             ScanFinding(
@@ -304,6 +342,8 @@ def _analyze_c_file(path: Path, rel_path: str) -> list[ScanFinding]:
                 signals=signals,
                 recommended_argv=argv,
                 recommended_cmd=shlex.join(argv),
+                extraction_needed=extraction_needed,
+                note="; ".join(notes),
             )
         )
     return findings
@@ -426,12 +466,13 @@ def scan_repository(
     else:
         raise ValueError(f"scan target must be a regular file or directory: {target_path}")
 
+    detected_includes = _detect_include_dirs(base_dir)
     all_findings: list[ScanFinding] = []
     for fp in files:
         rel = os.path.relpath(fp, base_dir)
         ext = fp.suffix.lower()
         if ext in C_EXTENSIONS and lang in ("auto", "c"):
-            all_findings.extend(_analyze_c_file(fp, rel))
+            all_findings.extend(_analyze_c_file(fp, rel, include_dirs=detected_includes))
         elif ext in RUST_EXTENSIONS and lang in ("auto", "rust"):
             all_findings.extend(_analyze_rust_file(fp, rel))
 
@@ -449,6 +490,8 @@ def scan_repository(
         "lang": lang,
         "files_scanned": len(files),
         "skipped_files": skipped_files,
+        "detected_include_dirs": detected_includes,
+        "caller_note": "SIMD can regress on short runs; confirm end-to-end speedup with `pulse-opt bench-caller`.",
         "total_matches": len(filtered),
         "findings": [f.to_dict() for f in shown],
     }

@@ -221,16 +221,31 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="pulse-opt-suggest-") as tmp_str:
         tmp = Path(tmp_str)
         t_lhs0 = _time.perf_counter()
-        lhs = compile_kernel(
-            source_path=src_path,
-            fn_name=args.fn,
-            use_site=args.use_site,
-            out_dir=tmp / "lhs",
-            toolchain=tc,
-            include_dirs=inc_dirs,
-            sig="ptr16",
-            wrapper_sym="pulse_opt_target",
-        )
+        try:
+            lhs = compile_kernel(
+                source_path=src_path,
+                fn_name=args.fn,
+                use_site=args.use_site,
+                out_dir=tmp / "lhs",
+                toolchain=tc,
+                include_dirs=inc_dirs,
+                sig="ptr16",
+                wrapper_sym="pulse_opt_target",
+            )
+        except subprocess.CalledProcessError as exc:
+            err_txt = (exc.stderr or exc.stdout or str(exc)).strip()
+            head = "\n".join(err_txt.splitlines()[:6])
+            print(f"error: failed to compile target kernel `{args.fn}` from {src_path}:", file=sys.stderr)
+            print(head, file=sys.stderr)
+            if "too few arguments" in err_txt:
+                print(
+                    "hint: this function appears to take more than 1 argument (e.g. `(const uint8_t *p, size_t len)`). "
+                    "Use `pulse-opt suggest-span`, `suggest-span-index`, or `suggest-span-count` instead of `suggest`.",
+                    file=sys.stderr,
+                )
+            elif "file not found" in err_txt:
+                print("hint: add include directories with `-I <dir>` so clang can resolve project headers.", file=sys.stderr)
+            return 2
         ms_lhs = round((_time.perf_counter() - t_lhs0) * 1000.0, 2)
 
         t_probe0 = _time.perf_counter()
@@ -1701,6 +1716,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
     # Optional source-drift verification against the EXACT snapshotted IR & manifest target symbol
     source_bound: bool | None = None
     source_bound_mode: str | None = None
+    perf_drift: dict | None = None
     if getattr(args, "source", None):
         if not getattr(args, "fn", None):
             print("error: --source requires --fn <function_name>", file=sys.stderr)
@@ -1781,6 +1797,40 @@ def cmd_replay(args: argparse.Namespace) -> int:
                     if r_drift.returncode == 0 and "verdict: Equal (replayed)" in r_drift.stdout:
                         source_bound = True
                         source_bound_mode = "semantic_lrat"
+                        try:
+                            snap_ll_p = tmp_p / "snap_for_mc.ll"
+                            snap_ll_p.write_bytes(snap_ll_bytes)
+                            bnd_obj = tmp_p / "bnd.o"
+                            subprocess.run(
+                                tc.clang_host_flags() + ["-O3", "-c", str(snap_ll_p), "-o", str(bnd_obj)],
+                                capture_output=True,
+                                text=True,
+                                check=True,
+                            )
+                            sym_b = f"_{target_sym}" if tc.sdk_path else target_sym
+                            od_b = subprocess.run(
+                                [str(tc.objdump), "-d", f"--disassemble-symbols={sym_b}", "--no-show-raw-insn", str(bnd_obj)],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            bnd_insns = sum(
+                                1
+                                for ln in od_b.stdout.splitlines()
+                                if ":" in ln
+                                and not ln.strip().endswith(":")
+                                and all(ch in "0123456789abcdefABCDEF" for ch in ln.strip().split(":", 1)[0].strip())
+                            )
+                            src_insns = len(cur_art.normalized_disasm)
+                            if bnd_insns > 0 and src_insns > 0:
+                                perf_drift = {
+                                    "bundle_insns": bnd_insns,
+                                    "source_insns": src_insns,
+                                    "delta": src_insns - bnd_insns,
+                                    "regressed": src_insns > bnd_insns,
+                                }
+                        except Exception:
+                            perf_drift = None
                     else:
                         source_bound = False
                         semantic_err = (r_drift.stderr or r_drift.stdout).strip()
@@ -1822,16 +1872,30 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 print(f"hint: {hint}", file=sys.stderr)
             return 3
 
-    checker_differs_note = (
-        "Proof was fully re-verified by the current checker; binary hash difference is expected across OS/arch or checker upgrades."
-        if checker_differs
-        else None
+    import platform as _plat
+
+    host_os = _plat.system().lower()
+    host_arch = _plat.machine().lower()
+    same_platform = (
+        (host_os == "darwin" and "apple" in target_triple and host_arch in ("arm64", "aarch64") and ("arm64" in target_triple or "aarch64" in target_triple))
+        or (host_os == "linux" and "linux" in target_triple and host_arch in ("x86_64", "amd64") and "x86_64" in target_triple)
     )
-    verdict_str = (
-        "Equal (replayed; verified by current checker — binary differs from proving host, expected across OS/arch)"
-        if checker_differs
-        else "Equal (replayed)"
-    )
+    if checker_differs:
+        if same_platform:
+            checker_differs_note = (
+                f"Proof was fully re-verified by the current checker on the same OS/arch ({host_os}-{host_arch}); "
+                "binary hash difference indicates a checker version upgrade or rebuild."
+            )
+            verdict_str = "Equal (replayed; verified by current checker — same OS/arch, checker version upgraded/rebuilt)"
+        else:
+            checker_differs_note = (
+                f"Proof was fully re-verified by the current checker; binary hash difference is expected across OS/arch "
+                f"(bundle={target_triple}, host={host_os}-{host_arch})."
+            )
+            verdict_str = "Equal (replayed; verified by current checker — cross-OS/arch binary difference)"
+    else:
+        checker_differs_note = None
+        verdict_str = "Equal (replayed)"
     if source_bound_mode == "semantic_lrat":
         verdict_str += " + source semantically proved (F* LRAT)"
     if getattr(args, "json", False):
@@ -1850,6 +1914,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                     "checker_id_differs_note": checker_differs_note,
                     "source_bound": source_bound,
                     "source_bound_mode": source_bound_mode,
+                    "perf_drift": perf_drift,
                     "verdict": verdict_str,
                     "assurance": make_assurance(
                         "certificate_checked",
@@ -1865,6 +1930,14 @@ def cmd_replay(args: argparse.Namespace) -> int:
         print(f"  target_triple : {target_triple}")
         if source_bound is True:
             print(f"  source_bound  : OK ({args.source}:{args.fn} matches bundle {'a.ll' if args.bind_side == 'lhs' else 'b.ll'})")
+        if perf_drift is not None:
+            if perf_drift["regressed"]:
+                print(
+                    f"  PERF DRIFT    : WARNING {perf_drift['bundle_insns']} -> {perf_drift['source_insns']} insns "
+                    f"(+{perf_drift['delta']} insns vs bundle)"
+                )
+            else:
+                print(f"  perf_drift    : OK ({perf_drift['bundle_insns']} -> {perf_drift['source_insns']} insns)")
     return 0
 
 
@@ -2057,6 +2130,8 @@ def cmd_verify_asm(args: argparse.Namespace) -> int:
             width_bytes=args.bytes,
             use_site=args.use_site,
             include_dirs=inc_dirs,
+            ref_source_path=Path(args.ref_source) if getattr(args, "ref_source", None) else None,
+            ref_fn_name=getattr(args, "ref_fn", None),
         )
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -2630,6 +2705,8 @@ def main(argv: list[str] | None = None) -> int:
     p_va.add_argument("--fn", required=True)
     p_va.add_argument("--bytes", type=int, default=16, choices=[16, 32])
     p_va.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
+    p_va.add_argument("--ref-source", default=None, help="Optional reference scalar C source to derive specification from (instead of self-probing)")
+    p_va.add_argument("--ref-fn", default=None, help="Optional reference scalar function name for specification")
     p_va.add_argument("-I", "--include", action="append", default=[])
     p_va.add_argument("--cpu", default=None)
     p_va.add_argument("--json", action="store_true")

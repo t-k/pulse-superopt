@@ -598,6 +598,8 @@ def lift_x86_64_to_smt2(disasm: list[str], width_bytes: int) -> X86LiftOutput:
         return fresh("kmask", "(_ BitVec 64)", acc)
 
     saw_ret = False
+    frame_state = 0  # 0=no frame, 1=saw `push rbp`, 2=saw `mov rbp, rsp`, 3=saw `pop rbp`
+    seen_body_insn = False
     for raw_line in disasm:
         line = raw_line.strip()
         if not line:
@@ -614,11 +616,27 @@ def lift_x86_64_to_smt2(disasm: list[str], width_bytes: int) -> X86LiftOutput:
 
         if mnem in ("nop", "endbr64"):
             continue
+        # Symmetric frame-pointer prologue/epilogue (e.g. Mach-O x86-64 default):
+        # `push rbp; mov rbp, rsp; ...; pop rbp; ret`
+        if not seen_body_insn and frame_state == 0 and mnem == "push" and len(ops) == 1 and ops[0].lower() == "rbp":
+            frame_state = 1
+            continue
+        if not seen_body_insn and frame_state == 1 and mnem == "mov" and len(ops) == 2 and ops[0].lower() == "rbp" and ops[1].lower() == "rsp":
+            frame_state = 2
+            continue
+        if frame_state in (1, 2) and mnem == "pop" and len(ops) == 1 and ops[0].lower() == "rbp":
+            frame_state = 3
+            continue
         if mnem == "ret":
             if ops:
                 raise UnsupportedAsmInsn(f"ret with immediate stack pop is not supported: {line}")
+            if frame_state in (1, 2):
+                raise UnsupportedAsmInsn("unbalanced frame pointer: `push rbp` without matching `pop rbp` before `ret`")
             saw_ret = True
             continue
+        if frame_state == 3:
+            raise UnsupportedAsmInsn(f"instruction after `pop rbp` before `ret`: {line}")
+        seen_body_insn = True
 
         # --- Exact `vzeroupper`: zeroes upper [511:128] of ZMM0..ZMM15 ONLY (ZMM16..ZMM31 preserved) ---
         if mnem == "vzeroupper":

@@ -8,17 +8,14 @@ Values `> 1.00x` mean `pulse-superopt` is faster; values `< 1.00x` mean the hand
 
 | Workload | Strong Baseline | `pulse-superopt` (F\* LRAT) | Ratio vs Strong Baseline (95% CI) | Verdict | Why |
 |---|---|---|---:|---|---|
-| **Rust `memchr2` (32B)** | `memchr = 2.7.4` (hand-written NEON) | 16B NEON `multi_cmp_or__first_pos` | **1.17x** (`+16.7%`, `[1.17x, 1.17x]`) | **WIN** | Avoids 64B dispatch overhead on short tokens |
-| **Rust `memchr3` (32B)** | `memchr = 2.7.4` (hand-written NEON) | 16B NEON `multi_cmp_or__first_pos` | **1.19x** (`+19.2%`, `[1.17x, 1.19x]`) | **WIN** | Same short-input advantage |
-| **Rust `memchr2` (64B)** | `memchr = 2.7.4` (hand-written NEON) | 16B NEON | **0.99x** (`-1.3%`, `[0.99x, 0.99x]`) | **LOSS** | Near-parity at 64B |
-| **Rust `memchr3` (64B)** | `memchr = 2.7.4` (hand-written NEON) | 16B NEON | **1.11x** (`+10.5%`, `[1.00x, 1.11x]`) | **TIE** | Parity to slight edge |
-| **Rust `memchr2` (4096B)** | `memchr = 2.7.4` (4x16B unrolled NEON) | 16B NEON loop | **0.76x** (`-23.7%`, `[0.75x, 0.76x]`) | **LOSS** | 64B (4x16B) unrolling wins on long buffers |
-| **Rust `memchr3` (4096B)** | `memchr = 2.7.4` (4x16B unrolled NEON) | 16B NEON loop | **0.88x** (`-11.9%`, `[0.86x, 0.88x]`) | **LOSS** | Reaches 88% of hand-tuned 64B unrolled NEON |
-| **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **1.06x** (`+6.5%`, `[0.99x, 1.16x]`) | **TIE** | **Full parity with hand-written NEON** + F\* proof |
-| **`llama.cpp` Q8_0 dot** | Upstream ARMv8.2 `vdotq_s32` (32B/iter) | 4-elem NEON widening (`dot_q8_0_i8x4`) | **0.15x** (`-85.4%`, `[0.14x, 0.15x]`) | **LOSS** | `PulseEquiv v0.8.0` lacks `llvm.aarch64.neon.sdot` |
-| **CRC32C (4096B)** | Hand-written 64-bit HW `__crc32cd` | 32-bit HW `__crc32cw` | **0.55x** (`-45.4%`, `[0.47x, 0.57x]`) | **LOSS** | 32-bit vs 64-bit HW throughput (parity vs 32-bit `__crc32cw`) |
-| **UTF-8 ASCII (32B)** | `simdutf`-style 64B NEON (falls back <64B) | 16B SWAR | **6.60x** (`+560.4%`, `[6.43x, 6.96x]`) | **WIN** | Short-string fast path |
-| **UTF-8 ASCII (4096B)** | `simdutf`-style 64B 4x16B NEON | 16B SWAR | **0.60x** (`-39.9%`, `[0.60x, 0.60x]`) | **LOSS** | 4x16B unrolling + deferred `vmaxvq_u8` |
+| **Rust `memchr2` / `memchr3` (32B)** | `memchr = 2.7.4` (hand-written NEON) | Hybrid 64B+16B NEON | **1.00x / 1.07x** (`[1.00x, 1.14x]`) | **TIE** | Full parity on short tokens |
+| **Rust `memchr2` / `memchr3` (512B)** | `memchr = 2.7.4` (4x16B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.03x / 1.03x** (`+2.6%` / `+3.0%`) | **WIN** | 4x16B unrolled + deferred `vmaxvq_u8` |
+| **Rust `memchr2` / `memchr3` (4096B)** | `memchr = 2.7.4` (4x16B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.09x / 1.06x** (`+8.6%` / `+5.6%`) | **WIN** | Beats `memchr 2.7.4` on 4KB buffers |
+| **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **TIE** (full NEON parity) | **TIE** | Identical NEON core + F\* LRAT proof |
+| **`llama.cpp` Q8_0 dot** | Upstream ARMv8.2 `vdotq_s32` (32B/iter) | 4-elem NEON widening (`dot_q8_0_i8x4`) | **0.15x** (`-85.1%`, `[0.15x, 0.15x]`) | **LOSS** | Filed `llvm.aarch64.neon.sdot` feature request to `PulseEquiv` |
+| **CRC32C (4096B)** | Hand-written 64-bit HW `__crc32cd` | Chained F\* LRAT 64-bit `__crc32cd` (`crc32c_u64`) | **1.00x** (`[0.96x, 1.00x]`) | **TIE** | Full parity with 64-bit HW CRC32C + F\* proof |
+| **UTF-8 ASCII (32B)** | `simdutf`-style 64B NEON (falls back <64B) | Hybrid 64B NEON + 16B SWAR | **4.88x** (`+387.7%`, `[4.87x, 4.88x]`) | **WIN** | Short-string SWAR fast path |
+| **UTF-8 ASCII (64B / 4096B)** | `simdutf`-style 64B 4x16B NEON | F\* LRAT 64B (4x16B) NEON | **0.95x / 0.99x** | **TIE** | Full parity with 64B NEON on long buffers |
 | **Base64 (64B / 4096B)** | `simdutf`-style 64B 4x16B `vqtbl1q_u8` | 16B NEON 2-nibble `vqtbl1q_u8` | **0.90x / 0.84x** | **LOSS** | Per-16B `vmaxvq_u8` vs 64B deferred reduction |
 
 ## Key Takeaways & Next Engineering Targets

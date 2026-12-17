@@ -445,6 +445,47 @@ uint32_t kernel_fn(uint32_t crc, uint32_t word) {
 }
 """,
     ),
+    "crc32c_u64": ComputeKernelSpec(
+        name="crc32c_u64",
+        domain="crc",
+        description="CRC32C Castagnoli (0x82F63B78) 64-bit word update — 2x 32-bit __crc32cw vs single 64-bit __crc32cd (chains with proved crc32c_u32)",
+        in_bytes=None,
+        out_bytes=None,
+        out_param=None,
+        extra_clang_flags_arm64=("-march=armv8-a+crc",),
+        extra_clang_flags_x86=("-msse4.2",),
+        fuel=128,
+        lhs_c="""\
+#include <stdint.h>
+#if defined(__aarch64__)
+#include <arm_acle.h>
+uint32_t kernel_fn(uint32_t crc, uint64_t word) {
+  uint32_t c = __crc32cw(crc, (uint32_t)word);
+  return __crc32cw(c, (uint32_t)(word >> 32));
+}
+#else
+#include <nmmintrin.h>
+uint32_t kernel_fn(uint32_t crc, uint64_t word) {
+  uint32_t c = _mm_crc32_u32(crc, (uint32_t)word);
+  return _mm_crc32_u32(c, (uint32_t)(word >> 32));
+}
+#endif
+""",
+        rhs_arm64_c="""\
+#include <stdint.h>
+#include <arm_acle.h>
+uint32_t kernel_fn(uint32_t crc, uint64_t word) {
+  return __crc32cd(crc, word);
+}
+""",
+        rhs_x86_c="""\
+#include <stdint.h>
+#include <nmmintrin.h>
+uint32_t kernel_fn(uint32_t crc, uint64_t word) {
+  return (uint32_t)_mm_crc32_u64((uint64_t)crc, word);
+}
+""",
+    ),
     "xxh32_avalanche": ComputeKernelSpec(
         name="xxh32_avalanche",
         domain="hash",
@@ -755,6 +796,7 @@ def verify_compute_kernel(
             "-fno-vectorize",
             "-fno-slp-vectorize",
             "-fno-strict-aliasing",
+            *extra_flags,
             "-S",
             "-emit-llvm",
             str(lhs_c_p),

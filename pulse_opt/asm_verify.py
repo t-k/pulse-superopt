@@ -643,6 +643,12 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
                 imm8 = _parse_imm(ops[1]) & 0xFF
                 rep = _bv_const(sum(imm8 << (8 * k) for k in range(16)), 128)
                 write_vreg(ops[0], rep, 128)
+            elif nop in ("mvn", "not") and arr in ("16b", "8b") and len(ops) == 2:
+                _check_arr(ops[0], arr)
+                _check_arr(ops[1], arr)
+                va, _ = read_vreg(ops[1])
+                vbits = 128 if arr == "16b" else 64
+                write_vreg(ops[0], f"(bvnot {va})", vbits)
             elif nop in ("orr", "and", "eor", "bic") and arr == "16b" and len(ops) == 3:
                 for tok in ops:
                     _check_arr(tok, "16b")
@@ -664,13 +670,15 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
                 bv_op = "bvadd" if nop == "add" else "bvsub"
                 lanes = [f"({bv_op} {_lane_extract(va, i, 8)} {_lane_extract(vb, i, 8)})" for i in range(16)]
                 write_vreg(ops[0], _concat_lanes_le(lanes), 128)
-            elif nop in ("cmeq", "cmhi", "cmhs", "cmgt", "cmge", "cmtst") and arr == "16b" and len(ops) == 3:
+            elif nop in ("cmeq", "cmhi", "cmhs", "cmgt", "cmge", "cmlt", "cmle", "cmtst") and arr == "16b" and len(ops) == 3:
                 _check_arr(ops[0], "16b")
                 _check_arr(ops[1], "16b")
                 va, _ = read_vreg(ops[1])
                 is_zero_cmp = ops[2].strip() in ("#0", "#0x0")
-                if is_zero_cmp and nop not in ("cmeq", "cmgt", "cmge"):
+                if is_zero_cmp and nop not in ("cmeq", "cmgt", "cmge", "cmlt", "cmle"):
                     raise UnsupportedAsmInsn(f"immediate #0 is not valid for {nop}: {line}")
+                if not is_zero_cmp and nop in ("cmlt", "cmle"):
+                    raise UnsupportedAsmInsn(f"{nop} only supports immediate #0: {line}")
                 if not is_zero_cmp:
                     _check_arr(ops[2], "16b")
                 vb = _bv_const(0, 128) if is_zero_cmp else read_vreg(ops[2])[0]
@@ -688,6 +696,10 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
                         cond = f"(bvsgt {la} {lb})"
                     elif nop == "cmge":
                         cond = f"(bvsge {la} {lb})"
+                    elif nop == "cmlt":
+                        cond = f"(bvslt {la} {lb})"
+                    elif nop == "cmle":
+                        cond = f"(bvsle {la} {lb})"
                     else:
                         cond = f"(not (= (bvand {la} {lb}) (_ bv0 8)))"
                     lanes.append(f"(ite {cond} (_ bv255 8) (_ bv0 8))")
@@ -938,14 +950,29 @@ def verify_asm_from_source(
     width_bytes: int = 16,
     use_site: str = "none",
     include_dirs: list[Path] | None = None,
+    ref_source_path: Path | None = None,
+    ref_fn_name: str | None = None,
 ) -> AsmVerifyResult:
-    """Compile C kernel to object code, strictly disassemble, and verify machine code via Z3 QF_BV."""
+    """Compile C kernel to object code, strictly disassemble, and verify machine code via Z3 QF_BV.
+
+    By default, the byte-class spec is probed from `source_path:fn_name` (`self_probed_byte_truth_table`).
+    Pass `ref_source_path` / `ref_fn_name` to bind the spec to a separate scalar reference implementation.
+    Note: object code is compiled with `pulse-opt`'s configured clang, not a pre-built project binary.
+    """
     from .g1_synth import extract_byte_truth_table
 
     validate_c_identifier(fn_name, "fn_name")
+    spec_src = ref_source_path or source_path
+    spec_fn = ref_fn_name or fn_name
+    validate_c_identifier(spec_fn, "ref_fn_name")
+    spec_origin = (
+        f"reference_source:{spec_src.name}:{spec_fn} (compiled by pulse-opt toolchain, not project build)"
+        if (ref_source_path is not None or ref_fn_name is not None)
+        else "self_probed_byte_truth_table (compiled by pulse-opt toolchain, not project build)"
+    )
     kind, hit_set = extract_byte_truth_table(
-        source_path=source_path,
-        fn_name=fn_name,
+        source_path=spec_src,
+        fn_name=spec_fn,
         use_site=use_site,
         toolchain=tc,
         include_dirs=include_dirs,
@@ -971,7 +998,7 @@ def verify_asm_from_source(
                 width_bytes=width_bytes,
                 hit_set=hit_set,
                 kind=kind,
-                spec_origin="probed_byte_truth_table",
+                spec_origin=spec_origin,
                 use_site=use_site,
             )
         try:
@@ -995,7 +1022,7 @@ def verify_asm_from_source(
                 insn_count=len(art.normalized_disasm),
                 raw_code_sha256="",
                 smt2_sha256=None,
-                spec_origin="probed_byte_truth_table",
+                spec_origin=spec_origin,
                 spec_kind=kind,
                 hit_set_size=len(hit_set),
                 use_site=use_site,
@@ -1010,6 +1037,6 @@ def verify_asm_from_source(
             width_bytes=width_bytes,
             hit_set=hit_set,
             kind=kind,
-            spec_origin="probed_byte_truth_table",
+            spec_origin=spec_origin,
             use_site=use_site,
         )

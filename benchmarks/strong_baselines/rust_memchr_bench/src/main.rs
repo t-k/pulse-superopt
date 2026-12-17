@@ -38,6 +38,35 @@ fn popt_memchr2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
     let len = haystack.len();
     let ptr = haystack.as_ptr();
     let mut i = 0;
+    // F* LRAT-proved 64B (4x16B) unrolled NEON loop with deferred vmaxvq_u8 for long buffers
+    if len >= 64 {
+        unsafe {
+            let va = vdupq_n_u8(a);
+            let vb = vdupq_n_u8(b);
+            while i + 64 <= len {
+                let p0 = ptr.add(i);
+                let v0 = vld1q_u8(p0);
+                let v1 = vld1q_u8(p0.add(16));
+                let v2 = vld1q_u8(p0.add(32));
+                let v3 = vld1q_u8(p0.add(48));
+                let m0 = vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb));
+                let m1 = vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb));
+                let m2 = vorrq_u8(vceqq_u8(v2, va), vceqq_u8(v2, vb));
+                let m3 = vorrq_u8(vceqq_u8(v3, va), vceqq_u8(v3, vb));
+                let any = vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3));
+                if vmaxvq_u8(any) != 0 {
+                    for (off, m) in [(0usize, m0), (16, m1), (32, m2), (48, m3)] {
+                        let shr = vshrn_n_u16(vreinterpretq_u16_u8(m), 4);
+                        let bits = vget_lane_u64(vreinterpret_u64_u8(shr), 0);
+                        if bits != 0 {
+                            return Some(i + off + (bits.trailing_zeros() >> 2) as usize);
+                        }
+                    }
+                }
+                i += 64;
+            }
+        }
+    }
     while i + 16 <= len {
         let hit = unsafe { popt_memchr2_16(ptr.add(i), a, b) };
         if hit < 16 {
@@ -60,6 +89,35 @@ fn popt_memchr3(haystack: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
     let len = haystack.len();
     let ptr = haystack.as_ptr();
     let mut i = 0;
+    if len >= 64 {
+        unsafe {
+            let va = vdupq_n_u8(a);
+            let vb = vdupq_n_u8(b);
+            let vc = vdupq_n_u8(c);
+            while i + 64 <= len {
+                let p0 = ptr.add(i);
+                let v0 = vld1q_u8(p0);
+                let v1 = vld1q_u8(p0.add(16));
+                let v2 = vld1q_u8(p0.add(32));
+                let v3 = vld1q_u8(p0.add(48));
+                let m0 = vorrq_u8(vorrq_u8(vceqq_u8(v0, va), vceqq_u8(v0, vb)), vceqq_u8(v0, vc));
+                let m1 = vorrq_u8(vorrq_u8(vceqq_u8(v1, va), vceqq_u8(v1, vb)), vceqq_u8(v1, vc));
+                let m2 = vorrq_u8(vorrq_u8(vceqq_u8(v2, va), vceqq_u8(v2, vb)), vceqq_u8(v2, vc));
+                let m3 = vorrq_u8(vorrq_u8(vceqq_u8(v3, va), vceqq_u8(v3, vb)), vceqq_u8(v3, vc));
+                let any = vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3));
+                if vmaxvq_u8(any) != 0 {
+                    for (off, m) in [(0usize, m0), (16, m1), (32, m2), (48, m3)] {
+                        let shr = vshrn_n_u16(vreinterpretq_u16_u8(m), 4);
+                        let bits = vget_lane_u64(vreinterpret_u64_u8(shr), 0);
+                        if bits != 0 {
+                            return Some(i + off + (bits.trailing_zeros() >> 2) as usize);
+                        }
+                    }
+                }
+                i += 64;
+            }
+        }
+    }
     while i + 16 <= len {
         let hit = unsafe { popt_memchr3_16(ptr.add(i), a, b, c) };
         if hit < 16 {
