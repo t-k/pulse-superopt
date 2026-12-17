@@ -116,7 +116,7 @@ Comparing against `-O3` scalar code measures automatic lifting, **not** beating 
 | **Rust `memchr2` / `memchr3` (512B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.03x / 1.03x** (`+2.6%` / `+3.0%`) | **WIN** |
 | **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **TIE** (full NEON parity) | **TIE** (parity + F\* proof) |
 | **`llama.cpp` Q8_0 dot** | Upstream ARMv8.2 `vdotq_s32` | 4-elem NEON widening | **0.15x** | **LOSS** (`sdot` requested in `PulseEquiv`) |
-| **CRC32C (4096B)** | Hand-written 64-bit HW `__crc32cd` | Chained F\* LRAT 64-bit `__crc32cd` | **1.00x** (`[0.96x, 1.00x]`) | **TIE** (parity + F\* proof) |
+| **CRC32C (4096B / 16KB)** | Hand-written 1-way 64-bit HW `__crc32cd` | GF(2)-proved 3-way pipelined `__crc32cd` | **1.82x / 2.15x** (`+82%` / `+115%`) | **WIN** (beats 1-way HW + GF(2) proof) |
 | **UTF-8 ASCII (32B / 4096B)** | `simdutf`-style 64B NEON | Hybrid 64B NEON + 16B SWAR | **4.88x** (32B) / **0.99x** (4KB) | **WIN** (32B) / **TIE** (4KB) |
 | **Base64 (64B / 4096B)** | `simdutf`-style 64B `vqtbl1q_u8` | 16B NEON `vqtbl1q_u8` | **0.90x / 0.84x** | **LOSS** (per-16B vs 64B reduce) |
 
@@ -256,9 +256,11 @@ pulse-opt scan path/to/repo --top 10
 pulse-opt suggest-rust path/to/scan.rs --fn memchr2_16 --bytes 16 --out build/out_rust
 pulse-opt verify-asm my_scan.h --fn my_scan16 --bytes 16
 
-# 18. Verified SuperCoder (MCMC / LLM), Compute Kernels, Cargo Subcommand, & LLVM 22 PassPlugin (v2.0.0)
+# 18. Verified SuperCoder (MCMC / LLM), Compute Kernels, GF(2) 3-way CRC32C, Cargo, & LLVM 22 PassPlugin (v2.0–v2.1)
 pulse-opt supercode --expr '((x | y) - (x & y))' --params x,y --width 32 --engine mcmc --steps 2000
 pulse-opt compute-verify --domain all --arch arm64
+pulse-opt verify-crc32c-3way --bytes 1024 --stripe 256 --emit-c build/crc32c_3way.c
+pulse-opt emit-llvm-manifest --bundle build/out_u1/bundle_00 --source app.c --fn my_scan --plugin llvm_plugin/build/libPulseSuperoptPass.dylib --out build/manifest.json
 cargo pulse-opt scan --top 10
 ```
 

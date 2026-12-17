@@ -1,0 +1,159 @@
+"""Verified LLVM 22 PassPlugin manifest builder (`pulse-opt emit-llvm-manifest`).
+
+Enforces a complete chain of evidence before emitting a manifest entry:
+1. Replays the proof bundle solver-free (`pequiv-bundle.py replay-pair`) to confirm `Equal (replayed)`.
+2. Re-emits LHS IR from `--source` / `--fn` (with optional user build flags) and proves
+   exact canonical IR SHA-256 agreement with the bundle's `a.ll` (rejecting wrong functions or `-D` drift).
+3. Captures the exact early-pipeline LHS IR SHA-256, target triple, DataLayout, and calling convention
+   via the PassPlugin's dedicated `PULSE_OPT_DUMP_LHS_FILE` output (immune to `#line` stderr spoofing).
+4. Binds the bundle's `b.ll` exact raw SHA-256 (`rhs_ir_sha256`) and `bundle_digest` into a
+   `schema_version: 1` manifest JSON consumable by `libPulseSuperoptPass`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .ir_pipeline import compile_kernel, validate_c_identifier
+from .toolchain import Toolchain
+
+
+def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
+    """Hash the normalized LLVM IR definition block of `@fn_sym` only (ignoring unrelated TU symbols)."""
+    lines = ll_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    in_fn = False
+    fn_lines: list[str] = []
+    pat = re.compile(rf"^define\b.*@{re.escape(fn_sym)}\s*\(")
+    for ln in lines:
+        if not in_fn:
+            if pat.match(ln):
+                in_fn = True
+                # Strip trailing `#N` attribute group IDs which vary with module-global numbering
+                fn_lines.append(re.sub(r"\s+#\d+\s*\{$", " {", ln.strip()))
+        else:
+            stripped = ln.strip()
+            # Strip module-global metadata IDs (!dbg !N, !tbaa !N) while keeping all opcodes/types/operands
+            cleaned = re.sub(r",\s*![a-zA-Z0-9_.]+\s+!\d+", "", stripped)
+            cleaned = re.sub(r"\s+#\d+\b", "", cleaned)
+            fn_lines.append(cleaned)
+            if stripped == "}":
+                break
+    if not fn_lines:
+        raise ValueError(f"function @{fn_sym} definition not found in {ll_path}")
+    return hashlib.sha256("\n".join(fn_lines).encode("utf-8")).hexdigest()
+
+
+def emit_llvm_manifest(
+    *,
+    bundle_dir: Path,
+    source_path: Path,
+    fn_name: str,
+    plugin_path: Path,
+    out_manifest: Path,
+    tc: Toolchain,
+    include_dirs: list[Path] | None = None,
+    extra_cflags: list[str] | None = None,
+    use_site: str = "none",
+) -> dict:
+    """Verify bundle + LHS binding, capture early-pipeline metadata, and write PassPlugin manifest."""
+    validate_c_identifier(fn_name, "fn_name")
+    bdir = bundle_dir.resolve()
+    src_p = source_path.resolve()
+    plug_p = plugin_path.resolve()
+    if not bdir.is_dir():
+        raise FileNotFoundError(f"bundle directory not found: {bdir}")
+    if not plug_p.is_file():
+        raise FileNotFoundError(f"LLVM PassPlugin not found: {plug_p}")
+
+    manifest_p = bdir / "manifest.json"
+    a_ll = bdir / "a.ll"
+    b_ll = bdir / "b.ll"
+    if not (manifest_p.is_file() and a_ll.is_file() and b_ll.is_file()):
+        raise FileNotFoundError(f"incomplete proof bundle (missing manifest.json/a.ll/b.ll): {bdir}")
+
+    # 1. Solver-free F* LRAT replay of the bundle
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    rep = subprocess.run(
+        [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(bdir)],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin"},
+        check=False,
+    )
+    if rep.returncode != 0 or "verdict: Equal (replayed)" not in rep.stdout:
+        raise RuntimeError(f"bundle failed solver-free F* LRAT replay: {(rep.stderr or rep.stdout).strip()[:240]}")
+
+    bnd_meta = json.loads(manifest_p.read_text(encoding="utf-8"))
+    fn_a = str(bnd_meta.get("fn_a") or "pulse_opt_target")
+    fn_b = str(bnd_meta.get("fn_b") or "pulse_opt_target")
+    expected_a_sha = _extract_fn_ir_sha256(a_ll, fn_a)
+
+    # 2. Prove `--source` / `--fn` matches the bundle's `a.ll` (prevents binding wrong fn or -D drift)
+    with tempfile.TemporaryDirectory(prefix="popt-llvmm-") as tmp_str:
+        tmp = Path(tmp_str)
+        lhs_art = compile_kernel(
+            source_path=src_p,
+            fn_name=fn_name,
+            use_site=use_site,
+            out_dir=tmp / "lhs",
+            toolchain=tc,
+            include_dirs=include_dirs or [],
+            wrapper_sym=fn_a,
+        )
+        assert lhs_art.ll_path is not None
+        actual_a_sha = _extract_fn_ir_sha256(Path(lhs_art.ll_path), fn_a)
+        if actual_a_sha != expected_a_sha:
+            raise ValueError(
+                f"LHS source drift: {src_p.name}:{fn_name} canonical IR ({actual_a_sha[:12]}) "
+                f"does not match bundle a.ll ({expected_a_sha[:12]}); refusing to emit unproved manifest"
+            )
+
+        # 3. Capture early-pipeline LHS metadata via dedicated PULSE_OPT_DUMP_LHS_FILE
+        dump_json = tmp / "lhs_meta.json"
+        inc_flags = [f"-I{d}" for d in (include_dirs or [])]
+        cmd = (
+            tc.clang_host_flags()
+            + ["-O3", f"-fpass-plugin={plug_p}", *inc_flags, *(extra_cflags or []), "-c", str(src_p), "-o", str(tmp / "probe.o")]
+        )
+        r_dump = subprocess.run(
+            cmd,
+            env={**os.environ, "PULSE_OPT_DUMP_LHS_FILE": str(dump_json), "PULSE_OPT_DUMP_LHS_HASH": fn_name},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_dump.returncode != 0 or not dump_json.is_file():
+            raise RuntimeError(f"failed to dump early-pipeline LHS metadata: {r_dump.stderr.strip()[:240]}")
+        dumped = json.loads(dump_json.read_text(encoding="utf-8"))
+        matched = [m for m in dumped if m.get("fn_name") == fn_name]
+        if not matched:
+            raise ValueError(f"function {fn_name!r} not found in compiled module {src_p}")
+        lhs_meta = matched[0]
+
+    rhs_bytes = b_ll.read_bytes()
+    rhs_sha = hashlib.sha256(rhs_bytes).hexdigest()
+    bundle_digest = hashlib.sha256(manifest_p.read_bytes() + a_ll.read_bytes() + rhs_bytes).hexdigest()
+
+    entry = {
+        "fn_name": fn_name,
+        "lhs_ir_sha256": lhs_meta["lhs_ir_sha256"],
+        "rhs_ll_path": str(b_ll),
+        "rhs_fn_name": fn_b,
+        "rhs_ir_sha256": rhs_sha,
+        "target_triple": lhs_meta["target_triple"],
+        "data_layout": lhs_meta["data_layout"],
+        "calling_conv": lhs_meta["calling_conv"],
+        "bundle_dir": str(bdir),
+        "bundle_digest": bundle_digest,
+    }
+    doc = {"schema_version": 1, "entries": [entry]}
+    out_manifest.parent.mkdir(parents=True, exist_ok=True)
+    out_manifest.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return doc

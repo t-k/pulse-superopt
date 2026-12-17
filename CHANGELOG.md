@@ -5,6 +5,28 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-17
+
+### Added
+- **AArch64 `verify-asm` read-only constant-pool resolution & `tbl`/`ushr`/`cmlt`/`mvn` lifting** (`pulse_opt/asm_verify.py`):
+  - Resolves AArch64 `PAGE21`/`PAGEOFF12` (Mach-O) and `ADR_PREL_PG_HI21`/`LDST128_ABS_LO12_NC` (ELF) relocations targeting local symbols inside verified read-only constant sections (`__TEXT,__literal16`, `__TEXT,__const`, `.rodata`, `.rodata.cst16`, strictly rejecting `__DATA,__const` and reloc-bearing constant sections), tracks `adrp` results as typed constant-pool pointers, enforces exact 1-time consumption of all relocations, and binds resolved 16B constants into `raw_code_sha256`.
+  - Adds NEON `tbl.16b` (single-register table; out-of-range indices yield 0), `ushr.16b`, `cmlt.16b #0`, `cmle.16b #0`, and `mvn`/`not`, enabling `VERIFIED_ASM` on `pulse-superopt`'s own 2-nibble NEON TBL classifiers (e.g. Base64 / JSON).
+  - Adds `--ref-source` / `--ref-fn` to `pulse-opt verify-asm` so specs can be bound to a separate scalar reference implementation instead of self-probing, and adds symmetric Mach-O x86-64 frame-pointer (`push rbp; mov rbp, rsp; ...; pop rbp; ret`) support.
+- **GF(2) affine normal-form verifier & 3-way pipelined CRC32C (`pulse-opt verify-crc32c-3way`)** (`pulse_opt/gf2_verify.py`, `pulse_opt/compute_kernels.py`):
+  - Proves 3-way parallel pipelined `__crc32cd` + GF(2) combine equivalent to serial Castagnoli CRC32C across all $2^{32 + 8N}$ inputs in linear time (Apple M5 Max: **1.82x** at 4KB / **2.15x** at 16KB over 1-way 64-bit HW `__crc32cd`).
+  - Adds chained F\* LRAT-proved 64-bit `crc32c_u64` (`__crc32cw` x2 -> `__crc32cd`).
+- **Chain-of-evidence LLVM 22 PassPlugin manifest CLI (`pulse-opt emit-llvm-manifest`) & plugin hardening** (`pulse_opt/llvm_manifest.py`, `llvm_plugin/PulseSuperoptPass.cpp`):
+  - Replays the F\* LRAT bundle solver-free, proves `--source`/`--fn` matches bundle `a.ll`, and captures early-pipeline metadata via dedicated `PULSE_OPT_DUMP_LHS_FILE` (eliminating `#line` stderr spoofing).
+  - Hardens `PulseSuperoptPass` (v2.1.0) to preserve LHS function/hardening attributes (`branch-target-enforcement`, `sign-return-address`, stack-protector, visibility, section), enforce RHS `target-features` subset of LHS (SIGILL guard), and add `PULSE_OPT_STRICT=1` fail-loud mode.
+- **Head-to-head benchmarks vs strong hand-written baselines** (`benchmarks/strong_baselines/`):
+  - Added transparent ABBA/BAAB comparisons against Rust `memchr 2.7.4` (**1.09x / 1.06x WIN** at 4KB with 64B 4x16B NEON), `llama.cpp` ARM64 NEON / SDOT, `simdutf`-style 64B NEON (**0.99x TIE** at 4KB / **4.88x WIN** at 32B), and 64-bit HW `__crc32cd` (**1.00x TIE** 1-way / **1.82x–2.15x WIN** 3-way).
+
+### Fixed
+- **pulsetok DX & diagnostics** (`pulse_opt/cli.py`, `pulse_opt/repo_scan.py`):
+  - `pulse-opt suggest` now prints concise clang diagnostics + actionable hints (`suggest-span` / `-I`) with exit code `2` instead of a raw Python traceback on compile failure.
+  - `pulse-opt scan` auto-detects project include directories (`include`/`runtime`/`src`/`generated`), marks multi-arg signatures as `extraction_needed`, and notes short-run `bench-caller` verification.
+  - `pulse-opt replay` distinguishes same-OS/arch checker upgrades from cross-OS/arch differences, and `--prove-drift` reports `PERF DRIFT: X -> Y insns` warnings when instruction count increases.
+
 ## [2.0.0] - 2026-12-17
 
 ### Added

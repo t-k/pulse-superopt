@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""End-to-end verification suite for pulse-superopt v2.1.0 (Fable review hardening + 4 items):
+1. AArch64 verify-asm read-only constant-pool resolution (`adrp`+`ldr`+`tbl`+`ushr`),
+   `raw_code_sha256` constant binding, and fail-closed negative tests.
+2. GF(2) affine normal-form verifier for 3-way pipelined CRC32C (positive + 1-bit broken matrix).
+3. LLVM 22 PassPlugin hardening (LHS attr preservation, RHS target-features subset SIGILL guard,
+   PULSE_OPT_DUMP_LHS_FILE, PULSE_OPT_STRICT=1) + `emit-llvm-manifest` chain-of-evidence binding.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from pulse_opt.asm_verify import verify_asm_against_spec, verify_asm_from_source
+from pulse_opt.gf2_verify import crc32c_zero_operator, verify_crc32c_3way_gf2
+from pulse_opt.llvm_manifest import emit_llvm_manifest
+from pulse_opt.toolchain import load_toolchain
+
+
+def test_1_verify_asm_const_pool(tc) -> None:
+    ref_c = (
+        "#include <stdint.h>\n"
+        "uint32_t ref_b64_16(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) {\n"
+        "    uint8_t c = p[i];\n"
+        "    int ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 47 || c == 61;\n"
+        "    if (!ok) return 1U;\n"
+        "  }\n"
+        "  return 0U;\n"
+        "}\n"
+    )
+    lut_c = (
+        "#include <stdint.h>\n"
+        "#include <arm_neon.h>\n"
+        "uint32_t lut_b64_16(const uint8_t *p) {\n"
+        "  static const uint8_t lo_tbl[16] = {0x0B,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x07,0x15,0x17,0x13,0x17,0x15};\n"
+        "  static const uint8_t hi_tbl[16] = {0x01,0x01,0x02,0x04,0x08,0x10,0x08,0x10,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01};\n"
+        "  uint8x16_t v = vld1q_u8(p);\n"
+        "  uint8x16_t lo = vqtbl1q_u8(vld1q_u8(lo_tbl), vandq_u8(v, vdupq_n_u8(0x0F)));\n"
+        "  uint8x16_t hi = vqtbl1q_u8(vld1q_u8(hi_tbl), vshrq_n_u8(v, 4));\n"
+        "  return vmaxvq_u8(vandq_u8(lo, hi)) != 0;\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="popt-v21-lut-") as d:
+        td = Path(d)
+        (td / "ref.h").write_text(ref_c, encoding="utf-8")
+        (td / "lut.h").write_text(lut_c, encoding="utf-8")
+        (td / "lut_bad.h").write_text(lut_c.replace("0x0B,0x03", "0x0A,0x03"), encoding="utf-8")
+        r_ok = verify_asm_from_source(
+            source_path=td / "lut.h",
+            fn_name="lut_b64_16",
+            tc=tc,
+            width_bytes=16,
+            ref_source_path=td / "ref.h",
+            ref_fn_name="ref_b64_16",
+        )
+        assert r_ok.status == "VERIFIED_ASM", r_ok
+        r_bad = verify_asm_from_source(
+            source_path=td / "lut_bad.h",
+            fn_name="lut_b64_16",
+            tc=tc,
+            width_bytes=16,
+            ref_source_path=td / "ref.h",
+            ref_fn_name="ref_b64_16",
+        )
+        assert r_bad.status == "REFUTED_ASM", r_bad
+        assert r_ok.raw_code_sha256 != r_bad.raw_code_sha256
+
+    # Negative: adrp result used in arithmetic must fail closed
+    r_arith = verify_asm_against_spec(
+        disasm=["adrp x8, 0x0", "add x0, x8, #1", "ret"],
+        raw_code_sha256="0" * 64,
+        symbol="adrp_arith",
+        arch="aarch64",
+        width_bytes=16,
+        hit_set=set(),
+        kind="any_true",
+        const_pool_relocs={0: ("PAGE", "ro:lCPI0_0+0", bytes(16))},
+    )
+    assert r_arith.status == "UNSUPPORTED_ASM", r_arith
+
+    # Negative: multi-register tbl `{ v1, v2 }` must fail closed
+    r_mtbl = verify_asm_against_spec(
+        disasm=["ldr q0, [x0]", "movi.16b v1, #0", "movi.16b v2, #0", "tbl.16b v0, { v1, v2 }, v0", "ret"],
+        raw_code_sha256="0" * 64,
+        symbol="multi_tbl",
+        arch="aarch64",
+        width_bytes=16,
+        hit_set=set(),
+        kind="any_true",
+    )
+    assert r_mtbl.status == "UNSUPPORTED_ASM", r_mtbl
+    print("OK   v21/verify_asm_lut: 2-nibble NEON TBL VERIFIED_ASM + LUT tamper REFUTED_ASM + fail-closed negatives")
+
+
+def test_2_gf2_crc32c() -> None:
+    r_ok = verify_crc32c_3way_gf2(nbytes=512, stripe_bytes=128)
+    assert r_ok.verified and r_ok.status == "VERIFIED_GF2", r_ok
+    bad = list(crc32c_zero_operator(128))
+    bad[3] ^= 1
+    r_bad = verify_crc32c_3way_gf2(nbytes=512, stripe_bytes=128, mat_override=bad)
+    assert not r_bad.verified and r_bad.status == "REFUTED_GF2", r_bad
+    print(f"OK   v21/gf2_crc32c    : 3-way CRC32C VERIFIED_GF2 (2^{r_ok.input_bits_proved} inputs) + 1-bit break REFUTED_GF2")
+
+
+def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
+    llvm_cfg = tc.clang.parent / "llvm-config"
+    clangxx = tc.clang.parent / "clang++"
+    if not (llvm_cfg.is_file() and clangxx.is_file()):
+        print("SKIP v21/llvm_manifest : llvm-config/clang++ not found")
+        return
+    inc_dir = subprocess.run([str(llvm_cfg), "--includedir"], capture_output=True, text=True, check=True).stdout.strip()
+    with tempfile.TemporaryDirectory(prefix="popt-v21-llvm-") as d:
+        td = Path(d)
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        plugin = td / f"libPulseSuperoptPass{ext}"
+        build_cmd = [str(clangxx)]
+        if tc.sdk_path:
+            build_cmd.extend(["-isysroot", tc.sdk_path])
+        build_cmd.extend(["-std=c++17", "-fno-rtti", "-shared"])
+        if sys.platform == "darwin":
+            build_cmd.extend(["-undefined", "dynamic_lookup"])
+        build_cmd.extend(["-isystem", inc_dir, str(ROOT / "llvm_plugin" / "PulseSuperoptPass.cpp"), "-o", str(plugin)])
+        subprocess.run(build_cmd, check=True)
+
+        # Build a real F* LRAT proof bundle for `ascii16_fn`
+        kern_h = td / "kernels.h"
+        kern_h.write_text(
+            "#include <stdint.h>\n"
+            "uint32_t ascii16_fn(const uint8_t *p) {\n"
+            "  for (int i = 0; i < 16; i++) if (p[i] >= 128) return 1U;\n"
+            "  return 0U;\n"
+            "}\n"
+            "uint32_t other_fn(const uint8_t *p) {\n"
+            "  for (int i = 0; i < 16; i++) if (p[i] >= 64) return 1U;\n"
+            "  return 0U;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        src_c = td / "app.c"
+        src_c.write_text(
+            '#include <stdio.h>\n#include "kernels.h"\n'
+            'int main(void){uint8_t a[16]="0123456789abcdef",b[16]="0123456789abcde\\x80";'
+            'printf("%u %u\\n",ascii16_fn(a),ascii16_fn(b));return 0;}\n',
+            encoding="utf-8",
+        )
+        sug_out = td / "sug"
+        rs = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "pulse-opt"),
+                "suggest",
+                str(kern_h),
+                "--fn",
+                "ascii16_fn",
+                "--evidence",
+                "user-asserted",
+                "--max-verify",
+                "1",
+                "--out",
+                str(sug_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        bundles = sorted(p for p in sug_out.iterdir() if p.is_dir() and p.name.startswith("bundle_"))
+        assert bundles, rs.stdout + rs.stderr
+        bdir = bundles[0]
+
+        # 1. Valid chain-of-evidence manifest creation & PassPlugin application (matching target CPU)
+        cpu_flags = [f"-mcpu={tc.cpu}"] if tc.arch == "aarch64" else [f"-march={tc.cpu}"]
+        man_p = td / "manifest.json"
+        doc = emit_llvm_manifest(
+            bundle_dir=bdir,
+            source_path=src_c,
+            fn_name="ascii16_fn",
+            plugin_path=plugin,
+            out_manifest=man_p,
+            tc=tc,
+            include_dirs=[td],
+            extra_cflags=cpu_flags,
+        )
+        assert doc["schema_version"] == 1 and len(doc["entries"]) == 1
+        r_apply = subprocess.run(
+            tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", str(src_c), "-o", str(td / "app_opt")],
+            env={**os.environ, "PULSE_OPT_MANIFEST": str(man_p), "PULSE_OPT_STRICT": "1"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "APPLIED verified replacement for ascii16_fn" in r_apply.stderr, r_apply.stderr
+        assert subprocess.run([str(td / "app_opt")], capture_output=True, text=True, check=True).stdout.strip() == "0 1"
+
+        # 2. SIGILL guard: applying an apple-m5 RHS to a lower-baseline build (without -mcpu=apple-m5) MUST be rejected!
+        man_low = td / "manifest_low.json"
+        emit_llvm_manifest(
+            bundle_dir=bdir,
+            source_path=src_c,
+            fn_name="ascii16_fn",
+            plugin_path=plugin,
+            out_manifest=man_low,
+            tc=tc,
+            include_dirs=[td],
+        )
+        r_sigill = subprocess.run(
+            tc.clang_host_flags() + ["-O3", f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(src_c), "-o", str(td / "low.o")],
+            env={**os.environ, "PULSE_OPT_MANIFEST": str(man_low), "PULSE_OPT_STRICT": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_sigill.returncode != 0 and "SIGILL guard" in r_sigill.stderr, r_sigill.stderr
+
+        # 3. Wrong function (`other_fn`) MUST be rejected by emit_llvm_manifest (LHS source drift!)
+        try:
+            emit_llvm_manifest(
+                bundle_dir=bdir,
+                source_path=src_c,
+                fn_name="other_fn",
+                plugin_path=plugin,
+                out_manifest=td / "bad_man.json",
+                tc=tc,
+                include_dirs=[td],
+                extra_cflags=cpu_flags,
+            )
+            raise AssertionError("emit_llvm_manifest should have rejected mismatched function `other_fn`")
+        except ValueError as exc:
+            assert "LHS source drift" in str(exc), exc
+
+        # 4. PULSE_OPT_STRICT=1 MUST fail compilation when manifest hash mismatches
+        bad_doc = json.loads(man_p.read_text(encoding="utf-8"))
+        bad_doc["entries"][0]["lhs_ir_sha256"] = "0" * 64
+        bad_man = td / "strict_fail.json"
+        bad_man.write_text(json.dumps(bad_doc), encoding="utf-8")
+        r_strict = subprocess.run(
+            tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(src_c), "-o", str(td / "fail.o")],
+            env={**os.environ, "PULSE_OPT_MANIFEST": str(bad_man), "PULSE_OPT_STRICT": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_strict.returncode != 0 and "PULSE_OPT_STRICT=1" in r_strict.stderr, r_strict.stderr
+    print("OK   v21/llvm_manifest : chain-of-evidence manifest + PassPlugin strict/attr-preserved E2E passed")
+
+
+def main() -> int:
+    tc = load_toolchain()
+    test_1_verify_asm_const_pool(tc)
+    test_2_gf2_crc32c()
+    test_3_llvm_manifest_and_plugin_hardening(tc)
+    print("PASS test_v21_evidence: all v2.1.0 evidence-chain & verification tests passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

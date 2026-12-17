@@ -29,6 +29,8 @@
 #else
 #include "llvm/Passes/PassPlugin.h"
 #endif
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
@@ -37,6 +39,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -135,6 +138,31 @@ static bool hasExternalDependency(const Function &F) {
   return false;
 }
 
+static std::set<std::string> extractEnabledTargetFeatures(const Function &F) {
+  std::set<std::string> feats;
+  if (!F.hasFnAttribute("target-features"))
+    return feats;
+  StringRef raw = F.getFnAttribute("target-features").getValueAsString();
+  SmallVector<StringRef, 32> parts;
+  raw.split(parts, ',', -1, /*KeepEmpty=*/false);
+  for (StringRef p : parts) {
+    p = p.trim();
+    if (p.starts_with("+"))
+      feats.insert(p.str());
+  }
+  return feats;
+}
+
+static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
+  auto lhsFeats = extractEnabledTargetFeatures(LhsF);
+  auto rhsFeats = extractEnabledTargetFeatures(RhsF);
+  for (const auto &f : rhsFeats) {
+    if (lhsFeats.find(f) == lhsFeats.end())
+      return false;
+  }
+  return true;
+}
+
 static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries) {
   auto bufOrErr = MemoryBuffer::getFile(path);
   if (!bufOrErr) {
@@ -150,6 +178,13 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries) {
   const auto *root = parsed->getAsObject();
   if (!root)
     return false;
+  if (auto sv = root->getInteger("schema_version")) {
+    if (*sv != 1) {
+      errs() << "[pulse-superopt-pass] unsupported manifest schema_version: "
+             << *sv << "\n";
+      return false;
+    }
+  }
   const auto *arr = root->getArray("entries");
   if (!arr)
     return false;
@@ -261,10 +296,11 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     Err.print("pulse-superopt-pass", errs());
     return false;
   }
-  if (RhsMod->getTargetTriple().str() != E.target_triple ||
-      RhsMod->getDataLayoutStr() != E.data_layout) {
+  if (RhsMod->getDataLayoutStr() != E.data_layout ||
+      RhsMod->getTargetTriple().getArch() != M.getTargetTriple().getArch() ||
+      RhsMod->getTargetTriple().getOS() != M.getTargetTriple().getOS()) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
-           << ": RHS module target_triple/data_layout mismatch\n";
+           << ": RHS module arch/OS/data_layout mismatch\n";
     return false;
   }
   Function *RhsF = RhsMod->getFunction(E.rhs_fn_name);
@@ -283,6 +319,11 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       !abiSignZeroExtMatch(TargetF, *RhsF)) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
            << ": RHS FunctionType/CallingConv/ABI ext attribute mismatch\n";
+    return false;
+  }
+  if (!rhsFeaturesSubsetOfLhs(TargetF, *RhsF)) {
+    errs() << "[pulse-superopt-pass] reject " << E.fn_name
+           << ": RHS requires target-features not enabled on LHS (SIGILL guard)\n";
     return false;
   }
   if (verifyFunction(*RhsF, &errs())) {
@@ -326,7 +367,15 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     return false;
   }
 
-  // 5. Commit verified staged body into TargetF (only now touch M).
+  // 5. Commit verified staged body into TargetF while PRESERVING LHS function
+  // attributes (hardening attrs like branch-target-enforcement, sign-return-address,
+  // stack-protector, target-features), visibility, section, linkage, and dso_local.
+  const AttributeList savedAttrs = TargetF.getAttributes();
+  const GlobalValue::LinkageTypes savedLinkage = TargetF.getLinkage();
+  const GlobalValue::VisibilityTypes savedVis = TargetF.getVisibility();
+  const bool savedDsoLocal = TargetF.isDSOLocal();
+  const std::string savedSection = TargetF.getSection().str();
+
   ValueToValueMapTy CommitMap;
   for (Instruction &I : instructions(*StagedF)) {
     if (auto *CB = dyn_cast<CallBase>(&I)) {
@@ -346,6 +395,12 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
   SmallVector<ReturnInst *, 8> CommitReturns;
   CloneFunctionInto(&TargetF, StagedF, CommitMap,
                     CloneFunctionChangeType::DifferentModule, CommitReturns);
+  TargetF.setAttributes(savedAttrs);
+  TargetF.setLinkage(savedLinkage);
+  TargetF.setVisibility(savedVis);
+  TargetF.setDSOLocal(savedDsoLocal);
+  if (!savedSection.empty())
+    TargetF.setSection(savedSection);
 
   errs() << "[pulse-superopt-pass] APPLIED verified replacement for "
          << E.fn_name << " (lhs=" << actualLhsSha.substr(0, 12)
@@ -356,8 +411,34 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
 class PulseSuperoptPass : public PassInfoMixin<PulseSuperoptPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
-    // Optional helper mode to emit exact early-pipeline LHS IR hash for manifest creation
-    if (const char *dumpFn = std::getenv("PULSE_OPT_DUMP_LHS_HASH")) {
+    // Dedicated file output for early-pipeline LHS metadata (immune to `#line` stderr spoofing)
+    if (const char *dumpFile = std::getenv("PULSE_OPT_DUMP_LHS_FILE")) {
+      if (dumpFile[0] != '\0') {
+        const char *filterFn = std::getenv("PULSE_OPT_DUMP_LHS_HASH");
+        StringRef target = (filterFn && filterFn[0] != '\0') ? StringRef(filterFn) : StringRef("*");
+        json::Array arr;
+        for (Function &F : M) {
+          if (F.isDeclaration())
+            continue;
+          if (target == "*" || F.getName() == target) {
+            std::string ir = serializeFunctionIR(F);
+            json::Object info;
+            info["fn_name"] = F.getName().str();
+            info["lhs_ir_sha256"] = sha256Hex(ir);
+            info["target_triple"] = M.getTargetTriple().str();
+            info["data_layout"] = M.getDataLayoutStr();
+            info["calling_conv"] = static_cast<int64_t>(F.getCallingConv());
+            arr.push_back(std::move(info));
+          }
+        }
+        std::error_code EC;
+        raw_fd_ostream out(dumpFile, EC, sys::fs::OF_Text);
+        if (!EC) {
+          out << json::Value(std::move(arr)) << "\n";
+          out.flush();
+        }
+      }
+    } else if (const char *dumpFn = std::getenv("PULSE_OPT_DUMP_LHS_HASH")) {
       StringRef target(dumpFn);
       for (Function &F : M) {
         if (F.isDeclaration())
@@ -380,15 +461,24 @@ public:
     if (!manifestPath || manifestPath[0] == '\0')
       return PreservedAnalyses::all();
 
+    const char *strictEnv = std::getenv("PULSE_OPT_STRICT");
+    const bool strictMode = (strictEnv && StringRef(strictEnv) == "1");
+
     std::vector<ManifestEntry> entries;
-    if (!loadManifest(manifestPath, entries) || entries.empty())
+    if (!loadManifest(manifestPath, entries) || entries.empty()) {
+      if (strictMode)
+        report_fatal_error("[pulse-superopt-pass] PULSE_OPT_STRICT=1: failed to load manifest");
       return PreservedAnalyses::all();
+    }
 
     bool changed = false;
     for (const auto &E : entries) {
       if (Function *F = M.getFunction(E.fn_name)) {
-        if (replaceFunctionBodyVerified(M, *F, E))
+        if (replaceFunctionBodyVerified(M, *F, E)) {
           changed = true;
+        } else if (strictMode) {
+          report_fatal_error(Twine("[pulse-superopt-pass] PULSE_OPT_STRICT=1: rejected replacement for ") + E.fn_name);
+        }
       }
     }
     return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
@@ -401,7 +491,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
   return {
       LLVM_PLUGIN_API_VERSION,
       "PulseSuperoptPass",
-      "2.0.0",
+      "2.1.0",
       [](PassBuilder &PB) {
         // Hook BEFORE inlining so replacements propagate into all callers
         // (normal, always_inline, and noinline functions alike).

@@ -22,9 +22,11 @@ from .checker_setup import inspect_checker_root, setup_checkers
 from .compute_kernels import COMPUTE_KERNELS, verify_compute_kernel
 from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
 from .fuse_scans import fuse_byte_scans, fuse_masks
+from .gf2_verify import render_crc32c_3way_arm64_c, verify_crc32c_3way_gf2
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .guarded_opt import synthesize_guarded_opt
 from .ir_pipeline import USE_SITE_EXPRESSIONS, KernelArtifact, compare_artifacts, compile_kernel, validate_c_identifier
+from .llvm_manifest import emit_llvm_manifest
 from .k2_store import (
     _prove_conditional_expr_pair,
     classify_hit_set,
@@ -2252,6 +2254,62 @@ def cmd_compute_verify(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+def cmd_emit_llvm_manifest(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        doc = emit_llvm_manifest(
+            bundle_dir=Path(args.bundle),
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            plugin_path=Path(args.plugin),
+            out_manifest=Path(args.out),
+            tc=tc,
+            include_dirs=inc_dirs,
+            extra_cflags=list(args.flag or []),
+            use_site=args.use_site,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps(doc, indent=2))
+    else:
+        e = doc["entries"][0]
+        print(
+            f"emit-llvm-manifest: OK -> {args.out} "
+            f"(fn={e['fn_name']} lhs={e['lhs_ir_sha256'][:12]} rhs={e['rhs_ir_sha256'][:12]} "
+            f"bundle={e['bundle_digest'][:12]})"
+        )
+    return 0
+
+
+def cmd_verify_crc32c_3way(args: argparse.Namespace) -> int:
+    res = verify_crc32c_3way_gf2(nbytes=args.bytes, stripe_bytes=args.stripe)
+    c_out = None
+    if res.verified and args.emit_c:
+        p = Path(args.emit_c)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(render_crc32c_3way_arm64_c(args.stripe), encoding="utf-8")
+        c_out = str(p)
+    d = {
+        "schema": "popt-gf2-verify-v1",
+        "status": res.status,
+        "verified": res.verified,
+        "nbytes": res.nbytes,
+        "stripe_bytes": res.stripe_bytes,
+        "input_bits_proved": res.input_bits_proved,
+        "basis_vectors_checked": res.basis_vectors_checked,
+        "detail": res.detail,
+        "emitted_c": c_out,
+    }
+    if args.json:
+        print(json.dumps(d, indent=2))
+    else:
+        print(f"verify-crc32c-3way ({res.nbytes}B, stripe={res.stripe_bytes}B): {res.status} — {res.detail}")
+    return 0 if res.verified else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pulse-opt", description="Formally verified targeted superoptimizer")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -2741,6 +2799,30 @@ def main(argv: list[str] | None = None) -> int:
     p_cv.add_argument("--out", default=None, help="Optional directory to emit verified proof bundles")
     p_cv.add_argument("--json", action="store_true")
 
+    p_elm = sub.add_parser(
+        "emit-llvm-manifest",
+        help="Verify proof bundle + LHS binding and emit a fail-closed LLVM 22 PassPlugin manifest",
+    )
+    p_elm.add_argument("--bundle", required=True, help="Verified F* LRAT proof bundle directory")
+    p_elm.add_argument("--source", required=True, help="C source file containing target LHS function")
+    p_elm.add_argument("--fn", required=True, help="Target LHS function name")
+    p_elm.add_argument("--plugin", required=True, help="Path to built libPulseSuperoptPass.dylib/.so")
+    p_elm.add_argument("--out", required=True, help="Output manifest JSON path")
+    p_elm.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
+    p_elm.add_argument("-I", "--include", action="append", default=[])
+    p_elm.add_argument("--flag", action="append", default=[], help="Extra compiler flag (repeatable)")
+    p_elm.add_argument("--cpu", default=None)
+    p_elm.add_argument("--json", action="store_true")
+
+    p_gf2 = sub.add_parser(
+        "verify-crc32c-3way",
+        help="Prove 3-way pipelined CRC32C equivalence via GF(2) affine normal form (and optionally emit ARM64 C)",
+    )
+    p_gf2.add_argument("--bytes", type=int, default=1024, help="Message length in bytes to prove over all 2^(32+8*N) inputs")
+    p_gf2.add_argument("--stripe", type=int, default=256, help="Per-stream stripe size in bytes")
+    p_gf2.add_argument("--emit-c", default=None, help="Optional path to write proved ARM64 3-way __crc32cd C kernel")
+    p_gf2.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "inspect":
@@ -2811,6 +2893,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_supercode(args)
         if args.cmd == "compute-verify":
             return cmd_compute_verify(args)
+        if args.cmd == "emit-llvm-manifest":
+            return cmd_emit_llvm_manifest(args)
+        if args.cmd == "verify-crc32c-3way":
+            return cmd_verify_crc32c_3way(args)
         return cmd_replay(args)
     except ToolchainError as exc:
         print(f"error: {exc}", file=sys.stderr)

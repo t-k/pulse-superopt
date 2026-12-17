@@ -52,39 +52,109 @@ class AsmVerifyResult:
         return asdict(self)
 
 
-def _extract_strict_aarch64_disasm(objdump: Path, obj_path: Path, sym_name: str) -> tuple[list[str], str]:
+_ALLOWED_AARCH64_PAGE_RELOCS = frozenset({"ARM64_RELOC_PAGE21", "R_AARCH64_ADR_PREL_PG_HI21"})
+_ALLOWED_AARCH64_OFF_RELOCS = frozenset({"ARM64_RELOC_PAGEOFF12", "R_AARCH64_LDST128_ABS_LO12_NC"})
+_ALLOWED_AARCH64_RO_SECTIONS_MACHO = frozenset({"__TEXT,__literal16", "__TEXT,__const"})
+
+
+def _is_allowed_ro_section(sec_name: str, is_elf: bool) -> bool:
+    if is_elf:
+        return sec_name in (".rodata", ".rodata.cst16") or sec_name.startswith(".rodata.cst16.")
+    return sec_name in _ALLOWED_AARCH64_RO_SECTIONS_MACHO
+
+
+def _extract_section_bytes(objdump: Path, obj_path: Path, sec_name: str, is_elf: bool) -> tuple[int, bytes]:
+    """Read raw section start address and bytes via `llvm-objdump -s --section=...`."""
+    query_sec = sec_name if is_elf else sec_name.split(",", 1)[-1]
+    res = subprocess.run(
+        [str(objdump), "-s", f"--section={query_sec}", str(obj_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise UnsupportedAsmInsn(f"failed to dump read-only section {sec_name!r}: {res.stderr.strip()[:160]}")
+    sec_start: int | None = None
+    expected_addr: int | None = None
+    buf = bytearray()
+    in_sec = False
+    for line in res.stdout.splitlines():
+        if line.startswith("Contents of section "):
+            in_sec = query_sec in line
+            continue
+        if not in_sec:
+            continue
+        m = re.match(r"^\s*([0-9a-fA-F]+)\s+((?:[0-9a-fA-F]{2,8}\s+){1,4})", line)
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        hex_chunk = "".join(m.group(2).split())
+        if len(hex_chunk) % 2 != 0:
+            raise UnsupportedAsmInsn(f"malformed hex dump in section {sec_name!r}")
+        chunk_bytes = bytes.fromhex(hex_chunk)
+        if sec_start is None:
+            sec_start = addr
+        elif expected_addr is not None and addr != expected_addr:
+            raise UnsupportedAsmInsn(f"non-contiguous dump in section {sec_name!r}: 0x{expected_addr:x} -> 0x{addr:x}")
+        expected_addr = addr + len(chunk_bytes)
+        buf.extend(chunk_bytes)
+    if sec_start is None or not buf:
+        raise UnsupportedAsmInsn(f"empty or missing read-only section {sec_name!r}")
+    return sec_start, bytes(buf)
+
+
+def _extract_strict_aarch64_disasm(
+    objdump: Path, obj_path: Path, sym_name: str
+) -> tuple[list[str], str, dict[int, tuple[str, str, bytes]]]:
     """Proof-grade strict AArch64 disassembly extractor for a single symbol.
 
     Fail-closed guarantees:
-    - Rejects any unresolved relocations in the object file (`llvm-objdump -r`).
+    - Rejects any relocations except strictly verified AArch64 PAGE21/PAGEOFF12 (or ELF HI21/LO12)
+      targeting local symbols inside read-only constant sections (`__TEXT,__literal16`,
+      `__TEXT,__const`, `.rodata`, `.rodata.cst16`) that themselves have zero relocations.
     - Rejects any unparsed instruction/data line inside the target symbol body.
     - Verifies every AArch64 instruction is 4 bytes and addresses are strictly contiguous.
-    - Returns `(normalized_disasm, raw_code_sha256)` over the raw instruction bytes.
+    - Returns `(normalized_disasm, raw_code_sha256, const_pool_relocs)` where `raw_code_sha256`
+      binds BOTH the raw instruction bytes AND all resolved relocation records + 16B constants.
     """
-    # 1. Fail-closed relocation check: code section (`.text` / `__text`) must have zero relocations
-    rel = subprocess.run([str(objdump), "-r", str(obj_path)], capture_output=True, text=True, check=False)
-    if rel.returncode != 0:
-        raise UnsupportedAsmInsn(f"failed to inspect relocations in {obj_path}: {rel.stderr.strip()[:200]}")
-    in_code_reloc_sec = False
-    for rline in rel.stdout.splitlines():
-        rs = rline.strip()
-        m_sec = re.match(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:", rs)
-        if m_sec:
-            sec_name = m_sec.group(1)
-            in_code_reloc_sec = sec_name in ("__text", ".text") or sec_name.startswith(".text.")
-            continue
-        if in_code_reloc_sec and re.match(r"^[0-9a-fA-F]+\s+[A-Z0-9_]+\s+", rs):
-            raise UnsupportedAsmInsn(f"unresolved code relocation in {obj_path.name} (not supported by verify-asm): {rs}")
-
-    # 2. Determine exact symbol name from object format magic bytes (no cross-format fallback!)
     magic = obj_path.read_bytes()[:4]
     if magic == b"\x7fELF":
+        is_elf = True
         target_sym = sym_name
     elif magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce"):
+        is_elf = False
         target_sym = f"_{sym_name}"
     else:
         raise UnsupportedAsmInsn(f"unsupported object file format magic {magic.hex()!r} for {obj_path.name}")
 
+    # 1. Inspect ALL relocations across all sections
+    rel = subprocess.run([str(objdump), "-r", str(obj_path)], capture_output=True, text=True, check=False)
+    if rel.returncode != 0:
+        raise UnsupportedAsmInsn(f"failed to inspect relocations in {obj_path}: {rel.stderr.strip()[:200]}")
+    code_relocs_by_addr: dict[int, tuple[str, str]] = {}
+    cur_sec = ""
+    for rline in rel.stdout.splitlines():
+        rs = rline.strip()
+        m_sec = re.match(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:", rs)
+        if m_sec:
+            cur_sec = m_sec.group(1)
+            continue
+        m_rel = re.match(r"^([0-9a-fA-F]+)\s+([A-Z0-9_]+)\s+(.+)$", rs)
+        if not m_rel:
+            continue
+        r_addr = int(m_rel.group(1), 16)
+        r_type = m_rel.group(2)
+        r_target = m_rel.group(3).strip()
+        if _is_allowed_ro_section(cur_sec, is_elf) or cur_sec in ("__literal16", "__const"):
+            raise UnsupportedAsmInsn(f"read-only constant section {cur_sec!r} contains relocation: {rs}")
+        if cur_sec in ("__text", ".text") or cur_sec.startswith(".text."):
+            if r_type not in _ALLOWED_AARCH64_PAGE_RELOCS and r_type not in _ALLOWED_AARCH64_OFF_RELOCS:
+                raise UnsupportedAsmInsn(f"unresolved code relocation in {obj_path.name} (not supported by verify-asm): {rs}")
+            if r_addr in code_relocs_by_addr:
+                raise UnsupportedAsmInsn(f"multiple relocations at code address 0x{r_addr:x}: {rs}")
+            code_relocs_by_addr[r_addr] = (r_type, r_target)
+
+    # 2. Disassemble target symbol strictly
     res = subprocess.run(
         [str(objdump), "-d", f"--disassemble-symbols={target_sym}", str(obj_path)],
         capture_output=True,
@@ -103,6 +173,7 @@ def _extract_strict_aarch64_disasm(objdump: Path, obj_path: Path, sym_name: str)
     sym_start_addr: int | None = None
     prev_addr: int | None = None
     disasm: list[str] = []
+    insn_addrs: list[int] = []
     raw_bytes = bytearray()
 
     for line in out_txt.splitlines():
@@ -139,14 +210,74 @@ def _extract_strict_aarch64_disasm(objdump: Path, obj_path: Path, sym_name: str)
                 f"non-contiguous AArch64 instruction address in {target_sym!r}: 0x{prev_addr:x} -> 0x{addr:x}"
             )
         prev_addr = addr
-        # AArch64 instruction words are stored in little-endian byte order.
         raw_bytes.extend(int(word_hex, 16).to_bytes(4, "little"))
+        insn_addrs.append(addr)
         disasm.append(body_norm)
 
     if not disasm:
         raise UnsupportedAsmInsn(f"symbol {target_sym!r} not found or empty in {obj_path.name}")
 
-    return disasm, hashlib.sha256(bytes(raw_bytes)).hexdigest()
+    # 3. Resolve constant-pool relocations belonging to this symbol body
+    const_pool_relocs: dict[int, tuple[str, str, bytes]] = {}
+    sym_reloc_addrs = [a for a in insn_addrs if a in code_relocs_by_addr]
+    if sym_reloc_addrs:
+        # Parse symbol table (`llvm-objdump -t`) to enforce local binding + read-only section
+        st_res = subprocess.run([str(objdump), "-t", str(obj_path)], capture_output=True, text=True, check=False)
+        if st_res.returncode != 0:
+            raise UnsupportedAsmInsn(f"failed to read symbol table for {obj_path.name}")
+        local_ro_syms: dict[str, tuple[str, int]] = {}
+        for sline in st_res.stdout.splitlines():
+            # Format: `0000000000000040 l     O __TEXT,__literal16 lCPI0_0`
+            # or ELF: `0000000000000000 l    d  .rodata.cst16 0000000000000000 .rodata.cst16`
+            ms = re.match(r"^([0-9a-fA-F]+)\s+([lgwu! ])\s+[A-Za-z0-9 ]*\s+(\S+)\s+(?:[0-9a-fA-F]+\s+)?(\S+)$", sline)
+            if not ms:
+                continue
+            s_addr = int(ms.group(1), 16)
+            s_bind = ms.group(2)
+            s_sec = ms.group(3)
+            s_name = ms.group(4)
+            if s_bind == "l" and _is_allowed_ro_section(s_sec, is_elf):
+                local_ro_syms[s_name] = (s_sec, s_addr)
+
+        sec_cache: dict[str, tuple[int, bytes]] = {}
+        addr_to_idx = {a: idx for idx, a in enumerate(insn_addrs)}
+        for r_addr in sym_reloc_addrs:
+            r_type, r_target = code_relocs_by_addr[r_addr]
+            # Parse optional `+0xNN` addend (ELF section+addend form)
+            m_add = re.match(r"^([^\s+]+)(?:\+(0x[0-9a-fA-F]+|[0-9]+))?$", r_target)
+            if not m_add:
+                raise UnsupportedAsmInsn(f"unsupported relocation target syntax: {r_target!r}")
+            t_sym = m_add.group(1)
+            addend = int(m_add.group(2), 0) if m_add.group(2) else 0
+            if t_sym in local_ro_syms:
+                t_sec, t_sym_addr = local_ro_syms[t_sym]
+            elif is_elf and _is_allowed_ro_section(t_sym, is_elf):
+                t_sec, t_sym_addr = t_sym, 0
+            else:
+                raise UnsupportedAsmInsn(
+                    f"relocation target {r_target!r} is not a local symbol in an allowed read-only constant section"
+                )
+            if t_sec not in sec_cache:
+                sec_cache[t_sec] = _extract_section_bytes(objdump, obj_path, t_sec, is_elf)
+            sec_start, sec_bytes = sec_cache[t_sec]
+            off = (t_sym_addr + addend) - sec_start
+            if off < 0 or off + 16 > len(sec_bytes):
+                raise UnsupportedAsmInsn(
+                    f"constant-pool target {r_target!r} offset {off}..{off + 16} out of bounds for {t_sec!r} ({len(sec_bytes)}B)"
+                )
+            c16 = sec_bytes[off : off + 16]
+            kind_tag = "PAGE" if r_type in _ALLOWED_AARCH64_PAGE_RELOCS else "PAGEOFF"
+            const_pool_relocs[addr_to_idx[r_addr]] = (kind_tag, f"{t_sec}:{t_sym}+{addend}", c16)
+
+    # Bind raw_code_sha256 to BOTH raw instruction bytes AND resolved constant-pool relocations + 16B values
+    hasher = hashlib.sha256(bytes(raw_bytes))
+    if const_pool_relocs:
+        hasher.update(b"\x00RELOCS\x00")
+        for idx in sorted(const_pool_relocs):
+            ktag, tkey, c16 = const_pool_relocs[idx]
+            hasher.update(f"{idx}:{ktag}:{tkey}:".encode("utf-8"))
+            hasher.update(c16)
+    return disasm, hasher.hexdigest(), const_pool_relocs
 
 
 def _reg_info(tok: str) -> tuple[str, int] | None:
@@ -286,7 +417,11 @@ def _rbit_bv_expr(x: str, width: int) -> str:
     return expr
 
 
-def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str], str]:
+def lift_aarch64_to_smt2(
+    disasm: list[str],
+    width_bytes: int,
+    const_pool_relocs: dict[int, tuple[str, str, bytes]] | None = None,
+) -> tuple[list[str], str]:
     """Symbolically execute straight-line AArch64 disassembly into QF_BV SMT2 definitions.
 
     Fail-closed invariants:
@@ -333,7 +468,7 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
         if cname not in regs:
             raise UnsupportedAsmInsn(f"read of uninitialized register {tok!r}")
         val64 = regs[cname]
-        if val64 == "base_ptr":
+        if val64 == "base_ptr" or val64.startswith("const_ptr:"):
             raise UnsupportedAsmInsn(f"pointer register {tok!r} used in non-address context")
         if w == 64:
             return (val64, 64)
@@ -450,8 +585,10 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             return f"(and (not {flag_z}) (= {flag_n} {flag_v}))" if c == "gt" else f"(or {flag_z} (not (= {flag_n} {flag_v})))"
         raise UnsupportedAsmInsn(f"unsupported condition code: {cond!r}")
 
+    reloc_map = const_pool_relocs or {}
+    consumed_relocs: set[int] = set()
     saw_ret = False
-    for raw_line in disasm:
+    for insn_idx, raw_line in enumerate(disasm):
         line = raw_line.strip()
         if not line:
             continue
@@ -466,6 +603,16 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             break
         elif op == "nop" and not ops:
             continue
+        elif op == "adrp" and len(ops) == 2:
+            ri = _reg_info(ops[0])
+            if ri is None or ri[1] != 64 or ri[0] == "zr" or ri[0] in _CALLEE_SAVED_REGS:
+                raise UnsupportedAsmInsn(f"unsupported adrp destination register: {line}")
+            rel_entry = reloc_map.get(insn_idx)
+            if rel_entry is None or rel_entry[0] != "PAGE":
+                raise UnsupportedAsmInsn(f"adrp without verified read-only PAGE relocation: {line}")
+            regs[ri[0]] = f"const_ptr:{rel_entry[1]}"
+            consumed_relocs.add(insn_idx)
+            continue
         elif op == "ldp" and len(ops) == 3:
             off = parse_addr(ops[2])
             i1 = _reg_info(ops[0])
@@ -479,13 +626,29 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             write_reg(ops[0], e1, i1[1])
             write_reg(ops[1], e2, i2[1])
         elif op == "ldr" and len(ops) == 2:
+            v1 = _vreg_info(ops[0])
+            # Check if this is a verified 16B constant-pool load: `ldr qM, [xN]` / `ldr qM, [xN, #0]`
+            m_cp = re.fullmatch(r"\[\s*(x\d+)\s*(?:,\s*#0x0|,\s*#0)?\s*\]", ops[1].strip().lower())
+            if v1 is not None and v1[1] == 128 and m_cp and insn_idx in reloc_map:
+                base_r = m_cp.group(1)
+                rel_entry = reloc_map[insn_idx]
+                if rel_entry[0] != "PAGEOFF":
+                    raise UnsupportedAsmInsn(f"constant-pool ldr requires PAGEOFF relocation: {line}")
+                expected_ptr = f"const_ptr:{rel_entry[1]}"
+                if regs.get(base_r) != expected_ptr:
+                    raise UnsupportedAsmInsn(
+                        f"constant-pool ldr base {base_r} ({regs.get(base_r)!r}) does not match relocation target {rel_entry[1]!r}"
+                    )
+                c16_val = int.from_bytes(rel_entry[2], "little")
+                write_vreg(ops[0], _bv_const(c16_val, 128), 128)
+                consumed_relocs.add(insn_idx)
+                continue
             off = parse_addr(ops[1])
             i1 = _reg_info(ops[0])
             if i1 is not None:
                 nb = i1[1] // 8
                 write_reg(ops[0], _mem_bytes_expr(byte_vars, off, nb), i1[1])
             else:
-                v1 = _vreg_info(ops[0])
                 if v1 is None:
                     raise UnsupportedAsmInsn(f"unsupported ldr register: {line}")
                 nb = v1[1] // 8
@@ -704,6 +867,34 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
                         cond = f"(not (= (bvand {la} {lb}) (_ bv0 8)))"
                     lanes.append(f"(ite {cond} (_ bv255 8) (_ bv0 8))")
                 write_vreg(ops[0], _concat_lanes_le(lanes), 128)
+            elif nop == "ushr" and arr == "16b" and len(ops) == 3 and ops[2].strip().startswith("#"):
+                _check_arr(ops[0], "16b")
+                _check_arr(ops[1], "16b")
+                sh = _parse_imm(ops[2])
+                if not (1 <= sh <= 8):
+                    raise UnsupportedAsmInsn(f"invalid ushr.16b shift #{sh}: {line}")
+                va, _ = read_vreg(ops[1])
+                lanes = [f"(bvlshr {_lane_extract(va, i, 8)} (_ bv{sh} 8))" for i in range(16)]
+                write_vreg(ops[0], _concat_lanes_le(lanes), 128)
+            elif nop == "tbl" and arr == "16b" and len(ops) == 3:
+                _check_arr(ops[0], "16b")
+                _check_arr(ops[2], "16b")
+                # Strictly single-register table `{ vN }` or `{ vN.16b }` (reject multi-register tables!)
+                m_tbl = re.fullmatch(r"\{\s*(v\d+)(?:\.16b)?\s*\}", ops[1].strip().lower())
+                if not m_tbl:
+                    raise UnsupportedAsmInsn(f"unsupported tbl table operand (single 16B register required): {line}")
+                vtbl, _ = read_vreg(m_tbl.group(1))
+                vidx, _ = read_vreg(ops[2])
+                tbl_bytes = [bind(_lane_extract(vtbl, k, 8), 8) for k in range(16)]
+                lanes = []
+                for i in range(16):
+                    idx_b = bind(_lane_extract(vidx, i, 8), 8)
+                    # Architecturally: if index >= 16, result byte is 0
+                    sel = "(_ bv0 8)"
+                    for k in range(15, -1, -1):
+                        sel = f"(ite (= {idx_b} (_ bv{k} 8)) {tbl_bytes[k]} {sel})"
+                    lanes.append(sel)
+                write_vreg(ops[0], _concat_lanes_le(lanes), 128)
             elif nop == "shrn" and arr == "8b" and len(ops) == 3 and ops[2].strip().startswith("#"):
                 _check_arr(ops[0], "8b")
                 _check_arr(ops[1], "8h")
@@ -744,6 +935,9 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
 
     if not saw_ret:
         raise UnsupportedAsmInsn("disassembly ended without `ret` instruction")
+    unconsumed = set(reloc_map.keys()) - consumed_relocs
+    if unconsumed:
+        raise UnsupportedAsmInsn(f"unconsumed constant-pool relocation(s) at instruction index(es): {sorted(unconsumed)}")
     ret_w0, _ = read_reg("w0")
     return defs, ret_w0
 
@@ -817,6 +1011,7 @@ def verify_asm_against_spec(
     kind: str,
     spec_origin: str = "explicit_spec",
     use_site: str = "none",
+    const_pool_relocs: dict[int, tuple[str, str, bytes]] | None = None,
 ) -> AsmVerifyResult:
     """Verify AArch64 or x86-64 machine code disassembly against a byte-class specification using Z3 QF_BV."""
     arch_norm = "x86_64" if arch.lower() in ("x86_64", "x86-64", "amd64") else arch.lower()
@@ -842,7 +1037,7 @@ def verify_asm_against_spec(
         # Validate width_bytes, hit_set, and kind BEFORE lifting or probing Z3.
         spec_expr = _spec_smt2_for_byte_class(hit_set, width_bytes, kind)
         if arch_norm == "aarch64":
-            defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes)
+            defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes, const_pool_relocs=const_pool_relocs)
         else:
             from .asm_verify_x86 import lift_x86_64_to_smt2
 
@@ -1001,9 +1196,10 @@ def verify_asm_from_source(
                 spec_origin=spec_origin,
                 use_site=use_site,
             )
+        const_relocs: dict[int, tuple[str, str, bytes]] | None = None
         try:
             if arch_norm == "aarch64":
-                strict_disasm, raw_sha = _extract_strict_aarch64_disasm(
+                strict_disasm, raw_sha, const_relocs = _extract_strict_aarch64_disasm(
                     tc.objdump, Path(art.obj_path), art.wrapper_symbol
                 )
             else:
@@ -1039,4 +1235,5 @@ def verify_asm_from_source(
             kind=kind,
             spec_origin=spec_origin,
             use_site=use_site,
+            const_pool_relocs=const_relocs,
         )
