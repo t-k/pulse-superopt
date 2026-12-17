@@ -8,7 +8,8 @@ This directory contains minimal, self-contained, visually audited extractions of
 | --- | --- | --- | --- |
 | `DaveGamble/cJSON` | MIT | `6d9f2443ab071f86e5d9b43025a40929ec41c46c` | `cJSON.c` (`print_string_ptr` L982-1004: `c < 32 \|\| c == '"' \|\| c == '\\'`) |
 | `h2o/picohttpparser` | MIT | `dd573d8fa9264c646a400e96ce9f07dea6f156e4` | `picohttpparser.c` (`get_token_to_eol` L142-187, `ADVANCE_TOKEN` L79-102) |
-| `simdjson/simdjson` | Apache-2.0 | `f46c7b0dfd6dc76c6acbd40d6523c93d72808757` | `arm64/stringparsing_defs.h` L31-47 + `arm64/simd.h` L494-512 (32B NEON `backslash_and_quote`) |
+| `simdjson/simdjson` | Apache-2.0 | `f46c7b0dfd6dc76c6acbd40d6523c93d72808757` | `arm64/stringparsing_defs.h` L31-47 + `arm64/simd.h` L494-512 (32B NEON `backslash_and_quote`), `internal/jsoncharutils_tables.h` L14-20 (structural+WS mask) |
+| `ibireme/yyjson` | MIT | `2dce74719cd868d399e7df301448a611e81cdae2` | `src/yyjson.c` (`hex_conv_table[256]` L1039-1072: `[0-9A-Fa-f] -> 0..15`, else `0xF0`) |
 
 ## Results (Apple M5 Max, `apple-m5`, `clang -O3`)
 
@@ -29,6 +30,17 @@ This directory contains minimal, self-contained, visually audited extractions of
 | `picohttpparser` actual 8x-unrolled ARM64 scalar loop (`get_token_to_eol`) | `multi_cmp_or__any_umaxv` + scalar tail | **+393.16%** (`[+392.58%, +393.88%]`, 4.93x) | **`+71.39%` at 16B**, `+195.02%` at 32B, `+282.94%` at 64B |
 
 > **Fairness note on `simdjson`**: `simdjson`'s `to_bitmask()` computes a 64-bit bitmask that directly yields the exact match index via `ctz` on hit, whereas `pulse-superopt`'s `vmaxvq_u8` fast path detects clean 32-byte blocks without bitmask packing and defers index extraction to the cold hit path. For clean runs (`>= 32 B`), avoiding the 4-instruction `vpaddq_u8` chain yields +23% to +44% higher throughput with 30% smaller code and a machine-checked F* LRAT equivalence proof against the 32-byte scalar spec.
+
+### 3. Round 2 — `v0.7.0` Reductions (`count` / `first` / `mask`) & Piecewise-Affine Transforms (`oss_kernels_v07.h`)
+
+All benchmarks below ran on Apple M5 Max (`clang -O3 -mcpu=apple-m5`, ABBA/BAAB 35 blocks, **0.0% drop rate**, 2000-resample bootstrap 95% CI), F\* LRAT `Equal (checked+replayed)`:
+
+| Target Kernel | Reduction / Mode | Best F\* LRAT Winner | Code Size | 4096B Clean Speedup (95% CI) | Mixed / Short-Hit |
+| --- | --- | --- | --- | --- | --- |
+| `cjson_count_escapes32` (`cJSON`) | `--reduction count --bytes 32` | `neon32_multi__count_addv` | `1194 B -> 80 B` (**-93.3%**) | **+957.87%** (`[+956.26%, +959.29%]`, 10.58x) | **+845.03%** mixed (9.45x) |
+| `cjson_first_escape16` (`cJSON`) | `--reduction first --bytes 16` | `multi_cmp_or__first_pos` | `1020 B -> 56 B` (**-94.5%**) | **+1446.59%** (`[+1417.87%, +1476.21%]`, 15.47x) | Break-even **`>= 0 B`** (`+35.3%` at 0B, `+152.0%` at 4B) |
+| `simdjson_structural_ws_mask16` (`simdjson`) | `--reduction mask --bytes 16` | `two_nibble_lut__match_mask_shrn` | `1128 B -> 88 B` (**-92.2%**) | **+569.83%** (`[+540.44%, +603.52%]`, 6.70x) | **+666.79%** mixed (7.67x) |
+| `yyjson_hex_conv16` (`yyjson`) | `suggest-transform --bytes 16` | `neon16_piecewise_affine_default` | `205 B -> 96 B` (**-53.2%** + eliminates 256B LUT) | **+300.80%** (`[+300.04%, +301.43%]`, 4.01x) | Table-free branchless NEON `vbslq_u8` |
 
 ## Reproduce
 

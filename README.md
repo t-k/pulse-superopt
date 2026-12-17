@@ -97,6 +97,10 @@ Head-to-head ABBA/BAAB confirmation benchmarks on Apple M5 Max (`clang -O3 -mcpu
 | **`picohttpparser`** `get_token_to_eol` (`dd573d8f`) | Upstream 8x-unrolled ARM64 scalar | NEON `multi_cmp_or__any_umaxv` | **+393.16%** (4.93x) | **`+71.39%` at 16B** | 716 B -> 60 B (-91.6%) |
 | **`picohttpparser`** `ADVANCE_TOKEN` (`dd573d8f`) | `-O3` scalar | NEON `multi_cmp_or__any_umaxv` | **+735.14%** (8.35x) | `>= 8 B` (`+106.5%` at 8B) | 332 B -> 40 B (-88.0%) |
 | **`simdjson`** `backslash_and_quote` 32B (`f46c7b0d`) | Upstream hand-written ARM64 NEON (`vpaddq_u8`) | NEON `neon32_multi__any_umaxv` (`vmaxvq_u8`) | **+44.14%** (1.44x) | `+22.74%` at 32B | 80 B -> 56 B (-30.0%) |
+| **`cJSON`** `print_string_ptr` escape count 32B (`6d9f2443`) | `-O3` scalar (`--reduction count`) | NEON `neon32_multi__count_addv` | **+957.87%** (10.58x) | `+845.03%` mixed | 1194 B -> 80 B (-93.3%) |
+| **`cJSON`** `print_string_ptr` first escape 16B (`6d9f2443`) | `-O3` scalar (`--reduction first`) | NEON `multi_cmp_or__first_pos` | **+1446.59%** (15.47x) | `>= 0 B` (`+35.3%` at 0B) | 1020 B -> 56 B (-94.5%) |
+| **`simdjson`** structural+WS mask 16B (`f46c7b0d`) | `-O3` scalar (`--reduction mask`) | NEON `two_nibble_lut__match_mask_shrn` | **+569.83%** (6.70x) | `+666.79%` mixed | 1128 B -> 88 B (-92.2%) |
+| **`yyjson`** `hex_conv_table[256]` 16B (`2dce7471`) | `-O3` 256B table lookup (`suggest-transform`) | NEON `piecewise_affine_default` (`vbslq_u8`) | **+300.80%** (4.01x) | Table-free | 205 B -> 96 B (-53.2%) |
 
 ---
 
