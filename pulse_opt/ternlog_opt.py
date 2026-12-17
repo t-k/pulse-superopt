@@ -19,18 +19,18 @@ def _eval_pure_bitwise(expr: Expr, env: dict[str, int]) -> int:
     if expr.op == "var":
         return env[str(expr.args[0])] & 1
     if expr.op == "const":
-        c = int(expr.args[0]) & 0xFFFFFFFF
+        c = expr.const_val() & 0xFFFFFFFF
         if c not in (0, 0xFFFFFFFF):
             raise ValueError(f"non-uniform constant {c:#x} in pure bitwise ternlog expression")
         return 1 if c == 0xFFFFFFFF else 0
     if expr.op == "not":
-        return (~_eval_pure_bitwise(expr.args[0], env)) & 1
+        return (~_eval_pure_bitwise(expr.child(0), env)) & 1
     if expr.op == "and":
-        return _eval_pure_bitwise(expr.args[0], env) & _eval_pure_bitwise(expr.args[1], env)
+        return _eval_pure_bitwise(expr.child(0), env) & _eval_pure_bitwise(expr.child(1), env)
     if expr.op == "or":
-        return _eval_pure_bitwise(expr.args[0], env) | _eval_pure_bitwise(expr.args[1], env)
+        return _eval_pure_bitwise(expr.child(0), env) | _eval_pure_bitwise(expr.child(1), env)
     if expr.op == "xor":
-        return _eval_pure_bitwise(expr.args[0], env) ^ _eval_pure_bitwise(expr.args[1], env)
+        return _eval_pure_bitwise(expr.child(0), env) ^ _eval_pure_bitwise(expr.child(1), env)
     raise ValueError(f"expression is not a pure bitwise 3-input Boolean function (unsupported op: {expr.op!r})")
 
 

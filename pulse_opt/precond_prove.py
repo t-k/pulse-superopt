@@ -12,6 +12,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import TypeGuard
 
 from .ir_pipeline import validate_c_identifier
 from .pal_contract import ScalarPrecond
@@ -20,7 +24,7 @@ from .toolchain import Toolchain
 UINT32_MAX = 0xFFFFFFFF
 
 
-def _is_u32(v: object) -> bool:
+def _is_u32(v: object) -> TypeGuard[int]:
     return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= UINT32_MAX
 
 

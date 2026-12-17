@@ -18,8 +18,8 @@ from pathlib import Path
 
 from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
-from .g1_synth import AVX2_CPUS, AVX512_CPUS, extract_byte_truth_table, synthesize_candidates
-from .ir_pipeline import compare_artifacts, compile_kernel, validate_c_identifier
+from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec, extract_byte_truth_table, synthesize_candidates
+from .ir_pipeline import KernelArtifact, compare_artifacts, compile_kernel, validate_c_identifier
 from .toolchain import arch_for_cpu, load_toolchain
 
 MULTIVERSION_SCHEMA = "popt-multiversion-v1"
@@ -125,7 +125,7 @@ def synthesize_multiversion(
             raw_cands = synthesize_candidates(
                 kind, hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=cpu, width_bytes=width_bytes
             )
-            ranked: list[tuple[tuple[int, int], object, object, dict]] = []
+            ranked: list[tuple[tuple[int, int], CandidateSpec, KernelArtifact, dict]] = []
             for idx, cand in enumerate(raw_cands):
                 c_hdr = tmp / f"cand_{cpu}_{idx}.h"
                 c_hdr.write_text(cand.c_code, encoding="utf-8")

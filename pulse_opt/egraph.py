@@ -60,6 +60,18 @@ class Expr:
     op: str
     args: tuple[Expr | str | int, ...]
 
+    def const_val(self) -> int:
+        v = self.args[0]
+        if not isinstance(v, int):
+            raise TypeError(f"expected int constant in Expr({self.op!r}), got {type(v).__name__}")
+        return v
+
+    def child(self, idx: int) -> Expr:
+        c = self.args[idx]
+        if not isinstance(c, Expr):
+            raise TypeError(f"expected Expr child at index {idx} in Expr({self.op!r}), got {type(c).__name__}")
+        return c
+
     def to_c(self, width: int = 32, var_map: dict[str, str] | None = None) -> str:
         """Lower Expr to UB-free C under total masked-shift bitvector semantics."""
         if width not in (32, 64):
@@ -76,7 +88,7 @@ class Expr:
                 name = str(e.args[0])
                 return var_map[name] if (var_map and name in var_map) else name
             if e.op == "const":
-                return f"({utype})({int(e.args[0]) & mask}{suf})"
+                return f"({utype})({e.const_val() & mask}{suf})"
             if e.op == "not":
                 a = e.args[0]
                 assert isinstance(a, Expr)
@@ -94,7 +106,7 @@ class Expr:
                 elif e.op in ("shl", "lshr"):
                     op_sym = "<<" if e.op == "shl" else ">>"
                     if b.op == "const":
-                        k = int(b.args[0]) & sh_mask
+                        k = b.const_val() & sh_mask
                         out = f"(({ac}) {op_sym} {k}{suf})"
                     else:
                         bc = emit(b)
@@ -537,7 +549,7 @@ class EGraph:
                 nxt[vname] = r
                 return [nxt]
             if pat.op == "const":
-                cval = int(pat.args[0]) & self.mask
+                cval = pat.const_val() & self.mask
                 for n in self.classes.get(r, set()):
                     if n[0] == "const" and n[1] == cval:
                         return [env]
@@ -547,20 +559,20 @@ class EGraph:
                 if n[0] != pat.op:
                     continue
                 if pat.op == "not":
-                    out_envs.extend(match_pat(pat.args[0], n[1], env, id_only))
+                    out_envs.extend(match_pat(pat.child(0), n[1], env, id_only))
                 else:
-                    for env1 in match_pat(pat.args[0], n[1], env, id_only):
-                        out_envs.extend(match_pat(pat.args[1], n[2], env1, id_only))
+                    for env1 in match_pat(pat.child(0), n[1], env, id_only):
+                        out_envs.extend(match_pat(pat.child(1), n[2], env1, id_only))
             return out_envs
 
         def instantiate(pat: Expr, env: dict[str, int]) -> int:
             if pat.op == "var":
                 return self.find(env[str(pat.args[0])])
             if pat.op == "const":
-                return self.add(("const", int(pat.args[0]) & self.mask))
+                return self.add(("const", pat.const_val() & self.mask))
             if pat.op == "not":
-                return self.add(("not", instantiate(pat.args[0], env)))
-            return self.add((pat.op, instantiate(pat.args[0], env), instantiate(pat.args[1], env)))
+                return self.add(("not", instantiate(pat.child(0), env)))
+            return self.add((pat.op, instantiate(pat.child(0), env), instantiate(pat.child(1), env)))
 
         for _ in range(max_rounds):
             merges: list[tuple[int, int]] = []

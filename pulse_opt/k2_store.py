@@ -17,8 +17,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TypeVar
+
+_T = TypeVar("_T")
 
 from .cegis_plug import _run_bounded, publish_bundle_dir, validate_params
 from .egraph import C_BV_HELPERS, Expr, expr_vars, parse_expr
@@ -628,11 +632,11 @@ def minimize_scalar_preconditions(
     return kept
 
 
-def pareto_frontier(items: list[tuple[tuple[int, int, int], object]]) -> list[tuple[tuple[int, int, int], object]]:
+def pareto_frontier(items: Sequence[tuple[tuple[int, int, int], _T]]) -> list[tuple[tuple[int, int, int], _T]]:
     """Return non-dominated items minimizing 3 objectives: (insn_count, vec_gpr_xfers, code_bytes).
     Equal objective tuples are both retained in deterministic order.
     """
-    front: list[tuple[tuple[int, int, int], object]] = []
+    front: list[tuple[tuple[int, int, int], _T]] = []
     for i, (obj_i, payload_i) in enumerate(items):
         dominated = False
         for j, (obj_j, _) in enumerate(items):

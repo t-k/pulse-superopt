@@ -148,7 +148,7 @@ def synthesize_guarded_opt(
     sig_public = ", ".join(f"{ctype} {p}" for p in params)
 
     # Support `/` for narrow-div orig_expr cleanly while keeping all other exprs in total bitvector AST
-    if mode == "narrow-div" and divisor is not None:
+    if mode == "narrow-div" and divisor is not None and magic_meta is not None:
         m_val = int(magic_meta["magic"])
         shift = int(magic_meta["shift"])
         orig_c_int = f"(_p0 / {divisor}U)"

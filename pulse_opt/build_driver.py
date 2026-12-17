@@ -576,7 +576,11 @@ def _prove_and_stage_candidate(
         return False, "proof timeout"
     out = (p_res.stdout + "\n" + p_res.stderr).strip()
     if p_res.returncode == 0 and "verdict: Equal (checked)" in out:
-        if _replay_and_bind_bundle(staged_bundle, Path(lhs_art.ll_path), Path(rhs_art.ll_path), fp_mode, tc):
+        if (
+            lhs_art.ll_path is not None
+            and rhs_art.ll_path is not None
+            and _replay_and_bind_bundle(staged_bundle, Path(lhs_art.ll_path), Path(rhs_art.ll_path), fp_mode, tc)
+        ):
             return True, "Equal (checked+replayed)"
         return False, "replay failed"
     return False, out.splitlines()[-1] if out else f"exit={p_res.returncode}"
@@ -813,12 +817,16 @@ def run_build_driver(
                                     toolchain=tc,
                                     wrapper_sym="pulse_opt_target",
                                 )
-                                proof_ok = _replay_and_bind_bundle(
-                                    b_dir,
-                                    Path(lhs_art.ll_path),
-                                    Path(rhs_art.ll_path),
-                                    fp_mode,
-                                    tc,
+                                proof_ok = (
+                                    lhs_art.ll_path is not None
+                                    and rhs_art.ll_path is not None
+                                    and _replay_and_bind_bundle(
+                                        b_dir,
+                                        Path(lhs_art.ll_path),
+                                        Path(rhs_art.ll_path),
+                                        fp_mode,
+                                        tc,
+                                    )
                                 )
                             except Exception:
                                 proof_ok = False

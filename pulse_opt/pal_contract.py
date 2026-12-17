@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 MAX_UINT64 = (1 << 64) - 1
@@ -47,11 +47,7 @@ class PalContract:
     read_window_bytes: int
     read_align: int
     scalar_preconds: list[ScalarPrecond]
-    param_regions: list[ParamRegion] = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        if self.param_regions is None:
-            object.__setattr__(self, "param_regions", [])
+    param_regions: list[ParamRegion] = field(default_factory=list)
 
     def has_param_len_read(self, ptr_param: int = 0, len_param: int = 1, elem_size: int = 1) -> bool:
         return any(

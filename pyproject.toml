@@ -52,3 +52,9 @@ include = ["pulse_opt*"]
 
 [tool.setuptools.package-data]
 pulse_opt = ["data/*.h"]
+
+[tool.ty.environment]
+python-version = "3.10"
+
+[tool.ty.src]
+include = ["pulse_opt", "scripts", "test"]

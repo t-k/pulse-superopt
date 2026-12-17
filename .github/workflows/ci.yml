@@ -36,6 +36,11 @@ jobs:
       - name: Compile-check all Python modules
         run: python3 -m compileall -q pulse_opt scripts test
 
+      - name: Type-check with ty
+        run: |
+          python3 -m pip install --quiet ty==1.4.0
+          ty check
+
       - name: Run pure-Python unit suite
         run: python3 test/test_unit_pure.py
 
@@ -90,6 +95,11 @@ jobs:
 
       - name: Compile-check all Python modules
         run: python3 -m compileall -q pulse_opt scripts test
+
+      - name: Type-check with ty
+        run: |
+          python3 -m pip install --quiet ty==1.4.0
+          ty check
 
       - name: Run pure-Python unit suite
         run: python3 test/test_unit_pure.py

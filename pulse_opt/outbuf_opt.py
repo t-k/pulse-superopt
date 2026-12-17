@@ -13,6 +13,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .cegis_plug import _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec
@@ -23,7 +24,7 @@ from .toolchain import Toolchain
 @dataclass(frozen=True)
 class TransformSpec:
     kind: str  # "const_fill", "xor_mask", "or_mask", "and_mask", "range_add"
-    params: dict[str, int]
+    params: dict[str, Any]
 
 
 def probe_byte_transform_table(

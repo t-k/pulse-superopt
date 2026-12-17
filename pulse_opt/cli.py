@@ -18,9 +18,9 @@ from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_l
 from .checker_setup import inspect_checker_root, setup_checkers
 from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
 from .fuse_scans import fuse_byte_scans, fuse_masks
-from .g1_synth import extract_byte_truth_table, synthesize_candidates
+from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .guarded_opt import synthesize_guarded_opt
-from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel, validate_c_identifier
+from .ir_pipeline import USE_SITE_EXPRESSIONS, KernelArtifact, compare_artifacts, compile_kernel, validate_c_identifier
 from .k2_store import (
     _prove_conditional_expr_pair,
     classify_hit_set,
@@ -252,7 +252,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             )
 
         seen_mc = {lhs.machine_code_sha256}
-        ranked: list[tuple[tuple[int, int, int], object, object, dict]] = []
+        ranked: list[tuple[tuple[int, int, int], CandidateSpec, KernelArtifact, dict]] = []
         skipped_backend_undo = 0
 
         for idx, cand in enumerate(raw_cands):
@@ -357,6 +357,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     check=False,
                 )
 
+            assert lhs_ll_used is not None
             p_res = _run_prove(lhs_ll_used)
             # If Clang -O3 auto-vectorized a scalar LHS loop with poison shufflevector operands,
             # retry proof against the unvectorized scalar LHS IR (keeping -O3 machine-code metrics).
@@ -379,6 +380,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     )
                 lhs_ll_used = lhs_novec.ll_path
                 lhs_ir_mode = "scalar_no_vectorize"
+                assert lhs_ll_used is not None
                 p_res = _run_prove(lhs_ll_used)
             if p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
                 err_txt = (p_res.stderr or p_res.stdout).strip()
@@ -441,7 +443,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 )
                 for w in verified_winners
             ]
-            verified_winners = [payload for _, payload in pareto_frontier(p_in)]  # type: ignore[misc]
+            verified_winners = [payload for _, payload in pareto_frontier(p_in)]
 
         ms_prove = round((_time.perf_counter() - t_prove0) * 1000.0, 2)
         ms_total = round((_time.perf_counter() - t_all0) * 1000.0, 2)
@@ -1626,6 +1628,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
             )
             snap_ll_p = tmp_p / target_name
             snap_ll_p.write_bytes(snap_ll_bytes)
+            assert cur_art.ll_path is not None
             cur_sha = _canonical_ir_sha256(Path(cur_art.ll_path))
             bnd_sha = _canonical_ir_sha256(snap_ll_p)
             source_bound = cur_sha == bnd_sha

@@ -3,7 +3,13 @@ CLANG ?= /opt/homebrew/opt/llvm@22/bin/clang
 PULSE_EQUIV_ROOT ?= /Users/tk/work/pulse-equiv
 CPU ?= apple-m5
 
-.PHONY: doctor verify-formal test spike-prove spike-bench spike clean
+.PHONY: doctor typecheck mutation verify-formal test spike-prove spike-bench spike clean
+
+typecheck:
+	uvx ty check
+
+mutation:
+	tmtpy analyze pulse_opt/r1_refine.py pulse_opt/k2_store.py pulse_opt/tv_validate.py --test test/test_unit_pure.py -j 4 --timeout-as-killed --copy-exclude docs.local --copy-exclude benchmarks --copy-exclude build
 
 doctor:
 	$(PYTHON) scripts/doctor.py

@@ -161,7 +161,7 @@ def _expr_to_smt2(expr: Expr, width: int) -> str:
     if expr.op == "var":
         return str(expr.args[0])
     if expr.op == "const":
-        return f"(_ bv{int(expr.args[0]) & mask} {width})"
+        return f"(_ bv{expr.const_val() & mask} {width})"
     if expr.op == "not":
         a = expr.args[0]
         assert isinstance(a, Expr)

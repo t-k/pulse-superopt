@@ -201,7 +201,7 @@ def maintain_cache(
                         toolchain=tc,
                         wrapper_sym="pulse_opt_target",
                     )
-                    if _canonical_ir_sha256(Path(rhs_art.ll_path)) != _canonical_ir_sha256(b_ll):
+                    if rhs_art.ll_path is None or _canonical_ir_sha256(Path(rhs_art.ll_path)) != _canonical_ir_sha256(b_ll):
                         c_code_ir_mismatch = True
                     ok_b = True
                     insns_b = rhs_art.features.insn_count

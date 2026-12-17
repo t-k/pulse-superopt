@@ -98,13 +98,45 @@ def test_egraph_parser_and_to_c_guards() -> None:
         except ValueError:
             pass
 
-    # Verify early fixpoint termination and max_nodes budget cutoff
+    # Exact AST depth / node_count boundaries (at limit passes, limit+1 raises)
+    from pulse_opt.egraph import _MAX_AST_DEPTH, _MAX_AST_NODES
+
+    deep_ok = "~" * _MAX_AST_DEPTH + "x"
+    assert parse_expr(deep_ok).op == "not"
+    try:
+        parse_expr("~" * (_MAX_AST_DEPTH + 1) + "x")
+        raise AssertionError("expected ValueError at depth > _MAX_AST_DEPTH")
+    except ValueError:
+        pass
+    # Flat left-associated sum has 2*k+1 AST nodes (BinOp + Constant + Name); k = (_MAX_AST_NODES - 1)//2 -> exact limit
+    # Build via balanced tree so depth stays well below _MAX_AST_DEPTH while hitting exact _MAX_AST_NODES
+    def _balanced_sum(n_leaves: int) -> str:
+        if n_leaves == 1:
+            return "x"
+        left = n_leaves // 2
+        return f"({_balanced_sum(left)}+({_balanced_sum(n_leaves - left)}))"
+
+    # A binary tree with L leaves has 2*L - 1 AST nodes (BinOp + Name)
+    max_leaves = (_MAX_AST_NODES + 1) // 2
+    assert parse_expr(_balanced_sum(max_leaves)).op == "add"
+    try:
+        parse_expr(_balanced_sum(max_leaves + 1))
+        raise AssertionError("expected ValueError at node_count > _MAX_AST_NODES")
+    except ValueError:
+        pass
+
+    # Verify early fixpoint termination and max_nodes / max_merges_per_iter budget cutoffs
     eg_fp = EGraph(width=32)
     eg_fp.add_expr(parse_expr("x"))
     assert eg_fp.saturate(max_iters=8) == 1
     eg_bud = EGraph(width=32)
     eg_bud.add_expr(parse_expr("((a & c) ^ (b & c))"))
-    assert eg_bud.saturate(max_iters=8, max_nodes=len(eg_bud.hashcons)) == 0
+    n0 = len(eg_bud.hashcons)
+    assert eg_bud.saturate(max_iters=8, max_nodes=n0) == 0
+    assert eg_bud.saturate(max_iters=8, max_nodes=n0 + 1) >= 1
+    eg_mcap = EGraph(width=32)
+    eg_mcap.add_expr(parse_expr("((a & c) ^ (b & c))"))
+    assert eg_mcap.saturate(max_iters=8, max_merges_per_iter=1) == 1
 
 
 def test_build_driver_pure_helpers() -> None:
@@ -142,6 +174,19 @@ def test_k2_and_bench_helpers() -> None:
     assert classify_hit_set({0x22, 0x5C} | set(range(0x00, 0x20))) == "interval_le_3"
     front = pareto_frontier([((10, 40, 0), "a"), ((12, 36, 0), "b"), ((15, 50, 1), "c")])
     assert [p for _, p in front] == ["a", "b"]
+    # Exact tie / single-axis dominance checks on all 3 axes (kills <= -> <, <= - 1, <= + 1 mutants)
+    front_ties = pareto_frontier(
+        [
+            ((5, 1, 20), "base"),
+            ((5, 1, 20), "dup"),
+            ((6, 1, 20), "dom_axis0"),
+            ((5, 2, 20), "dom_axis1"),
+            ((5, 1, 21), "dom_axis2"),
+            ((4, 2, 20), "incomp_0"),
+            ((5, 2, 19), "incomp_2"),
+        ]
+    )
+    assert [p for _, p in front_ties] == ["incomp_0", "base", "dup", "incomp_2"]
 
     tsv = ["block\tcanary_pre\tcanary_post\tlhs_ns\trhs_ns"]
     for b in range(20):
@@ -152,13 +197,98 @@ def test_k2_and_bench_helpers() -> None:
 
 
 def test_r1_parser_fail_closed() -> None:
+    from pulse_opt.r1_refine import _encode_fn_smt2
+
+    # Valid bitwidth boundaries: i1 and i64 accepted; i0 and i65 rejected
+    fn1 = parse_llvm_scalar_fn("define i1 @f1(i1 %x) {\n  ret i1 %x\n}\n", "f1")
+    assert fn1.ret_width == 1 and fn1.ret_noundef is False
+    fn64 = parse_llvm_scalar_fn("define noundef i64 @f64(i64 %x) {\n  ret i64 %x\n}\n", "f64")
+    assert fn64.ret_width == 64 and fn64.ret_noundef is True
+    for bad_w in (0, 65):
+        try:
+            parse_llvm_scalar_fn(f"define i{bad_w} @fb(i{bad_w} %x) {{\n  ret i{bad_w} %x\n}}\n", "fb")
+            raise AssertionError(f"expected UnsupportedIR for i{bad_w}")
+        except UnsupportedIR:
+            pass
+    # Missing function header (start_idx < 0) must raise UnsupportedIR
+    try:
+        parse_llvm_scalar_fn("define i32 @other(i32 %x) {\n  ret i32 %x\n}\n", "missing_fn")
+        raise AssertionError("expected UnsupportedIR when function not found")
+    except UnsupportedIR:
+        pass
+
     fn = parse_llvm_scalar_fn("define i32 @f(i32 noundef %x) {\n  %r = add nsw i32 %x, 1\n  ret i32 %r\n}\n", "f")
-    assert fn.ret_width == 32 and fn.params == [("%x", 32)]
+    assert fn.ret_width == 32 and fn.params == [("%x", 32)] and fn.ret_noundef is False
     try:
         parse_llvm_scalar_fn("define i32 @f(ptr %p) {\n  ret i32 0\n}\n", "f")
         raise AssertionError("expected UnsupportedIR for ptr param")
     except UnsupportedIR:
         pass
+
+    # Positive `_encode_fn_smt2` checks (valid args, true/false/poison literals, width/arity mismatch rejection)
+    p_ok = parse_llvm_scalar_fn(
+        "define i1 @fb(i1 %x) {\n  %a = and i1 %x, true\n  %b = or i1 %a, false\n  ret i1 %b\n}\n", "fb"
+    )
+    decls_ok, val_ok, pois_ok, ub_ok = _encode_fn_smt2(p_ok, "a", [("arg0", 1)])
+    joined_ok = "\n".join(decls_ok)
+    assert val_ok == "a_ret_val" and pois_ok == "a_ret_poison" and ub_ok == "a_ub"
+    assert "(bvand arg0 (_ bv1 1))" in joined_ok and "(_ bv0 1))" in joined_ok
+    p_pois = parse_llvm_scalar_fn("define i32 @fp(i32 %x) {\n  %y = add i32 %x, poison\n  ret i32 %y\n}\n", "fp")
+    decls_p, _, _, _ = _encode_fn_smt2(p_pois, "a", [("arg0", 32)])
+    assert any("(or false true)" in d for d in decls_p)
+    for bad_args in ([], [("arg0", 16)]):
+        try:
+            _encode_fn_smt2(p_pois, "a", bad_args)
+            raise AssertionError(f"expected UnsupportedIR for bad shared_args={bad_args}")
+        except UnsupportedIR:
+            pass
+
+    # R1 fail-closed unsupported-IR regression matrix (lessons from Souper / Alive2 #1242/#1251/#1295/#1374/#1377)
+    r1_must_reject = {
+        "phi": "define i32 @f(i32 %x) {\nentry:\n  %r = phi i32 [ %x, %entry ]\n  ret i32 %r\n}\n",
+        "branch": "define i32 @f(i1 %c, i32 %x) {\n  br i1 %c, label %a, label %b\na:\n  ret i32 %x\nb:\n  ret i32 0\n}\n",
+        "load": "define i32 @f(ptr %p) {\n  %v = load i32, ptr %p\n  ret i32 %v\n}\n",
+        "store": "define i32 @f(ptr %p, i32 %x) {\n  store i32 %x, ptr %p\n  ret i32 %x\n}\n",
+        "gep_nuw": "define i32 @f(ptr %p, i64 %i) {\n  %q = getelementptr nuw i8, ptr %p, i64 %i\n  ret i32 0\n}\n",
+        "byval": "define i32 @f(ptr byval(i32) %p) {\n  ret i32 0\n}\n",
+        "freeze": "define i32 @f(i32 %x) {\n  %y = freeze i32 %x\n  ret i32 %y\n}\n",
+        "undef": "define i32 @f(i32 %x) {\n  %y = add i32 %x, undef\n  ret i32 %y\n}\n",
+        "unknown_ret_attr": "define nonnull i32 @f(i32 %x) {\n  ret i32 %x\n}\n",
+        "unknown_param_attr": "define i32 @f(i32 swiftself %x) {\n  ret i32 %x\n}\n",
+        "unresolved_attr_group": "define i32 @f(i32 %x) #99 {\n  ret i32 %x\n}\n",
+    }
+    for label, ir_text in r1_must_reject.items():
+        try:
+            pfn = parse_llvm_scalar_fn(ir_text, "f")
+            _encode_fn_smt2(pfn, "a", [(f"arg{i}", w) for i, (_, w) in enumerate(pfn.params)])
+            raise AssertionError(f"R1 failed to reject unsupported IR case {label!r}")
+        except UnsupportedIR:
+            pass
+
+
+def test_tv_validate_pure_helpers() -> None:
+    from pulse_opt.tv_validate import _extract_defined_ir_functions, extract_ir_build_flags
+
+    # Normal flags + -o out.o at very end + 3-char joined -ox + -I inc at very end
+    assert extract_ir_build_flags(["clang", "-O3", "-c", "a.c", "-ox", "-MF", "a.d", "-lfoo", "-I", "inc", "-o", "a.o"]) == [
+        "-O3",
+        "-I",
+        "inc",
+    ]
+    assert extract_ir_build_flags(["clang", "-I", "inc"]) == ["-I", "inc"]
+    # Dangling -o / -I at the very end of argv must not crash with IndexError
+    assert extract_ir_build_flags(["clang", "-O2", "-o"]) == ["-O2", "-o"]
+    assert extract_ir_build_flags(["clang", "-O2", "-I"]) == ["-O2", "-I"]
+    # Function whose closing `}` is on the last line, unclosed at EOF, and 1-line define on very last line
+    ll = "define i32 @ok() {\n  ret i32 1\n}"
+    fns = _extract_defined_ir_functions(ll)
+    assert set(fns.keys()) == {"ok"} and fns["ok"][1].endswith("}")
+    ll_unclosed = "define i32 @unclosed() {\n  ret i32 0"
+    fns_u = _extract_defined_ir_functions(ll_unclosed)
+    assert set(fns_u.keys()) == {"unclosed"} and "ret i32 0" in fns_u["unclosed"][1]
+    ll_one = "; header\ndefine i32 @lastline() { ret i32 0 }"
+    fns_o = _extract_defined_ir_functions(ll_one)
+    assert set(fns_o.keys()) == {"lastline"}
 
 
 def main() -> int:
@@ -167,6 +297,7 @@ def main() -> int:
     test_build_driver_pure_helpers()
     test_k2_and_bench_helpers()
     test_r1_parser_fail_closed()
+    test_tv_validate_pure_helpers()
     # 7. Bench DRIVER_TEMPLATE syntax check (catches undeclared vars / bad C template formatting)
     import shutil
     import subprocess as _sp
@@ -396,30 +527,6 @@ def main() -> int:
         assert synthesize_stateful_candidates("escape_parity", {ord("\\")}, arch=arch_t)
         fc_m, _ = _generate_fused_masks_c(["m_q", "m_bs"], [{ord('"')}, {ord("\\")}], "fused_m", arch_t)
         assert "uint64_t fused_m" in fc_m
-
-    # R1 fail-closed unsupported-IR regression matrix (lessons from Souper / Alive2 #1242/#1251/#1295/#1374/#1377)
-    from pulse_opt.r1_refine import UnsupportedIR, _encode_fn_smt2, parse_llvm_scalar_fn
-
-    r1_must_reject = {
-        "phi": "define i32 @f(i32 %x) {\nentry:\n  %r = phi i32 [ %x, %entry ]\n  ret i32 %r\n}\n",
-        "branch": "define i32 @f(i1 %c, i32 %x) {\n  br i1 %c, label %a, label %b\na:\n  ret i32 %x\nb:\n  ret i32 0\n}\n",
-        "load": "define i32 @f(ptr %p) {\n  %v = load i32, ptr %p\n  ret i32 %v\n}\n",
-        "store": "define i32 @f(ptr %p, i32 %x) {\n  store i32 %x, ptr %p\n  ret i32 %x\n}\n",
-        "gep_nuw": "define i32 @f(ptr %p, i64 %i) {\n  %q = getelementptr nuw i8, ptr %p, i64 %i\n  ret i32 0\n}\n",
-        "byval": "define i32 @f(ptr byval(i32) %p) {\n  ret i32 0\n}\n",
-        "freeze": "define i32 @f(i32 %x) {\n  %y = freeze i32 %x\n  ret i32 %y\n}\n",
-        "undef": "define i32 @f(i32 %x) {\n  %y = add i32 %x, undef\n  ret i32 %y\n}\n",
-        "unknown_ret_attr": "define nonnull i32 @f(i32 %x) {\n  ret i32 %x\n}\n",
-        "unknown_param_attr": "define i32 @f(i32 swiftself %x) {\n  ret i32 %x\n}\n",
-        "unresolved_attr_group": "define i32 @f(i32 %x) #99 {\n  ret i32 %x\n}\n",
-    }
-    for label, ir_text in r1_must_reject.items():
-        try:
-            pfn = parse_llvm_scalar_fn(ir_text, "f")
-            _encode_fn_smt2(pfn, "a", [(f"arg{i}", w) for i, (_, w) in enumerate(pfn.params)])
-            raise AssertionError(f"R1 failed to reject unsupported IR case {label!r}")
-        except UnsupportedIR:
-            pass
 
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0

@@ -21,7 +21,7 @@ def _eval_expr(expr: Expr, env: dict[str, int], width: int) -> int:
     if op == "var":
         return env[str(expr.args[0])] & mask
     if op == "const":
-        return int(expr.args[0]) & mask
+        return expr.const_val() & mask
     if op == "not":
         a = expr.args[0]
         assert isinstance(a, Expr)
@@ -69,7 +69,7 @@ def _candidate_pool(params: list[str], width: int, lhs_ast: Expr) -> list[str]:
         if e.op == "var":
             return str(e.args[0])
         if e.op == "const":
-            return str(int(e.args[0]))
+            return str(e.const_val())
         if e.op == "not":
             assert isinstance(e.args[0], Expr)
             return f"(~({to_dsl(e.args[0])}))"

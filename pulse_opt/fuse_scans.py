@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 from .assurance import make_assurance
-from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
+from .cegis_plug import _ProcResult, _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .g1_synth import extract_byte_truth_table
 from .ir_pipeline import compile_kernel, validate_c_identifier
 from .toolchain import Toolchain
@@ -729,7 +729,7 @@ def fuse_masks(
             lhs_ll_used = lhs_art.ll_path
             lhs_ir_mode = "o3"
 
-            def _run_prove_mask(lhs_ll_arg: str) -> object:
+            def _run_prove_mask(lhs_ll_arg: str) -> _ProcResult:
                 shutil.rmtree(staged, ignore_errors=True)
                 return _run_bounded(
                     [
@@ -742,6 +742,7 @@ def fuse_masks(
                     timeout=45,
                 )
 
+            assert lhs_ll_used is not None
             p_res = _run_prove_mask(lhs_ll_used)
             p_out = (p_res.stdout + "\n" + p_res.stderr).strip()
             if p_res.returncode != 0 and "'poison' operands are not supported" in p_out and "a.ll" in p_out:
@@ -757,6 +758,7 @@ def fuse_masks(
                 )
                 lhs_ll_used = lhs_nv.ll_path
                 lhs_ir_mode = "scalar_no_vectorize"
+                assert lhs_ll_used is not None
                 p_res = _run_prove_mask(lhs_ll_used)
                 p_out = (p_res.stdout + "\n" + p_res.stderr).strip()
 

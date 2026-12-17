@@ -230,7 +230,7 @@ int main(int argc, char **argv) {{
 
 def _analyze_tsv(tsv: str, seed: int) -> dict:
     rows = []
-    hw_counters: dict[str, int | float] | None = None
+    hw_counters: dict[str, int | float | str] | None = None
     for line in tsv.strip().splitlines()[1:]:
         if line.startswith("#HW\t"):
             kv = {}
