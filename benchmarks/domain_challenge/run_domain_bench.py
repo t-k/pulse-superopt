@@ -153,8 +153,11 @@ def main() -> int:
             )
             out = subprocess.check_output([str(drv_bin), "--len", "4096", "--blocks", "35", "--seed", "777"], text=True)
             st = _analyze_tsv(out, seed=777)
-            results.append({"name": label, "lang": "c", "winner": cand.name, **st})
-            print(f"{label:22s} ({cand.name:28s}): {st['speedup_pct']:+7.2f}% [{st['ci95_lo_pct']:+.2f}%, {st['ci95_hi_pct']:+.2f}%] drop={st['drop_rate']*100:.1f}% [{st['status']}]")
+            results.append({"name": label, "lang": "c", "candidate": cand.name, **st})
+            if st["status"] == "INCONCLUSIVE":
+                print(f"{label:22s} ({cand.name:28s}): INCONCLUSIVE (canary_drop={st['drop_rate']*100:.1f}%)")
+            else:
+                print(f"{label:22s} ({cand.name:28s}): {st['speedup_pct']:+7.2f}% [{st['ci95_lo_pct']:+.2f}%, {st['ci95_hi_pct']:+.2f}%] drop={st['drop_rate']*100:.1f}% [{st['status']}]")
 
         # Rust head-to-head benchmarks (if rustc available)
         rustc = shutil.which("rustc")
@@ -202,8 +205,11 @@ def main() -> int:
                 )
                 out = subprocess.check_output([str(rs_bin)], text=True)
                 st = _analyze_tsv(out, seed=888)
-                results.append({"name": label, "lang": "rust", "winner": rc.name, **st})
-                print(f"{label:22s} ({rc.name:28s}): {st['speedup_pct']:+7.2f}% [{st['ci95_lo_pct']:+.2f}%, {st['ci95_hi_pct']:+.2f}%] drop={st['drop_rate']*100:.1f}% [{st['status']}]")
+                results.append({"name": label, "lang": "rust", "candidate": rc.name, **st})
+                if st["status"] == "INCONCLUSIVE":
+                    print(f"{label:22s} ({rc.name:28s}): INCONCLUSIVE (canary_drop={st['drop_rate']*100:.1f}%)")
+                else:
+                    print(f"{label:22s} ({rc.name:28s}): {st['speedup_pct']:+7.2f}% [{st['ci95_lo_pct']:+.2f}%, {st['ci95_hi_pct']:+.2f}%] drop={st['drop_rate']*100:.1f}% [{st['status']}]")
 
     print(json.dumps(results, indent=2))
     return 0

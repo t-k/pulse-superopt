@@ -337,6 +337,9 @@ def test_v10_p0_p1_negative_guards() -> None:
         ["fmov w0, s1", "ret"],  # uninitialized NEON register read
         ["ldr q8, [x0]", "mov w0, #0", "ret"],  # callee-saved NEON v8 clobber
         ["ldr q0, [x0]", "shrn.8b v0, v0, #9", "fmov x8, d0", "mov w0, w8", "ret"],  # invalid shrn shift
+        ["ldr q0, [x0]", "cmtst.16b v0, v0, #0", "mov w0, #0", "ret"],  # invalid #0 on cmtst
+        ["ldr q0, [x0]", "umaxv b0, v0.4s", "mov w0, #0", "ret"],  # mismatched umaxv dst width
+        ["ldr q0, [x0]", "shrn v0.8b, v0.4s, #4", "mov w0, #0", "ret"],  # mismatched shrn src arr
     ):
         try:
             lift_aarch64_to_smt2(bad_seq, 16)
@@ -404,6 +407,30 @@ def test_v10_p0_p1_negative_guards() -> None:
             kind="match_mask",
         )
         assert r_bad_w.status == "UNSUPPORTED_ASM"
+
+        # P1-1 (NEON review): ELF-syntax NEON memchr2 (`orr v0.16b, v1.16b, v0.16b`, etc.) MUST verify
+        r_elf_neon = verify_asm_against_spec(
+            disasm=[
+                "ldr q0, [x0]",
+                "movi v1.16b, #0xa",
+                "cmeq v1.16b, v0.16b, v1.16b",
+                "movi v2.16b, #0xd",
+                "cmeq v0.16b, v0.16b, v2.16b",
+                "orr v0.16b, v1.16b, v0.16b",
+                "shrn v0.8b, v0.8h, #0x4",
+                "fmov x8, d0",
+                "ctz x8, x8",
+                "lsr w0, w8, #2",
+                "ret",
+            ],
+            raw_code_sha256="elf_neon",
+            symbol="t",
+            arch="aarch64",
+            width_bytes=16,
+            hit_set={10, 13},
+            kind="first_pos",
+        )
+        assert r_elf_neon.status == "VERIFIED_ASM", f"ELF NEON memchr2 failed: {r_elf_neon}"
 
         # P2-2: match_mask spec supported cleanly without ValueError
         r_mm = verify_asm_against_spec(

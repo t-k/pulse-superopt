@@ -546,7 +546,11 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             imm = _parse_imm(ops[1]) & 0xFFFF
             sh = _parse_mov_wide_shift(ops[2], dst_i[1]) if len(ops) == 3 else 0
             write_reg(ops[0], _bv_const(~(imm << sh), dst_i[1]), dst_i[1])
-        elif op in ("orr", "and", "eor", "bic", "orn", "add", "sub", "mul", "lsl", "lsr", "asr", "umin", "umax", "smin", "smax") and len(ops) in (3, 4):
+        elif (
+            op in ("orr", "and", "eor", "bic", "orn", "add", "sub", "mul", "lsl", "lsr", "asr", "umin", "umax", "smin", "smax")
+            and len(ops) in (3, 4)
+            and _reg_info(ops[0]) is not None
+        ):
             dst_i = _reg_info(ops[0])
             if dst_i is None:
                 raise UnsupportedAsmInsn(f"unsupported {op} dst: {line}")
@@ -630,11 +634,18 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
         else:
             # AArch64 NEON vector instructions (supports both Apple `op.16b v0, ...` and ELF `op v0.16b, ...`)
             nop, arr = _norm_neon_op_and_arr(op, ops)
+            def _check_arr(tok: str, expected: str) -> None:
+                if "." in tok and tok.strip().lower().split(".", 1)[1] != expected:
+                    raise UnsupportedAsmInsn(f"mismatched NEON arrangement on {tok!r} (expected .{expected}): {line}")
+
             if nop == "movi" and arr == "16b" and len(ops) == 2 and ops[1].strip().startswith("#"):
+                _check_arr(ops[0], "16b")
                 imm8 = _parse_imm(ops[1]) & 0xFF
                 rep = _bv_const(sum(imm8 << (8 * k) for k in range(16)), 128)
                 write_vreg(ops[0], rep, 128)
             elif nop in ("orr", "and", "eor", "bic") and arr == "16b" and len(ops) == 3:
+                for tok in ops:
+                    _check_arr(tok, "16b")
                 va, _ = read_vreg(ops[1])
                 vb, _ = read_vreg(ops[2])
                 if nop == "orr":
@@ -646,14 +657,22 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
                 else:
                     write_vreg(ops[0], f"(bvand {va} (bvnot {vb}))", 128)
             elif nop in ("add", "sub") and arr == "16b" and len(ops) == 3:
+                for tok in ops:
+                    _check_arr(tok, "16b")
                 va, _ = read_vreg(ops[1])
                 vb, _ = read_vreg(ops[2])
                 bv_op = "bvadd" if nop == "add" else "bvsub"
                 lanes = [f"({bv_op} {_lane_extract(va, i, 8)} {_lane_extract(vb, i, 8)})" for i in range(16)]
                 write_vreg(ops[0], _concat_lanes_le(lanes), 128)
             elif nop in ("cmeq", "cmhi", "cmhs", "cmgt", "cmge", "cmtst") and arr == "16b" and len(ops) == 3:
+                _check_arr(ops[0], "16b")
+                _check_arr(ops[1], "16b")
                 va, _ = read_vreg(ops[1])
                 is_zero_cmp = ops[2].strip() in ("#0", "#0x0")
+                if is_zero_cmp and nop not in ("cmeq", "cmgt", "cmge"):
+                    raise UnsupportedAsmInsn(f"immediate #0 is not valid for {nop}: {line}")
+                if not is_zero_cmp:
+                    _check_arr(ops[2], "16b")
                 vb = _bv_const(0, 128) if is_zero_cmp else read_vreg(ops[2])[0]
                 lanes = []
                 for i in range(16):
@@ -674,6 +693,8 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
                     lanes.append(f"(ite {cond} (_ bv255 8) (_ bv0 8))")
                 write_vreg(ops[0], _concat_lanes_le(lanes), 128)
             elif nop == "shrn" and arr == "8b" and len(ops) == 3 and ops[2].strip().startswith("#"):
+                _check_arr(ops[0], "8b")
+                _check_arr(ops[1], "8h")
                 sh = _parse_imm(ops[2])
                 if not (1 <= sh <= 8):
                     raise UnsupportedAsmInsn(f"invalid shrn.8b shift #{sh}: {line}")
@@ -684,8 +705,12 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
                 ]
                 write_vreg(ops[0], _concat_lanes_le(lanes), 64)
             elif nop == "umaxv" and arr in ("16b", "4s") and len(ops) == 2:
-                va, _ = read_vreg(ops[1])
+                dst_v = _vreg_info(ops[0])
                 lbits = 8 if arr == "16b" else 32
+                if dst_v is None or dst_v[1] != lbits:
+                    raise UnsupportedAsmInsn(f"mismatched umaxv.{arr} destination width: {line}")
+                _check_arr(ops[1], arr)
+                va, _ = read_vreg(ops[1])
                 nlanes = 16 if arr == "16b" else 4
                 acc = _lane_extract(va, 0, lbits)
                 for i in range(1, nlanes):
@@ -693,6 +718,10 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
                     acc = bind(f"(ite (bvugt {li} {acc}) {li} {acc})", lbits)
                 write_vreg(ops[0], acc, lbits)
             elif nop == "addv" and arr == "16b" and len(ops) == 2:
+                dst_v = _vreg_info(ops[0])
+                if dst_v is None or dst_v[1] != 8:
+                    raise UnsupportedAsmInsn(f"mismatched addv.16b destination width: {line}")
+                _check_arr(ops[1], "16b")
                 va, _ = read_vreg(ops[1])
                 acc = _lane_extract(va, 0, 8)
                 for i in range(1, 16):
@@ -795,12 +824,8 @@ def verify_asm_against_spec(
             detail=f"machine-code QF_BV lifting currently supports aarch64 (got {arch})",
             disasm=disasm,
         )
-    z3_bin = shutil.which("z3")
-    if not z3_bin:
-        raise RuntimeError("z3 not found in PATH (required for verify-asm)")
-
     try:
-        # Validate width_bytes, hit_set, and kind BEFORE lifting (prevents OOM/TypeError on bad width_bytes).
+        # Validate width_bytes, hit_set, and kind BEFORE lifting or probing Z3.
         spec_expr = _spec_smt2_for_byte_class(hit_set, width_bytes, kind)
         defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes)
     except UnsupportedAsmInsn as exc:
@@ -820,6 +845,10 @@ def verify_asm_against_spec(
             detail=str(exc),
             disasm=disasm,
         )
+
+    z3_bin = shutil.which("z3")
+    if not z3_bin:
+        raise RuntimeError("z3 not found in PATH (required for verify-asm)")
 
     smt_lines = [
         "(set-logic QF_BV)",
