@@ -144,7 +144,7 @@ def _synthesize_rust_candidates(kind: str, hit_set: set[int], width_bytes: int, 
     # 3. AArch64 NEON 2-nibble LUT & single/multi-eq (`memchr2/3`, JSON special, Base64, digits)
     if arch == "aarch64":
         luts = solve_two_nibble_lut(hit_set)
-        if luts is not None and luts[2] == "direct":
+        if luts is not None:
             lo_lut, hi_lut, _ = luts
             lo_arr = ", ".join(str(x) for x in lo_lut)
             hi_arr = ", ".join(str(x) for x in hi_lut)
