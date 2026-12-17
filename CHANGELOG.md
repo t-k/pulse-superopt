@@ -5,6 +5,22 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-17
+
+### Added
+- **Z/2^32Z symbolic polynomial normal-form verifier for ARM64 SDOT (`pulse-opt verify-dot-sdot`)** (`pulse_opt/dot_verify.py`, `test/test_dot_verify.py`):
+  - Exhaustively checks the 65,536-pair `i8 -> i16 -> i32` widening lemma and proves arbitrary-length multi-way `vdotq_s32` kernels bit-exact over all `2^(16*N)` inputs in milliseconds (including non-multiple-of-64 tails).
+  - Supports direct fail-closed symbolic verification of clang-compiled LLVM IR (`@llvm.aarch64.neon.sdot.v4i32.v16i8` / `v2i32.v8i8`) and emits a proved 4-way independent `vdotq_s32` C kernel (`--emit-c`).
+  - Closes the `llama.cpp` Q8_0 gap on Apple M5 Max: **`0.13x LOSS` -> `1.00x TIE` (1K) / `1.14x (+14.5%) WIN` (4K)** against 2-way `vdotq_s32` (`95% CI [1.14x, 1.22x]`).
+- **Real upstream `simdutf v9.5.1` linked C++ head-to-head benchmark** (`benchmarks/strong_baselines/run_real_simdutf_bench.py`, `results_real_simdutf_m5max.json`):
+  - Downloads and SHA-256-verifies official `simdutf v9.5.1` (`simdutf.h` + `simdutf.cpp`), links with `-O3 -mcpu=apple-m5`, and benchmarks 4-independent-accumulator 64B NEON + 16B SWAR (`32B: 1.25x WIN`, `64B: 1.01x TIE`, `512B: 1.20x WIN`, `4KB: 1.03x TIE`, `UTF-8 4KB ASCII: 1.14x WIN`).
+
+### Changed
+- **Pinned `PulseEquiv v0.9.2`** (`pulse_opt/checker_setup.py`, `.github/workflows/ci.yml`, `README.md`):
+  - Updated pinned Linux x86-64 and macOS ARM64 verifier archives to `PulseEquiv v0.9.2` with SHA-256 verification, including 16-bit multiplier lowering for `llvm.aarch64.neon.sdot` (single-lane `vdot_s32` now proves via F* LRAT in `1.66s`).
+- **Base64 4KB 64B (4x16B) NEON unrolling + delayed reduction** (`benchmarks/strong_baselines/run_c_strong_baselines.py`):
+  - Improved Base64 4KB validation from `0.84x LOSS` to **`1.01x TIE` (`95% CI [1.00x, 1.02x]`)** vs 64B NEON baseline; zero losses remain across all 4KB strong hand-written baselines.
+
 ## [2.1.0] - 2026-12-17
 
 ### Added
