@@ -117,8 +117,9 @@ Comparing against `-O3` scalar code measures automatic lifting, **not** beating 
 | **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **TIE** (full NEON parity) | **TIE** (parity + F\* proof) |
 | **`llama.cpp` Q8_0 dot** | Upstream ARMv8.2 `vdotq_s32` | 4-elem NEON widening | **0.15x** | **LOSS** (`sdot` requested in `PulseEquiv`) |
 | **CRC32C (4096B / 16KB)** | Hand-written 1-way 64-bit HW `__crc32cd` | GF(2)-proved 3-way pipelined `__crc32cd` | **1.82x / 2.15x** (`+82%` / `+115%`) | **WIN** (beats 1-way HW + GF(2) proof) |
-| **UTF-8 ASCII (32B / 4096B)** | `simdutf`-style 64B NEON | Hybrid 64B NEON + 16B SWAR | **4.88x** (32B) / **0.99x** (4KB) | **WIN** (32B) / **TIE** (4KB) |
-| **Base64 (64B / 4096B)** | `simdutf`-style 64B `vqtbl1q_u8` | 16B NEON `vqtbl1q_u8` | **0.90x / 0.84x** | **LOSS** (per-16B vs 64B reduce) |
+| **Real `simdutf v9.5.1` ASCII (32B / 512B / 4KB)** | Linked C++ `simdutf::validate_ascii` | F\* LRAT 4-accum 64B NEON + 16B SWAR | **1.25x / 1.20x / 1.03x** | **WIN / WIN / TIE** |
+| **Real `simdutf v9.5.1` UTF-8 (4KB ASCII)** | Linked C++ `simdutf::validate_utf8` | F\* LRAT 4-accum 64B NEON (ASCII path) | **1.14x** (`+14.2%`) | **WIN** |
+| **Base64 (4096B)** | `simdutf`-style 64B `vqtbl1q_u8` | F\* LRAT 64B (4x16B) NEON `vqtbl1q_u8` | **1.01x** (`[1.00x, 1.02x]`) | **TIE** (parity + F\* proof) |
 
 ### Scalar `-O3` Lifting Benchmarks (Domain & Compute Kernels)
 

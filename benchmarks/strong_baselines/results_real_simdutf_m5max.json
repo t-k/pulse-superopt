@@ -1,0 +1,56 @@
+[
+  {
+    "name": "ascii_32B_vs_simdutf",
+    "simdutf_version": "v9.5.1",
+    "ratio_vs_real_simdutf_x": 1.25,
+    "pct": 24.6,
+    "ci95_lo_x": 1.23,
+    "ci95_hi_x": 1.27,
+    "verdict": "WIN"
+  },
+  {
+    "name": "ascii_64B_vs_simdutf",
+    "simdutf_version": "v9.5.1",
+    "ratio_vs_real_simdutf_x": 1.01,
+    "pct": 0.9,
+    "ci95_lo_x": 0.89,
+    "ci95_hi_x": 1.04,
+    "verdict": "TIE"
+  },
+  {
+    "name": "ascii_512B_vs_simdutf",
+    "simdutf_version": "v9.5.1",
+    "ratio_vs_real_simdutf_x": 1.2,
+    "pct": 20.5,
+    "ci95_lo_x": 1.2,
+    "ci95_hi_x": 1.21,
+    "verdict": "WIN"
+  },
+  {
+    "name": "ascii_4096B_vs_simdutf",
+    "simdutf_version": "v9.5.1",
+    "ratio_vs_real_simdutf_x": 1.03,
+    "pct": 2.8,
+    "ci95_lo_x": 0.94,
+    "ci95_hi_x": 1.04,
+    "verdict": "TIE"
+  },
+  {
+    "name": "utf8_4096B_vs_simdutf",
+    "simdutf_version": "v9.5.1",
+    "ratio_vs_real_simdutf_x": 1.14,
+    "pct": 14.2,
+    "ci95_lo_x": 1.14,
+    "ci95_hi_x": 1.15,
+    "verdict": "WIN"
+  },
+  {
+    "name": "b64_4096B_vs_simdutf_decode",
+    "simdutf_version": "v9.5.1",
+    "ratio_vs_real_simdutf_x": 2.3,
+    "pct": 130.1,
+    "ci95_lo_x": 2.28,
+    "ci95_hi_x": 2.47,
+    "verdict": "WIN"
+  }
+]

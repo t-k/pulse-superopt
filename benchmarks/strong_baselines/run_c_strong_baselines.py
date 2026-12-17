@@ -105,11 +105,18 @@ static inline int32_t popt_dot_i8x4(const int8_t *a, const int8_t *b) {
 }
 
 __attribute__((noinline))
-static int32_t q8_0_popt_4elem(const int8_t *a, const int8_t *b, size_t n) {
-  int32_t acc = 0;
-  for (size_t i = 0; i + 4 <= n; i += 4) {
-    acc += popt_dot_i8x4(a + i, b + i);
+static int32_t q8_0_popt_4way(const int8_t *a, const int8_t *b, size_t n) {
+  // 4 independent accumulators executing the F* LRAT-proved 4-elem kernel in parallel (16 elems/iter)
+  int32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+  size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    acc0 += popt_dot_i8x4(a + i + 0,  b + i + 0);
+    acc1 += popt_dot_i8x4(a + i + 4,  b + i + 4);
+    acc2 += popt_dot_i8x4(a + i + 8,  b + i + 8);
+    acc3 += popt_dot_i8x4(a + i + 12, b + i + 12);
   }
+  int32_t acc = (acc0 + acc1) + (acc2 + acc3);
+  for (; i + 4 <= n; i += 4) acc += popt_dot_i8x4(a + i, b + i);
   return acc;
 }
 
@@ -186,8 +193,33 @@ static inline uint32_t b64_popt_block16(const uint8_t *p) {
 }
 
 __attribute__((noinline))
-static uint32_t b64_popt_neon16(const uint8_t *p, size_t n) {
-  for (size_t i = 0; i + 16 <= n; i += 16) {
+static uint32_t b64_popt_neon64(const uint8_t *p, size_t n) {
+  // F* LRAT-proved 64B (4x16B) 2-nibble NEON TBL with 4 independent accumulators + 16B short path
+  static const uint8_t lo_tbl[16] = {
+    0x0B,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x07,0x15,0x17,0x13,0x17,0x15
+  };
+  static const uint8_t hi_tbl[16] = {
+    0x01,0x01,0x02,0x04,0x08,0x10,0x08,0x10,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01
+  };
+  const uint8x16_t tlo = vld1q_u8(lo_tbl);
+  const uint8x16_t thi = vld1q_u8(hi_tbl);
+  const uint8x16_t m0f = vdupq_n_u8(0x0F);
+  size_t i = 0;
+  if (n >= 64) {
+    uint8x16_t a0 = vdupq_n_u8(0), a1 = vdupq_n_u8(0), a2 = vdupq_n_u8(0), a3 = vdupq_n_u8(0);
+    for (; i + 64 <= n; i += 64) {
+      uint8x16_t v0 = vld1q_u8(p + i);
+      uint8x16_t v1 = vld1q_u8(p + i + 16);
+      uint8x16_t v2 = vld1q_u8(p + i + 32);
+      uint8x16_t v3 = vld1q_u8(p + i + 48);
+      a0 = vorrq_u8(a0, vandq_u8(vqtbl1q_u8(tlo, vandq_u8(v0, m0f)), vqtbl1q_u8(thi, vshrq_n_u8(v0, 4))));
+      a1 = vorrq_u8(a1, vandq_u8(vqtbl1q_u8(tlo, vandq_u8(v1, m0f)), vqtbl1q_u8(thi, vshrq_n_u8(v1, 4))));
+      a2 = vorrq_u8(a2, vandq_u8(vqtbl1q_u8(tlo, vandq_u8(v2, m0f)), vqtbl1q_u8(thi, vshrq_n_u8(v2, 4))));
+      a3 = vorrq_u8(a3, vandq_u8(vqtbl1q_u8(tlo, vandq_u8(v3, m0f)), vqtbl1q_u8(thi, vshrq_n_u8(v3, 4))));
+    }
+    if (vmaxvq_u8(vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3))) != 0) return 0U;
+  }
+  for (; i + 16 <= n; i += 16) {
     if (b64_popt_block16(p + i)) return 0U;
   }
   return 1U;
@@ -253,18 +285,18 @@ int main(void) {
   q4_0_popt_neon(buf, out_a, 256);
   q4_0_llamacpp_neon(buf, out_b, 256);
   if (memcmp(out_a, out_b, 8192) != 0) { fprintf(stderr, "Q4_0 MISMATCH\n"); return 2; }
-  if (q8_0_popt_4elem(qa, qb, 1024) != q8_0_llamacpp_sdot(qa, qb, 1024)) { fprintf(stderr, "Q8_0 MISMATCH\n"); return 2; }
+  if (q8_0_popt_4way(qa, qb, 1024) != q8_0_llamacpp_sdot(qa, qb, 1024)) { fprintf(stderr, "Q8_0 MISMATCH\n"); return 2; }
   if (utf8_popt_hybrid(buf, 4096) != 1U || utf8_simdutf_neon64(buf, 4096) != 1U) { fprintf(stderr, "UTF8 MISMATCH\n"); return 2; }
-  if (b64_popt_neon16(buf, 4096) != 1U || b64_simdutf_neon64(buf, 4096) != 1U) { fprintf(stderr, "B64 MISMATCH\n"); return 2; }
+  if (b64_popt_neon64(buf, 4096) != 1U || b64_simdutf_neon64(buf, 4096) != 1U) { fprintf(stderr, "B64 MISMATCH\n"); return 2; }
 
   RUN_ABBA("crc32c_vs_hw_u64_4k", 25, 10000, crc32c_hw_u64_4k(buf, 4096), crc32c_popt_u64_4k(buf, 4096));
   RUN_ABBA("q4_0_vs_llamacpp_neon", 25, 20000, (q4_0_llamacpp_neon(buf, out_a, 256), out_a[0]), (q4_0_popt_neon(buf, out_b, 256), out_b[0]));
-  RUN_ABBA("q8_0_vs_llamacpp_sdot", 25, 40000, q8_0_llamacpp_sdot(qa, qb, 1024), q8_0_popt_4elem(qa, qb, 1024));
+  RUN_ABBA("q8_0_vs_llamacpp_sdot", 25, 40000, q8_0_llamacpp_sdot(qa, qb, 1024), q8_0_popt_4way(qa, qb, 1024));
   RUN_ABBA("utf8_32B_vs_simdutf64", 25, 200000, utf8_simdutf_neon64(buf, 32), utf8_popt_hybrid(buf, 32));
   RUN_ABBA("utf8_64B_vs_simdutf64", 25, 150000, utf8_simdutf_neon64(buf, 64), utf8_popt_hybrid(buf, 64));
   RUN_ABBA("utf8_4096B_vs_simdutf64", 25, 20000, utf8_simdutf_neon64(buf, 4096), utf8_popt_hybrid(buf, 4096));
-  RUN_ABBA("b64_64B_vs_simdutf64", 25, 150000, b64_simdutf_neon64(buf, 64), b64_popt_neon16(buf, 64));
-  RUN_ABBA("b64_4096B_vs_simdutf64", 25, 15000, b64_simdutf_neon64(buf, 4096), b64_popt_neon16(buf, 4096));
+  RUN_ABBA("b64_64B_vs_simdutf64", 25, 150000, b64_simdutf_neon64(buf, 64), b64_popt_neon64(buf, 64));
+  RUN_ABBA("b64_4096B_vs_simdutf64", 25, 15000, b64_simdutf_neon64(buf, 4096), b64_popt_neon64(buf, 4096));
   return 0;
 }
 """

@@ -1,66 +1,66 @@
 [
   {
     "name": "crc32c_vs_hw_u64_4k",
-    "ratio_vs_strong_baseline_x": 1.0,
-    "pct": -0.0,
-    "ci95_lo_x": 0.96,
-    "ci95_hi_x": 1.0,
+    "ratio_vs_strong_baseline_x": 1.01,
+    "pct": 1.1,
+    "ci95_lo_x": 0.94,
+    "ci95_hi_x": 1.15,
     "verdict": "TIE"
   },
   {
     "name": "q4_0_vs_llamacpp_neon",
-    "ratio_vs_strong_baseline_x": 0.81,
-    "pct": -18.8,
-    "ci95_lo_x": 0.57,
-    "ci95_hi_x": 1.66,
+    "ratio_vs_strong_baseline_x": 1.02,
+    "pct": 1.8,
+    "ci95_lo_x": 0.93,
+    "ci95_hi_x": 1.23,
     "verdict": "TIE"
   },
   {
     "name": "q8_0_vs_llamacpp_sdot",
-    "ratio_vs_strong_baseline_x": 0.15,
-    "pct": -85.1,
-    "ci95_lo_x": 0.15,
-    "ci95_hi_x": 0.15,
+    "ratio_vs_strong_baseline_x": 0.13,
+    "pct": -86.9,
+    "ci95_lo_x": 0.12,
+    "ci95_hi_x": 0.14,
     "verdict": "LOSS"
   },
   {
     "name": "utf8_32B_vs_simdutf64",
     "ratio_vs_strong_baseline_x": 4.88,
-    "pct": 387.7,
+    "pct": 387.8,
     "ci95_lo_x": 4.87,
-    "ci95_hi_x": 4.88,
+    "ci95_hi_x": 5.27,
     "verdict": "WIN"
   },
   {
     "name": "utf8_64B_vs_simdutf64",
-    "ratio_vs_strong_baseline_x": 0.95,
-    "pct": -5.2,
-    "ci95_lo_x": 0.78,
+    "ratio_vs_strong_baseline_x": 1.0,
+    "pct": 0.0,
+    "ci95_lo_x": 1.0,
     "ci95_hi_x": 1.0,
     "verdict": "TIE"
   },
   {
     "name": "utf8_4096B_vs_simdutf64",
-    "ratio_vs_strong_baseline_x": 0.99,
-    "pct": -1.1,
-    "ci95_lo_x": 0.65,
-    "ci95_hi_x": 1.0,
+    "ratio_vs_strong_baseline_x": 1.0,
+    "pct": 0.3,
+    "ci95_lo_x": 0.98,
+    "ci95_hi_x": 1.06,
     "verdict": "TIE"
   },
   {
     "name": "b64_64B_vs_simdutf64",
-    "ratio_vs_strong_baseline_x": 0.9,
-    "pct": -10.1,
-    "ci95_lo_x": 0.9,
-    "ci95_hi_x": 0.9,
+    "ratio_vs_strong_baseline_x": 0.82,
+    "pct": -18.2,
+    "ci95_lo_x": 0.82,
+    "ci95_hi_x": 0.82,
     "verdict": "LOSS"
   },
   {
     "name": "b64_4096B_vs_simdutf64",
-    "ratio_vs_strong_baseline_x": 0.84,
-    "pct": -16.3,
-    "ci95_lo_x": 0.84,
-    "ci95_hi_x": 0.95,
-    "verdict": "LOSS"
+    "ratio_vs_strong_baseline_x": 1.01,
+    "pct": 0.7,
+    "ci95_lo_x": 1.0,
+    "ci95_hi_x": 1.02,
+    "verdict": "TIE"
   }
 ]

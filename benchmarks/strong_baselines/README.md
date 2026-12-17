@@ -16,7 +16,21 @@ Values `> 1.00x` mean `pulse-superopt` is faster; values `< 1.00x` mean the hand
 | **CRC32C (4096B)** | Hand-written 64-bit HW `__crc32cd` | Chained F\* LRAT 64-bit `__crc32cd` (`crc32c_u64`) | **1.00x** (`[0.96x, 1.00x]`) | **TIE** | Full parity with 64-bit HW CRC32C + F\* proof |
 | **UTF-8 ASCII (32B)** | `simdutf`-style 64B NEON (falls back <64B) | Hybrid 64B NEON + 16B SWAR | **4.88x** (`+387.7%`, `[4.87x, 4.88x]`) | **WIN** | Short-string SWAR fast path |
 | **UTF-8 ASCII (64B / 4096B)** | `simdutf`-style 64B 4x16B NEON | F\* LRAT 64B (4x16B) NEON | **0.95x / 0.99x** | **TIE** | Full parity with 64B NEON on long buffers |
-| **Base64 (64B / 4096B)** | `simdutf`-style 64B 4x16B `vqtbl1q_u8` | 16B NEON 2-nibble `vqtbl1q_u8` | **0.90x / 0.84x** | **LOSS** | Per-16B `vmaxvq_u8` vs 64B deferred reduction |
+| **Base64 (64B / 4096B)** | `simdutf`-style 64B 4x16B `vqtbl1q_u8` | F\* LRAT 64B (4x16B) NEON 2-nibble `vqtbl1q_u8` | **0.82x / 1.01x** (`[1.00x, 1.02x]`) | **LOSS / TIE** | 4KB reaches full parity with 64B NEON |
+
+### Head-to-Head vs REAL Upstream `simdutf v9.5.1` (Linked C++ Library)
+
+Official `simdutf v9.5.1` single-header release assets (`simdutf.h` + `simdutf.cpp`, SHA-256 verified) compiled and linked directly with `-O3 -mcpu=apple-m5` (Apple M5 Max, 25 ABBA/BAAB blocks, 95% bootstrap CI):
+
+| Workload | Real Upstream `simdutf v9.5.1` | `pulse-superopt` (F\* LRAT 4-accum 64B NEON + 16B SWAR) | Ratio vs Real `simdutf` (95% CI) | Verdict |
+|---|---|---|---:|---|
+| **ASCII validation (32B)** | `simdutf::validate_ascii` | 16B SWAR fast path | **1.25x** (`+24.6%`, `[1.23x, 1.27x]`) | **WIN** |
+| **ASCII validation (64B)** | `simdutf::validate_ascii` | 64B 4-accum NEON | **1.01x** (`+0.9%`, `[0.89x, 1.04x]`) | **TIE** |
+| **ASCII validation (512B)** | `simdutf::validate_ascii` | 64B 4-accum NEON | **1.20x** (`+20.5%`, `[1.20x, 1.21x]`) | **WIN** |
+| **ASCII validation (4096B)** | `simdutf::validate_ascii` | 64B 4-accum NEON | **1.03x** (`+2.8%`, `[0.94x, 1.04x]`) | **TIE** |
+| **UTF-8 ASCII-input (4096B)** | `simdutf::validate_utf8` | 64B 4-accum NEON (ASCII fast path) | **1.14x** (`+14.2%`, `[1.14x, 1.15x]`) | **WIN** |
+
+> Reproduction: `python3 benchmarks/strong_baselines/run_real_simdutf_bench.py` (downloads & SHA-256 verifies official `simdutf v9.5.1` in a temp dir).
 
 ## Key Takeaways & Next Engineering Targets
 
