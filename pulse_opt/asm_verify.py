@@ -806,8 +806,9 @@ def verify_asm_against_spec(
     spec_origin: str = "explicit_spec",
     use_site: str = "none",
 ) -> AsmVerifyResult:
-    """Verify AArch64 machine code disassembly against a byte-class specification using Z3 QF_BV."""
-    if arch != "aarch64":
+    """Verify AArch64 or x86-64 machine code disassembly against a byte-class specification using Z3 QF_BV."""
+    arch_norm = "x86_64" if arch.lower() in ("x86_64", "x86-64", "amd64") else arch.lower()
+    if arch_norm not in ("aarch64", "x86_64"):
         return AsmVerifyResult(
             schema=ASM_VERIFY_SCHEMA,
             status="UNSUPPORTED_ASM",
@@ -821,13 +822,20 @@ def verify_asm_against_spec(
             spec_kind=kind,
             hit_set_size=len(hit_set),
             use_site=use_site,
-            detail=f"machine-code QF_BV lifting currently supports aarch64 (got {arch})",
+            detail=f"machine-code QF_BV lifting supports aarch64 and x86_64 (got {arch})",
             disasm=disasm,
         )
+    req_isa: list[str] = []
     try:
         # Validate width_bytes, hit_set, and kind BEFORE lifting or probing Z3.
         spec_expr = _spec_smt2_for_byte_class(hit_set, width_bytes, kind)
-        defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes)
+        if arch_norm == "aarch64":
+            defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes)
+        else:
+            from .asm_verify_x86 import lift_x86_64_to_smt2
+
+            x86_out = lift_x86_64_to_smt2(disasm, width_bytes)
+            defs, ret_w0, req_isa = x86_out.defs, x86_out.ret_eax, x86_out.required_isa_features
     except UnsupportedAsmInsn as exc:
         return AsmVerifyResult(
             schema=ASM_VERIFY_SCHEMA,
@@ -881,7 +889,9 @@ def verify_asm_against_spec(
             use_site=use_site,
             detail=(
                 f"Z3 QF_BV proved all 2^{8 * width_bytes} inputs match {spec_origin} "
-                f"({kind}, |S|={len(hit_set)}, {len(disasm)} AArch64 insns)"
+                f"({kind}, |S|={len(hit_set)}, {len(disasm)} {arch_norm} insns"
+                + (f", isa={','.join(req_isa)}" if req_isa else "")
+                + "; TCB: objdump+lifter+spec+Z3)"
             ),
             disasm=disasm,
         )
@@ -951,7 +961,8 @@ def verify_asm_from_source(
             include_dirs=include_dirs,
             wrapper_sym="pulse_opt_target",
         )
-        if tc.arch != "aarch64" or art.obj_path is None:
+        arch_norm = "x86_64" if tc.arch.lower() in ("x86_64", "x86-64", "amd64") else tc.arch.lower()
+        if arch_norm not in ("aarch64", "x86_64") or art.obj_path is None:
             return verify_asm_against_spec(
                 disasm=art.normalized_disasm,
                 raw_code_sha256=art.machine_code_sha256,
@@ -964,9 +975,16 @@ def verify_asm_from_source(
                 use_site=use_site,
             )
         try:
-            strict_disasm, raw_sha = _extract_strict_aarch64_disasm(
-                tc.objdump, Path(art.obj_path), art.wrapper_symbol
-            )
+            if arch_norm == "aarch64":
+                strict_disasm, raw_sha = _extract_strict_aarch64_disasm(
+                    tc.objdump, Path(art.obj_path), art.wrapper_symbol
+                )
+            else:
+                from .asm_verify_x86 import extract_strict_x86_64_disasm
+
+                strict_disasm, raw_sha = extract_strict_x86_64_disasm(
+                    tc.objdump, Path(art.obj_path), art.wrapper_symbol
+                )
         except UnsupportedAsmInsn as exc:
             return AsmVerifyResult(
                 schema=ASM_VERIFY_SCHEMA,

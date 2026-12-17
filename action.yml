@@ -1,0 +1,111 @@
+name: "pulse-superopt"
+description: "Profile-free scan or solver-free F* LRAT proof replay with pulse-superopt"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  mode:
+    description: "Execution mode: 'scan' (profile-free candidate discovery) or 'replay' (solver-free F* LRAT proof replay)"
+    required: false
+    default: "scan"
+  path:
+    description: "Target repository/file path (for scan) or proof bundle directory (for replay)"
+    required: false
+    default: "."
+  version:
+    description: "Pinned pulse-superopt PyPI version to install"
+    required: false
+    default: "2.0.0"
+  top:
+    description: "Maximum number of scan candidates to report"
+    required: false
+    default: "10"
+  fail-on-findings:
+    description: "Fail the step when scan discovers candidates (true/false)"
+    required: false
+    default: "false"
+  python-version:
+    description: "Python version to set up"
+    required: false
+    default: "3.12"
+
+outputs:
+  findings-count:
+    description: "Number of scan candidates found (or 0 in replay mode)"
+    value: ${{ steps.run.outputs.findings_count }}
+  verdict:
+    description: "Summary verdict string"
+    value: ${{ steps.run.outputs.verdict }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install pinned pulse-superopt
+      shell: bash
+      env:
+        POPT_VERSION: ${{ inputs.version }}
+      run: |
+        python3 -m pip install --quiet "pulse-superopt==${POPT_VERSION}"
+        pulse-superopt --version
+
+    - name: Run pulse-superopt
+      id: run
+      shell: bash
+      env:
+        POPT_MODE: ${{ inputs.mode }}
+        POPT_PATH: ${{ inputs.path }}
+        POPT_TOP: ${{ inputs.top }}
+        POPT_FAIL: ${{ inputs.fail-on-findings }}
+      run: |
+        set -euo pipefail
+        if [ "${POPT_MODE}" = "replay" ]; then
+          pulse-superopt setup-checkers --json > /dev/null
+          OUT="$(pulse-superopt replay --bundle "${POPT_PATH}" --json)"
+          VERDICT="$(printf '%s' "${OUT}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("verdict","unknown"))')"
+          echo "findings_count=0" >> "${GITHUB_OUTPUT}"
+          echo "verdict=${VERDICT}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### pulse-superopt Solver-Free F* LRAT Replay"
+            echo ""
+            echo "- **Bundle**: \`${POPT_PATH}\`"
+            echo "- **Verdict**: \`${VERDICT}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+        elif [ "${POPT_MODE}" = "scan" ]; then
+          OUT="$(pulse-superopt scan "${POPT_PATH}" --top "${POPT_TOP}" --json)"
+          COUNT="$(printf '%s' "${OUT}" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("findings",[])))')"
+          echo "findings_count=${COUNT}" >> "${GITHUB_OUTPUT}"
+          echo "verdict=scan_complete" >> "${GITHUB_OUTPUT}"
+          printf '%s' "${OUT}" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          cands = d.get("findings", [])
+          print("### pulse-superopt Profile-Free Scan")
+          print("")
+          print(f"Found **{len(cands)}** candidate(s).")
+          if cands:
+              print("")
+              print("| Score | Language | File | Function | Kind |")
+              print("|---:|---|---|---|---|")
+              for c in cands:
+                  score = c.get("score")
+                  lang = c.get("lang")
+                  fpath = c.get("file")
+                  line = c.get("line")
+                  fn = c.get("fn")
+                  kind = c.get("kind")
+                  print(f"| {score} | {lang} | `{fpath}:{line}` | `{fn}` | {kind} |")
+          ' >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${POPT_FAIL}" = "true" ] && [ "${COUNT}" -gt 0 ]; then
+            echo "::error::pulse-superopt scan found ${COUNT} optimization candidate(s)"
+            exit 10
+          fi
+        else
+          echo "::error::unsupported pulse-superopt mode: ${POPT_MODE}"
+          exit 2
+        fi

@@ -1,0 +1,122 @@
+[
+  {
+    "name": "varint_len_u32",
+    "domain": "varint",
+    "proved": true,
+    "lhs_insns": 11,
+    "rhs_insns": 10,
+    "speedup_x": 2.51,
+    "speedup_pct": 150.51,
+    "ci95_lo_x": 2.5,
+    "ci95_hi_x": 2.51,
+    "bench_verdict": "WIN"
+  },
+  {
+    "name": "bitunpack_4bit_16",
+    "domain": "bitpack",
+    "proved": true,
+    "lhs_insns": 41,
+    "rhs_insns": 8,
+    "speedup_x": 2.69,
+    "speedup_pct": 168.72,
+    "ci95_lo_x": 2.68,
+    "ci95_hi_x": 2.69,
+    "bench_verdict": "WIN"
+  },
+  {
+    "name": "delta_decode_u32x4",
+    "domain": "delta",
+    "proved": true,
+    "lhs_insns": 8,
+    "rhs_insns": 8,
+    "speedup_x": 1.0,
+    "speedup_pct": 0.17,
+    "ci95_lo_x": 1.0,
+    "ci95_hi_x": 1.01,
+    "bench_verdict": "TIE"
+  },
+  {
+    "name": "dequant_q4_0_i8x32",
+    "domain": "quant",
+    "proved": true,
+    "lhs_insns": 8,
+    "rhs_insns": 8,
+    "speedup_x": 1.34,
+    "speedup_pct": 33.97,
+    "ci95_lo_x": 1.33,
+    "ci95_hi_x": 1.34,
+    "bench_verdict": "WIN"
+  },
+  {
+    "name": "unpack_q4_k_scales",
+    "domain": "quant",
+    "proved": true,
+    "lhs_insns": 42,
+    "rhs_insns": 16,
+    "speedup_x": 1.53,
+    "speedup_pct": 53.23,
+    "ci95_lo_x": 1.53,
+    "ci95_hi_x": 1.54,
+    "bench_verdict": "WIN"
+  },
+  {
+    "name": "dot_q8_0_i8x4",
+    "domain": "quant",
+    "proved": true,
+    "lhs_insns": 7,
+    "rhs_insns": 5,
+    "speedup_x": 3.27,
+    "speedup_pct": 226.8,
+    "ci95_lo_x": 3.26,
+    "ci95_hi_x": 3.28,
+    "bench_verdict": "WIN"
+  },
+  {
+    "name": "crc32c_u32",
+    "domain": "crc",
+    "proved": true,
+    "lhs_insns": 106,
+    "rhs_insns": 2,
+    "speedup_x": 21.15,
+    "speedup_pct": 2015.09,
+    "ci95_lo_x": 21.06,
+    "ci95_hi_x": 21.31,
+    "bench_verdict": "WIN"
+  },
+  {
+    "name": "xxh32_avalanche",
+    "domain": "hash",
+    "proved": true,
+    "lhs_insns": 10,
+    "rhs_insns": 10,
+    "speedup_x": 1.0,
+    "speedup_pct": 0.07,
+    "ci95_lo_x": 1.0,
+    "ci95_hi_x": 1.01,
+    "bench_verdict": "TIE"
+  },
+  {
+    "name": "chacha20_qr",
+    "domain": "crypto",
+    "proved": true,
+    "lhs_insns": 17,
+    "rhs_insns": 17,
+    "speedup_x": 1.0,
+    "speedup_pct": -0.48,
+    "ci95_lo_x": 1.0,
+    "ci95_hi_x": 1.0,
+    "bench_verdict": "TIE"
+  },
+  {
+    "name": "siphash_round",
+    "domain": "crypto",
+    "proved": true,
+    "lhs_insns": 15,
+    "rhs_insns": 15,
+    "speedup_x": 1.0,
+    "speedup_pct": -0.24,
+    "ci95_lo_x": 1.0,
+    "ci95_hi_x": 1.0,
+    "bench_verdict": "TIE"
+  }
+]

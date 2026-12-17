@@ -120,6 +120,19 @@ Reproducible Apple M5 Max ABBA/BAAB benchmarks (`35` blocks, 95% bootstrap CI) �
 | `memchr2_16` | Rust (`suggest-rust`) | NEON `multi_cmp_or__first_pos` | **7.53x** (`+652.7%`) | F\* LRAT + solver-free replay |
 | `utf8_needs_multibyte16` | Rust (`suggest-rust`) | SWAR `swar_msb__any_swar` | **4.66x** (`+366.1%`) | F\* LRAT + solver-free replay |
 
+### Compute Kernel Challenge (Compression, `llama.cpp` Quantization, CRC32C/Hash/Crypto — v2.0)
+
+Reproducible Apple M5 Max ABBA/BAAB benchmarks (`25` blocks, 95% bootstrap CI, all 12 kernels `Equal (checked+replayed)` via `PulseEquiv v0.8.0`) — see [`benchmarks/compute_challenge/README.md`](benchmarks/compute_challenge/README.md):
+
+| Kernel | Domain | Instructions (LHS -> RHS) | M5 Max Speedup (95% CI) | Verdict |
+|---|---|---:|---:|---|
+| **`crc32c_u32`** (Castagnoli `0x82F63B78`) | CRC | **106 -> 2** (-98.1%) | **21.15x** (`+2015.1%`) | **WIN** |
+| **`dot_q8_0_i8x4`** (`llama.cpp` Q8_0 SDOT lane) | Quant | **7 -> 5** (-28.6%) | **3.27x** (`+226.8%`) | **WIN** |
+| **`bitunpack_4bit_16`** (8B -> 16B 4-bit unpack) | Bitpack | **41 -> 8** (-80.5%) | **2.69x** (`+168.7%`) | **WIN** |
+| **`varint_len_u32`** (LEB128 length) | Varint | 11 -> 10 | **2.51x** (`+150.5%`) | **WIN** |
+| **`unpack_q4_k_scales`** (`llama.cpp` Q4_K scales) | Quant | **42 -> 16** (-61.9%) | **1.53x** (`+53.2%`) | **WIN** |
+| **`dequant_q4_0_i8x32`** (`llama.cpp` Q4_0 unpack) | Quant | 8 -> 8 | **1.34x** (`+34.0%`) | **WIN** |
+
 ---
 
 ## Installation
@@ -239,10 +252,15 @@ pulse-opt fuse-scans my_json.h --fns json_mask_quote16,json_mask_backslash16,jso
 pulse-opt suggest-stateful my_json.h --fn json_in_string_block16
 pulse-opt suggest-stateful my_json.h --fn json_escape_parity_block16
 
-# 17. Profile-free discovery, Rust LLVM IR frontend, & AArch64 scalar/NEON machine-code verification (v1.0.0)
+# 17. Profile-free discovery, Rust LLVM IR frontend, & AArch64/x86-64 machine-code verification (v1.0.0–v2.0.0)
 pulse-opt scan path/to/repo --top 10
 pulse-opt suggest-rust path/to/scan.rs --fn memchr2_16 --bytes 16 --out build/out_rust
-pulse-opt verify-asm --obj build/out_u1/cand.o --symbol pulse_opt_target --ir build/out_u1/bundle_00/b.ll --bytes 16 --out build/out_asm
+pulse-opt verify-asm my_scan.h --fn my_scan16 --bytes 16
+
+# 18. Verified SuperCoder (MCMC / LLM), Compute Kernels, Cargo Subcommand, & LLVM 22 PassPlugin (v2.0.0)
+pulse-opt supercode --expr '((x | y) - (x & y))' --params x,y --width 32 --engine mcmc --steps 2000
+pulse-opt compute-verify --domain all --arch arm64
+cargo pulse-opt scan --top 10
 ```
 
 > **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered concretely, and gated by F\*-extracted LRAT proof + solver-free replay in an isolated staging directory before publishing.

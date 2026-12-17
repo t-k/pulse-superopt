@@ -5,6 +5,23 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-17
+
+### Added
+- **Track 1 — Verified SuperCoder (`pulse-opt supercode`)** (`pulse_opt/supercoder.py`, `pulse_opt/cli.py`):
+  - Adds a zero-dependency STOKE-style Metropolis-Hastings MCMC bitvector synthesizer (`--engine mcmc`) and a pluggable untrusted LLM adapter (`--engine llm` / `--engine hybrid`) with strict pure-AST gating (zero arbitrary C execution), bounded stdout/stderr & candidate caps, Z3 QF_BV CEGIS counterexample feedback, and F\* LRAT + solver-free replay verification.
+- **Track 2 — Compute Kernel Library & Benchmarks (`pulse-opt compute-verify`, `benchmarks/compute_challenge/`)** (`pulse_opt/compute_kernels.py`, `pulse_opt/cli.py`):
+  - Expands beyond byte scanning to 12 F\* LRAT-verified compute kernels across 3 domains with reproducible Apple M5 Max ABBA/BAAB confirmation benchmarks:
+    - Integer compression: `varint_len_u32` (**2.51x WIN**), `varint_decode_u32` (branchless 5B LEB128 decode), `bitunpack_4bit_16` (**2.69x WIN**, `41 -> 8 insns`), `delta_decode_u32x4`.
+    - Quantization (`llama.cpp` integer cores): `dequant_q4_0_i8x32` (**1.34x WIN**), `unpack_q4_k_scales` (**1.53x WIN**, `42 -> 16 insns`), `dot_q8_0_i8x4` (**3.27x WIN**, `7 -> 5 insns`).
+    - Hashing, checksums & crypto: `crc32c_u32` (**21.15x WIN**, `106 -> 2 insns`), `xxh32_avalanche`, `xxh64_avalanche`, `chacha20_qr`, `siphash_round`.
+- **Track 3 — x86-64 Machine-Code Verification (`verify-asm` for Scalar + SSE2/AVX2/AVX-512)** (`pulse_opt/asm_verify_x86.py`, `pulse_opt/asm_verify.py`):
+  - Adds proof-grade x86-64 ELF/Mach-O disassembly and QF_BV lifting (strict variable-length instruction contiguity, zero `.text` relocations, callee-saved + `rsp` protection, mutually exclusive pointer/integer register tracking, architectural partial-register rules, unconstrained `bsf`/`bsr` zero-input UB detection, exact `tzcnt`/`lzcnt` flags, ZMM0..15-scoped `vzeroupper`, 128-bit lane-independent `pshufb`/`vpshufb`, and 8/32/64-bit EVEX `{kN}`/`{kN}{z}` opmasks).
+- **Track 4 — Zero-Friction Integrations** (`action.yml`, `pulse_opt/cargo_subcommand.py`, `llvm_plugin/`):
+  - **GitHub Action (`action.yml`)**: Composite Action supporting `mode: scan | replay` with pinned `pulse-superopt` version, SHA-pinned `actions/setup-python`, and `$GITHUB_STEP_SUMMARY` Markdown reports.
+  - **`cargo-pulse-opt`**: Cargo subcommand (`cargo pulse-opt scan | suggest | replay`) installed alongside `pulse-superopt` / `pulse-opt`.
+  - **LLVM 22 New Pass Manager PassPlugin (`llvm_plugin/PulseSuperoptPass.cpp`, `llvm_plugin/CMakeLists.txt`)**: Fail-closed early-pipeline (`registerPipelineEarlySimplificationEPCallback`) replacement plugin requiring exact SHA-256 matches on both LHS IR and non-mmap owned RHS bytes, strict triple/DataLayout/CallingConv/ABI checks, zero external global dependencies, and pre-commit staged verification.
+
 ## [1.0.0] - 2026-12-17
 
 ### Added

@@ -19,6 +19,7 @@ from .build_driver import _canonical_ir_sha256, discover_ptr16_functions, parse_
 from .caller_harness import build_caller_checklist, render_caller_cbmc_harness
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
 from .checker_setup import inspect_checker_root, setup_checkers
+from .compute_kernels import COMPUTE_KERNELS, verify_compute_kernel
 from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
 from .fuse_scans import fuse_byte_scans, fuse_masks
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
@@ -46,6 +47,7 @@ from .rust_frontend import suggest_rust_kernel
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
 from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
+from .supercoder import run_supercode
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
 from .toolchain import ToolchainError, _probe_executable, load_toolchain, resolve_pulse_equiv_root
 from .tv_validate import validate_tu_patch
@@ -2074,6 +2076,107 @@ def cmd_verify_asm(args: argparse.Namespace) -> int:
     return 3
 
 
+def cmd_supercode(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    params = [p.strip() for p in args.params.split(",") if p.strip()] if args.params else []
+    out_dir = Path(args.out).resolve() if args.out else None
+    try:
+        res = run_supercode(
+            lhs_expr_str=args.expr,
+            params=params,
+            tc=tc,
+            width=args.width,
+            engine=args.engine,
+            steps=args.steps,
+            max_insns=args.max_insns,
+            beta=args.beta,
+            seed=args.seed,
+            llm_cmd=args.llm_cmd,
+            llm_rounds=args.llm_rounds,
+            cpu=args.cpu,
+            out_dir=out_dir,
+            force=args.force,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    d = {
+        "schema": "popt-supercode-v1",
+        "engine": res.engine,
+        "lhs_expr": res.lhs_expr,
+        "width": res.width,
+        "params": res.params,
+        "verified": res.verified,
+        "winning_expr": res.winning_expr,
+        "lhs_cost": res.lhs_cost,
+        "winning_cost": res.winning_cost,
+        "lhs_insns": res.lhs_insns,
+        "winning_insns": res.winning_insns,
+        "bundle_dir": res.bundle_dir,
+        "mcmc_steps": res.mcmc_steps,
+        "llm_rounds": res.llm_rounds,
+        "candidates_tested": res.candidates_tested,
+        "candidates_proved": res.candidates_proved,
+        "counterexamples_added": res.counterexamples_added,
+        "verifier_errors": res.verifier_errors,
+        "elapsed_ms": res.elapsed_ms,
+        "verdict": res.verdict,
+        "assurance": res.assurance,
+    }
+    if args.json:
+        print(json.dumps(d, indent=2))
+    else:
+        print(
+            f"supercode ({res.engine}, bv{res.width}): {res.verdict} "
+            f"| lhs_cost={res.lhs_cost} -> win_cost={res.winning_cost} "
+            f"| insns={res.lhs_insns}->{res.winning_insns} "
+            f"| proved={res.candidates_proved}/{res.candidates_tested} cex={res.counterexamples_added} "
+            f"({res.elapsed_ms} ms)"
+        )
+        if res.winning_expr:
+            print(f"  winner: {res.winning_expr}")
+        if res.bundle_dir:
+            print(f"  bundle: {res.bundle_dir}")
+    return 0 if res.verified else 1
+
+
+def cmd_compute_verify(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    out_dir = Path(args.out).resolve() if args.out else None
+    if args.kernel:
+        if args.kernel not in COMPUTE_KERNELS:
+            print(f"error: unknown compute kernel {args.kernel!r}; available: {sorted(COMPUTE_KERNELS)}", file=sys.stderr)
+            return 4
+        specs = [COMPUTE_KERNELS[args.kernel]]
+    elif args.domain == "all":
+        specs = list(COMPUTE_KERNELS.values())
+    else:
+        specs = [s for s in COMPUTE_KERNELS.values() if s.domain == args.domain]
+    reports = []
+    all_ok = True
+    for spec in specs:
+        rep = verify_compute_kernel(spec, tc, target_arch=args.arch, out_dir=out_dir)
+        all_ok = all_ok and rep.verified
+        reports.append(
+            {
+                "name": rep.name,
+                "domain": rep.domain,
+                "arch": rep.arch,
+                "verified": rep.verified,
+                "replayed": rep.replayed,
+                "lhs_insns": rep.lhs_insns,
+                "rhs_insns": rep.rhs_insns,
+                "verdict": rep.verdict,
+                "bundle_dir": rep.bundle_dir,
+            }
+        )
+        if not args.json:
+            print(f"{rep.name:22s} [{rep.domain:7s}] {rep.verdict:25s} insns={rep.lhs_insns}->{rep.rhs_insns}")
+    if args.json:
+        print(json.dumps({"schema": "popt-compute-verify-v1", "arch": args.arch, "all_verified": all_ok, "results": reports}, indent=2))
+    return 0 if all_ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pulse-opt", description="Formally verified targeted superoptimizer")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -2531,6 +2634,36 @@ def main(argv: list[str] | None = None) -> int:
     p_va.add_argument("--cpu", default=None)
     p_va.add_argument("--json", action="store_true")
 
+    p_sc = sub.add_parser(
+        "supercode",
+        help="Verified SuperCoder: untrusted stochastic MCMC + pluggable LLM bitvector search gated by F* LRAT",
+    )
+    p_sc.add_argument("--expr", required=True, help="Target pure bitvector expression")
+    p_sc.add_argument("--params", default="x", help="Comma-separated parameter names")
+    p_sc.add_argument("--width", type=int, default=32, choices=[32, 64])
+    p_sc.add_argument("--engine", default="mcmc", choices=["mcmc", "llm", "hybrid"])
+    p_sc.add_argument("--steps", type=int, default=3000, help="MCMC steps")
+    p_sc.add_argument("--max-insns", type=int, default=4, help="Max SSA instructions per MCMC candidate")
+    p_sc.add_argument("--beta", type=float, default=1.5, help="MCMC inverse temperature")
+    p_sc.add_argument("--seed", type=int, default=42)
+    p_sc.add_argument("--llm-cmd", default=None, help="Trusted local LLM adapter command (JSON stdin/stdout)")
+    p_sc.add_argument("--llm-rounds", type=int, default=4)
+    p_sc.add_argument("--cpu", default=None)
+    p_sc.add_argument("--out", default=None)
+    p_sc.add_argument("--force", action="store_true")
+    p_sc.add_argument("--json", action="store_true")
+
+    p_cv = sub.add_parser(
+        "compute-verify",
+        help="F* LRAT prove + solver-free replay built-in compute kernels (varint, bitpack, delta, Q4_0/Q4_K/Q8_0, CRC32C, xxHash, ChaCha20, SipHash)",
+    )
+    p_cv.add_argument("--domain", default="all", choices=["all", "varint", "bitpack", "delta", "quant", "crc", "hash", "crypto"])
+    p_cv.add_argument("--kernel", default=None, help="Verify a single named compute kernel")
+    p_cv.add_argument("--arch", default="arm64", choices=["arm64", "x86_64"])
+    p_cv.add_argument("--cpu", default=None)
+    p_cv.add_argument("--out", default=None, help="Optional directory to emit verified proof bundles")
+    p_cv.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "inspect":
@@ -2597,6 +2730,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_suggest_rust(args)
         if args.cmd == "verify-asm":
             return cmd_verify_asm(args)
+        if args.cmd == "supercode":
+            return cmd_supercode(args)
+        if args.cmd == "compute-verify":
+            return cmd_compute_verify(args)
         return cmd_replay(args)
     except ToolchainError as exc:
         print(f"error: {exc}", file=sys.stderr)
