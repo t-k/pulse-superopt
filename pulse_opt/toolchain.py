@@ -47,7 +47,7 @@ def _probe_executable(path: Path) -> str | None:
     if not path.is_file():
         return None
     try:
-        res = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=5, check=False)
+        res = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=20, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if res.returncode != 0:

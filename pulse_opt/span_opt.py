@@ -83,7 +83,17 @@ def extract_span_loop_truth_table(
             "-o",
             str(bin_p),
         ]
-        subprocess.run(cmd, check=True, timeout=30)
+        comp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
+        if comp.returncode != 0:
+            err_txt = (comp.stderr or comp.stdout or "").strip()
+            if "span target must return bool" in err_txt:
+                raise ValueError(
+                    f"{fn_name}: suggest-span requires a bool-returning arbitrary-length predicate "
+                    f"`bool {fn_name}(const uint8_t *p, size_t len)`; "
+                    "for fixed-width or index-returning scans use `pulse-opt suggest`"
+                )
+            first_err = next((ln.strip() for ln in err_txt.splitlines() if "error:" in ln), err_txt.splitlines()[0] if err_txt else "compile failed")
+            raise ValueError(f"failed to compile span truth-table probe for {fn_name}: {first_err}")
         out = subprocess.check_output([str(bin_p)], text=True, timeout=10)
 
     vals = [int(x) for x in out.strip().splitlines()]
@@ -258,6 +268,12 @@ def suggest_span_loop(
         stage_dir = tmp / "stage"
         stage_dir.mkdir(parents=True, exist_ok=True)
         verified: list[dict] = []
+        verifier_errors: list[dict] = []
+
+        def _err_summary(proc: subprocess.CompletedProcess[str]) -> str:
+            combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+            lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+            return lines[-1] if lines else f"exit code {proc.returncode}"
 
         for idx, cand in enumerate(raw_cands):
             if len(verified) >= max_verify:
@@ -268,7 +284,8 @@ def suggest_span_loop(
             rhs_ll = tmp / f"rhs_{idx}.ll"
             try:
                 _emit_span_ll(c_hdr, "pulse_opt_span_cand", rhs_ll, tc, include_dirs)
-            except (subprocess.SubprocessError, OSError):
+            except (subprocess.SubprocessError, OSError) as exc:
+                verifier_errors.append({"candidate": cand.name, "stage": "emit_ll", "detail": str(exc)})
                 continue
 
             b_rel = f"span_bundle_{idx:02d}_{cand.name}"
@@ -295,6 +312,7 @@ def suggest_span_loop(
                 check=False,
             )
             if p_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in p_res.stdout:
+                verifier_errors.append({"candidate": cand.name, "stage": "prove-span", "detail": _err_summary(p_res)})
                 continue
 
             r_res = subprocess.run(
@@ -312,6 +330,7 @@ def suggest_span_loop(
                 check=False,
             )
             if r_res.returncode != 0 or "verdict: Equal (replayed, len < 2^63)" not in r_res.stdout:
+                verifier_errors.append({"candidate": cand.name, "stage": "replay-span", "detail": _err_summary(r_res)})
                 shutil.rmtree(b_dir, ignore_errors=True)
                 continue
 
@@ -338,6 +357,7 @@ def suggest_span_loop(
             "hit_set_size": len(hit_set),
             "length_contract": "len < 2^63 (initialized buffer)",
             "verified_candidates": verified,
+            "verifier_errors": verifier_errors,
         }
 
         if out_dir is not None:

@@ -599,26 +599,35 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
         except PalContractError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 4
-    result = suggest_span_loop(
-        source_path=Path(args.source),
-        fn_name=args.fn,
-        tc=tc,
-        out_dir=Path(args.out) if args.out else None,
-        include_dirs=inc_dirs,
-        max_verify=args.max_verify,
-        force=args.force,
-        width_bytes=args.bytes,
-    )
+    try:
+        result = suggest_span_loop(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            tc=tc,
+            out_dir=Path(args.out) if args.out else None,
+            include_dirs=inc_dirs,
+            max_verify=args.max_verify,
+            force=args.force,
+            width_bytes=args.bytes,
+        )
+    except (ValueError, FileNotFoundError, FileExistsError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
     result["width_bytes"] = args.bytes
     result["cpu"] = tc.cpu
     result["arch"] = tc.arch
     if pal_meta is not None:
         result["pal_contract"] = pal_meta
+    v_errs = result.get("verifier_errors") or []
     if args.json:
         print(json.dumps(result, indent=2))
-        return 0
+        return 2 if (not result["verified_candidates"] and v_errs) else 0
     print(f"Span Target: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, |S|={result['hit_set_size']})")
     if not result["verified_candidates"]:
+        if v_errs:
+            summary = "; ".join(f"{e['candidate']} ({e['stage']}): {e['detail']}" for e in v_errs[:3])
+            print(f"Result: 0 verified candidates due to verifier error(s): {summary}")
+            return 2
         print("Result: no verified arbitrary-length SIMD candidates found.")
     else:
         for w in result["verified_candidates"]:

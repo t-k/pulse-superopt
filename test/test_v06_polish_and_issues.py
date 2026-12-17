@@ -313,7 +313,37 @@ static inline uint32_t demo_any_non_ascii16(const uint8_t *p) {
             capture_output=True, text=True, check=False,
         )
         assert r_sq.returncode == 0, f"pequiv-suite.py failed on generated suite:\n{r_sq.stdout}\n{r_sq.stderr}"
-    print("OK   sweep/emit_suite  : bench --sweep-runs break-even + emit-suite executed via pequiv-suite.py")
+
+        # 3. suggest-span clean error on non-bool (size_t) target (exit 4, no traceback)
+        non_bool_hdr = tmp / "span_idx.h"
+        non_bool_hdr.write_text(
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            "static inline size_t find_first_hi(const uint8_t *p, size_t len) {\n"
+            "  for (size_t i = 0; i < len; i++) { if (p[i] >= 0x80U) return i; }\n"
+            "  return len;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_nb = subprocess.run(
+            [sys.executable, str(BIN), "suggest-span", str(non_bool_hdr), "--fn", "find_first_hi"],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_nb.returncode == 4, f"expected exit 4 on size_t span target, got {r_nb.returncode}: {r_nb.stderr}"
+        assert "Traceback" not in r_nb.stderr and "bool" in r_nb.stderr.lower()
+
+        # 4. suggest-span surfaces verifier_errors and exits 2 when prove-span fails
+        r_ve = subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest-span",
+                str(ROOT / "benchmarks" / "oss_challenge" / "oss_kernels.h"),
+                "--fn", "cjson_any_escape_span", "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_ve.returncode == 2, f"expected exit 2 on prove-span error, got {r_ve.returncode}: {r_ve.stdout}\n{r_ve.stderr}"
+        d_ve = json.loads(r_ve.stdout)
+        assert d_ve["verified_candidates"] == [] and len(d_ve["verifier_errors"]) >= 1
+    print("OK   sweep/emit_suite  : bench --sweep-runs break-even + emit-suite + suggest-span diagnostics verified")
 
 
 def main() -> int:
