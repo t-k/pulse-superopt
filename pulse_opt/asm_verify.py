@@ -75,37 +75,42 @@ def _extract_strict_aarch64_disasm(objdump: Path, obj_path: Path, sym_name: str)
         if in_code_reloc_sec and re.match(r"^[0-9a-fA-F]+\s+[A-Z0-9_]+\s+", rs):
             raise UnsupportedAsmInsn(f"unresolved code relocation in {obj_path.name} (not supported by verify-asm): {rs}")
 
-    # 2. Strict disassembly of the exact symbol (handle Mach-O `_sym` prefix and ELF `sym`)
-    out_txt = ""
-    matched_sym = sym_name
-    for cand_sym in (f"_{sym_name}", sym_name):
-        res = subprocess.run(
-            [str(objdump), "-d", f"--disassemble-symbols={cand_sym}", str(obj_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0 and f"<{cand_sym}>:" in res.stdout:
-            out_txt = res.stdout
-            matched_sym = cand_sym
-            break
-    if not out_txt:
-        raise UnsupportedAsmInsn(f"symbol {sym_name!r} not found in {obj_path}")
+    # 2. Determine exact symbol name from object format magic bytes (no cross-format fallback!)
+    magic = obj_path.read_bytes()[:4]
+    if magic == b"\x7fELF":
+        target_sym = sym_name
+    elif magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce"):
+        target_sym = f"_{sym_name}"
+    else:
+        raise UnsupportedAsmInsn(f"unsupported object file format magic {magic.hex()!r} for {obj_path.name}")
 
-    sym_hdr_pat = re.compile(rf"^[0-9a-fA-F]+\s+<{re.escape(matched_sym)}>:")
+    res = subprocess.run(
+        [str(objdump), "-d", f"--disassemble-symbols={target_sym}", str(obj_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0 or f"<{target_sym}>:" not in res.stdout:
+        raise UnsupportedAsmInsn(f"symbol {target_sym!r} not found in {obj_path.name}")
+    out_txt = res.stdout
+
+    sym_hdr_pat = re.compile(rf"^([0-9a-fA-F]+)\s+<{re.escape(target_sym)}>:")
     any_sym_pat = re.compile(r"^[0-9a-fA-F]+\s+<[^>]+>:")
     insn_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{8})\s+(.*)$")
 
     in_sym = False
+    sym_start_addr: int | None = None
     prev_addr: int | None = None
     disasm: list[str] = []
     raw_bytes = bytearray()
 
     for line in out_txt.splitlines():
-        if sym_hdr_pat.match(line):
+        m_hdr = sym_hdr_pat.match(line)
+        if m_hdr:
             if in_sym:
-                raise UnsupportedAsmInsn(f"duplicate symbol header for {sym_name!r}")
+                raise UnsupportedAsmInsn(f"duplicate symbol header for {target_sym!r}")
             in_sym = True
+            sym_start_addr = int(m_hdr.group(1), 16)
             continue
         if not in_sym:
             continue
@@ -113,27 +118,32 @@ def _extract_strict_aarch64_disasm(objdump: Path, obj_path: Path, sym_name: str)
             break
         stripped = line.strip()
         if not stripped:
-            # Blank line marks end of symbol section in objdump output
             if disasm:
                 break
             continue
         m = insn_pat.match(line)
         if not m:
-            raise UnsupportedAsmInsn(f"unparsed disassembly line inside symbol {sym_name!r}: {stripped}")
+            raise UnsupportedAsmInsn(f"unparsed disassembly line inside symbol {target_sym!r}: {stripped}")
         addr = int(m.group(1), 16)
         word_hex = m.group(2).lower()
         body = m.group(3).split("//", 1)[0].split(";", 1)[0].strip()
         body_norm = re.sub(r"\s+", " ", body)
-        if prev_addr is not None and addr != prev_addr + 4:
+        if prev_addr is None:
+            if sym_start_addr is not None and addr != sym_start_addr:
+                raise UnsupportedAsmInsn(
+                    f"first instruction address 0x{addr:x} != symbol start 0x{sym_start_addr:x} in {target_sym!r}"
+                )
+        elif addr != prev_addr + 4:
             raise UnsupportedAsmInsn(
-                f"non-contiguous AArch64 instruction address in {sym_name!r}: 0x{prev_addr:x} -> 0x{addr:x}"
+                f"non-contiguous AArch64 instruction address in {target_sym!r}: 0x{prev_addr:x} -> 0x{addr:x}"
             )
         prev_addr = addr
-        raw_bytes.extend(bytes.fromhex(word_hex))
+        # AArch64 instruction words are stored in little-endian byte order.
+        raw_bytes.extend(int(word_hex, 16).to_bytes(4, "little"))
         disasm.append(body_norm)
 
     if not disasm:
-        raise UnsupportedAsmInsn(f"symbol {sym_name!r} not found or empty in {obj_path}")
+        raise UnsupportedAsmInsn(f"symbol {target_sym!r} not found or empty in {obj_path.name}")
 
     return disasm, hashlib.sha256(bytes(raw_bytes)).hexdigest()
 
@@ -510,10 +520,16 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
 
 def _spec_smt2_for_byte_class(hit_set: set[int], width_bytes: int, kind: str) -> str:
     """Build exact QF_BV 32-bit specification expression over symbolic bytes `b0..b{W-1}`."""
+    if not isinstance(width_bytes, int) or isinstance(width_bytes, bool) or not (1 <= width_bytes <= 64):
+        raise UnsupportedAsmInsn(f"invalid width_bytes for verify-asm: {width_bytes!r}")
+    for b in hit_set:
+        if not isinstance(b, int) or isinstance(b, bool) or not (0 <= b <= 255):
+            raise UnsupportedAsmInsn(f"hit_set contains out-of-range byte value: {b!r}")
+
     def byte_hit(bvar: str) -> str:
         if not hit_set:
             return "false"
-        if len(hit_set) == 256:
+        if hit_set == set(range(256)):
             return "true"
         if hit_set == set(range(0x80, 0x100)):
             return f"(bvuge {bvar} (_ bv128 8))"

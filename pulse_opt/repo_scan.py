@@ -382,18 +382,23 @@ def scan_repository(
     include_simd: bool = False,
 ) -> dict:
     """Scan a file or directory for high-potential byte-scanning / parsing / transform functions."""
+    try:
+        orig_st = target_path.lstat()
+    except OSError as exc:
+        raise FileNotFoundError(f"scan target not found: {target_path}") from exc
+    if stat.S_ISLNK(orig_st.st_mode):
+        raise ValueError(f"refusing symlink scan target: {target_path}")
     root = target_path.resolve()
-    if not root.exists():
-        raise FileNotFoundError(f"scan target not found: {root}")
 
     files: list[Path] = []
     skipped_files = 0
-    if root.is_file():
-        if root.is_symlink():
-            raise ValueError(f"refusing symlink scan target: {root}")
-        files.append(root)
+    if stat.S_ISREG(orig_st.st_mode):
+        if orig_st.st_size > MAX_SCAN_FILE_BYTES:
+            skipped_files += 1
+        else:
+            files.append(root)
         base_dir = root.parent
-    else:
+    elif stat.S_ISDIR(orig_st.st_mode):
         base_dir = root
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             dirnames[:] = sorted(
@@ -418,6 +423,8 @@ def scan_repository(
                     skipped_files += 1
                     continue
                 files.append(fp)
+    else:
+        raise ValueError(f"scan target must be a regular file or directory: {target_path}")
 
     all_findings: list[ScanFinding] = []
     for fp in files:

@@ -364,6 +364,29 @@ def test_v10_p0_p1_negative_guards() -> None:
         )
         assert r_eq1.status == "REFUTED_ASM", f"lsl #12 must NOT match constant 1: {r_eq1}"
 
+        # P1-4 (R2): out-of-range hit_set and invalid width_bytes MUST be rejected as UNSUPPORTED_ASM
+        for bad_hs in (set(range(1, 257)), {-1}, {256}):
+            r_bad_hs = verify_asm_against_spec(
+                disasm=["mov w0, #1", "ret"],
+                raw_code_sha256="test",
+                symbol="t",
+                arch="aarch64",
+                width_bytes=16,
+                hit_set=bad_hs,
+                kind="any_true",
+            )
+            assert r_bad_hs.status == "UNSUPPORTED_ASM", f"must reject invalid hit_set: {r_bad_hs}"
+        r_bad_w = verify_asm_against_spec(
+            disasm=["mov w0, #0", "ret"],
+            raw_code_sha256="test",
+            symbol="t",
+            arch="aarch64",
+            width_bytes=0,
+            hit_set=set(),
+            kind="match_mask",
+        )
+        assert r_bad_w.status == "UNSUPPORTED_ASM"
+
         # P2-2: match_mask spec supported cleanly without ValueError
         r_mm = verify_asm_against_spec(
             disasm=["mov w0, #0", "ret"],
@@ -417,6 +440,20 @@ def test_v10_p0_p1_negative_guards() -> None:
         assert sc["skipped_files"] == 1 and len(sc["findings"]) == 1
         assert sc["findings"][0]["recommended_argv"][2] == "./-weird file.h"
         assert "'./-weird file.h'" in sc["findings"][0]["recommended_cmd"]
+        # P1-2 (R2): direct symlink target (file & dir) MUST be rejected before resolve()
+        for sym_target in (sym, Path(td) / "dir_link"):
+            if sym_target.name == "dir_link":
+                sym_target.symlink_to(scan_dir)
+            try:
+                scan_repository(sym_target)
+                raise AssertionError(f"must reject direct symlink target: {sym_target}")
+            except ValueError:
+                pass
+        # P1-3 (R2): single file > 1MiB MUST be skipped
+        huge = Path(td) / "huge.c"
+        huge.write_bytes(b" " * (1024 * 1024 + 1))
+        sc_huge = scan_repository(huge)
+        assert sc_huge["files_scanned"] == 0 and sc_huge["skipped_files"] == 1
 
 
 def main() -> int:

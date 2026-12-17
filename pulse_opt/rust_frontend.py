@@ -472,7 +472,7 @@ def suggest_rust_kernel(
             if c_rhs.returncode != 0:
                 verifier_errors.append(f"{cand.name} compile: {c_rhs.stderr.strip().splitlines()[-1] if c_rhs.stderr else 'err'}")
                 continue
-            _sanitize_rustc_ll(rhs_ll)
+            rhs_raw_sha, rhs_san_sha, rhs_transforms = _sanitize_rustc_ll(rhs_ll)
             b_rel = f"bundle_{idx:02d}_{cand.name}"
             b_dir = stage / b_rel
             p_res = _run_bounded(
@@ -520,6 +520,9 @@ def suggest_rust_kernel(
                     "reduction": cand.reduction,
                     "rust_code": cand.rust_code,
                     "proof_verdict": "Equal (checked+replayed, rustc LLVM IR)",
+                    "rhs_ir_sha256_raw": rhs_raw_sha,
+                    "rhs_ir_sha256_sanitized": rhs_san_sha,
+                    "rhs_ir_sanitized_transforms": rhs_transforms,
                     "bundle_dir": b_rel if out_dir else None,
                     "patch_file": patch_rel if out_dir else None,
                 }

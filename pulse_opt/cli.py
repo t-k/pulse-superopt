@@ -1993,9 +1993,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2))
         return 0
     print(
-        f"pulse-opt scan ({res['target']}): scanned {res['files_scanned']} files, "
-        f"found {res['total_matches']} candidate(s) (showing {len(res['findings'])})"
+        f"pulse-opt scan ({res['target']}): scanned {res['files_scanned']} files "
+        f"(skipped={res.get('skipped_files', 0)}), found {res['total_matches']} candidate(s) "
+        f"(showing {len(res['findings'])})"
     )
+    print(f"  cwd: {res['cwd']} (run suggested commands from this directory)")
     if not res["findings"]:
         print("  No high-potential byte-scan loops found (try --min-score 20 or --include-simd).")
         return 0
