@@ -22,8 +22,9 @@ from .toolchain import Toolchain
 
 ASM_VERIFY_SCHEMA = "popt-asm-verify-v1"
 
-# Callee-saved registers in AAPCS64 (x19..x28, x29/fp, x30/lr) must not be clobbered by leaf kernels.
+# Callee-saved registers in AAPCS64 (x19..x28, x29/fp, x30/lr; v8..v15 low 64b) must not be clobbered by leaf kernels.
 _CALLEE_SAVED_REGS = frozenset(f"x{i}" for i in range(19, 31))
+_CALLEE_SAVED_VREGS = frozenset(f"v{i}" for i in range(8, 16))
 
 
 class UnsupportedAsmInsn(ValueError):
@@ -220,6 +221,71 @@ def _parse_mov_wide_shift(shift_tok: str, width: int) -> int:
     return sh
 
 
+def _vreg_info(tok: str) -> tuple[str, int] | None:
+    """Parse AArch64 SIMD/FP register token (`q0`..`q31`, `d0`..`d31`, `s0`..`s31`, `b0`..`b31`, `v0`..`v31`, `v0.16b`) -> `(canon_vN, bits)`."""
+    t = tok.strip().lower().split(".", 1)[0]
+    m = re.fullmatch(r"([vqdsb])(\d+)", t)
+    if not m:
+        return None
+    idx = int(m.group(2))
+    if not (0 <= idx <= 31):
+        return None
+    kind = m.group(1)
+    bits = {"v": 128, "q": 128, "d": 64, "s": 32, "b": 8}[kind]
+    return (f"v{idx}", bits)
+
+
+def _norm_neon_op_and_arr(op: str, ops: list[str]) -> tuple[str, str | None]:
+    """Normalize Apple (`cmeq.16b v0, v1, v2`) and ELF (`cmeq v0.16b, v1.16b, v2.16b`) NEON syntax."""
+    if "." in op:
+        base, arr = op.split(".", 1)
+        return base, arr
+    for o in ops:
+        if "." in o:
+            return op, o.strip().lower().split(".", 1)[1]
+    return op, None
+
+
+def _lane_extract(vec128: str, lane: int, lane_bits: int) -> str:
+    lo = lane * lane_bits
+    hi = lo + lane_bits - 1
+    return f"((_ extract {hi} {lo}) {vec128})"
+
+
+def _concat_lanes_le(lane_exprs: list[str]) -> str:
+    """Concatenate lanes `[lane0, lane1, ...]` into little-endian SMT-LIB2 BitVec (lane0 is LSB)."""
+    expr = lane_exprs[-1]
+    for e in reversed(lane_exprs[:-1]):
+        expr = f"(concat {expr} {e})"
+    return expr
+
+
+def _ctz_bv_expr(x: str, width: int) -> str:
+    """Exact QF_BV count-trailing-zeros over `width`-bit BitVec `x` (returns `width` when `x == 0`)."""
+    expr = _bv_const(width, width)
+    for bit in range(width - 1, -1, -1):
+        expr = f"(ite (= ((_ extract {bit} {bit}) {x}) #b1) {_bv_const(bit, width)} {expr})"
+    return expr
+
+
+def _clz_bv_expr(x: str, width: int) -> str:
+    """Exact QF_BV count-leading-zeros over `width`-bit BitVec `x` (returns `width` when `x == 0`)."""
+    expr = _bv_const(width, width)
+    for bit in range(0, width):
+        expr = f"(ite (= ((_ extract {bit} {bit}) {x}) #b1) {_bv_const(width - 1 - bit, width)} {expr})"
+    return expr
+
+
+def _rbit_bv_expr(x: str, width: int) -> str:
+    """Exact QF_BV bit-reversal over `width`-bit BitVec `x`."""
+    bits = [f"((_ extract {i} {i}) {x})" for i in range(width)]
+    # Reverse: bit 0 becomes MSB
+    expr = bits[0]
+    for b in bits[1:]:
+        expr = f"(concat {expr} {b})"
+    return expr
+
+
 def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str], str]:
     """Symbolically execute straight-line AArch64 disassembly into QF_BV SMT2 definitions.
 
@@ -232,8 +298,9 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
     - Only bare `ret` (no explicit register operand) is accepted.
     """
     byte_vars = [f"b{i}" for i in range(width_bytes)]
-    # P0-1: Only x0 is defined at entry; x1..x30 and NZCV start uninitialized (None / absent).
+    # P0-1: Only x0 is defined at entry; x1..x30, v0..v31, and NZCV start uninitialized (absent/None).
     regs: dict[str, str] = {"x0": "base_ptr"}
+    vregs: dict[str, str] = {}
     flag_z: str | None = None
     flag_n: str | None = None
     flag_c: str | None = None
@@ -287,6 +354,31 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             regs[cname] = bind(f"((_ zero_extend 32) {v})", 64)
         else:
             regs[cname] = v
+
+    def read_vreg(tok: str) -> tuple[str, int]:
+        info = _vreg_info(tok)
+        if info is None:
+            raise UnsupportedAsmInsn(f"unsupported SIMD register operand: {tok!r}")
+        vname, bits = info
+        if vname not in vregs:
+            raise UnsupportedAsmInsn(f"read of uninitialized SIMD register {tok!r}")
+        val128 = vregs[vname]
+        if bits == 128:
+            return (val128, 128)
+        return (f"((_ extract {bits - 1} 0) {val128})", bits)
+
+    def write_vreg(tok: str, expr: str, bits: int) -> None:
+        info = _vreg_info(tok)
+        if info is None:
+            raise UnsupportedAsmInsn(f"unsupported destination SIMD register: {tok!r}")
+        vname, _ = info
+        if vname in _CALLEE_SAVED_VREGS:
+            raise UnsupportedAsmInsn(f"write to callee-saved SIMD register {tok!r} is not supported")
+        v = bind(expr, bits)
+        if bits < 128:
+            vregs[vname] = bind(f"((_ zero_extend {128 - bits}) {v})", 128)
+        else:
+            vregs[vname] = v
 
     def parse_addr(addr_tok: str) -> int:
         # P0-2: Ensure x0 still holds the untouched input buffer base pointer.
@@ -389,10 +481,36 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
         elif op == "ldr" and len(ops) == 2:
             off = parse_addr(ops[1])
             i1 = _reg_info(ops[0])
-            if i1 is None:
-                raise UnsupportedAsmInsn(f"unsupported ldr register: {line}")
-            nb = i1[1] // 8
-            write_reg(ops[0], _mem_bytes_expr(byte_vars, off, nb), i1[1])
+            if i1 is not None:
+                nb = i1[1] // 8
+                write_reg(ops[0], _mem_bytes_expr(byte_vars, off, nb), i1[1])
+            else:
+                v1 = _vreg_info(ops[0])
+                if v1 is None:
+                    raise UnsupportedAsmInsn(f"unsupported ldr register: {line}")
+                nb = v1[1] // 8
+                write_vreg(ops[0], _mem_bytes_expr(byte_vars, off, nb), v1[1])
+        elif op == "fmov" and len(ops) == 2:
+            dst_g = _reg_info(ops[0])
+            src_v = _vreg_info(ops[1])
+            if dst_g is not None and src_v is not None and dst_g[1] == src_v[1]:
+                sv, sb = read_vreg(ops[1])
+                write_reg(ops[0], sv, sb)
+            else:
+                raise UnsupportedAsmInsn(f"unsupported fmov: {line}")
+        elif op in ("ctz", "clz", "rbit") and len(ops) == 2:
+            dst_i = _reg_info(ops[0])
+            if dst_i is None:
+                raise UnsupportedAsmInsn(f"unsupported {op} dst: {line}")
+            sv, sw = read_reg(ops[1])
+            if sw != dst_i[1]:
+                raise UnsupportedAsmInsn(f"{op} width mismatch: {line}")
+            if op == "ctz":
+                write_reg(ops[0], _ctz_bv_expr(sv, sw), sw)
+            elif op == "clz":
+                write_reg(ops[0], _clz_bv_expr(sv, sw), sw)
+            else:
+                write_reg(ops[0], _rbit_bv_expr(sv, sw), sw)
         elif op == "ldrb" and len(ops) == 2:
             off = parse_addr(ops[1])
             b_expr = _mem_bytes_expr(byte_vars, off, 1)
@@ -510,7 +628,78 @@ def lift_aarch64_to_smt2(disasm: list[str], width_bytes: int) -> tuple[list[str]
             c_e = cond_expr(ops[3])
             write_reg(ops[0], f"(ite {c_e} {v1} {v2})", dst_i[1])
         else:
-            raise UnsupportedAsmInsn(f"unmodeled AArch64 instruction: {line}")
+            # AArch64 NEON vector instructions (supports both Apple `op.16b v0, ...` and ELF `op v0.16b, ...`)
+            nop, arr = _norm_neon_op_and_arr(op, ops)
+            if nop == "movi" and arr == "16b" and len(ops) == 2 and ops[1].strip().startswith("#"):
+                imm8 = _parse_imm(ops[1]) & 0xFF
+                rep = _bv_const(sum(imm8 << (8 * k) for k in range(16)), 128)
+                write_vreg(ops[0], rep, 128)
+            elif nop in ("orr", "and", "eor", "bic") and arr == "16b" and len(ops) == 3:
+                va, _ = read_vreg(ops[1])
+                vb, _ = read_vreg(ops[2])
+                if nop == "orr":
+                    write_vreg(ops[0], f"(bvor {va} {vb})", 128)
+                elif nop == "and":
+                    write_vreg(ops[0], f"(bvand {va} {vb})", 128)
+                elif nop == "eor":
+                    write_vreg(ops[0], f"(bvxor {va} {vb})", 128)
+                else:
+                    write_vreg(ops[0], f"(bvand {va} (bvnot {vb}))", 128)
+            elif nop in ("add", "sub") and arr == "16b" and len(ops) == 3:
+                va, _ = read_vreg(ops[1])
+                vb, _ = read_vreg(ops[2])
+                bv_op = "bvadd" if nop == "add" else "bvsub"
+                lanes = [f"({bv_op} {_lane_extract(va, i, 8)} {_lane_extract(vb, i, 8)})" for i in range(16)]
+                write_vreg(ops[0], _concat_lanes_le(lanes), 128)
+            elif nop in ("cmeq", "cmhi", "cmhs", "cmgt", "cmge", "cmtst") and arr == "16b" and len(ops) == 3:
+                va, _ = read_vreg(ops[1])
+                is_zero_cmp = ops[2].strip() in ("#0", "#0x0")
+                vb = _bv_const(0, 128) if is_zero_cmp else read_vreg(ops[2])[0]
+                lanes = []
+                for i in range(16):
+                    la = _lane_extract(va, i, 8)
+                    lb = _lane_extract(vb, i, 8)
+                    if nop == "cmeq":
+                        cond = f"(= {la} {lb})"
+                    elif nop == "cmhi":
+                        cond = f"(bvugt {la} {lb})"
+                    elif nop == "cmhs":
+                        cond = f"(bvuge {la} {lb})"
+                    elif nop == "cmgt":
+                        cond = f"(bvsgt {la} {lb})"
+                    elif nop == "cmge":
+                        cond = f"(bvsge {la} {lb})"
+                    else:
+                        cond = f"(not (= (bvand {la} {lb}) (_ bv0 8)))"
+                    lanes.append(f"(ite {cond} (_ bv255 8) (_ bv0 8))")
+                write_vreg(ops[0], _concat_lanes_le(lanes), 128)
+            elif nop == "shrn" and arr == "8b" and len(ops) == 3 and ops[2].strip().startswith("#"):
+                sh = _parse_imm(ops[2])
+                if not (1 <= sh <= 8):
+                    raise UnsupportedAsmInsn(f"invalid shrn.8b shift #{sh}: {line}")
+                va, _ = read_vreg(ops[1])
+                lanes = [
+                    f"((_ extract {sh + 7} {sh}) {_lane_extract(va, i, 16)})"
+                    for i in range(8)
+                ]
+                write_vreg(ops[0], _concat_lanes_le(lanes), 64)
+            elif nop == "umaxv" and arr in ("16b", "4s") and len(ops) == 2:
+                va, _ = read_vreg(ops[1])
+                lbits = 8 if arr == "16b" else 32
+                nlanes = 16 if arr == "16b" else 4
+                acc = _lane_extract(va, 0, lbits)
+                for i in range(1, nlanes):
+                    li = _lane_extract(va, i, lbits)
+                    acc = bind(f"(ite (bvugt {li} {acc}) {li} {acc})", lbits)
+                write_vreg(ops[0], acc, lbits)
+            elif nop == "addv" and arr == "16b" and len(ops) == 2:
+                va, _ = read_vreg(ops[1])
+                acc = _lane_extract(va, 0, 8)
+                for i in range(1, 16):
+                    acc = bind(f"(bvadd {acc} {_lane_extract(va, i, 8)})", 8)
+                write_vreg(ops[0], acc, 8)
+            else:
+                raise UnsupportedAsmInsn(f"unmodeled AArch64 instruction: {line}")
 
     if not saw_ret:
         raise UnsupportedAsmInsn("disassembly ended without `ret` instruction")
@@ -611,8 +800,9 @@ def verify_asm_against_spec(
         raise RuntimeError("z3 not found in PATH (required for verify-asm)")
 
     try:
-        defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes)
+        # Validate width_bytes, hit_set, and kind BEFORE lifting (prevents OOM/TypeError on bad width_bytes).
         spec_expr = _spec_smt2_for_byte_class(hit_set, width_bytes, kind)
+        defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes)
     except UnsupportedAsmInsn as exc:
         return AsmVerifyResult(
             schema=ASM_VERIFY_SCHEMA,

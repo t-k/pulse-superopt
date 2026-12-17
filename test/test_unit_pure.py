@@ -334,12 +334,30 @@ def test_v10_p0_p1_negative_guards() -> None:
         ["mov w0, #0", "ret x8"],  # explicit ret target
         ["mov w8, #1", "orr w0, w8, #1, lsl #12", "ret"],  # illegal imm shift on orr
         ["movz w0, #1, lsl #32", "ret"],  # invalid shift for 32-bit movz
+        ["fmov w0, s1", "ret"],  # uninitialized NEON register read
+        ["ldr q8, [x0]", "mov w0, #0", "ret"],  # callee-saved NEON v8 clobber
+        ["ldr q0, [x0]", "shrn.8b v0, v0, #9", "fmov x8, d0", "mov w0, w8", "ret"],  # invalid shrn shift
     ):
         try:
             lift_aarch64_to_smt2(bad_seq, 16)
             raise AssertionError(f"expected UnsupportedAsmInsn for {bad_seq}")
         except UnsupportedAsmInsn:
             pass
+
+    # R3 P1: invalid width_bytes (65, 1.5, True) MUST return UNSUPPORTED_ASM BEFORE lifting
+    from typing import Any, cast
+
+    for bad_w in (65, 1.5, True):
+        r_bw = verify_asm_against_spec(
+            disasm=["mov w0, #0", "ret"],
+            raw_code_sha256="test",
+            symbol="t",
+            arch="aarch64",
+            width_bytes=cast(Any, bad_w),
+            hit_set=set(),
+            kind="any_true",
+        )
+        assert r_bw.status == "UNSUPPORTED_ASM"
 
     # P0-3: cmp w8, #1, lsl #12 must compare 1 vs 4096 (yields 0, NOT 1)
     if _shutil.which("z3"):

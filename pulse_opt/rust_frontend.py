@@ -118,7 +118,7 @@ def _synthesize_rust_candidates(kind: str, hit_set: set[int], width_bytes: int, 
                         "pub unsafe fn pulse_opt_cand(p: *const u8) -> u32 {\n"
                         "    let lo = core::ptr::read_unaligned(p as *const u64);\n"
                         "    let hi = core::ptr::read_unaligned(p.add(8) as *const u64);\n"
-                        f"    if (((lo | hi) & 0x8080_8080_8080_8080u64) {cmp_op} 0) {{ 1u32 }} else {{ 0u32 }}\n"
+                        f"    if ((lo | hi) & 0x8080_8080_8080_8080u64) {cmp_op} 0 {{ 1u32 }} else {{ 0u32 }}\n"
                         "}\n"
                     ),
                 )

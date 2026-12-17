@@ -201,6 +201,19 @@ def main() -> int:
             "+ REFUTED_ASM + UNSUPPORTED_ASM fail-closed"
         )
 
+        # 4d. NEON machine-code verification (`verify-asm` on real compiled 11-insn NEON memchr2 binary)
+        memchr2_patch = tmp / "out_scalar_memchr2_16" / json.loads((tmp / "out_scalar_memchr2_16" / "result.json").read_text())["verified_candidates"][0]["patch_file"]
+        r_va_neon = subprocess.run(
+            [sys.executable, str(BIN), "verify-asm", str(memchr2_patch), "--fn", "pulse_opt_cand", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_va_neon.returncode == 0, f"NEON verify-asm failed: {r_va_neon.stdout}{r_va_neon.stderr}"
+        va_neon = json.loads(r_va_neon.stdout)
+        assert va_neon["status"] == "VERIFIED_ASM", f"expected VERIFIED_ASM for NEON memchr2: {va_neon}"
+        print(f"OK   verify-asm/neon   : VERIFIED_ASM ({va_neon['insn_count']} NEON insns over 2^128 inputs)")
+
     print("PASS test_v10_pillars: all 4 v1.0 frontier pillars verified end-to-end")
     return 0
 
