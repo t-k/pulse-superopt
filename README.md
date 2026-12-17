@@ -2,7 +2,7 @@
 
 **Formally verified targeted superoptimizer with F\* LRAT proofs, solver-free CI replay, and hardware-confirmed benchmarking.**
 
-`pulse-superopt` (CLI: `pulse-superopt` / `pulse-opt`) discovers faster and smaller machine code beyond `-O3` for hot C kernels, use-site fused predicates, arbitrary-length early-exit loops, and bitwise/hash expressions across **Apple Silicon (AArch64/NEON)** and **AMD Zen 5 (x86-64/SSE2/AVX2/AVX-512)**. Every accepted optimization is proved by an F\*-extracted proof checker (or auditable QF_BV refinement miter) and can be re-verified in CI **without running any SAT solver**.
+`pulse-superopt` (CLI: `pulse-superopt` / `pulse-opt`) discovers faster and smaller machine code beyond `-O3` for hot C and Rust kernels, use-site fused predicates, arbitrary-length early-exit loops, and bitwise/hash expressions across **Apple Silicon (AArch64/NEON)** and **AMD Zen 5 (x86-64/SSE2/AVX2/AVX-512)**. Every accepted optimization is proved by an F\*-extracted proof checker (or auditable QF_BV refinement miter), can be checked down to AArch64 scalar/NEON machine code via `verify-asm`, and can be re-verified in CI **without running any SAT solver**.
 
 ---
 
@@ -106,6 +106,20 @@ Head-to-head ABBA/BAAB confirmation benchmarks on Apple M5 Max (`clang -O3 -mcpu
 | **`yyjson`** `hex_conv_table[256]` 16B (**Ryzen 9 9950X**) | `-O3 -march=znver5` 256B LUT (`suggest-transform`) | AVX-512 `avx512_xmm16_piecewise_affine_default` | **+373.60%** (4.74x) | Table-free | 187 B -> 107 B (-42.8%) |
 | **`stateful_xor16`** carry-state scan (**Ryzen 9 9950X**) | `-O3 -march=znver5` scalar (`suggest-stateful`) | AVX-512/XMM vectorized XOR reduce | **+327.78%** (4.28x) | 0.0% drop | Scalar -> AVX-512 |
 
+### Domain Kernel Challenge (C & Rust — `memchr2`/`3`, Digits, Base64, UTF-8)
+
+Reproducible Apple M5 Max ABBA/BAAB benchmarks (`35` blocks, 95% bootstrap CI) — see [`benchmarks/domain_challenge/README.md`](benchmarks/domain_challenge/README.md):
+
+| Kernel | Language | `pulse-superopt` F\* LRAT Winner | 4KB Speedup | Machine-Code Verification |
+|---|---|---|---:|---|
+| `memchr2_16` | C | NEON `multi_cmp_or__first_pos` | **8.10x** (`+709.9%`) | `verify-asm`: `VERIFIED_ASM` (11 NEON insns) |
+| `memchr3_16` | C | NEON `multi_cmp_or__first_pos` | **18.81x** (`+1781.2%`) | F\* LRAT + solver-free replay |
+| `first_non_digit16` | C | NEON `range_cmp__first_pos` | **5.73x** (`+473.0%`) | F\* LRAT + solver-free replay |
+| `any_non_base64_16` | C | NEON `two_nibble_lut__any_umaxv` | **10.02x** (`+901.7%`) | F\* LRAT + solver-free replay |
+| `utf8_needs_multibyte16` | C | SWAR `swar_msb__any_swar` | **4.95x** (`+394.6%`) | F\* LRAT + solver-free replay |
+| `memchr2_16` | Rust (`suggest-rust`) | NEON `multi_cmp_or__first_pos` | **7.53x** (`+652.7%`) | F\* LRAT + solver-free replay |
+| `utf8_needs_multibyte16` | Rust (`suggest-rust`) | SWAR `swar_msb__any_swar` | **4.66x** (`+366.1%`) | F\* LRAT + solver-free replay |
+
 ---
 
 ## Installation
@@ -120,7 +134,7 @@ pip install pulse-superopt
 uv tool install pulse-superopt
 pipx install pulse-superopt
 
-# Verify CLI & download SHA-256-pinned PulseEquiv v0.7.0 binaries (pequiv + pair-checker + span-checker)
+# Verify CLI & download SHA-256-pinned PulseEquiv v0.8.0 binaries (pequiv + pair-checker + span-checker)
 pulse-superopt --version
 pulse-superopt setup-checkers
 pulse-superopt doctor
@@ -224,6 +238,11 @@ pulse-opt suggest-span-count my_scan.h --fn utf8_count_noncont_span --bytes 16
 pulse-opt fuse-scans my_json.h --fns json_mask_quote16,json_mask_backslash16,json_mask_structural16 --mode mask --evidence user-asserted
 pulse-opt suggest-stateful my_json.h --fn json_in_string_block16
 pulse-opt suggest-stateful my_json.h --fn json_escape_parity_block16
+
+# 17. Profile-free discovery, Rust LLVM IR frontend, & AArch64 scalar/NEON machine-code verification (v1.0.0)
+pulse-opt scan path/to/repo --top 10
+pulse-opt suggest-rust path/to/scan.rs --fn memchr2_16 --bytes 16 --out build/out_rust
+pulse-opt verify-asm --obj build/out_u1/cand.o --symbol pulse_opt_target --ir build/out_u1/bundle_00/b.ll --bytes 16 --out build/out_asm
 ```
 
 > **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered concretely, and gated by F\*-extracted LRAT proof + solver-free replay in an isolated staging directory before publishing.

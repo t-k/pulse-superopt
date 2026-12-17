@@ -5,6 +5,23 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-17
+
+### Added
+- **Profile-free candidate discovery (`pulse-opt scan`)** (`pulse_opt/repo_scan.py`, `pulse_opt/cli.py`):
+  - Statically scans C, C++, and Rust repositories/files without runtime profiling to rank high-leverage byte-scan and classifier loops, rejecting symlinks (`lstat`) and enforcing a 1 MiB per-file cap, and emitting ready-to-run `pulse-opt suggest` / `suggest-rust` commands (`recommended_argv`, `shlex.join`).
+- **Domain kernel library & benchmarks (`memchr2`/`memchr3`, digits, Base64, UTF-8)** (`pulse_opt/domain_kernels.py`, `benchmarks/domain_challenge/`):
+  - Added reference C kernels and SWAR/SIMD synthesis targets for `memchr2_16`, `memchr3_16`, `first_non_digit16`, `any_non_base64_16`, `utf8_needs_multibyte16`, SWAR 8-digit decimal parsing (with little-endian guard), and SWAR 16B UTF-8 ASCII checks.
+  - Added reproducible Apple M5 Max ABBA/BAAB domain benchmarks comparing scalar, `pulse-superopt` F\* LRAT NEON, and Rust `rustc` LLVM IR optimizations (`memchr2` 8.10x, `memchr3` 18.81x, digits 5.73x, Base64 10.02x, UTF-8 4.95x; Rust `memchr2` 7.53x, Rust UTF-8 4.66x).
+- **Rust LLVM IR frontend (`pulse-opt suggest-rust`)** (`pulse_opt/rust_frontend.py`, `pulse_opt/cli.py`):
+  - Lowers Rust `fn(&[u8]) -> bool | u32 | Option<usize>` (and fixed-width array references) via `rustc --edition=2021 --emit=llvm-ir`, synthesizes F\* LRAT-verified SWAR/NEON (including 2-nibble NEON TBL LUT) replacements, and emits solver-free replayable proof bundles with strict ABI/EH rejection and sanitized LHS/RHS IR hashes.
+- **AArch64 machine-code verification (`pulse-opt verify-asm`)** (`pulse_opt/asm_verify.py`, `pulse_opt/cli.py`):
+  - Bridges the IR-to-machine-code trust gap by disassembling compiled Mach-O and ELF object files (strict magic-byte detection, 4B instruction contiguity, zero `.text`/`__text` relocations, little-endian `raw_code_sha256`, uninitialized register/flag fail-closed, callee-saved register protection) and symbolically lifting both scalar AArch64 and AArch64 NEON instructions (`ldr`/`ld1`, `cmeq`/`cmgt`/`cmhi`/`cmhs`/`cmge`, `orr`/`and`/`eor`/`bic`/`orn`/`bsl`, `umaxv`/`uminv`/`addv`, `shrn`, `tbl`, `mov`/`fmov`, `cnt`, `rbit`, `clz`, `umin`/`umax`/`smin`/`smax`) to QF_BV SMT for Z3 equivalence verification against the proved IR.
+
+### Changed
+- **Pinned `PulseEquiv v0.8.0`** (`pulse_opt/checker_setup.py`, `.github/workflows/ci.yml`, `README.md`):
+  - Updated pinned Linux x86-64 and macOS ARM64 verifier archives to `PulseEquiv v0.8.0` with SHA-256 verification (including native `rustc` LLVM IR attribute/metadata compatibility).
+
 ## [0.9.0] - 2026-12-17
 
 ### Added

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulse-superopt"
-version = "0.9.0"
+version = "1.0.0"
 description = "Formally verified targeted superoptimizer with F* LRAT proofs, solver-free CI replay, and hardware-confirmed benchmarking"
 readme = "README.md"
 license = "Apache-2.0"
@@ -23,9 +23,10 @@ keywords = [
   "e-graph",
   "cegis",
   "lrat",
+  "rust",
 ]
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
