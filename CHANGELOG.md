@@ -5,6 +5,13 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-17
+
+### Changed
+- **Pinned `PulseEquiv v0.7.0`** (`pulse_opt/checker_setup.py`, `README.md`, `benchmarks/oss_challenge/README.md`):
+  - Updated pinned Linux x86-64 and macOS ARM64 verifier archives to `PulseEquiv v0.7.0` with SHA-256 verification (`@llvm.aarch64.neon.addp.*` and constant-lane `extractelement` support).
+  - Enables direct F\* LRAT equivalence proofs (`Equal (checked+replayed)`) against hand-written `simdjson` ARM64 NEON (`vpaddq_u8` bitmask) kernels (`20 -> 14 insns`, `-30%` code size, `+44.14%` throughput).
+
 ## [0.8.0] - 2026-12-17
 
 ### Added
