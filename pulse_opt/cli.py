@@ -17,7 +17,7 @@ from .build_driver import _canonical_ir_sha256, discover_ptr16_functions, parse_
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
 from .checker_setup import inspect_checker_root, setup_checkers
 from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
-from .fuse_scans import fuse_byte_scans
+from .fuse_scans import fuse_byte_scans, fuse_masks
 from .g1_synth import extract_byte_truth_table, synthesize_candidates
 from .guarded_opt import synthesize_guarded_opt
 from .ir_pipeline import USE_SITE_EXPRESSIONS, compare_artifacts, compile_kernel, validate_c_identifier
@@ -38,7 +38,8 @@ from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .reprove import reprove_bundle
-from .span_opt import suggest_span_index, suggest_span_loop, suggest_span_transform
+from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
+from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
 from .toolchain import ToolchainError, _probe_executable, load_toolchain
@@ -627,7 +628,7 @@ def cmd_emit_suite(args: argparse.Namespace) -> int:
             out_path=Path(args.out) if args.out else None,
             force=args.force,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     if args.json or not args.out:
@@ -890,7 +891,7 @@ def cmd_k2_learn(args: argparse.Namespace) -> int:
     res_path = Path(args.dir) / "result.json" if Path(args.dir).is_dir() else Path(args.dir)
     try:
         added = learn_rules_from_result(res_path, Path(args.store))
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     if args.json:
@@ -933,7 +934,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             report_path=Path(args.report) if args.report else None,
             passthrough_io=not args.json,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
 
@@ -1045,7 +1046,7 @@ def cmd_setup_checkers(args: argparse.Namespace) -> int:
             expected_sha256=args.sha256,
             force=args.force,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     if args.json:
@@ -1101,7 +1102,7 @@ def cmd_k2_prove_rule(args: argparse.Namespace) -> int:
             bundles_dir=Path(args.out_bundles) if args.out_bundles else None,
             verify_precond_necessity=args.verify_precond_necessity,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     if args.json:
@@ -1127,7 +1128,7 @@ def cmd_multiversion(args: argparse.Namespace) -> int:
             out_dir=Path(args.out) if args.out else None,
             force=args.force,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     if args.json:
@@ -1155,7 +1156,7 @@ def cmd_prove_mutant(args: argparse.Namespace) -> int:
             out_dir=Path(args.out) if args.out else None,
             force=args.force,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     if args.json:
@@ -1228,7 +1229,7 @@ def cmd_ternlog(args: argparse.Namespace) -> int:
             out_dir=Path(args.out) if args.out else None,
             force=args.force,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     if args.json:
@@ -1275,7 +1276,7 @@ def cmd_tv_validate(args: argparse.Namespace) -> int:
             output_artifact=Path(args.artifact) if args.artifact else None,
             force=args.force,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     if args.json:
@@ -1328,18 +1329,32 @@ def cmd_fuse_scans(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     fns = [f.strip() for f in args.fns.split(",") if f.strip()]
     inc_dirs = [Path(p) for p in args.include]
+    mode = getattr(args, "mode", "any")
     try:
-        res = fuse_byte_scans(
-            source_path=Path(args.source),
-            fn_names=fns,
-            tc=tc,
-            width_bytes=args.bytes,
-            evidence=args.evidence,
-            fused_name=args.fused_name,
-            include_dirs=inc_dirs,
-            out_dir=Path(args.out) if args.out else None,
-            force=args.force,
-        )
+        if mode == "mask":
+            res = fuse_masks(
+                source_path=Path(args.source),
+                fn_names=fns,
+                tc=tc,
+                width_bytes=args.bytes,
+                evidence=args.evidence,
+                fused_name=args.fused_name,
+                include_dirs=inc_dirs,
+                out_dir=Path(args.out) if args.out else None,
+                force=args.force,
+            )
+        else:
+            res = fuse_byte_scans(
+                source_path=Path(args.source),
+                fn_names=fns,
+                tc=tc,
+                width_bytes=args.bytes,
+                evidence=args.evidence,
+                fused_name=args.fused_name,
+                include_dirs=inc_dirs,
+                out_dir=Path(args.out) if args.out else None,
+                force=args.force,
+            )
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
@@ -1352,8 +1367,78 @@ def cmd_fuse_scans(args: argparse.Namespace) -> int:
             f"bytes={res['separate_total_bytes']}->{res['fused_bytes']} ({res['bytes_delta']:+d})"
         )
         for p in res["projections"]:
-            print(f"  bit {p['bit_index']} ({p['fn_name']}): {p['proof_verdict']}")
+            lbl = f"shift {p['lane_shift']}" if "lane_shift" in p else f"bit {p['bit_index']}"
+            print(f"  {lbl} ({p['fn_name']}): {p['proof_verdict']}")
     return 0 if res.get("verified") else 2
+
+
+def cmd_suggest_span_count(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        res = suggest_span_count(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            width_bytes=args.bytes,
+            tc=tc,
+            include_dirs=inc_dirs,
+            out_dir=Path(args.out) if args.out else None,
+            force=args.force,
+            max_verify=args.max_verify,
+        )
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    v_errs = res.get("verifier_errors") or []
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 2 if (not res["verified_candidates"] and v_errs) else 0
+    print(f"Span-Count Target: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, |S|={res['hit_set_size']})")
+    if not res["verified_candidates"]:
+        if v_errs:
+            summary = "; ".join(f"{e['candidate']} ({e['stage']}): {e['detail']}" for e in v_errs[:3])
+            print(f"Result: 0 verified candidates due to verifier error(s): {summary}")
+            return 2
+        print("Result: no verified arbitrary-length count candidates found.")
+    else:
+        for w in res["verified_candidates"]:
+            print(f"  VERIFIED {w['name']}: [{w['block_proof_verdict']}] | add2=[{w['additivity_2block_verdict']}]")
+    return 0
+
+
+def cmd_suggest_stateful(args: argparse.Namespace) -> int:
+    tc = load_toolchain(cpu_override=args.cpu)
+    inc_dirs = [Path(p) for p in args.include]
+    try:
+        res = suggest_stateful_scan(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            tc=tc,
+            include_dirs=inc_dirs,
+            out_dir=Path(args.out) if args.out else None,
+            force=args.force,
+        )
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    v_errs = res.get("verifier_errors") or []
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 2 if (not res["verified_candidates"] and v_errs) else 0
+    print(f"Stateful Target: {args.fn} (kind={res['state_kind']}, cpu={tc.cpu}, |S|={res['hit_set_size']})")
+    if not res["verified_candidates"]:
+        if v_errs:
+            summary = "; ".join(f"{e['candidate']} ({e['stage']}): {e['detail']}" for e in v_errs[:3])
+            print(f"Result: 0 verified candidates due to verifier error(s): {summary}")
+            return 2
+        print("Result: no verified stateful candidates found.")
+    else:
+        for w in res["verified_candidates"]:
+            print(
+                f"  VERIFIED {w['name']}: insns_delta={w['insn_delta']:+d} bytes_delta={w['code_bytes_delta']:+d} "
+                f"[{w['block_proof_verdict']}] | comp2=[{w['composition_2block_verdict']}]"
+            )
+    return 0
 
 
 def cmd_maintain(args: argparse.Namespace) -> int:
@@ -1366,7 +1451,7 @@ def cmd_maintain(args: argparse.Namespace) -> int:
             apply_reprove=args.apply,
             prune_retired=args.prune_retired,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     if args.json:
@@ -2053,6 +2138,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_fs.add_argument("source", help="Path to C source or header")
     p_fs.add_argument("--fns", required=True, help="Comma-separated 2..4 byte-scan function names")
+    p_fs.add_argument("--mode", default="any", choices=["any", "mask"], help="Fusion mode: any (boolean bitflags) or mask (packed 16-bit lane masks)")
     p_fs.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64])
     p_fs.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted"])
     p_fs.add_argument("--fused-name", default="popt_fused_scan")
@@ -2061,6 +2147,32 @@ def main(argv: list[str] | None = None) -> int:
     p_fs.add_argument("--out", default=None)
     p_fs.add_argument("--force", action="store_true")
     p_fs.add_argument("--json", action="store_true")
+
+    p_scnt = sub.add_parser(
+        "suggest-span-count",
+        help="Synthesize arbitrary-length SIMD byte-class count loop with F* LRAT block + 2-block additivity proofs (executes trusted local probe binary)",
+    )
+    p_scnt.add_argument("source", help="Path to C source or header containing `(const uint8_t *p, size_t len) -> size_t`")
+    p_scnt.add_argument("--fn", required=True)
+    p_scnt.add_argument("--bytes", type=int, default=16, choices=[16, 32])
+    p_scnt.add_argument("--max-verify", type=int, default=2)
+    p_scnt.add_argument("-I", "--include", action="append", default=[])
+    p_scnt.add_argument("--cpu", default=None)
+    p_scnt.add_argument("--out", default=None)
+    p_scnt.add_argument("--force", action="store_true")
+    p_scnt.add_argument("--json", action="store_true")
+
+    p_stf = sub.add_parser(
+        "suggest-stateful",
+        help="Synthesize 16B stateful carry-in/carry-out SIMD block scan with F* LRAT 16B + 32B state+carry composition proofs (executes trusted local probe binary)",
+    )
+    p_stf.add_argument("source", help="Path to C source or header containing `uint32_t fn(const uint8_t *p, uint32_t carry_in)`")
+    p_stf.add_argument("--fn", required=True)
+    p_stf.add_argument("-I", "--include", action="append", default=[])
+    p_stf.add_argument("--cpu", default=None)
+    p_stf.add_argument("--out", default=None)
+    p_stf.add_argument("--force", action="store_true")
+    p_stf.add_argument("--json", action="store_true")
 
     p_mt = sub.add_parser(
         "maintain",
@@ -2087,6 +2199,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_suggest_span_index(args)
         if args.cmd == "suggest-span-transform":
             return cmd_suggest_span_transform(args)
+        if args.cmd == "suggest-span-count":
+            return cmd_suggest_span_count(args)
+        if args.cmd == "suggest-stateful":
+            return cmd_suggest_stateful(args)
         if args.cmd == "replay-span":
             return cmd_replay_span(args)
         if args.cmd == "k2-learn":

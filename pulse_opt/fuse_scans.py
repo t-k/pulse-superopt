@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -26,6 +28,20 @@ from .ir_pipeline import compile_kernel, validate_c_identifier
 from .toolchain import Toolchain
 
 FUSE_SCHEMA = "popt-fuse-scans-v1"
+
+
+def _safe_write_text(dest: Path, content: str) -> None:
+    _check_no_symlinks_in_path(dest)
+    if dest.is_symlink():
+        raise ValueError(f"refusing to overwrite symlink: {dest}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, dest)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _decompose_intervals(hit_set: set[int]) -> list[tuple[int, int]]:
@@ -476,19 +492,6 @@ def fuse_byte_scans(
         f"}}\n"
     )
 
-    def _safe_write_text(dest: Path, content: str) -> None:
-        _check_no_symlinks_in_path(dest)
-        if dest.is_symlink():
-            raise ValueError(f"refusing to overwrite symlink: {dest}")
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(content)
-            os.replace(tmp_name, dest)
-        except BaseException:
-            Path(tmp_name).unlink(missing_ok=True)
-            raise
-
     header_path: str | None = None
     if out_dir is not None and all_proved:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -533,4 +536,315 @@ def fuse_byte_scans(
     }
     if out_dir is not None and all_proved:
         _safe_write_text(out_dir / "fuse_report.json", json.dumps(result, indent=2))
+    return result
+
+
+FUSE_MASKS_SCHEMA = "popt-fuse-masks-v1"
+
+
+def _neon_fullmask_pred_on_vec(var: str, hit_set: set[int], tmp_prefix: str) -> tuple[list[str], str]:
+    """Generate NEON expressions computing exact `0x00/0xFF` lane masks on `uint8x16_t <var>`."""
+    from .g1_synth import solve_two_nibble_lut
+
+    if not hit_set:
+        return [f"uint8x16_t {tmp_prefix} = vdupq_n_u8(0);"], tmp_prefix
+    if len(hit_set) == 256:
+        return [f"uint8x16_t {tmp_prefix} = vdupq_n_u8(0xFFU);"], tmp_prefix
+    if hit_set == set(range(0x80, 0x100)):
+        return [f"uint8x16_t {tmp_prefix} = vcgeq_u8({var}, vdupq_n_u8(0x80U));"], tmp_prefix
+    intervals = _decompose_intervals(hit_set)
+    if len(intervals) <= 3:
+        return _neon_pred_on_vec(var, hit_set, tmp_prefix)
+    two_nib = solve_two_nibble_lut(hit_set)
+    if two_nib is not None:
+        lo_lut, hi_lut, _ = two_nib
+        lo_vals = ", ".join(f"{x}U" for x in lo_lut)
+        hi_vals = ", ".join(f"{x}U" for x in hi_lut)
+        lines = [
+            f"static const uint8_t {tmp_prefix}_lo_lut[16] = {{{lo_vals}}};",
+            f"static const uint8_t {tmp_prefix}_hi_lut[16] = {{{hi_vals}}};",
+            f"uint8x16_t {tmp_prefix}_mlo = vqtbl1q_u8(vld1q_u8({tmp_prefix}_lo_lut), vandq_u8({var}, vdupq_n_u8(0x0FU)));",
+            f"uint8x16_t {tmp_prefix}_mhi = vqtbl1q_u8(vld1q_u8({tmp_prefix}_hi_lut), vshrq_n_u8({var}, 4));",
+            f"uint8x16_t {tmp_prefix} = vtstq_u8({tmp_prefix}_mlo, {tmp_prefix}_mhi);",
+        ]
+        return lines, tmp_prefix
+    return _neon_pred_on_vec(var, hit_set, tmp_prefix)
+
+
+def _generate_fused_masks_c(
+    fn_names: list[str],
+    hit_sets: list[set[int]],
+    fused_name: str,
+    arch: str,
+) -> tuple[str, str]:
+    """Generate a single-load 16B multi-mask SIMD function returning packed `uint64_t` (16 bits per mask)."""
+    from .g1_synth import _neon_shrn_mask16_lines
+
+    if arch == "aarch64":
+        lines = ["  uint8x16_t v = vld1q_u8(p);"]
+        pack_terms: list[str] = []
+        for idx, hs in enumerate(hit_sets):
+            plines, pvar = _neon_fullmask_pred_on_vec("v", hs, f"h{idx}")
+            for pl in plines:
+                lines.append(f"  {pl}")
+            for ml in _neon_shrn_mask16_lines(pvar, f"m{idx}"):
+                lines.append(ml)
+            pack_terms.append(f"(m{idx} << {idx * 16}U)" if idx > 0 else f"m{idx}")
+        lines.append(f"  return {' | '.join(pack_terms)};")
+        code = (
+            "#include <arm_neon.h>\n"
+            "#include <stdint.h>\n"
+            f"/* Single-load 16B multi-mask fusion ({len(fn_names)} x 16-bit masks packed into uint64_t) */\n"
+            f"static inline uint64_t {fused_name}(const uint8_t *p) {{\n"
+            + "\n".join(lines)
+            + "\n}\n"
+        )
+        return code, "neon16_fused_masks"
+
+    if arch == "x86_64":
+        lines = ["  __m128i v = _mm_loadu_si128((const __m128i *)p);"]
+        pack_terms = []
+        for idx, hs in enumerate(hit_sets):
+            plines, mvar = _sse2_pred_on_vec("v", hs, f"h{idx}")
+            for pl in plines:
+                lines.append(f"  {pl}")
+            pack_terms.append(f"(((uint64_t){mvar}) << {idx * 16}U)" if idx > 0 else f"((uint64_t){mvar})")
+        lines.append(f"  return {' | '.join(pack_terms)};")
+        code = (
+            "#include <emmintrin.h>\n"
+            "#include <stdint.h>\n"
+            f"/* Single-load 16B multi-mask fusion ({len(fn_names)} x 16-bit masks packed into uint64_t) */\n"
+            f"static inline uint64_t {fused_name}(const uint8_t *p) {{\n"
+            + "\n".join(lines)
+            + "\n}\n"
+        )
+        return code, "sse2_16_fused_masks"
+
+    raise ValueError(f"unsupported arch for fuse-masks: {arch!r}")
+
+
+def fuse_masks(
+    source_path: Path,
+    fn_names: list[str],
+    tc: Toolchain,
+    *,
+    width_bytes: int = 16,
+    fused_name: str = "pulse_opt_fused_masks",
+    include_dirs: list[Path] | None = None,
+    out_dir: Path | None = None,
+    force: bool = False,
+    evidence: str = "lhs-implied",
+) -> dict:
+    """Fuse 2..4 16B lane-mask functions into one single-load `uint64_t` kernel and F* LRAT prove every 16-bit projection."""
+    if len(fn_names) < 2 or len(fn_names) > 4:
+        raise ValueError(f"fuse-scans --mode mask requires 2 to 4 functions (got {len(fn_names)})")
+    if width_bytes != 16:
+        raise ValueError(f"fuse-scans --mode mask currently supports --bytes 16 (got {width_bytes})")
+    validate_c_identifier(fused_name, "fused_name")
+    for fn in fn_names:
+        validate_c_identifier(fn, "fn_name")
+    if evidence not in ("lhs-implied", "user-asserted"):
+        raise ValueError(f"unsupported evidence {evidence!r}")
+    fp_mode = "lhs-implied" if evidence == "lhs-implied" else "window"
+
+    source_path = source_path.resolve()
+    if not source_path.is_file():
+        raise FileNotFoundError(f"source file not found: {source_path}")
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    if not bundle_tool.is_file():
+        raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
+
+    eff_includes = list(include_dirs or [])
+    hit_sets: list[set[int]] = []
+    for fn in fn_names:
+        kind, hs = extract_byte_truth_table(
+            source_path, fn, "none", tc, eff_includes, width_bytes=width_bytes, reduction="mask"
+        )
+        if kind != "match_mask":
+            raise ValueError(f"{fn} did not classify as match_mask (got {kind!r})")
+        hit_sets.append(hs)
+
+    fused_c, variant = _generate_fused_masks_c(fn_names, hit_sets, fused_name, tc.arch)
+
+    env_nosolver = dict(os.environ)
+    env_nosolver["PATH"] = "/usr/bin:/bin"
+
+    projections: list[dict] = []
+    separate_total_insns = 0
+    separate_total_bytes = 0
+    all_proved = True
+
+    with tempfile.TemporaryDirectory(prefix="popt-fuse-masks-") as td:
+        tmp = Path(td)
+        # Measure fused kernel via a uint64_t wrapper
+        fused_wrap_c = tmp / "fused_wrap.c"
+        fused_wrap_c.write_text(
+            f"{fused_c}\nuint64_t pulse_opt_fused_entry(const uint8_t *p) {{ return {fused_name}(p); }}\n",
+            encoding="utf-8",
+        )
+        fused_obj = tmp / "fused_wrap.o"
+        try:
+            subprocess.run(
+                tc.clang_base_flags() + ["-c", str(fused_wrap_c), "-o", str(fused_obj)],
+                check=True, timeout=30, capture_output=True, text=True,
+            )
+        except subprocess.SubprocessError as exc:
+            raise RuntimeError(f"failed to compile fused multi-mask wrapper: {exc}") from exc
+        from .ir_pipeline import _extract_machine_fingerprint
+        _, f_feat, _ = _extract_machine_fingerprint(tc.objdump, fused_obj, "pulse_opt_fused_entry")
+        fused_insns = f_feat.insn_count
+        fused_bytes = f_feat.code_bytes
+
+        staged_bundles: list[tuple[int, str, Path]] = []
+        for i, fn in enumerate(fn_names):
+            lhs_art = compile_kernel(
+                source_path=source_path,
+                fn_name=fn,
+                use_site="none",
+                out_dir=tmp / f"lhs_{i}",
+                toolchain=tc,
+                include_dirs=eff_includes,
+                wrapper_sym="pulse_opt_target",
+            )
+            separate_total_insns += lhs_art.features.insn_count
+            separate_total_bytes += lhs_art.features.code_bytes
+
+            proj_h = tmp / f"proj_{i}.h"
+            proj_h.write_text(
+                f"{fused_c}\nstatic inline uint32_t _popt_mask_proj_{i}(const uint8_t *p) {{\n"
+                f"  return (uint32_t)(({fused_name}(p) >> {i * 16}U) & 0xFFFFULL);\n"
+                f"}}\n",
+                encoding="utf-8",
+            )
+            rhs_art = compile_kernel(
+                source_path=proj_h,
+                fn_name=f"_popt_mask_proj_{i}",
+                use_site="none",
+                out_dir=tmp / f"rhs_{i}",
+                toolchain=tc,
+                wrapper_sym="pulse_opt_target",
+            )
+
+            staged = tmp / f"bundle_mask_proj_{i}_{fn}"
+            lhs_ll_used = lhs_art.ll_path
+            lhs_ir_mode = "o3"
+
+            def _run_prove_mask(lhs_ll_arg: str) -> object:
+                shutil.rmtree(staged, ignore_errors=True)
+                return _run_bounded(
+                    [
+                        sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root),
+                        "prove-pair", "--a", str(lhs_ll_arg), lhs_art.wrapper_symbol,
+                        "--b", str(rhs_art.ll_path), rhs_art.wrapper_symbol,
+                        "--bytes", str(width_bytes), "--fuel", "256",
+                        "--footprint", fp_mode, "--emit-bundle", str(staged),
+                    ],
+                    timeout=45,
+                )
+
+            p_res = _run_prove_mask(lhs_ll_used)
+            p_out = (p_res.stdout + "\n" + p_res.stderr).strip()
+            if p_res.returncode != 0 and "'poison' operands are not supported" in p_out and "a.ll" in p_out:
+                lhs_nv = compile_kernel(
+                    source_path=source_path,
+                    fn_name=fn,
+                    use_site="none",
+                    out_dir=tmp / f"lhs_nv_{i}",
+                    toolchain=tc,
+                    include_dirs=eff_includes,
+                    wrapper_sym="pulse_opt_target",
+                    extra_flags=["-fno-vectorize", "-fno-slp-vectorize"],
+                )
+                lhs_ll_used = lhs_nv.ll_path
+                lhs_ir_mode = "scalar_no_vectorize"
+                p_res = _run_prove_mask(lhs_ll_used)
+                p_out = (p_res.stdout + "\n" + p_res.stderr).strip()
+
+            proved = (not p_res.timed_out) and p_res.returncode == 0 and ("verdict: Equal (checked)" in p_out)
+            replayed = False
+            if proved:
+                r_res = _run_bounded(
+                    [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(staged)],
+                    timeout=20, env=env_nosolver,
+                )
+                replayed = (not r_res.timed_out) and r_res.returncode == 0 and ("verdict: Equal (replayed)" in r_res.stdout)
+                if replayed:
+                    staged_bundles.append((i, fn, staged))
+
+            ok = proved and replayed
+            if not ok:
+                all_proved = False
+            projections.append(
+                {
+                    "lane_shift": i * 16,
+                    "fn_name": fn,
+                    "hit_set_size": len(hit_sets[i]),
+                    "lhs_insns": lhs_art.features.insn_count,
+                    "lhs_bytes": lhs_art.features.code_bytes,
+                    "lhs_ir_mode": lhs_ir_mode,
+                    "verified": ok,
+                    "proof_verdict": (
+                        "Equal (checked+replayed)" if (ok and lhs_ir_mode == "o3")
+                        else "Equal (checked+replayed, lhs=-fno-vectorize)" if ok
+                        else ("replay_failed" if proved else (p_out.splitlines()[-1] if p_out else f"exit={p_res.returncode}"))
+                    ),
+                    "bundle_dir": None,
+                }
+            )
+
+        header_path: str | None = None
+        if out_dir is not None and all_proved:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            hp_chk = out_dir / f"{fused_name}.h"
+            rep_chk = out_dir / "fuse_masks_report.json"
+            for p_chk in (hp_chk, rep_chk):
+                _check_no_symlinks_in_path(p_chk)
+                if p_chk.is_symlink():
+                    raise ValueError(f"refusing to overwrite symlink: {p_chk}")
+                if p_chk.exists() and not force:
+                    raise FileExistsError(f"output file already exists (use --force): {p_chk}")
+            for i, fn, staged in staged_bundles:
+                published = publish_bundle_dir(staged, out_dir / f"bundle_mask_proj_{i}_{fn}", force=force)
+                projections[i]["bundle_dir"] = str(published)
+            shift_macros = "\n".join(
+                f"#define {fused_name.upper()}_SHIFT_{i}_{fn.upper()} ({i * 16}U)" for i, fn in enumerate(fn_names)
+            )
+            full_hdr = f"#pragma once\n{fused_c}\n{shift_macros}\n"
+            _safe_write_text(hp_chk, full_hdr)
+            header_path = str(hp_chk)
+
+    any_nv = any(p.get("lhs_ir_mode") == "scalar_no_vectorize" for p in projections)
+    result = {
+        "schema": FUSE_MASKS_SCHEMA,
+        "mode": "mask",
+        "cpu": tc.cpu,
+        "arch": tc.arch,
+        "width_bytes": width_bytes,
+        "evidence": evidence,
+        "footprint_mode": fp_mode,
+        "fused_name": fused_name,
+        "variant": variant,
+        "verified": all_proved,
+        "assurance": (
+            make_assurance(
+                "certificate_checked",
+                f"fixed_width_16B_all_{len(fn_names)}_mask_projections",
+                [f"footprint_mode={fp_mode}"]
+                + (["lhs_ir_mode=scalar_no_vectorize"] if any_nv else []),
+            )
+            if all_proved
+            else None
+        ),
+        "separate_total_insns": separate_total_insns,
+        "separate_total_bytes": separate_total_bytes,
+        "fused_insns": fused_insns,
+        "fused_bytes": fused_bytes,
+        "insn_delta": fused_insns - separate_total_insns,
+        "bytes_delta": fused_bytes - separate_total_bytes,
+        "projections": projections,
+        "fused_c": fused_c,
+        "header_path": header_path,
+    }
+    if out_dir is not None and all_proved:
+        _safe_write_text(out_dir / "fuse_masks_report.json", json.dumps(result, indent=2))
     return result

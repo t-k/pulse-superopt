@@ -377,6 +377,26 @@ def main() -> int:
     assert any("vbslq_u8" in c.c_code for c in synthesize_transform_candidates(hspec, 16, "aarch64"))
     assert any("_mm_andnot_si128" in c.c_code for c in synthesize_transform_candidates(hspec, 16, "x86_64", "x86-64-v3"))
 
+    # v0.8.0 pure-Python checks: stateful classifier & candidate generation + multi-mask codegen
+    from pulse_opt.fuse_scans import _generate_fused_masks_c
+    from pulse_opt.stateful_opt import classify_stateful_probe, synthesize_stateful_candidates
+
+    c0_tog = [0x05555 if b == ord('"') else 0x00000 for b in range(256)]
+    c1_tog = [0x1AAAA if b == ord('"') else 0x1FFFF for b in range(256)]
+    sk1, hs1 = classify_stateful_probe(c0_tog, c1_tog, {"hit_at_0_c0": 0x1FFFF, "hit_at_1_c0": 0x1FFFE})
+    assert sk1 == "toggle_prefix_xor" and hs1 == {ord('"')}
+
+    c0_esc = [0x0AAAA if b == ord("\\") else 0x00000 for b in range(256)]
+    c1_esc = [0x15555 if b == ord("\\") else 0x00001 for b in range(256)]
+    sk2, hs2 = classify_stateful_probe(c0_esc, c1_esc, {"hit_at_0_c0": 0x00002, "hit_at_1_c0": 0x00004})
+    assert sk2 == "escape_parity" and hs2 == {ord("\\")}
+
+    for arch_t in ("aarch64", "x86_64"):
+        assert synthesize_stateful_candidates("toggle_prefix_xor", {ord('"')}, arch=arch_t)
+        assert synthesize_stateful_candidates("escape_parity", {ord("\\")}, arch=arch_t)
+        fc_m, _ = _generate_fused_masks_c(["m_q", "m_bs"], [{ord('"')}, {ord("\\")}], "fused_m", arch_t)
+        assert "uint64_t fused_m" in fc_m
+
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0
 

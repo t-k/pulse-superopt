@@ -844,3 +844,264 @@ def suggest_span_transform(
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
             publish_bundle_dir(stage, out_dir, force=force)
         return result
+
+
+def suggest_span_count(
+    source_path: Path,
+    fn_name: str,
+    width_bytes: int,
+    tc: Toolchain,
+    *,
+    include_dirs: list[Path] | None = None,
+    out_dir: Path | None = None,
+    force: bool = False,
+    max_verify: int = 2,
+) -> dict:
+    """Synthesize arbitrary-length byte-class counting loop (`size_t fn(const uint8_t *p, size_t len)`)
+    with F* LRAT block equivalence + 2-block additivity proof (`count(x++y) == count(x) + count(y)`)."""
+    from .assurance import make_assurance
+    from .cegis_plug import _run_bounded, publish_bundle_dir
+
+    if width_bytes not in (16, 32):
+        raise ValueError(f"suggest-span-count supports width_bytes 16 or 32, got {width_bytes}")
+    validate_c_identifier(fn_name, "fn_name")
+    src_resolved = source_path.resolve()
+    if not src_resolved.is_file():
+        raise FileNotFoundError(f"source file not found: {src_resolved}")
+    b_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    if not b_tool.is_file():
+        raise FileNotFoundError(f"pequiv-bundle.py not found: {b_tool}")
+
+    inc_flags = [f"-I{src_resolved.parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+
+    with tempfile.TemporaryDirectory(prefix="popt-span-cnt-") as tmp_str:
+        tmp = Path(tmp_str)
+        # 1. Probe len=0 and all 256 1-byte inputs to extract hit_set
+        probe_c = (
+            "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+            "int main(void) {\n"
+            "  uint8_t b = 0;\n"
+            f"  printf(\"%zu\\n\", (size_t){fn_name}(&b, 0U));\n"
+            "  for (unsigned x = 0; x < 256U; x++) {\n"
+            "    b = (uint8_t)x;\n"
+            f"    printf(\"%zu\\n\", (size_t){fn_name}(&b, 1U));\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        p_c = tmp / "probe.c"
+        p_bin = tmp / "probe"
+        p_c.write_text(probe_c, encoding="utf-8")
+        c_res = _run_bounded(
+            tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(p_c), "-o", str(p_bin)],
+            timeout=20,
+        )
+        if c_res.returncode != 0:
+            raise ValueError(f"failed to compile span-count probe for {fn_name}: {(c_res.stderr or c_res.stdout).strip()[:200]}")
+        r_res = _run_bounded([str(p_bin)], timeout=10)
+        if r_res.returncode != 0:
+            raise ValueError(f"span-count probe failed for {fn_name}: {r_res.stderr.strip()[:200]}")
+        vals = [int(x) for x in r_res.stdout.strip().splitlines()]
+        if len(vals) != 257 or vals[0] != 0 or not (set(vals[1:]) <= {0, 1}):
+            raise ValueError(
+                f"{fn_name}: suggest-span-count requires `fn(p, 0) == 0` and 1-byte outputs in {{0, 1}} "
+                f"(got empty={vals[0] if vals else None}, 1B_set={sorted(set(vals[1:]))[:6]})"
+            )
+        hit_set = {b for b, v in enumerate(vals[1:]) if v == 1}
+        raw_cands = synthesize_candidates(
+            "count_match", hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu, width_bytes=width_bytes
+        )
+
+        stage = tmp / "stage"
+        stage.mkdir(parents=True, exist_ok=True)
+        verified: list[dict] = []
+        verifier_errors: list[dict] = []
+
+        import os as _os
+        env_ns = dict(_os.environ)
+        env_ns["PATH"] = "/usr/bin:/bin"
+
+        two_w = 2 * width_bytes
+        lhs_w_c = tmp / "lhs_w.c"
+        lhs_2w_c = tmp / "lhs_2w.c"
+        lhs_w_ll = tmp / "lhs_w.ll"
+        lhs_2w_ll = tmp / "lhs_2w.ll"
+        lhs_w_c.write_text(
+            f"size_t pulse_opt_cnt(const uint8_t *p) {{ return {fn_name}(p, {width_bytes}U); }}\n",
+            encoding="utf-8",
+        )
+        lhs_2w_c.write_text(
+            f"size_t pulse_opt_cnt2(const uint8_t *p) {{ return {fn_name}(p, {two_w}U); }}\n",
+            encoding="utf-8",
+        )
+        lhs_cc = tc.clang_base_flags() + ["-fno-vectorize", "-fno-slp-vectorize", *inc_flags, "-include", str(src_resolved), "-S", "-emit-llvm"]
+        if _run_bounded(lhs_cc + [str(lhs_w_c), "-o", str(lhs_w_ll)], timeout=20).returncode != 0:
+            raise ValueError(f"failed to emit {width_bytes}B LLVM IR for {fn_name}")
+        if _run_bounded(lhs_cc + [str(lhs_2w_c), "-o", str(lhs_2w_ll)], timeout=20).returncode != 0:
+            raise ValueError(f"failed to emit {two_w}B LLVM IR for {fn_name}")
+
+        for idx, cand in enumerate(raw_cands):
+            if len(verified) >= max_verify:
+                break
+            rhs_w_c = tmp / f"rhs_w_{idx}.c"
+            rhs_2w_c = tmp / f"rhs_2w_{idx}.c"
+            rhs_w_ll = tmp / f"rhs_w_{idx}.ll"
+            rhs_2w_ll = tmp / f"rhs_2w_{idx}.ll"
+            rhs_w_c.write_text(
+                f"#include <stddef.h>\n{cand.c_code}\nsize_t pulse_opt_cnt(const uint8_t *p) {{ return (size_t)pulse_opt_cand(p); }}\n",
+                encoding="utf-8",
+            )
+            rhs_2w_c.write_text(
+                f"#include <stddef.h>\n{cand.c_code}\n"
+                f"size_t pulse_opt_cnt2(const uint8_t *p) {{ return (size_t)pulse_opt_cand(p) + (size_t)pulse_opt_cand(p + {width_bytes}U); }}\n",
+                encoding="utf-8",
+            )
+            rhs_cc = tc.clang_base_flags() + [*inc_flags, "-S", "-emit-llvm"]
+            if _run_bounded(rhs_cc + [str(rhs_w_c), "-o", str(rhs_w_ll)], timeout=20).returncode != 0:
+                continue
+            if _run_bounded(rhs_cc + [str(rhs_2w_c), "-o", str(rhs_2w_ll)], timeout=20).returncode != 0:
+                continue
+
+            blk_bundle = stage / f"block_{idx:02d}_{cand.name}"
+            p_blk = _run_bounded(
+                [
+                    sys.executable, str(b_tool), "--root", str(tc.pulse_equiv_root),
+                    "prove-pair", "--a", str(lhs_w_ll), "pulse_opt_cnt", "--b", str(rhs_w_ll), "pulse_opt_cnt",
+                    "--bytes", str(width_bytes), "--fuel", str(max(256, width_bytes * 8)),
+                    "--emit-bundle", str(blk_bundle),
+                ],
+                timeout=45,
+            )
+            if p_blk.returncode != 0 or "verdict: Equal (checked)" not in p_blk.stdout:
+                verifier_errors.append({"candidate": cand.name, "stage": "block_prove", "detail": (p_blk.stderr or p_blk.stdout).strip()[-160:]})
+                continue
+            r_blk = _run_bounded(
+                [sys.executable, str(b_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(blk_bundle)],
+                timeout=20, env=env_ns,
+            )
+            if r_blk.returncode != 0 or "verdict: Equal (replayed)" not in r_blk.stdout:
+                verifier_errors.append({"candidate": cand.name, "stage": "block_replay", "detail": "replay failed"})
+                continue
+
+            add_bundle = stage / f"add2_{idx:02d}_{cand.name}"
+            p_add = _run_bounded(
+                [
+                    sys.executable, str(b_tool), "--root", str(tc.pulse_equiv_root),
+                    "prove-pair", "--a", str(lhs_2w_ll), "pulse_opt_cnt2", "--b", str(rhs_2w_ll), "pulse_opt_cnt2",
+                    "--bytes", str(two_w), "--fuel", str(max(512, two_w * 12)),
+                    "--emit-bundle", str(add_bundle),
+                ],
+                timeout=60,
+            )
+            add_proved = False
+            add_verdict = "not_proved"
+            if (not p_add.timed_out) and p_add.returncode == 0 and "verdict: Equal (checked)" in p_add.stdout:
+                r_add = _run_bounded(
+                    [sys.executable, str(b_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(add_bundle)],
+                    timeout=20, env=env_ns,
+                )
+                if (not r_add.timed_out) and r_add.returncode == 0 and "verdict: Equal (replayed)" in r_add.stdout:
+                    add_proved = True
+                    add_verdict = f"Equal (checked+replayed, {two_w}B 2-block additivity)"
+            if not add_proved:
+                shutil.rmtree(add_bundle, ignore_errors=True)
+                verifier_errors.append(
+                    {
+                        "candidate": cand.name,
+                        "stage": "additivity_2block",
+                        "detail": (p_add.stderr or p_add.stdout).strip()[-160:] or "2-block additivity proof/replay failed",
+                    }
+                )
+                continue
+
+            span_c = (
+                "#include <stddef.h>\n#include <stdint.h>\n"
+                f"{cand.c_code}\n"
+                f"/* Arbitrary-length SIMD count loop ({width_bytes}B blocks + scalar tail) */\n"
+                f"static inline size_t pulse_opt_span_count(const uint8_t *p, size_t len) {{\n"
+                "  size_t pos = 0U;\n"
+                "  size_t total = 0U;\n"
+                f"  while (len - pos >= {width_bytes}U) {{\n"
+                "    total += (size_t)pulse_opt_cand(p + pos);\n"
+                f"    pos += {width_bytes}U;\n"
+                "  }\n"
+                "  if (pos < len) {\n"
+                f"    total += (size_t){fn_name}(p + pos, len - pos);\n"
+                "  }\n"
+                "  return total;\n"
+                "}\n"
+            )
+            import platform as _plat
+            host_arch = "x86_64" if _plat.machine().lower() in ("x86_64", "amd64") else "aarch64"
+            if tc.arch == host_arch:
+                chk_c = tmp / f"chk_{idx}.c"
+                chk_bin = tmp / f"chk_{idx}"
+                chk_c.write_text(
+                    f"{span_c}\n"
+                    "int main(void) {\n"
+                    f"  uint8_t buf[{two_w + 8}];\n"
+                    f"  for (size_t i = 0; i < {two_w + 8}; i++) buf[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);\n"
+                    f"  for (size_t n = 0; n <= {two_w + 3}; n++) {{\n"
+                    f"    if (pulse_opt_span_count(buf, n) != (size_t){fn_name}(buf, n)) return 3;\n"
+                    "  }\n"
+                    "  return 0;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                cc_chk = _run_bounded(
+                    tc.clang_base_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(chk_c), "-o", str(chk_bin)],
+                    timeout=20,
+                )
+                if cc_chk.returncode != 0 or _run_bounded([str(chk_bin)], timeout=10).returncode != 0:
+                    verifier_errors.append({"candidate": cand.name, "stage": "boundary_check", "detail": "concrete boundary check failed"})
+                    continue
+
+            patch_rel = f"span_count_{idx:02d}_{cand.name}.h"
+            (stage / patch_rel).write_text(span_c, encoding="utf-8")
+            verified.append(
+                {
+                    "name": cand.name,
+                    "width_bytes": width_bytes,
+                    "block_proof_verdict": f"Equal (checked+replayed, {width_bytes}B block, lhs=-fno-vectorize)",
+                    "additivity_2block_proved": add_proved,
+                    "additivity_2block_verdict": add_verdict,
+                    "c_code": span_c,
+                    "bundle_dir": str(out_dir / blk_bundle.name) if out_dir else None,
+                    "additivity_bundle_dir": str(out_dir / add_bundle.name) if (out_dir and add_proved) else None,
+                    "patch_file": str(out_dir / patch_rel) if out_dir else None,
+                }
+            )
+
+        any_add = any(v.get("additivity_2block_proved") for v in verified)
+        result = {
+            "schema": "popt-span-count-v1",
+            "cpu": tc.cpu,
+            "arch": tc.arch,
+            "width_bytes": width_bytes,
+            "source": str(src_resolved),
+            "fn": fn_name,
+            "hit_set_size": len(hit_set),
+            "proof_scope": "block_and_2block_additivity_fstar_lrat" if any_add else "block_level_fstar_lrat",
+            "assurance": (
+                make_assurance(
+                    "certificate_checked",
+                    f"fixed_width_{width_bytes}B_and_{two_w}B_additivity" if any_add else f"fixed_width_{width_bytes}B_block",
+                    [
+                        "lhs_ir_mode=scalar_no_vectorize (proved against -fno-vectorize -fno-slp-vectorize LHS IR)",
+                        "arbitrary-length tail delegates to original function",
+                    ],
+                )
+                if verified
+                else None
+            ),
+            "assumption_notice": (
+                f"Block-level ({width_bytes}B) and 2-block additivity ({two_w}B) are F* LRAT proved over full size_t width; "
+                "arbitrary-length loop assumes general additivity (count(x++y) == count(x) + count(y)) of the source function."
+            ),
+            "verified_candidates": verified,
+            "verifier_errors": verifier_errors,
+        }
+        if out_dir is not None:
+            (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            publish_bundle_dir(stage, out_dir, force=force)
+        return result

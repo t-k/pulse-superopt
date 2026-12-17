@@ -214,6 +214,12 @@ pulse-opt suggest my_scan.h --fn scalar_first_json_special16 --reduction first -
 pulse-opt suggest my_scan.h --fn scalar_count_utf8_noncont16 --reduction count --evidence user-asserted
 pulse-opt suggest my_scan.h --fn scalar_mask_non_ascii16 --reduction mask --evidence user-asserted
 pulse-opt suggest-transform my_xform.h --fn scalar_hex_nibble16 --bytes 16
+
+# 16. Arbitrary-length span-count, simultaneous multi-mask fusion, & stateful carry-in/out block scans (v0.8.0)
+pulse-opt suggest-span-count my_scan.h --fn utf8_count_noncont_span --bytes 16
+pulse-opt fuse-scans my_json.h --fns json_mask_quote16,json_mask_backslash16,json_mask_structural16 --mode mask --evidence user-asserted
+pulse-opt suggest-stateful my_json.h --fn json_in_string_block16
+pulse-opt suggest-stateful my_json.h --fn json_escape_parity_block16
 ```
 
 > **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered concretely, and gated by F\*-extracted LRAT proof + solver-free replay in an isolated staging directory before publishing.

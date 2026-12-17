@@ -5,6 +5,16 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-17
+
+### Added
+- **Arbitrary-length SIMD byte-class counting (`pulse-opt suggest-span-count`)** (`pulse_opt/span_opt.py`, `pulse_opt/cli.py`):
+  - Synthesizes arbitrary-length `size_t fn(const uint8_t *p, size_t len)` count loops (16B/32B SIMD blocks + scalar tail) with F\* LRAT block equivalence proof + F\* LRAT 2-block additivity proof (`count(x ++ y) == count(x) + count(y)`) + concrete boundary checks.
+- **Single-load simultaneous multi-mask fusion (`pulse-opt fuse-scans --mode mask`)** (`pulse_opt/fuse_scans.py`, `pulse_opt/cli.py`):
+  - Fuses 2..4 16B lane-mask functions (e.g. JSON `quote`, `backslash`, `structural`) into one single-load `uint64_t` kernel (16 bits per mask) and F\* LRAT proves every 16-bit lane projection (`322 -> 51 insns`, `-84.2%` on 3 JSON Stage-1 masks).
+- **Stateful carry-in/carry-out SIMD block synthesis (`pulse-opt suggest-stateful`)** (`pulse_opt/stateful_opt.py`, `pulse_opt/cli.py`):
+  - Automatically classifies and synthesizes branchless 16B stateful block scanners returning `(carry_out << 16) | lane_mask16` for `toggle_prefix_xor` (JSON `in_string` / CSV quotes, `83 -> 23 insns`) and `escape_parity` (JSON backslash escape chains, `84 -> 31 insns`), proving both 16B block equivalence and 32B 2-block state-transition composition via F\* LRAT + solver-free replay.
+
 ## [0.7.0] - 2026-12-17
 
 ### Added
