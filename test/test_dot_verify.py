@@ -6,10 +6,13 @@ import io
 import json
 import platform
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pulse_opt.cli import main as cli_main
 from pulse_opt.dot_verify import (
