@@ -39,6 +39,7 @@ from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .reprove import reprove_bundle
 from .span_opt import suggest_span_index, suggest_span_loop, suggest_span_transform
+from .suite_gen import emit_pequiv_suite
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
 from .toolchain import ToolchainError, _probe_executable, load_toolchain
 from .tv_validate import validate_tu_patch
@@ -492,13 +493,28 @@ def cmd_suggest(args: argparse.Namespace) -> int:
 
 def cmd_bench(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
-    perf = confirm_bench_dir(
-        out_dir=Path(args.dir).resolve(),
-        tc=tc,
-        blocks=args.blocks,
-        lengths=args.len if args.len else [4096],
-        confirm=args.confirm,
-    )
+    sweep_list: list[int] | None = None
+    if getattr(args, "sweep_runs", None) is not None:
+        try:
+            raw_tokens = args.sweep_runs.split(",")
+            if not raw_tokens or any(not tok.strip() for tok in raw_tokens):
+                raise ValueError("empty token in --sweep-runs (expected comma-separated integers like 0,16,4096)")
+            sweep_list = [int(tok.strip()) for tok in raw_tokens]
+        except ValueError as exc:
+            print(f"error: invalid --sweep-runs value: {exc}", file=sys.stderr)
+            return 4
+    try:
+        perf = confirm_bench_dir(
+            out_dir=Path(args.dir).resolve(),
+            tc=tc,
+            blocks=args.blocks,
+            lengths=args.len if args.len else [4096],
+            confirm=args.confirm,
+            sweep_runs=sweep_list,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
     if args.json:
         print(json.dumps(perf, indent=2))
         return 0
@@ -514,6 +530,51 @@ def cmd_bench(args: argparse.Namespace) -> int:
                     f"[{sc['ci95_lo_pct']:+.2f}%, {sc['ci95_hi_pct']:+.2f}%] "
                     f"(drop={sc['drop_rate']*100:.1f}%) [{sc['status']}]"
                 )
+        if c.get("sweep_results"):
+            print("    Run-length sweep (hit position):")
+            for sw in c["sweep_results"]:
+                if sw["status"] == "INCONCLUSIVE":
+                    print(f"      run={sw['run_len']:>5d} B: INCONCLUSIVE (drop={sw['drop_rate']*100:.1f}%)")
+                else:
+                    print(
+                        f"      run={sw['run_len']:>5d} B: {sw['speedup_pct']:+.2f}% "
+                        f"[{sw['ci95_lo_pct']:+.2f}%, {sw['ci95_hi_pct']:+.2f}%] [{sw['status']}]"
+                    )
+            be = c.get("break_even_run_bytes")
+            print(
+                f"    Tested break-even run length: "
+                f"{f'>= {be} bytes (all tested runs >= {be} B are WIN)' if be is not None else 'none (no consistent WIN)'}"
+            )
+    return 0
+
+
+def cmd_emit_suite(args: argparse.Namespace) -> int:
+    fns = [f.strip() for f in args.fns.split(",") if f.strip()] if args.fns else None
+    try:
+        cfg = emit_pequiv_suite(
+            source_path=Path(args.source),
+            fn_names=fns,
+            all_fns=args.all_fns,
+            fn_regex=args.fn_regex,
+            scalar_macro=args.scalar_macro,
+            bytes_width=args.bytes,
+            suite_name=args.suite_name,
+            base_dir=Path(args.base_dir) if args.base_dir else None,
+            target_os=args.target_os,
+            include_cross_arch=not args.no_cross_arch,
+            out_path=Path(args.out) if args.out else None,
+            force=args.force,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json or not args.out:
+        print(json.dumps(cfg, indent=2))
+    else:
+        print(
+            f"pulse-opt emit-suite: wrote {args.out} "
+            f"(suite={cfg['suite']}, builds={len(cfg['builds'])}, checks={len(cfg['checks'])})"
+        )
     return 0
 
 
@@ -1693,8 +1754,33 @@ def main(argv: list[str] | None = None) -> int:
     p_bnc.add_argument("--confirm", action="store_true", help="Run full confirmation protocol (35+ blocks)")
     p_bnc.add_argument("--blocks", type=int, default=35)
     p_bnc.add_argument("--len", type=int, action="append", default=[])
+    p_bnc.add_argument(
+        "--sweep-runs",
+        nargs="?",
+        const="0,4,8,16,32,64,4096",
+        default=None,
+        help="Sweep clean run lengths before hit (default: 0,4,8,16,32,64,4096) to report break-even table",
+    )
     p_bnc.add_argument("--cpu", default=None)
     p_bnc.add_argument("--json", action="store_true")
+
+    p_es = sub.add_parser(
+        "emit-suite",
+        help="Generate declarative pequiv-suite.py JSON config (neon=scalar, sse2=scalar, neon=sse2) from a multi-backend C header",
+    )
+    p_es.add_argument("source", help="Path to multi-backend SIMD C header")
+    p_es.add_argument("--fns", default=None, help="Comma-separated function names (or use --all-fns / --fn-regex)")
+    p_es.add_argument("--all-fns", action="store_true", help="Discover all eligible scan functions in header")
+    p_es.add_argument("--fn-regex", default=None, help="Discover functions matching regex")
+    p_es.add_argument("--scalar-macro", default=None, help="Scalar fallback macro (auto-detected if omitted, e.g. FEMU_SCALAR_SCANS)")
+    p_es.add_argument("--bytes", type=int, default=16, help="Input pointer window width in bytes (default: 16)")
+    p_es.add_argument("--suite-name", default=None, help="Suite name in output JSON")
+    p_es.add_argument("--base-dir", default=None, help="Base directory for relative header paths")
+    p_es.add_argument("--target-os", default="auto", choices=["auto", "macos", "linux"])
+    p_es.add_argument("--no-cross-arch", action="store_true", help="Omit neon=sse2 cross-arch checks")
+    p_es.add_argument("--out", default=None, help="Output JSON file path (prints to stdout if omitted)")
+    p_es.add_argument("--force", action="store_true")
+    p_es.add_argument("--json", action="store_true")
 
     p_bld = sub.add_parser(
         "build",
@@ -1936,6 +2022,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_cegis(args)
         if args.cmd == "bench":
             return cmd_bench(args)
+        if args.cmd == "emit-suite":
+            return cmd_emit_suite(args)
         if args.cmd == "bench-caller":
             return cmd_bench_caller(args)
         if args.cmd == "build":

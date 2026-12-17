@@ -235,6 +235,87 @@ def test_suggest_ci_batch_and_bench_caller() -> None:
     print("OK   ci_batch/caller   : suggest --all-fns --fail-on-improvement (exit 10) + bench-caller verified")
 
 
+def test_bench_sweep_and_emit_suite() -> None:
+    tc = load_toolchain()
+    with tempfile.TemporaryDirectory(prefix="popt-v061-") as td:
+        tmp = Path(td)
+        # 1. bench --sweep-runs
+        sug_out = tmp / "sug_out"
+        r_s = subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest",
+                str(ROOT / "benchmarks" / "spike" / "spike_kernels.h"),
+                "--fn", "baseline_first_non_ascii16",
+                "--use-site", "ne16",
+                "--out", str(sug_out),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_s.returncode == 0, f"suggest failed: {r_s.stderr}"
+        r_b = subprocess.run(
+            [
+                sys.executable, str(BIN), "bench", str(sug_out),
+                "--blocks", "15", "--len", "4096",
+                "--sweep-runs", "0,16,4096", "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_b.returncode == 0, f"bench --sweep-runs failed: {r_b.stderr}"
+        d_b = json.loads(r_b.stdout)
+        cand0 = d_b["candidates"][0]
+        assert len(cand0["sweep_results"]) == 3
+        assert [s["run_len"] for s in cand0["sweep_results"]] == [0, 16, 4096]
+        assert "break_even_run_bytes" in cand0
+
+        # 2. emit-suite -> execute with PulseEquiv's real tools/pequiv-suite.py!
+        hdr = tmp / "multi_scan.h"
+        hdr.write_text(
+            """\
+#include <stdint.h>
+#if !defined(TEST_SCALAR_SCANS) && defined(__aarch64__)
+#include <arm_neon.h>
+static inline uint32_t demo_any_non_ascii16(const uint8_t *p) {
+  uint8x16_t v = vld1q_u8(p);
+  return vmaxvq_u8(vandq_u8(v, vdupq_n_u8(0x80U))) != 0U ? 1U : 0U;
+}
+#elif !defined(TEST_SCALAR_SCANS) && defined(__x86_64__)
+#include <emmintrin.h>
+static inline uint32_t demo_any_non_ascii16(const uint8_t *p) {
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  return _mm_movemask_epi8(v) != 0 ? 1U : 0U;
+}
+#else
+static inline uint32_t demo_any_non_ascii16(const uint8_t *p) {
+  for (uint32_t i = 0; i < 16U; i++) {
+    if (p[i] >= 0x80U) return 1U;
+  }
+  return 0U;
+}
+#endif
+""",
+            encoding="utf-8",
+        )
+        suite_json = tmp / "pequiv.json"
+        r_es = subprocess.run(
+            [
+                sys.executable, str(BIN), "emit-suite", str(hdr),
+                "--fns", "demo_any_non_ascii16",
+                "--bytes", "16",
+                "--out", str(suite_json),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_es.returncode == 0 and suite_json.is_file(), f"emit-suite failed: {r_es.stderr}"
+        suite_tool = tc.pulse_equiv_root / "tools" / "pequiv-suite.py"
+        assert suite_tool.is_file(), f"expected PulseEquiv tools/pequiv-suite.py at {suite_tool}"
+        r_sq = subprocess.run(
+            [sys.executable, str(suite_tool), str(suite_json)],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_sq.returncode == 0, f"pequiv-suite.py failed on generated suite:\n{r_sq.stdout}\n{r_sq.stderr}"
+    print("OK   sweep/emit_suite  : bench --sweep-runs break-even + emit-suite executed via pequiv-suite.py")
+
+
 def main() -> int:
     test_doctor_and_empty_out()
     test_ast_usesite_and_caller_tv()
@@ -242,6 +323,7 @@ def main() -> int:
     test_span_transform_separability()
     test_replay_unpinned_and_source_drift()
     test_suggest_ci_batch_and_bench_caller()
+    test_bench_sweep_and_emit_suite()
     print("PASS test_v06_polish_and_issues: all A-1..A-5 & 5 resolved issues verified end-to-end")
     return 0
 

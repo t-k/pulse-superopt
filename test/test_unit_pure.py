@@ -190,7 +190,7 @@ def main() -> int:
                     "#include <stdint.h>\n"
                     "static inline uint32_t dummy_lhs(const uint8_t *p) { return p[0] >= 0x80U; }\n"
                     "static inline uint32_t pulse_opt_cand(const uint8_t *p) { return p[0] >= 0x80U; }\n"
-                    + DRIVER_TEMPLATE.format(lhs_expr="dummy_lhs(p)", safe_byte=0x41, hit_byte=0x80, step_bytes=step_b),
+                    + DRIVER_TEMPLATE.format(lhs_expr="dummy_lhs(p)", safe_byte=0x41, hit_byte=0x80, step_bytes=step_b, fill_hit_block=0),
                     encoding="utf-8",
                 )
                 r_syn = _sp.run(
@@ -288,6 +288,39 @@ def main() -> int:
         assert c_info["replay_ready"] is False
         assert "pair-checker" in c_info["missing_checkers"]
         assert "span-checker" in c_info["missing_checkers"]
+
+    # v0.6.1 pure-Python checks: break-even run length & emit-suite schema
+    from pulse_opt.bench import _compute_break_even_run
+    from pulse_opt.suite_gen import detect_scalar_macro, emit_pequiv_suite
+
+    assert _compute_break_even_run([
+        {"run_len": 0, "status": "NO_WIN"},
+        {"run_len": 8, "status": "INCONCLUSIVE"},
+        {"run_len": 16, "status": "WIN"},
+        {"run_len": 64, "status": "WIN"},
+    ]) == 16
+    assert _compute_break_even_run([
+        {"run_len": 0, "status": "WIN"},
+        {"run_len": 16, "status": "NO_WIN"},
+    ]) is None
+    # Comment-only SCALAR token must be ignored; real preprocessor directive detected (including SCALAR_* prefix)
+    assert detect_scalar_macro("/* FAKE_SCALAR_COMMENT */\n#if !defined(MY_SCALAR_SCANS)\n") == "MY_SCALAR_SCANS"
+    assert detect_scalar_macro("#ifndef SCALAR_SCANS\n#endif\n") == "SCALAR_SCANS"
+
+    with _tempfile.TemporaryDirectory(prefix="popt-suite-pure-") as td:
+        hdr = Path(td) / "demo_simd.h"
+        hdr.write_text(
+            "#include <stdint.h>\n"
+            "#if !defined(DEMO_SCALAR_SCANS) && defined(__aarch64__)\n"
+            "#endif\n"
+            "static inline uint32_t scan_a16(const uint8_t *p) { return p[0]; }\n",
+            encoding="utf-8",
+        )
+        out_json = Path(td) / "pequiv.json"
+        cfg = emit_pequiv_suite(hdr, all_fns=True, out_path=out_json)
+        assert cfg["schema_version"] == 1
+        assert len(cfg["builds"]) == 4 and len(cfg["checks"]) == 3
+        assert out_json.is_file()
 
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0

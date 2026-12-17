@@ -5,6 +5,14 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-17
+
+### Added
+- **Hit-distance run-length sweep & break-even reporting in `pulse-opt bench`** (`pulse_opt/bench.py`, `pulse_opt/cli.py`):
+  - Added `--sweep-runs [0,4,8,16,32,64,4096]` to sweep clean run lengths before a hit byte using ABBA/BAAB confirmation, emitting per-run speedup/95% CI and automatically computing `break_even_run_bytes`.
+- **Multi-backend `pequiv-suite.py` config generator (`pulse-opt emit-suite`)** (`pulse_opt/suite_gen.py`, `pulse_opt/cli.py`):
+  - Automatically discovers scan functions and scalar fallback macros (e.g. `FEMU_SCALAR_SCANS`, `PTOK_SCALAR_SCANS`) in multi-backend SIMD headers and emits a `schema_version: 1` JSON suite (`neon=scalar`, `sse2=scalar`, `neon=sse2`) directly consumable by `PulseEquiv`'s `tools/pequiv-suite.py`.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

@@ -115,12 +115,14 @@ int main(int argc, char **argv) {{
   uint8_t safe_byte = (uint8_t){safe_byte}U;
   uint8_t hit_byte = (uint8_t){hit_byte}U;
   int mixed = 0;
+  long long hit_pos_override = -1;
 
   for (int i = 1; i < argc; i++) {{
     if (strcmp(argv[i], "--len") == 0 && i + 1 < argc) buf_len = (size_t)strtoull(argv[++i], NULL, 10);
     else if (strcmp(argv[i], "--blocks") == 0 && i + 1 < argc) blocks = (uint32_t)strtoul(argv[++i], NULL, 10);
     else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], NULL, 10);
     else if (strcmp(argv[i], "--mixed") == 0) mixed = 1;
+    else if (strcmp(argv[i], "--hit-pos") == 0 && i + 1 < argc) hit_pos_override = strtoll(argv[++i], NULL, 10);
   }}
 
 #if defined(__APPLE__)
@@ -129,26 +131,56 @@ int main(int argc, char **argv) {{
   popt_perf_ctx_t perf_ctx;
   popt_perf_init(&perf_ctx);
 
+  if (hit_pos_override >= 0) {{
+    size_t min_len = (size_t)hit_pos_override + {step_bytes}U;
+    if (buf_len < min_len) buf_len = min_len;
+  }}
+
   uint8_t *raw = (uint8_t *)malloc(buf_len + 128U);
   if (!raw) return 3;
   uint8_t *buf = raw + 1U; /* unaligned +1 offset to match real callers */
   memset(buf, (int)safe_byte, buf_len + {step_bytes}U);
   uint64_t rng = seed ? seed : 1ULL;
-  if (mixed && buf_len >= 32U) {{
+  if (hit_pos_override >= 0) {{
+    if ({fill_hit_block}) {{
+      size_t blk = ((size_t)hit_pos_override / {step_bytes}U) * {step_bytes}U;
+      memset(buf + blk, (int)hit_byte, {step_bytes}U);
+    }} else {{
+      buf[(size_t)hit_pos_override] = hit_byte;
+    }}
+  }} else if (mixed && buf_len >= 32U) {{
     size_t hit_pos = (buf_len * 70U) / 100U + (size_t)(xorshift64(&rng) % ((buf_len * 15U) / 100U + 1U));
     if (hit_pos >= buf_len) hit_pos = buf_len - 1U;
-    buf[hit_pos] = hit_byte;
+    if ({fill_hit_block}) {{
+      size_t blk = (hit_pos / {step_bytes}U) * {step_bytes}U;
+      memset(buf + blk, (int)hit_byte, {step_bytes}U);
+    }} else {{
+      buf[hit_pos] = hit_byte;
+    }}
   }}
 
-  if (scan_lhs(buf, buf_len) != scan_rhs(buf, buf_len)) {{
+  size_t got_lhs = scan_lhs(buf, buf_len);
+  size_t got_rhs = scan_rhs(buf, buf_len);
+  if (got_lhs != got_rhs) {{
     fprintf(stderr, "MISMATCH between lhs and rhs\\n");
     popt_perf_close(&perf_ctx);
     free(raw);
     return 4;
   }}
+  if (hit_pos_override >= 0) {{
+    size_t expected_blk = ((size_t)hit_pos_override / {step_bytes}U) * {step_bytes}U;
+    if (got_lhs != expected_blk) {{
+      fprintf(stderr, "SWEEP_HIT_MISS expected=%zu got=%zu\\n", expected_blk, got_lhs);
+      popt_perf_close(&perf_ctx);
+      free(raw);
+      return 5;
+    }}
+  }}
 
-  uint32_t iters = (uint32_t)(2097152ULL / (buf_len > 0 ? buf_len : 1U));
+  size_t eff_scan = (hit_pos_override >= 0) ? ((size_t)hit_pos_override + {step_bytes}U) : buf_len;
+  uint32_t iters = (uint32_t)(2097152ULL / (eff_scan > 0 ? eff_scan : 1U));
   if (iters < 4U) iters = 4U;
+  if (iters > 200000U) iters = 200000U;
 
   uint64_t w_start = now_ns();
   while (now_ns() - w_start < 25000000ULL) {{
@@ -278,7 +310,7 @@ def _analyze_tsv(tsv: str, seed: int) -> dict:
 
 def _pick_probe_bytes(
     source: Path, fn_name: str, use_site: str, tc: Toolchain, width_bytes: int = 16
-) -> tuple[int, int]:
+) -> tuple[int, int, bool]:
     from .g1_synth import extract_byte_truth_table
 
     kind, hit_set = extract_byte_truth_table(source, fn_name, use_site, tc, width_bytes=width_bytes)
@@ -288,8 +320,17 @@ def _pick_probe_bytes(
     hit = next(iter(sorted(hit_set)), safe)
     if kind == "all_false":
         # In all_false, `pred(p) == 1` when NO byte hits; swap so clean scans full buffer
-        return hit, safe
-    return safe, hit
+        return hit, safe, True
+    return safe, hit, False
+
+
+def _compute_break_even_run(sweep_results: list[dict]) -> int | None:
+    """Return the smallest tested run_len (bytes) where this and ALL longer tested runs are WIN."""
+    ordered = sorted(sweep_results, key=lambda r: int(r["run_len"]))
+    for i, row in enumerate(ordered):
+        if row.get("status") == "WIN" and all(r.get("status") == "WIN" for r in ordered[i:]):
+            return int(row["run_len"])
+    return None
 
 
 def confirm_bench_dir(
@@ -299,6 +340,7 @@ def confirm_bench_dir(
     lengths: list[int] | None = None,
     seed_base: int = 90001,
     confirm: bool = False,
+    sweep_runs: list[int] | None = None,
 ) -> dict:
     if confirm and blocks < 31:
         raise ValueError("--confirm requires at least 31 blocks")
@@ -308,6 +350,12 @@ def confirm_bench_dir(
     for length in lens:
         if length < 16 or length > (64 * 1024 * 1024):
             raise ValueError(f"benchmark length out of safe bounds [16, 64MiB]: {length}")
+    norm_sweep: list[int] | None = None
+    if sweep_runs is not None:
+        norm_sweep = sorted(set(int(r) for r in sweep_runs))
+        for rlen in norm_sweep:
+            if rlen < 0 or rlen > (64 * 1024 * 1024):
+                raise ValueError(f"sweep run length out of safe bounds [0, 64MiB]: {rlen}")
 
     out_resolved = out_dir.resolve()
     res_file = out_resolved / "result.json"
@@ -325,7 +373,7 @@ def confirm_bench_dir(
     step_bytes = int(result.get("n_bytes", 16))
     if step_bytes not in (16, 32, 64):
         step_bytes = 16
-    safe_byte, hit_byte = _pick_probe_bytes(source, fn_name, use_site, tc, width_bytes=step_bytes)
+    safe_byte, hit_byte, is_all_false = _pick_probe_bytes(source, fn_name, use_site, tc, width_bytes=step_bytes)
     records = []
     for idx, cand in enumerate(result.get("verified_candidates", [])):
         patch_raw = cand.get("patch_file")
@@ -352,6 +400,7 @@ def confirm_bench_dir(
                     safe_byte=safe_byte,
                     hit_byte=hit_byte,
                     step_bytes=step_bytes,
+                    fill_hit_block=1 if is_all_false else 0,
                 ),
                 encoding="utf-8",
             )
@@ -388,13 +437,37 @@ def confirm_bench_dir(
                     stats["pattern"] = "mixed" if mixed else "clean"
                     scenarios.append(stats)
 
-            records.append(
-                {
-                    "name": cand["name"],
-                    "bundle_dir": cand.get("bundle_dir"),
-                    "scenarios": scenarios,
-                }
-            )
+            sweep_results: list[dict] = []
+            if norm_sweep:
+                for sw_idx, run_len in enumerate(norm_sweep):
+                    seed = seed_base + idx * 100 + 50 + sw_idx
+                    sw_buf_len = max(run_len + step_bytes, step_bytes)
+                    sw_cmd = [
+                        str(drv_bin),
+                        "--len",
+                        str(sw_buf_len),
+                        "--hit-pos",
+                        str(run_len),
+                        "--blocks",
+                        str(blocks),
+                        "--seed",
+                        str(seed),
+                    ]
+                    out_sw = subprocess.check_output(sw_cmd, text=True, timeout=60)
+                    st_sw = _analyze_tsv(out_sw, seed=seed ^ 0xA5A5)
+                    st_sw["run_len"] = run_len
+                    st_sw["pattern"] = f"hit_at_{run_len}B"
+                    sweep_results.append(st_sw)
+
+            rec = {
+                "name": cand["name"],
+                "bundle_dir": cand.get("bundle_dir"),
+                "scenarios": scenarios,
+            }
+            if sweep_results:
+                rec["sweep_results"] = sweep_results
+                rec["break_even_run_bytes"] = _compute_break_even_run(sweep_results)
+            records.append(rec)
 
     perf = {
         "schema": PERF_SCHEMA,

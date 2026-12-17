@@ -135,8 +135,9 @@ pulse-opt suggest benchmarks/spike/spike_kernels.h \
 pulse-opt suggest test/fixtures/portable_scalar16.h \
   --fn portable_any_json_special16 --evidence user-asserted --cpu znver5 --out build/out_z5
 
-# 3. Confirm real hardware speedup (writes independent perf_record.json; supports Linux perf_event_open)
-pulse-opt bench build/out_u1 --confirm
+# 3. Confirm real hardware speedup (writes independent perf_record.json; supports Linux perf_event_open & --sweep-runs break-even table)
+pulse-opt bench build/out_u1 --confirm --sweep-runs
+pulse-opt emit-suite native/runtime/my_simd.h --all-fns --out verification/pequiv.json
 
 # 4. Replay a proof bundle in CI without any SAT solver
 PATH=/usr/bin:/bin pulse-opt replay --bundle build/out_u1/bundle_00_swar_msb__any_swar
