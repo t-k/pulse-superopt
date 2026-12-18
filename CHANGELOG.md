@@ -5,6 +5,12 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.2] - 2026-12-18
+
+### Changed
+- **Pinned `PulseEquiv v0.10.0`** (`pulse_opt/checker_setup.py`, `.github/workflows/ci.yml`, `README.md`):
+  - Updated pinned Linux x86-64 and macOS ARM64 verifier archives to `PulseEquiv v0.10.0` with SHA-256 verification, adding support for packed struct constant byte LUTs (up to 256B, including zero-tailed `clang -O2`/`-O3` tables) and same-module `internal`/`private` helper inlining (`ccc`/`fastcc`/`coldcc`).
+
 ## [2.2.1] - 2026-12-18
 
 ### Fixed
