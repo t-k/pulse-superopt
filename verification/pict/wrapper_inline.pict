@@ -1,0 +1,8 @@
+# Wrapper inline forcing and un-inlined target call diagnostics
+Linkage: static_inline, non_static, noinline_attr, extern_only, recursive_fn
+Signature: ptr16, u32_u32, outbuf
+UseSite: none, ne16, eq0
+ExpectedOutcome: inlined_ok, wrapper_inline_error
+
+IF [Signature] <> "ptr16" THEN [UseSite] = "none";
+IF [Linkage] IN {"extern_only", "recursive_fn"} THEN [ExpectedOutcome] = "wrapper_inline_error" ELSE [ExpectedOutcome] = "inlined_ok";

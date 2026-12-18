@@ -740,8 +740,133 @@ def main() -> int:
         fc_m, _ = _generate_fused_masks_c(["m_q", "m_bs"], [{ord('"')}, {ord("\\")}], "fused_m", arch_t)
         assert "uint64_t fused_m" in fc_m
 
+    test_ir_pipeline_wrapper_and_unlined_call_detection()
+
     print("PASS test_unit_pure: all pure-Python unit tests passed")
     return 0
+
+
+def test_ir_pipeline_wrapper_and_unlined_call_detection() -> None:
+    from pulse_opt.ir_pipeline import (
+        _extract_non_intrinsic_call_callee,
+        _find_wrapper_non_intrinsic_calls,
+        _generate_wrapper_c,
+        _strip_llvm_comment,
+    )
+
+    # Wrapper generation must emit guarded clang::always_inline statement attribute & pragmas for all signatures
+    w_ptr = _generate_wrapper_c("my_fn", "none", "pulse_opt_target", "ptr16")
+    assert "uint32_t pulse_opt_target(const uint8_t *p) { _POPT_ALWAYS_INLINE_STMT return my_fn(p); }" in w_ptr
+    assert "#pragma clang diagnostic push" in w_ptr
+    assert '#pragma clang diagnostic ignored "-Wignored-attributes"' in w_ptr
+    assert '#pragma clang diagnostic ignored "-Wc23-extensions"' in w_ptr
+    assert "#pragma clang diagnostic pop" in w_ptr
+    assert "clang::always_inline" in w_ptr
+
+    w_ne16 = _generate_wrapper_c("my_fn", "ne16", "pulse_opt_target", "ptr16")
+    assert "(my_fn(p) != 16U ? 1U : 0U)" in w_ne16
+
+    w_u32 = _generate_wrapper_c("my_fn", "none", "pulse_opt_target", "u32_u32")
+    assert "uint32_t pulse_opt_target(uint32_t x) { _POPT_ALWAYS_INLINE_STMT return my_fn(x); }" in w_u32
+
+    w_out = _generate_wrapper_c("my_fn", "none", "pulse_opt_target", "outbuf")
+    assert "void pulse_opt_target(const uint8_t *restrict in, uint8_t *restrict out) { _POPT_ALWAYS_INLINE_STMT my_fn(in, out); }" in w_out
+
+    # Wrapper validation errors
+    for bad_args, err_substr in [
+        (("bad-fn", "none", "pulse_opt_target", "ptr16"), "fn_name"),
+        (("my_fn", "none", "bad-wrap", "ptr16"), "wrapper_sym"),
+        (("my_fn", "unknown_us", "pulse_opt_target", "ptr16"), "unsupported use_site"),
+        (("my_fn", "ne16", "pulse_opt_target", "u32_u32"), "ptr16"),
+        (("my_fn", "ne16", "pulse_opt_target", "outbuf"), "outbuf"),
+    ]:
+        try:
+            _generate_wrapper_c(*bad_args)
+            raise AssertionError(f"expected ValueError for {bad_args}")
+        except ValueError as exc:
+            assert err_substr in str(exc), f"unexpected error for {bad_args}: {exc}"
+
+    # Comment stripper must preserve semicolons and escaped quotes inside string literals
+    assert _strip_llvm_comment('  %1 = call i32 asm "mov \\" ; x", "=r"() ; trailing') == (
+        '  %1 = call i32 asm "mov \\" ; x", "=r"() '
+    )
+    assert _strip_llvm_comment('  %1 = add i32 %a, %b ; comment "not a string"') == "  %1 = add i32 %a, %b "
+    assert _strip_llvm_comment("  ret i32 0") == "  ret i32 0"
+
+    # Callee extraction edge cases: @asm function, %asm arg, __asm__ renamed symbol, indirect call, inline asm, operand bundle
+    assert _extract_non_intrinsic_call_callee("%1 = tail call i32 @asm(ptr %0)") == "@asm"
+    assert _extract_non_intrinsic_call_callee("%1 = call i32 @my_fn(ptr %asm)") == "@my_fn"
+    assert _extract_non_intrinsic_call_callee('%1 = tail call i32 @"\\01external_fn"(ptr %0)') == '@"\\01external_fn"'
+    assert _extract_non_intrinsic_call_callee('%1 = call i32 %callee() [ "note @helper()"() ]') == "%callee"
+    assert _extract_non_intrinsic_call_callee('%1 = call i32 @real_fn() [ "note @helper()"() ]') == "@real_fn"
+    assert _extract_non_intrinsic_call_callee('%1 = call i32 asm sideeffect "nop ; @my_fn()", "=r"()') is None
+    assert _extract_non_intrinsic_call_callee('%1 = call i8 @llvm.aarch64.neon.umaxv.i8.v16i8(<16 x i8> %v)') is None
+    assert _extract_non_intrinsic_call_callee('%1 = call i32 @llvm.foo() [ "bundle"("@target_fn()") ]') is None
+
+    # Direct / tail / musttail / notail / invoke calls inside wrapper must be detected (including __asm__ renamed)
+    # Also ensure an earlier function whose section attribute or quoted name mentions `@pulse_opt_target(` is ignored.
+    ll_tail = """
+define i32 @decoy_section(ptr %0) section "foo @pulse_opt_target(" {
+  %1 = tail call i32 @decoy_helper(ptr %0)
+  ret i32 %1
+}
+define i32 @"foo @pulse_opt_target("(ptr %0) {
+  %1 = tail call i32 @decoy_helper2(ptr %0)
+  ret i32 %1
+}
+define i32 @jsx_text_stop16(ptr %0) {
+  ret i32 16
+}
+define range(i32 0, 2) i32 @pulse_opt_target(ptr %0) {
+  %2 = tail call i32 @jsx_text_stop16(ptr noundef %0)
+  ret i32 %2
+}
+"""
+    assert _find_wrapper_non_intrinsic_calls(ll_tail, "pulse_opt_target") == [
+        ("@jsx_text_stop16", "%2 = tail call i32 @jsx_text_stop16(ptr noundef %0)")
+    ]
+
+    # Multi-line function header (`{` on subsequent line) and all call/invoke forms
+    ll_variants = """
+define void @pulse_opt_target(ptr %0, ptr %1)
+  local_unnamed_addr #0
+{
+  call void @target_fn(ptr %0, ptr %1)
+  %a = musttail call fastcc i32 @"\\01external_fn"(ptr %0)
+  %b = notail call i32 @asm(ptr %0)
+  %c = invoke i32 @target_fn(ptr %asm) to label %ok unwind label %err
+ok:
+  ret void
+err:
+  ret void
+}
+"""
+    hits = _find_wrapper_non_intrinsic_calls(ll_variants, "pulse_opt_target")
+    assert [c for c, _ in hits] == ["@target_fn", '@"\\01external_fn"', "@asm", "@target_fn"], f"unexpected hits: {hits}"
+
+    # Must NOT false-positive on intrinsics, inline asm (even mentioning @fn), comments,
+    # non-call references, operand bundles, or functions before/after the wrapper
+    ll_clean = """
+define i32 @before_caller(ptr %0) {
+  %1 = tail call i32 @jsx_text_stop16(ptr %0)
+  ret i32 %1
+}
+define i32 @pulse_opt_target(ptr %0) {
+  ; tail call i32 @jsx_text_stop16(ptr %0)
+  %1 = call i8 @llvm.aarch64.neon.umaxv.i8.v16i8(<16 x i8> zeroinitializer)
+  %2 = call i32 asm "nop ; @jsx_text_stop16()", "=r"()
+  %3 = bitcast ptr @jsx_text_stop16 to ptr
+  %3b = add i32 0, 0 ; not a call
+  %3c = load ptr, ptr @jsx_text_stop16, align 8 ; { non-ending brace }
+  %4 = call i32 @llvm.foo() [ "bundle"("@jsx_text_stop16()") ]
+  ret i32 %4
+}
+define i32 @after_caller(ptr %0) {
+  %1 = tail call i32 @jsx_text_stop16(ptr %0)
+  ret i32 %1
+}
+"""
+    assert _find_wrapper_non_intrinsic_calls(ll_clean, "pulse_opt_target") == []
 
 
 if __name__ == "__main__":

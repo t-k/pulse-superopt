@@ -133,9 +133,87 @@ def main() -> int:
         except ValueError:
             pass
 
+        # 8. O-WRP-3: Non-static external linkage & extern inline regression (jsx_text_stop16)
+        repro_c = tmp / "jsx_text_stop16.c"
+        repro_c.write_text(
+            "#include <stdint.h>\n"
+            "#include <stdbool.h>\n"
+            "uint32_t jsx_text_stop16(const uint8_t *p) {\n"
+            "  for (uint32_t i = 0; i < 16; i++) {\n"
+            "    if (p[i] == '<' || p[i] == '{') return i;\n"
+            "  }\n"
+            "  return 16;\n"
+            "}\n"
+            "extern inline uint32_t jsx_text_stop16_ext_inline(const uint8_t *p) {\n"
+            "  for (uint32_t i = 0; i < 16; i++) {\n"
+            "    if (p[i] == '<' || p[i] == '{') return i;\n"
+            "  }\n"
+            "  return 16;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_nonstatic_none = run_suggest(
+            [
+                str(repro_c),
+                "--fn", "jsx_text_stop16",
+                "--bytes", "16",
+                "--reduction", "first",
+                "--use-site", "none",
+                "--evidence", "user-asserted",
+                "--objective", "pareto",
+                "--out", str(tmp / "out_nonstatic_none"),
+            ]
+        )
+        assert r_nonstatic_none["lhs_features"]["insn_count"] > 1, (
+            f"non-static fn miscounted as 1-insn tail-call: {r_nonstatic_none['lhs_features']}"
+        )
+        assert len(r_nonstatic_none["verified_candidates"]) >= 1, (
+            f"non-static fn (--use-site none) found no verified winner: {r_nonstatic_none}"
+        )
+
+        r_nonstatic_ne16 = run_suggest(
+            [
+                str(repro_c),
+                "--fn", "jsx_text_stop16",
+                "--bytes", "16",
+                "--use-site", "ne16",
+                "--evidence", "user-asserted",
+                "--objective", "pareto",
+                "--out", str(tmp / "out_nonstatic_ne16"),
+            ]
+        )
+        assert r_nonstatic_ne16["lhs_features"]["insn_count"] > 1
+        assert len(r_nonstatic_ne16["verified_candidates"]) >= 1, (
+            f"non-static fn (--use-site ne16) found no verified winner: {r_nonstatic_ne16}"
+        )
+
+        r_ext_inline = run_suggest(
+            [
+                str(repro_c),
+                "--fn", "jsx_text_stop16_ext_inline",
+                "--bytes", "16",
+                "--use-site", "ne16",
+                "--evidence", "user-asserted",
+            ]
+        )
+        assert r_ext_inline["lhs_features"]["insn_count"] > 1 and len(r_ext_inline["verified_candidates"]) >= 1
+
+        # 9. O-WRP-2: Extern-only declaration must fail with explicit inline diagnostic (exit 2)
+        extern_c = tmp / "extern_only.c"
+        extern_c.write_text("#include <stdint.h>\nextern uint32_t missing_body16(const uint8_t *p);\n", encoding="utf-8")
+        r_ext = subprocess.run(
+            [sys.executable, str(BIN), "suggest", str(extern_c), "--fn", "missing_body16", "--bytes", "16"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_ext.returncode == 2 and "failed to inline" in r_ext.stderr and "@missing_body16" in r_ext.stderr, (
+            f"extern-only fn did not fail with expected inline diagnostic: rc={r_ext.returncode} stderr={r_ext.stderr}"
+        )
+
     print(
         "PASS test_g1_suggest: solver unit tests, U1 auto-SWAR (9->5) + solver-free replay, "
-        "U3 auto-json_special (16->13), S1 scalar->SWAR (35->5), Class K (0 winners), --out guard & const cands"
+        "U3 auto-json_special (16->13), S1 scalar->SWAR (35->5), Class K (0 winners), --out guard, const cands & non-static inline regression"
     )
     return 0
 

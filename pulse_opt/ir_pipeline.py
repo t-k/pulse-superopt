@@ -32,6 +32,21 @@ X86_KMASK_RE = re.compile(r"%k[0-7]\b", re.IGNORECASE)
 X86_ZMM_RE = re.compile(r"%zmm(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
 BRANCH_OPS = {"b", "bl", "br", "blr", "cbz", "cbnz", "tbz", "tbnz", "jmp", "jmpq", "call", "callq"}
 
+_WRAPPER_INLINE_PROLOGUE = (
+    "#if defined(__clang__) && defined(__has_c_attribute)\n"
+    "#if __has_c_attribute(clang::always_inline)\n"
+    "#define _POPT_ALWAYS_INLINE_STMT [[clang::always_inline]]\n"
+    "#endif\n"
+    "#endif\n"
+    "#ifndef _POPT_ALWAYS_INLINE_STMT\n"
+    "#define _POPT_ALWAYS_INLINE_STMT\n"
+    "#endif\n"
+)
+
+
+class WrapperInlineError(RuntimeError):
+    """Raised when the generated wrapper fails to inline the target kernel function."""
+
 
 @dataclass(frozen=True)
 class AsmFeatures:
@@ -79,13 +94,137 @@ def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str)
     if sig == "u32_u32":
         if use_site != "none":
             raise ValueError("use_site wrappers other than 'none' are only supported for ptr16 kernels")
-        return f"uint32_t {wrapper_sym}(uint32_t x) {{ return {fn_name}(x); }}\n"
-    if sig == "outbuf":
+        body = f"uint32_t {wrapper_sym}(uint32_t x) {{ _POPT_ALWAYS_INLINE_STMT return {fn_name}(x); }}\n"
+    elif sig == "outbuf":
         if use_site != "none":
             raise ValueError("use_site wrappers other than 'none' are not supported for outbuf kernels")
-        return f"void {wrapper_sym}(const uint8_t *restrict in, uint8_t *restrict out) {{ {fn_name}(in, out); }}\n"
-    expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
-    return f"uint32_t {wrapper_sym}(const uint8_t *p) {{ return {expr}; }}\n"
+        body = f"void {wrapper_sym}(const uint8_t *restrict in, uint8_t *restrict out) {{ _POPT_ALWAYS_INLINE_STMT {fn_name}(in, out); }}\n"
+    else:
+        expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
+        body = f"uint32_t {wrapper_sym}(const uint8_t *p) {{ _POPT_ALWAYS_INLINE_STMT return {expr}; }}\n"
+    return (
+        _WRAPPER_INLINE_PROLOGUE
+        + "#if defined(__clang__)\n"
+        + "#pragma clang diagnostic push\n"
+        + '#pragma clang diagnostic ignored "-Wignored-attributes"\n'
+        + "#if defined(__has_warning)\n"
+        + '#if __has_warning("-Wc23-extensions")\n'
+        + '#pragma clang diagnostic ignored "-Wc23-extensions"\n'
+        + "#endif\n"
+        + "#endif\n"
+        + "#endif\n"
+        + body
+        + "#if defined(__clang__)\n"
+        + "#pragma clang diagnostic pop\n"
+        + "#endif\n"
+    )
+
+
+def _strip_llvm_comment(line: str) -> str:
+    in_str = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == ";":
+                return line[:idx]
+    return line
+
+
+_LLVM_CALL_OP_RE = re.compile(r"(?:^|=)\s*(?:(?:tail|musttail|notail)\s+)?(?:call|invoke)\b")
+_LLVM_INLINE_ASM_RE = re.compile(r'\basm\s+(?:(?:sideeffect|alignstack|inteldialect|unwind)\s+)*"')
+_LLVM_CALLEE_RE = re.compile(r'(?:^|[\s,])((?:@|%)(?:[A-Za-z0-9_$.-]+|"(?:\\.|[^"\\])*"))\s*\(')
+_LLVM_DEFINE_FIRST_SYM_RE = re.compile(r'(@(?:[A-Za-z0-9_$.-]+|"(?:\\.|[^"\\])*"))\s*\(')
+
+
+def _extract_define_symbol(line: str) -> str | None:
+    """Extract the defined function symbol (without leading '@') from an LLVM IR `define` header."""
+    if not line.startswith("define ") and not line.startswith("define\t"):
+        return None
+    # Scan outside string literals for the first `@<sym>(` (skips return attrs such as `range(i32 0, 2)`
+    # and ignores quoted attributes like `section "foo @wrapper("` that follow the parameter list).
+    idx = 0
+    n = len(line)
+    while idx < n:
+        ch = line[idx]
+        if ch == '"':
+            idx += 1
+            while idx < n:
+                if line[idx] == "\\":
+                    idx += 2
+                elif line[idx] == '"':
+                    idx += 1
+                    break
+                else:
+                    idx += 1
+            continue
+        if ch == "@":
+            m = _LLVM_DEFINE_FIRST_SYM_RE.match(line, idx)
+            if m:
+                sym = m.group(1)[1:]
+                if len(sym) >= 2 and sym[0] == '"' and sym[-1] == '"':
+                    return sym[1:-1]
+                return sym
+        idx += 1
+    return None
+
+
+def _extract_non_intrinsic_call_callee(line: str) -> str | None:
+    """Return the callee operand (e.g. '@fn' or '%fp') if `line` is a non-intrinsic call/invoke, else None."""
+    op_m = _LLVM_CALL_OP_RE.search(line)
+    if not op_m:
+        return None
+    rest = line[op_m.end() :]
+    callee_m = _LLVM_CALLEE_RE.search(rest)
+    asm_m = _LLVM_INLINE_ASM_RE.search(rest)
+    if asm_m and (callee_m is None or asm_m.start() < callee_m.start()):
+        return None
+    if not callee_m:
+        return None
+    callee = callee_m.group(1)
+    if callee.startswith("@llvm.") or callee.startswith('@"llvm.'):
+        return None
+    return callee
+
+
+def _find_wrapper_non_intrinsic_calls(ll_txt: str, wrapper_sym: str) -> list[tuple[str, str]]:
+    """Return `(callee, instruction_line)` pairs for non-intrinsic calls/invokes inside `wrapper_sym`."""
+    in_wrapper_header = False
+    in_wrapper_body = False
+    hits: list[tuple[str, str]] = []
+    for raw_line in ll_txt.splitlines():
+        code = _strip_llvm_comment(raw_line)
+        if not in_wrapper_body:
+            if not in_wrapper_header:
+                if _extract_define_symbol(code) == wrapper_sym:
+                    if "{" in code:
+                        in_wrapper_body = True
+                    else:
+                        in_wrapper_header = True
+            else:
+                if "{" in code:
+                    in_wrapper_header = False
+                    in_wrapper_body = True
+            continue
+
+        if code.startswith("}"):
+            break
+
+        stripped = code.strip()
+        if not stripped:
+            continue
+        callee = _extract_non_intrinsic_call_callee(stripped)
+        if callee is not None:
+            hits.append((callee, stripped))
+    return hits
 
 
 def _extract_const_sections(objdump: Path, obj_path: Path) -> bytes:
@@ -260,6 +399,15 @@ def compile_kernel(
     ll_txt = re.sub(r"^; ModuleID = '.*'$", f"; ModuleID = '{logical_src}'", ll_txt, count=1, flags=re.MULTILINE)
     ll_txt = re.sub(r'^source_filename = ".*"$', f'source_filename = "{logical_src}"', ll_txt, count=1, flags=re.MULTILINE)
     ll_path.write_text(ll_txt, encoding="utf-8")
+    remaining_calls = _find_wrapper_non_intrinsic_calls(ll_txt, wrapper_sym)
+    if remaining_calls:
+        callee_sym, call_insn = remaining_calls[0]
+        raise WrapperInlineError(
+            f"wrapper '{wrapper_sym}' failed to inline target function '{fn_name}' "
+            f"(remaining call to '{callee_sym}' in LLVM IR: {call_insn}). "
+            f"Ensure '{fn_name}' and any helpers it calls have visible, inlinable definitions "
+            f"in the same translation unit (not extern-only or recursive)."
+        )
     subprocess.run(base + ["-S", str(wrapper_c), "-o", str(asm_path)], check=True)
     # Compile the exact emitted LLVM IR through the backend so IR and machine code stay bound.
     subprocess.run(toolchain.clang_base_flags() + ["-c", str(ll_path), "-o", str(obj_path)], check=True)

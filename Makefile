@@ -32,6 +32,8 @@ verify-formal:
 	pict-check verification/pict/build_avx512.pict verification/pict/build_avx512.seed.tsv build/pict/build_avx512.tsv
 	pict verification/pict/r1_refine.pict /e:verification/pict/r1_refine.seed.tsv > build/pict/r1_refine.tsv
 	pict-check verification/pict/r1_refine.pict verification/pict/r1_refine.seed.tsv build/pict/r1_refine.tsv
+	pict verification/pict/wrapper_inline.pict /e:verification/pict/wrapper_inline.seed.tsv > build/pict/wrapper_inline.tsv
+	pict-check verification/pict/wrapper_inline.pict verification/pict/wrapper_inline.seed.tsv build/pict/wrapper_inline.tsv
 	tla2tools -deadlock -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
 
 test: doctor verify-formal

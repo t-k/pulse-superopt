@@ -25,7 +25,14 @@ from .fuse_scans import fuse_byte_scans, fuse_masks
 from .gf2_verify import render_crc32c_3way_arm64_c, verify_crc32c_3way_gf2
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .guarded_opt import synthesize_guarded_opt
-from .ir_pipeline import USE_SITE_EXPRESSIONS, KernelArtifact, compare_artifacts, compile_kernel, validate_c_identifier
+from .ir_pipeline import (
+    USE_SITE_EXPRESSIONS,
+    KernelArtifact,
+    WrapperInlineError,
+    compare_artifacts,
+    compile_kernel,
+    validate_c_identifier,
+)
 from .llvm_manifest import emit_llvm_manifest
 from .k2_store import (
     _prove_conditional_expr_pair,
@@ -234,6 +241,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 sig="ptr16",
                 wrapper_sym="pulse_opt_target",
             )
+        except WrapperInlineError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         except subprocess.CalledProcessError as exc:
             err_txt = (exc.stderr or exc.stdout or str(exc)).strip()
             head = "\n".join(err_txt.splitlines()[:6])
@@ -2944,7 +2954,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "verify-dot-sdot":
             return cmd_verify_dot_sdot(args)
         return cmd_replay(args)
-    except ToolchainError as exc:
+    except (ToolchainError, WrapperInlineError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
