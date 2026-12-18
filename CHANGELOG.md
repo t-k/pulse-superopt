@@ -5,6 +5,14 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1] - 2026-12-18
+
+### Fixed
+- **Non-`static inline` target functions in `pulse-opt suggest` / `inspect` wrappers** (`pulse_opt/ir_pipeline.py`, `pulse_opt/cli.py`):
+  - Generated C wrappers (`ptr16`, `u32_u32`, `outbuf`) now emit a guarded `[[clang::always_inline]]` statement attribute (`__has_c_attribute(clang::always_inline)` with `#pragma clang diagnostic` guards for `-Wignored-attributes` and `-Wc23-extensions`, compatible with strict `-std=c11 -pedantic-errors`), ensuring external-linkage and `noinline` functions are inlined into the wrapper instead of being lowered to a 1-instruction tail-call (`insns=1`) or failing verification with `Refused: call to '@fn'`.
+  - Added fail-closed LLVM IR inspection (`_extract_define_symbol`, `_extract_non_intrinsic_call_callee`, `_find_wrapper_non_intrinsic_calls`) that rejects any remaining non-intrinsic direct or indirect `call`/`invoke` inside the generated wrapper (including `__asm__`-renamed symbols, recursive functions, and `extern`-only declarations) with an explicit `WrapperInlineError` diagnostic and CLI exit code `2`, while ignoring LLVM intrinsics (`@llvm.*`), inline assembly, and operand-bundle metadata.
+  - Added 23-row PICT matrix (`verification/pict/wrapper_inline.pict`) and regression tests covering external-linkage, `extern inline`, `noinline`, `extern`-only, recursive, `__asm__`-renamed, indirect-call, and `-std=c11 -pedantic-errors` cases.
+
 ## [2.2.0] - 2026-12-17
 
 ### Added
