@@ -11,18 +11,18 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-PINNED_PULSE_EQUIV_VERSION = "v0.9.2"
+PINNED_PULSE_EQUIV_VERSION = "v0.10.0"
 
 PINNED_ASSETS: dict[str, dict[str, str]] = {
     "linux-x86_64": {
-        "filename": "pulse-equiv-v0.9.2-linux-x86_64.tar.gz",
-        "url": "https://github.com/t-k/pulse-equiv/releases/download/v0.9.2/pulse-equiv-v0.9.2-linux-x86_64.tar.gz",
-        "sha256": "f266e19fddf09d55d1e15f1177ea49febffe42d6304fcb07fcc0060ba99778ae",
+        "filename": "pulse-equiv-v0.10.0-linux-x86_64.tar.gz",
+        "url": "https://github.com/t-k/pulse-equiv/releases/download/v0.10.0/pulse-equiv-v0.10.0-linux-x86_64.tar.gz",
+        "sha256": "c5f219f7216049c9a9a82d8fb754847bb205a685b191ed6b7246594403ec5851",
     },
     "macos-arm64": {
-        "filename": "pulse-equiv-v0.9.2-macos-arm64.tar.gz",
-        "url": "https://github.com/t-k/pulse-equiv/releases/download/v0.9.2/pulse-equiv-v0.9.2-macos-arm64.tar.gz",
-        "sha256": "e91f46ae1d5945e6a9ade95b0a969062fbc09f7ecd5573eff7141122c178eb02",
+        "filename": "pulse-equiv-v0.10.0-macos-arm64.tar.gz",
+        "url": "https://github.com/t-k/pulse-equiv/releases/download/v0.10.0/pulse-equiv-v0.10.0-macos-arm64.tar.gz",
+        "sha256": "a3fead0aec8bea0ae42b2a6574bae72f42a361b7068a5650330ff86dc24c1357",
     },
 }
 
