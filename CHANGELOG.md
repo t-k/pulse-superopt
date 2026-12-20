@@ -5,6 +5,25 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.3] - 2026-12-20
+
+### Fixed
+- **1-loop scalar targets in `pulse-opt suggest-span`** (`pulse_opt/span_opt.py`):
+  - Single-loop arbitrary-length scalar scans (e.g. `while (j < len)`) previously failed `prove-span --auto-synth` with `loop count mismatch (A=2, B=1); manual certificate required` against 2-loop SIMD+tail candidates. `suggest-span` now automatically bridges `A=2, B=1` via a verified 2-step Span proof (`lhs == scalar1` via 1-loop `prove-span` + `replay-span`, canonical 1-loop->2-loop tiled scalar identity, and `rhs == scalar2` via 2-loop `prove-span` + `replay-span`), persisting `lhs_bridge_bundle` with cryptographic `bridge_binding` digests (`verify_span_bridge_binding`).
+- **Read-only 2-pointer comparisons, `bool` scan dispatch, and `-I` include inference in `pulse-opt scan`** (`pulse_opt/repo_scan.py`):
+  - Replaced naive parameter matching with balanced-parenthesis parsing (stripping trailing PAL `_requires`/`_ensures` contracts) and pointer/array `const` + actual write-site analysis (`dst[i] = ...`, `*dst = ...`, `memcpy`/`memmove`/`memset`), preventing read-only 2-pointer comparisons (`femu_bytes_eq`, `wire_ascii_ieq`, `wire_prefix_matches`) from being misclassified as `output_buffer` / `byte_transform` / `suggest-span-transform`.
+  - Non-`void` write functions are now flagged with `extraction_needed` since `suggest-transform` / `suggest-span-transform` generate `void` kernels.
+  - `bool`/`_Bool`-returning arbitrary-length scans now recommend `suggest-span` instead of `suggest-span-index`, even when `multi_byte_eq` triggers.
+  - Auto-infers relative `-I` include flags for subdirectory scans (`scan <subdir>`) from `compile_commands.json` (preserving `-I` / `-iquote` / `-isystem` search order and rejecting intermediate symlinks) and repo-root `#include "..."` header resolution.
+  - Added 21-row PICT matrix (`verification/pict/scan_span_diag.pict`) and regression tests.
+- **Silent exit 2 in `pulse-opt suggest --fn-regex` / `--all-fns` on verifier errors** (`pulse_opt/cli.py`):
+  - Non-JSON batch runs now print per-function `Target:` / `Contract:` / `LHS:` / `Result:` and verifier error diagnostics instead of exiting `2` silently.
+  - When `footprint contract violated: lhs-implied` occurs, emits an actionable hint (both in text `stderr` and JSON `verifier_hints`) explaining when to re-run with `--evidence user-asserted` or `--evidence pal-derived --pgs-cert <path>`.
+  - Invalid/excessive `--fn-regex` patterns now exit cleanly with code `4` instead of raising an uncaught exception.
+- **Probe linker diagnostics and `bench-caller` error handling** (`pulse_opt/span_opt.py`, `pulse_opt/cli.py`):
+  - Span probe compile/link failures (`suggest-span`, `suggest-span-index`, `suggest-span-transform`, `suggest-span-count`) now preserve undefined symbol diagnostics (prioritizing linker markers over leading warnings) and append a hint to extract the target into a self-contained header when external TU symbols are unresolved.
+  - `pulse-opt bench-caller` now catches `FileNotFoundError`, `PermissionError`, `OSError`, and `shlex.split` `ValueError` (including missing shebang interpreters) and exits cleanly with code `4` and a 1-line stderr message instead of a raw Python traceback.
+
 ## [2.2.2] - 2026-12-18
 
 ### Changed

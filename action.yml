@@ -16,7 +16,7 @@ inputs:
   version:
     description: "Pinned pulse-superopt PyPI version to install"
     required: false
-    default: "2.2.2"
+    default: "2.2.3"
   top:
     description: "Maximum number of scan candidates to report"
     required: false
