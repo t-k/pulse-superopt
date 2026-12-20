@@ -5,6 +5,14 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1] - 2026-12-21
+
+### Fixed
+- **3-parameter `(ptr, len, start)` PAL scan functions in `pulse-opt extract-kernel --fixed-width`** (`pulse_opt/kernel_workflow.py`, `pulse_opt/cli.py`):
+  - `extract-kernel --fixed-width <16|32|64>` now accepts 3-parameter `(const uint8_t *p, size_t len, size_t start)` PAL range-scan functions (such as `rtbdata_escape_end`) and emits `<fn>(p, <W>U, <start_arg>U)` with optional `--start-arg` (default `0`), while rejecting non-byte-pointer first arguments, pointer/array 3rd arguments, and `--start-arg` without `--fixed-width`.
+- **Automatic `undef`-free LHS IR fallback for early-return helper wrappers in `emit-kernel` and `suggest`** (`pulse_opt/kernel_workflow.py`, `pulse_opt/cli.py`):
+  - When Clang `-O3` introduces `phi [... undef ...]` on early-return helper wrappers (causing `prove-pair` to return `Refused: 'undef' operands are not supported`), `emit-kernel` (NEON, x86-64, and scalar fallback proofs) and `suggest` now automatically re-lower the LHS via `-O3 -E` preprocessing (preserving `__OPTIMIZE__` and `-mcpu`/`-march` macros identically) followed by `-O0 -Xclang -disable-O0-optnone` and `opt -passes=always-inline,inline,mem2reg,instcombine,globaldce`, reporting `lhs_ir_mode: "scalar_undef_free"` / `lhs=undef-free-ir` in the verdict.
+
 ## [2.4.0] - 2026-12-20
 
 ### Added
