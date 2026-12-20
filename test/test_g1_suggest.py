@@ -368,6 +368,99 @@ def main() -> int:
             )
             assert r_suite.returncode == 0, f"pequiv-suite.py failed on emitted header: {r_suite.stdout}\n{r_suite.stderr}"
 
+        # 13. O-KWF-4 & O-KWF-5: 3-param (ptr, len, start) extract-kernel -> emit-kernel on early-return wrapper (undef IR fallback)
+        rtb_h = tmp / "rtbdata_escape.h"
+        rtb_h.write_text(
+            "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+            "static inline size_t rtbdata_escape_end(_array const uint8_t *text, size_t len, size_t start)\n"
+            "  _requires(start <= len) {\n"
+            "  size_t i = start;\n"
+            "  while (i < len) {\n"
+            "    uint8_t c = text[i];\n"
+            "    if (c < 32U || c == 34U || c == 92U) return i;\n"
+            "    i++;\n"
+            "  }\n"
+            "  return i;\n"
+            "}\n"
+            "static inline bool rtbdata_escape_any16(const uint8_t *p) {\n"
+            "  return rtbdata_escape_end(p, 16U, 0U) < 16U;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rtb_ext = tmp / "rtb_ext.h"
+        r_rtb_ex = subprocess.run(
+            [
+                sys.executable, str(BIN), "extract-kernel", str(rtb_h),
+                "--fn", "rtbdata_escape_end", "--fixed-width", "16", "--out", str(rtb_ext), "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert json.loads(r_rtb_ex.stdout)["wrapper_fn"] == "rtbdata_escape_end_blk16"
+
+        rtb_any_ext = tmp / "rtb_any_ext.h"
+        subprocess.run(
+            [
+                sys.executable, str(BIN), "extract-kernel", str(rtb_h),
+                "--fn", "rtbdata_escape_any16", "--out", str(rtb_any_ext),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        r_rtb_emk = subprocess.run(
+            [
+                sys.executable, str(BIN), "emit-kernel", str(rtb_any_ext),
+                "--fn", "rtbdata_escape_any16",
+                "--out-fn", "femu_simd_any_json_escape16",
+                "--bytes", "16",
+                "--reduction", "any",
+                "--evidence", "user-asserted",
+                "--scalar-macro", "FEMU_SCALAR_SCANS",
+                "--out", str(tmp / "rtb_simd.h"),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        d_rtb = json.loads(r_rtb_emk.stdout)
+        assert d_rtb["neon"]["proof_verdict"] == "Equal (checked+replayed)"
+        assert d_rtb["x86"]["proof_verdict"] == "Equal (checked+replayed)"
+
+        # Also verify `suggest` directly on rtbdata_escape_any16 reaches scalar_undef_free & reports accurate verdict
+        r_rtb_sug = run_suggest(
+            [
+                str(rtb_any_ext),
+                "--fn", "rtbdata_escape_any16",
+                "--evidence", "user-asserted",
+            ]
+        )
+        assert len(r_rtb_sug["verified_candidates"]) >= 1
+        assert r_rtb_sug["verified_candidates"][0]["lhs_ir_mode"] == "scalar_undef_free"
+        assert "undef-free-ir" in r_rtb_sug["verified_candidates"][0]["proof_verdict"]
+
+        # And verify the generated 3-param fixed-width wrapper `rtbdata_escape_end_blk16` works in `emit-kernel` directly
+        r_blk_emk = subprocess.run(
+            [
+                sys.executable, str(BIN), "emit-kernel", str(rtb_ext),
+                "--fn", "rtbdata_escape_end_blk16",
+                "--out-fn", "femu_simd_first_json_escape16",
+                "--bytes", "16",
+                "--reduction", "first",
+                "--evidence", "user-asserted",
+                "--out", str(tmp / "rtb_first_simd.h"),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        d_blk = json.loads(r_blk_emk.stdout)
+        assert d_blk["neon"]["proof_verdict"] == "Equal (checked+replayed)"
+        assert d_blk["x86"]["proof_verdict"] == "Equal (checked+replayed)"
+
     print(
         "PASS test_g1_suggest: solver unit tests, U1 auto-SWAR (9->5) + solver-free replay, "
         "U3 auto-json_special (16->13), S1 scalar->SWAR (35->5), Class K (0 winners), --out guard, const cands, non-static inline, fn-regex, signed wraparound & PAL extract/emit-kernel"

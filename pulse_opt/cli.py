@@ -56,7 +56,7 @@ from .rust_frontend import suggest_rust_kernel
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
 from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
-from .kernel_workflow import emit_multibackend_kernel, extract_standalone_kernel
+from .kernel_workflow import _emit_undef_free_lhs_ll, emit_multibackend_kernel, extract_standalone_kernel
 from .supercoder import run_supercode
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
 from .toolchain import ToolchainError, _probe_executable, load_toolchain, resolve_pulse_equiv_root
@@ -402,7 +402,10 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             # retry proof against the unvectorized scalar LHS IR (keeping -O3 machine-code metrics).
             if (
                 p_res.returncode != 0
-                and "'poison' operands are not supported" in (p_res.stdout + p_res.stderr)
+                and (
+                    "'poison' operands are not supported" in (p_res.stdout + p_res.stderr)
+                    or "'undef' operands are not supported" in (p_res.stdout + p_res.stderr)
+                )
                 and "a.ll" in (p_res.stdout + p_res.stderr)
             ):
                 if lhs_novec is None:
@@ -421,6 +424,21 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 lhs_ir_mode = "scalar_no_vectorize"
                 assert lhs_ll_used is not None
                 p_res = _run_prove(lhs_ll_used)
+                if (
+                    p_res.returncode != 0
+                    and (
+                        "'poison' operands are not supported" in (p_res.stdout + p_res.stderr)
+                        or "'undef' operands are not supported" in (p_res.stdout + p_res.stderr)
+                    )
+                    and "a.ll" in (p_res.stdout + p_res.stderr)
+                ):
+                    clean_ll = _emit_undef_free_lhs_ll(
+                        src_path, args.fn, args.use_site, tmp / "lhs_undef_free", tc, include_dirs=inc_dirs
+                    )
+                    if clean_ll is not None:
+                        lhs_ll_used = str(clean_ll)
+                        lhs_ir_mode = "scalar_undef_free"
+                        p_res = _run_prove(lhs_ll_used)
             if p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
                 err_txt = (p_res.stderr or p_res.stdout).strip()
                 if "binary not found" in err_txt or "No such file or directory" in err_txt or p_res.returncode not in (0, 1):
@@ -463,7 +481,11 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     "proof_verdict": (
                         "Equal (checked+replayed)"
                         if lhs_ir_mode == "o3"
-                        else "Equal (checked+replayed, lhs=-fno-vectorize)"
+                        else (
+                            "Equal (checked+replayed, lhs=undef-free-ir)"
+                            if lhs_ir_mode == "scalar_undef_free"
+                            else "Equal (checked+replayed, lhs=-fno-vectorize)"
+                        )
                     ),
                     "lhs_ir_mode": lhs_ir_mode,
                 }
@@ -800,6 +822,7 @@ def cmd_extract_kernel(args: argparse.Namespace) -> int:
             out_path=Path(args.out) if args.out else None,
             strip_pal=not args.no_strip_pal,
             fixed_width=args.fixed_width,
+            start_arg=args.start_arg,
             force=args.force,
         )
     except (ValueError, OSError) as exc:
@@ -2665,6 +2688,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ek.add_argument("--out", default=None, help="Output standalone header path (prints to stdout if omitted)")
     p_ek.add_argument("--no-strip-pal", action="store_true", help="Keep PAL annotations (_array, _requires, _ensures, etc.)")
     p_ek.add_argument("--fixed-width", type=int, default=None, choices=[16, 32, 64], help="Also emit a fixed-width `<fn>_blk<W>(const uint8_t *p)` scalar wrapper")
+    p_ek.add_argument("--start-arg", type=int, default=None, help="Start offset constant passed to 3-parameter `(ptr, len, start)` functions with --fixed-width (default: 0)")
     p_ek.add_argument("--force", action="store_true")
     p_ek.add_argument("--json", action="store_true")
 

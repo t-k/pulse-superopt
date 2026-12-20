@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,11 @@ from pathlib import Path
 from .build_driver import _mask_c_comments_and_strings
 from .cegis_plug import _check_no_symlinks_in_path
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
-from .ir_pipeline import compile_kernel, validate_c_identifier
+from .ir_pipeline import (
+    _generate_wrapper_c,
+    compile_kernel,
+    validate_c_identifier,
+)
 from .repo_scan import _find_c_func_body_open, _find_matching_brace, _find_matching_paren
 from .span_opt import _build_scalar_byte_cond
 from .suite_gen import emit_pequiv_suite
@@ -185,6 +190,11 @@ def _atomic_write_text(path: Path, content: str, *, force: bool = False) -> None
             raise
 
 
+_INT_OFFSET_PARAM_RE = re.compile(
+    r"\b(?:size_t|ssize_t|ptrdiff_t|uint32_t|uint64_t|int32_t|int64_t|unsigned|int)\b"
+)
+
+
 def extract_standalone_kernel(
     source_path: Path,
     fn_name: str,
@@ -192,12 +202,18 @@ def extract_standalone_kernel(
     out_path: Path | None = None,
     strip_pal: bool = True,
     fixed_width: int | None = None,
+    start_arg: int | None = None,
     force: bool = False,
 ) -> dict:
     """Extract `fn_name` and its same-file `static inline` helpers into a standalone C header."""
     validate_c_identifier(fn_name, "fn_name")
     if fixed_width is not None and fixed_width not in (16, 32, 64):
         raise ValueError(f"fixed_width must be 16, 32, or 64, got {fixed_width}")
+    if start_arg is not None and fixed_width is None:
+        raise ValueError("--start-arg requires --fixed-width")
+    eff_start = 0 if start_arg is None else start_arg
+    if eff_start < 0 or (fixed_width is not None and eff_start >= fixed_width):
+        raise ValueError(f"start_arg must be in [0, {fixed_width}), got {eff_start}")
 
     _check_no_symlinks_in_path(source_path)
     if source_path.is_symlink():
@@ -255,9 +271,35 @@ def extract_standalone_kernel(
     if fixed_width is not None:
         target_info = funcs[fn_name]
         param_parts = [p.strip() for p in target_info["params"].split(",") if p.strip() and p.strip() != "void"]
-        if len(param_parts) != 2:
+
+        def _is_int_param(param: str) -> bool:
+            return "*" not in param and "[" not in param and bool(_INT_OFFSET_PARAM_RE.search(param))
+
+        def _is_byte_ptr_param(param: str) -> bool:
+            return ("*" in param or "[" in param) and bool(re.search(r"\b(?:uint8_t|unsigned\s+char|char)\b", param))
+
+        if len(param_parts) in (2, 3):
+            if not _is_byte_ptr_param(param_parts[0]) or not _is_int_param(param_parts[1]):
+                raise ValueError(
+                    f"--fixed-width requires `(const uint8_t *p, size_t len[, size_t start])`, "
+                    f"got ({param_parts[0]!r}, {param_parts[1]!r}, ...) in {fn_name!r}"
+                )
+        if len(param_parts) == 2:
+            if start_arg is not None:
+                raise ValueError(f"--start-arg {start_arg} is only valid for 3-parameter `(ptr, len, start)` functions")
+            call_args = f"p, {fixed_width}U"
+        elif len(param_parts) == 3:
+            p3 = param_parts[2]
+            if not _is_int_param(p3):
+                raise ValueError(
+                    f"--fixed-width 3-parameter form requires an integer start offset as 3rd parameter, "
+                    f"got {p3!r} in {fn_name!r}"
+                )
+            call_args = f"p, {fixed_width}U, {eff_start}U"
+        else:
             raise ValueError(
-                f"--fixed-width requires a 2-parameter `(const uint8_t *p, size_t len)` function, "
+                f"--fixed-width requires a 2-parameter `(const uint8_t *p, size_t len)` or "
+                f"3-parameter `(const uint8_t *p, size_t len, size_t start)` function, "
                 f"but {fn_name!r} has {len(param_parts)} parameter(s)"
             )
         wrapper_fn = f"{fn_name}_blk{fixed_width}"
@@ -265,7 +307,7 @@ def extract_standalone_kernel(
         if re.search(r"\bvoid\b", ret_hdr) and "*" not in ret_hdr:
             raise ValueError(f"--fixed-width cannot wrap void-returning function {fn_name!r}")
         is_bool = bool(re.search(r"\b(?:bool|_Bool)\b", ret_hdr))
-        call_expr = f"{fn_name}(p, {fixed_width}U) ? 1U : 0U" if is_bool else f"(uint32_t){fn_name}(p, {fixed_width}U)"
+        call_expr = f"{fn_name}({call_args}) ? 1U : 0U" if is_bool else f"(uint32_t){fn_name}({call_args})"
         chunks.append(
             "#if defined(__clang__) || defined(__GNUC__)\n"
             "__attribute__((always_inline, flatten))\n"
@@ -403,6 +445,69 @@ def _build_pal_caller_snippet(out_fn_name: str, kind: str, width_bytes: int) -> 
     )
 
 
+def _emit_undef_free_lhs_ll(
+    source_path: Path,
+    fn_name: str,
+    use_site: str,
+    out_dir: Path,
+    tc: Toolchain,
+    include_dirs: list[Path] | None = None,
+) -> Path | None:
+    """Emit an `undef`-free LHS LLVM IR preserving exact `-O3` preprocessing & target flags.
+
+    Step 1 preprocesses with `tc.clang_base_flags() + ["-E"]` (preserving `__OPTIMIZE__`,
+    `-mcpu`/`-march`, `__AVX2__`, `__ARM_NEON`, etc. identically to `-O3`).
+    Step 2 lowers the preprocessed TU with `-O0 -Xclang -disable-O0-optnone` and runs
+    `opt -passes=always-inline,inline,mem2reg,instcombine,globaldce` so SimplifyCFG/JumpThreading
+    does not introduce `phi [... undef ...]` on early-return helper wrappers.
+    """
+    opt_bin = tc.clang.parent / "opt"
+    if not opt_bin.is_file():
+        found = shutil.which("opt")
+        if not found:
+            return None
+        opt_bin = Path(found)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wrapper_c = out_dir / "pulse_opt_target.c"
+    wrapper_c.write_text(_generate_wrapper_c(fn_name, use_site, sig="ptr16", wrapper_sym="pulse_opt_target"), encoding="utf-8")
+    pp_path = out_dir / "lhs_pp.i"
+    ll0 = out_dir / "lhs_o0.ll"
+    ll1 = out_dir / "lhs_clean.ll"
+    base_flags = tc.clang_base_flags()
+    inc_flags = [f"-I{source_path.resolve().parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+    try:
+        r_pp = subprocess.run(
+            base_flags + [*inc_flags, "-include", str(source_path.resolve()), "-E", str(wrapper_c), "-o", str(pp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if r_pp.returncode != 0 or not pp_path.is_file():
+            return None
+        r_cc = subprocess.run(
+            base_flags + ["-O0", "-Xclang", "-disable-O0-optnone", "-S", "-emit-llvm", str(pp_path), "-o", str(ll0)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if r_cc.returncode != 0 or not ll0.is_file():
+            return None
+        r_opt = subprocess.run(
+            [str(opt_bin), "-passes=always-inline,inline,mem2reg,instcombine,globaldce", "-S", str(ll0), "-o", str(ll1)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if r_opt.returncode != 0 or not ll1.is_file():
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return ll1
+
+
 def _prove_best_backend_candidate(
     source_path: Path,
     fn_name: str,
@@ -431,6 +536,8 @@ def _prove_best_backend_candidate(
         sig="ptr16",
     )
     lhs_novec = None
+    lhs_clean_ll: Path | None = None
+    lhs_clean_tried = False
     raw_cands = synthesize_candidates(
         kind,
         hit_set,
@@ -495,7 +602,9 @@ def _prove_best_backend_candidate(
         ]
         p_res = subprocess.run(p_cmd, capture_output=True, text=True, check=False)
         combined = (p_res.stdout + "\n" + p_res.stderr).strip()
-        if p_res.returncode != 0 and "'poison' operands are not supported" in combined:
+        if p_res.returncode != 0 and (
+            "'poison' operands are not supported" in combined or "'undef' operands are not supported" in combined
+        ):
             if lhs_novec is None:
                 lhs_novec = compile_kernel(
                     source_path,
@@ -510,6 +619,18 @@ def _prove_best_backend_candidate(
             p_cmd[p_cmd.index("--a") + 1] = str(lhs_novec.ll_path)
             p_res = subprocess.run(p_cmd, capture_output=True, text=True, check=False)
             combined = (p_res.stdout + "\n" + p_res.stderr).strip()
+            if p_res.returncode != 0 and (
+                "'poison' operands are not supported" in combined or "'undef' operands are not supported" in combined
+            ):
+                if not lhs_clean_tried:
+                    lhs_clean_tried = True
+                    lhs_clean_ll = _emit_undef_free_lhs_ll(
+                        source_path, fn_name, use_site, work_dir / "lhs_undef_free", tc, include_dirs=include_dirs
+                    )
+                if lhs_clean_ll is not None:
+                    p_cmd[p_cmd.index("--a") + 1] = str(lhs_clean_ll)
+                    p_res = subprocess.run(p_cmd, capture_output=True, text=True, check=False)
+                    combined = (p_res.stdout + "\n" + p_res.stderr).strip()
         if p_res.returncode != 0 or "verdict: Equal (checked)" not in combined:
             tail = combined.splitlines()[-1] if combined.splitlines() else f"rc={p_res.returncode}"
             errors.append(f"{cand.name} prove: {tail}")
@@ -684,35 +805,42 @@ def emit_multibackend_kernel(
         bundle_tool = tc_neon.pulse_equiv_root / "tools" / "pequiv-bundle.py"
         sc_bdir = sc_dir / "bundle"
         eff_fuel = max(256, width_bytes * 16)
-        sp_res = subprocess.run(
-            [
-                sys.executable,
-                str(bundle_tool),
-                "--root",
-                str(tc_neon.pulse_equiv_root),
-                "prove-pair",
-                "--a",
-                str(sc_lhs.ll_path),
-                "pulse_opt_target",
-                "--b",
-                str(sc_rhs.ll_path),
-                "pulse_opt_target",
-                "--bytes",
-                str(width_bytes),
-                "--fuel",
-                str(eff_fuel),
-                "--footprint",
-                "none",
-                "--emit-bundle",
-                str(sc_bdir),
-                "--force",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        sc_p_cmd = [
+            sys.executable,
+            str(bundle_tool),
+            "--root",
+            str(tc_neon.pulse_equiv_root),
+            "prove-pair",
+            "--a",
+            str(sc_lhs.ll_path),
+            "pulse_opt_target",
+            "--b",
+            str(sc_rhs.ll_path),
+            "pulse_opt_target",
+            "--bytes",
+            str(width_bytes),
+            "--fuel",
+            str(eff_fuel),
+            "--footprint",
+            "none",
+            "--emit-bundle",
+            str(sc_bdir),
+            "--force",
+        ]
+        sp_res = subprocess.run(sc_p_cmd, capture_output=True, text=True, check=False)
+        sp_combined = ((sp_res.stdout or "") + "\n" + (sp_res.stderr or "")).strip()
+        if sp_res.returncode != 0 and (
+            "'undef' operands are not supported" in sp_combined or "'poison' operands are not supported" in sp_combined
+        ):
+            sc_clean_ll = _emit_undef_free_lhs_ll(
+                src_resolved, fn_name, use_site, sc_dir / "lhs_undef_free", tc_neon, include_dirs=include_dirs
+            )
+            if sc_clean_ll is not None:
+                sc_p_cmd[sc_p_cmd.index("--a") + 1] = str(sc_clean_ll)
+                sp_res = subprocess.run(sc_p_cmd, capture_output=True, text=True, check=False)
+                sp_combined = ((sp_res.stdout or "") + "\n" + (sp_res.stderr or "")).strip()
         if sp_res.returncode != 0 or "verdict: Equal (checked)" not in sp_res.stdout:
-            detail = ((sp_res.stdout or "") + "\n" + (sp_res.stderr or "")).strip().splitlines()
+            detail = sp_combined.splitlines()
             tail = detail[-1] if detail else f"rc={sp_res.returncode}"
             raise RuntimeError(f"scalar fallback failed F* LRAT equivalence check against {fn_name!r}: {tail}")
         replay_env = dict(os.environ)

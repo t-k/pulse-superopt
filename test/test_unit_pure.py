@@ -1409,6 +1409,44 @@ def test_v240_kernel_workflow_and_merge() -> None:
         except ValueError:
             pass
 
+        # O-KWF-4: 3-parameter (ptr, len, start) PAL scan function with --fixed-width & --start-arg
+        three_p = r_dir / "three_param.h"
+        three_p.write_text(
+            "static inline size_t rtbdata_escape_end(_array const uint8_t *text, size_t len, size_t start)\n"
+            "  _requires(start <= len) {\n"
+            "  size_t i = start;\n"
+            "  while (i < len) { uint8_t c = text[i]; if (c < 32U || c == 34U || c == 92U) return i; i++; }\n"
+            "  return i;\n"
+            "}\n"
+            "static inline bool bad_3p(const uint8_t *a, size_t n, const uint8_t *b) {\n"
+            "  return n > 0 && a[0] == b[0];\n"
+            "}\n"
+            "static inline bool bad_3p_arr(const uint8_t *a, size_t n, size_t start[]) {\n"
+            "  return n > 0 && a[0] == start[0];\n"
+            "}\n"
+            "static inline size_t bad_3p_first(int a, size_t n, size_t start) {\n"
+            "  return (size_t)a + n + start;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res_3p = extract_standalone_kernel(three_p, "rtbdata_escape_end", fixed_width=16)
+        assert res_3p["wrapper_fn"] == "rtbdata_escape_end_blk16"
+        assert "rtbdata_escape_end(p, 16U, 0U)" in res_3p["code"]
+        res_3p_off = extract_standalone_kernel(three_p, "rtbdata_escape_end", fixed_width=16, start_arg=2)
+        assert "rtbdata_escape_end(p, 16U, 2U)" in res_3p_off["code"]
+        for bad_fn, bad_fw, bad_start in (
+            ("bad_3p", 16, None),
+            ("bad_3p_arr", 16, 0),
+            ("bad_3p_first", 16, 0),
+            ("rtbdata_escape_end", 16, 16),
+            ("rtbdata_escape_end", None, 2),
+        ):
+            try:
+                extract_standalone_kernel(three_p, bad_fn, fixed_width=bad_fw, start_arg=bad_start)
+                raise AssertionError(f"must reject invalid 3-param/start_arg: {bad_fn}, {bad_fw}, {bad_start}")
+            except ValueError:
+                pass
+
     # 1b. Unit checks for _build_scalar_fallback_body & _build_pal_caller_snippet across all 5 kinds
     from pulse_opt.kernel_workflow import _build_pal_caller_snippet, _build_scalar_fallback_body
     hs_ctl = set(range(32)) | {127}
