@@ -169,9 +169,105 @@ def main() -> int:
         )
         assert r_bad.returncode != 0, "Non-bool function should be rejected"
 
+        # 6. O-SPN-3: 1-loop scalar scan (`while (j < len)`) bridged via verified 2-step Span proof
+        one_loop_hdr = tmp / "one_loop.h"
+        one_loop_hdr.write_text(
+            "#include <stdbool.h>\n"
+            "#include <stddef.h>\n"
+            "#include <stdint.h>\n"
+            "static inline bool femu_bytes_has_control(const uint8_t *s, size_t len) {\n"
+            "  size_t j = 0U;\n"
+            "  while (j < len) {\n"
+            "    if (s[j] < 32U || s[j] == 127U) return true;\n"
+            "    j = j + 1U;\n"
+            "  }\n"
+            "  return false;\n"
+            "}\n"
+            "static inline bool buggy_pos_dep_scan(const uint8_t *s, size_t len) {\n"
+            "  size_t j = 0U;\n"
+            "  while (j < len) {\n"
+            "    if (s[j] < 32U || (j == 5U && s[j] == 65U)) return true;\n"
+            "    j = j + 1U;\n"
+            "  }\n"
+            "  return false;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        out3 = tmp / "out_one_loop"
+        r3 = subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest-span", str(one_loop_hdr),
+                "--fn", "femu_bytes_has_control", "--bytes", "16", "--max-verify", "1", "--out", str(out3), "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        d3 = json.loads(r3.stdout)
+        assert len(d3["verified_candidates"]) == 1, f"1-loop bridge failed: {d3}"
+        assert d3["verified_candidates"][0]["proof_mode"] == "two_step_span_bridge"
+        b3 = Path(d3["verified_candidates"][0]["bundle_dir"])
+        b3_bridge = Path(d3["verified_candidates"][0]["lhs_bridge_bundle_dir"])
+        from pulse_opt.span_opt import verify_span_bridge_binding
+        verify_span_bridge_binding(b3_bridge, b3, d3["verified_candidates"][0]["bridge_binding"])
+        # Swapping lhs_bridge_bundle with a different valid bundle (b2) or empty binding MUST be rejected
+        for bad_b, bad_bind in ((b2, d3["verified_candidates"][0]["bridge_binding"]), (b3_bridge, {})):
+            try:
+                verify_span_bridge_binding(bad_b, b3, bad_bind)
+                raise AssertionError("swapped/empty bridge binding must be rejected")
+            except ValueError:
+                pass
+        for bpath in (b3, b3_bridge):
+            rep3 = subprocess.run(
+                [sys.executable, str(BIN), "replay-span", "--bundle", str(bpath)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert rep3.returncode == 0 and "Equal (replayed, len < 2^63)" in rep3.stdout, (
+                f"1-loop bridge replay failed ({bpath.name}): {rep3.stdout} {rep3.stderr}"
+            )
+
+        # Soundness negative test: position-dependent 1-loop function MUST be rejected by bridge proof
+        r_bug = subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest-span", str(one_loop_hdr),
+                "--fn", "buggy_pos_dep_scan", "--bytes", "16", "--max-verify", "1", "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_bug.returncode == 2, f"position-dependent 1-loop must fail: rc={r_bug.returncode} out={r_bug.stdout}"
+        d_bug = json.loads(r_bug.stdout)
+        assert len(d_bug["verified_candidates"]) == 0 and len(d_bug["verifier_errors"]) >= 1
+
+        # 7. O-UX-2: Unresolved symbol during probe link MUST surface symbol name and header extraction hint
+        link_fail_c = tmp / "link_fail.c"
+        link_fail_c.write_text(
+            "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+            "extern bool external_tu_helper(uint8_t b);\n"
+            "static inline bool calls_ext_tu(const uint8_t *s, size_t len) {\n"
+            "  for (size_t i = 0; i < len; i++) if (external_tu_helper(s[i])) return true;\n"
+            "  return false;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_lf = subprocess.run(
+            [sys.executable, str(BIN), "suggest-span", str(link_fail_c), "--fn", "calls_ext_tu", "--bytes", "16"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_lf.returncode != 0
+        assert "external_tu_helper" in r_lf.stderr and "self-contained header" in r_lf.stderr, (
+            f"link error diagnostic missing symbol/hint: {r_lf.stderr}"
+        )
+
     print(
-        "PASS test_span_phase2: G3 mul-shift/affine synth, 2 arbitrary-length early-exit loops "
-        "(pure_ascii SWAR + no_ctrl NEON umaxv) proved for all len < 2^63 + solver-free replay + tamper rejects"
+        "PASS test_span_phase2: G3 mul-shift/affine synth, 2-loop & 1-loop bridged arbitrary-length early-exit loops "
+        "proved for all len < 2^63 + solver-free replay + soundness & link diagnostic checks"
     )
     return 0
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -36,6 +37,94 @@ def _span_target_triple(tc: Toolchain) -> str:
     if tc.arch == "x86_64":
         return "x86_64-apple-macosx14.0" if is_darwin else "x86_64-unknown-linux-gnu"
     return "arm64-apple-macos14" if is_darwin else "aarch64-unknown-linux-gnu"
+
+
+_LINK_ERR_MARKERS = (
+    "undefined symbols",
+    "undefined reference",
+    "symbol(s) not found",
+    "linker command failed",
+    "ld: ",
+    "ld.lld:",
+)
+
+
+def _format_probe_compile_error(err_txt: str, fn_name: str, label: str) -> str:
+    """Format compiler/linker stderr for probe failures, preserving undefined symbols and adding a hint."""
+    cleaned = err_txt.strip()
+    if not cleaned:
+        return f"failed to compile {label} for {fn_name}: compile failed"
+    lines = cleaned.splitlines()
+    low = cleaned.lower()
+    is_link_err = any(marker in low for marker in _LINK_ERR_MARKERS)
+    max_lines = 25
+    max_chars = 1800
+    truncated = False
+    if len(lines) > max_lines or len(cleaned) > max_chars:
+        if is_link_err:
+            link_start = next(
+                (idx for idx, ln in enumerate(lines) if any(m in ln.lower() for m in _LINK_ERR_MARKERS)),
+                0,
+            )
+            if link_start > 0:
+                lines = lines[link_start:]
+                truncated = True
+        if len(lines) > max_lines:
+            lines = lines[:max_lines]
+            truncated = True
+    body = "\n".join(lines)
+    if len(body) > max_chars:
+        body = body[:max_chars].rstrip()
+        truncated = True
+    if truncated:
+        body += "\n... (truncated)"
+    msg = f"failed to compile {label} for {fn_name}:\n{body}"
+    if is_link_err:
+        msg += (
+            f"\nhint: the probe compiles only this single source file via -include; "
+            f"if {fn_name} or the translation unit references external symbols from other TUs, "
+            f"extract {fn_name} (and any static inline helpers it needs) into a self-contained header and retry."
+        )
+    return msg
+
+
+def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridge_binding: dict) -> None:
+    """Verify that a 1-loop bridge bundle and 2-loop span bundle are cryptographically bound to the same predicate."""
+    if not isinstance(bridge_binding, dict):
+        raise ValueError("bridge_binding must be a dict")
+    req_str_keys = (
+        "lhs_bridge_bundle_digest",
+        "span_bundle_digest",
+        "scalar1_ll_sha256",
+        "scalar2_ll_sha256",
+        "hit_set_sha256",
+    )
+    for k in req_str_keys:
+        val = bridge_binding.get(k)
+        if not isinstance(val, str) or not val:
+            raise ValueError(f"missing required bridge_binding field: {k}")
+    if bridge_binding.get("empty_ret") not in (0, 1) or bridge_binding.get("width_bytes") not in (16, 32):
+        raise ValueError("invalid empty_ret or width_bytes in bridge_binding")
+    m1_path = lhs_bridge_bundle / "manifest.json"
+    m2_path = span_bundle / "manifest.json"
+    if not m1_path.is_file() or not m2_path.is_file():
+        raise ValueError("missing manifest.json in span bridge bundles")
+    m1 = json.loads(m1_path.read_text(encoding="utf-8"))
+    m2 = json.loads(m2_path.read_text(encoding="utf-8"))
+    if m1.get("bundle_digest") != bridge_binding["lhs_bridge_bundle_digest"]:
+        raise ValueError("lhs_bridge_bundle digest mismatch (swapped or tampered bridge bundle)")
+    if m2.get("bundle_digest") != bridge_binding["span_bundle_digest"]:
+        raise ValueError("span_bundle digest mismatch (swapped or tampered span bundle)")
+    if m1.get("a_ll_sha256") != bridge_binding["scalar1_ll_sha256"]:
+        raise ValueError("lhs_bridge_bundle scalar1 IR digest mismatch")
+    if m2.get("b_ll_sha256") != bridge_binding["scalar2_ll_sha256"]:
+        raise ValueError("span_bundle scalar2 IR digest mismatch")
+    a_ll = lhs_bridge_bundle / "a.ll"
+    b_ll = span_bundle / "b.ll"
+    if not a_ll.is_file() or hashlib.sha256(a_ll.read_bytes()).hexdigest() != bridge_binding["scalar1_ll_sha256"]:
+        raise ValueError("lhs_bridge_bundle a.ll file digest mismatch")
+    if not b_ll.is_file() or hashlib.sha256(b_ll.read_bytes()).hexdigest() != bridge_binding["scalar2_ll_sha256"]:
+        raise ValueError("span_bundle b.ll file digest mismatch")
 
 
 def extract_span_loop_truth_table(
@@ -92,8 +181,7 @@ def extract_span_loop_truth_table(
                     f"`bool {fn_name}(const uint8_t *p, size_t len)`; "
                     "for fixed-width or index-returning scans use `pulse-opt suggest`"
                 )
-            first_err = next((ln.strip() for ln in err_txt.splitlines() if "error:" in ln), err_txt.splitlines()[0] if err_txt else "compile failed")
-            raise ValueError(f"failed to compile span truth-table probe for {fn_name}: {first_err}")
+            raise ValueError(_format_probe_compile_error(err_txt, fn_name, "span truth-table probe"))
         out = subprocess.check_output([str(bin_p)], text=True, timeout=10)
 
     vals = [int(x) for x in out.strip().splitlines()]
@@ -129,6 +217,74 @@ def _build_scalar_byte_cond(hit_set: set[int]) -> str:
         else:
             parts.append(f"(b >= {a}U && b <= {b}U)")
     return " || ".join(parts)
+
+
+def _build_scalar_1loop_ref_c(
+    empty_ret: int,
+    hit_set: set[int],
+    fn_name: str = "pulse_opt_scalar_ref1",
+) -> str:
+    """Emit canonical 1-loop scalar reference for bridging 1-loop user LHS to 2-cut Span candidates."""
+    validate_c_identifier(fn_name, "fn_name")
+    tail_cond = _build_scalar_byte_cond(hit_set)
+    ret_hit = "false" if empty_ret == 1 else "true"
+    ret_done = "true" if empty_ret == 1 else "false"
+    return (
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        f"static inline bool {fn_name}(const uint8_t *p, size_t len) {{\n"
+        "  size_t pos = 0U;\n"
+        "  while (pos < len) {\n"
+        "    uint8_t b = p[pos];\n"
+        f"    if ({tail_cond}) {{\n"
+        f"      return {ret_hit};\n"
+        "    }\n"
+        "    pos++;\n"
+        "  }\n"
+        f"  return {ret_done};\n"
+        "}\n"
+    )
+
+
+def _build_scalar_2loop_ref_c(
+    empty_ret: int,
+    hit_set: set[int],
+    width_bytes: int = 16,
+    fn_name: str = "pulse_opt_scalar_ref2",
+) -> str:
+    """Emit canonical 2-loop tiled scalar reference (identical semantics to _build_scalar_1loop_ref_c)."""
+    if width_bytes not in (16, 32):
+        raise ValueError(f"Span width_bytes must be 16 or 32, got {width_bytes}")
+    validate_c_identifier(fn_name, "fn_name")
+    tail_cond = _build_scalar_byte_cond(hit_set)
+    ret_hit = "false" if empty_ret == 1 else "true"
+    ret_done = "true" if empty_ret == 1 else "false"
+    return (
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        f"static inline bool {fn_name}(const uint8_t *p, size_t len) {{\n"
+        "  size_t pos = 0U;\n"
+        f"  while (len - pos >= {width_bytes}U) {{\n"
+        f"    for (size_t k = 0U; k < {width_bytes}U; k++) {{\n"
+        "      uint8_t b = p[pos + k];\n"
+        f"      if ({tail_cond}) {{\n"
+        f"        return {ret_hit};\n"
+        "      }\n"
+        "    }\n"
+        f"    pos += {width_bytes}U;\n"
+        "  }\n"
+        "  while (pos < len) {\n"
+        "    uint8_t b = p[pos];\n"
+        f"    if ({tail_cond}) {{\n"
+        f"      return {ret_hit};\n"
+        "    }\n"
+        "    pos++;\n"
+        "  }\n"
+        f"  return {ret_done};\n"
+        "}\n"
+    )
 
 
 def build_span_candidate_c(
@@ -275,6 +431,90 @@ def suggest_span_loop(
             lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
             return lines[-1] if lines else f"exit code {proc.returncode}"
 
+        bridge_attempted = False
+        bridge_ok = False
+        bridge_err = ""
+        bridge_b_rel = "lhs_bridge_bundle"
+        scalar1_ll_sha256 = ""
+        scalar2_ll_sha256 = ""
+        bridge_bundle_digest = ""
+        scalar2_ll = tmp / "scalar2.ll"
+
+        def _ensure_1loop_bridge() -> bool:
+            nonlocal bridge_attempted, bridge_ok, bridge_err, scalar1_ll_sha256, scalar2_ll_sha256, bridge_bundle_digest
+            if bridge_attempted:
+                return bridge_ok
+            bridge_attempted = True
+            s1_h = tmp / "scalar1.h"
+            s1_ll = tmp / "scalar1.ll"
+            s1_h.write_text(_build_scalar_1loop_ref_c(empty_ret, hit_set), encoding="utf-8")
+            try:
+                _emit_span_ll(s1_h, "pulse_opt_scalar_ref1", s1_ll, tc, include_dirs)
+            except (subprocess.SubprocessError, OSError) as exc:
+                bridge_err = f"bridge emit_ll failed: {exc}"
+                return False
+            bridge_dir = stage_dir / bridge_b_rel
+            bp_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(bundle_tool),
+                    "--root",
+                    str(tc.pulse_equiv_root),
+                    "prove-span",
+                    "--a",
+                    str(s1_ll),
+                    "pequiv_entry",
+                    "--b",
+                    str(lhs_ll),
+                    "pequiv_entry",
+                    "--auto-synth",
+                    "--emit-bundle",
+                    str(bridge_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if bp_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in bp_res.stdout:
+                bridge_err = f"1-loop LHS bridge proof failed: {_err_summary(bp_res)}"
+                shutil.rmtree(bridge_dir, ignore_errors=True)
+                return False
+            br_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(bundle_tool),
+                    "--root",
+                    str(tc.pulse_equiv_root),
+                    "replay-span",
+                    "--bundle",
+                    str(bridge_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if br_res.returncode != 0 or "verdict: Equal (replayed, len < 2^63)" not in br_res.stdout:
+                bridge_err = f"1-loop LHS bridge replay failed: {_err_summary(br_res)}"
+                shutil.rmtree(bridge_dir, ignore_errors=True)
+                return False
+            s2_h = tmp / "scalar2.h"
+            s2_h.write_text(
+                _build_scalar_2loop_ref_c(empty_ret, hit_set, width_bytes=width_bytes),
+                encoding="utf-8",
+            )
+            try:
+                _emit_span_ll(s2_h, "pulse_opt_scalar_ref2", scalar2_ll, tc, include_dirs)
+            except (subprocess.SubprocessError, OSError) as exc:
+                bridge_err = f"bridge scalar2 emit_ll failed: {exc}"
+                shutil.rmtree(bridge_dir, ignore_errors=True)
+                return False
+            scalar1_ll_sha256 = hashlib.sha256(s1_ll.read_bytes()).hexdigest()
+            scalar2_ll_sha256 = hashlib.sha256(scalar2_ll.read_bytes()).hexdigest()
+            b_manifest = json.loads((bridge_dir / "manifest.json").read_text(encoding="utf-8"))
+            bridge_bundle_digest = str(b_manifest.get("bundle_digest", ""))
+            bridge_ok = True
+            return True
+
         for idx, cand in enumerate(raw_cands):
             if len(verified) >= max_verify:
                 break
@@ -290,6 +530,12 @@ def suggest_span_loop(
 
             b_rel = f"span_bundle_{idx:02d}_{cand.name}"
             b_dir = stage_dir / b_rel
+            used_bridge = False
+            if bridge_attempted and bridge_ok:
+                target_b_ll = scalar2_ll
+                used_bridge = True
+            else:
+                target_b_ll = lhs_ll
             p_res = subprocess.run(
                 [
                     sys.executable,
@@ -301,7 +547,7 @@ def suggest_span_loop(
                     str(rhs_ll),
                     "pequiv_entry",
                     "--b",
-                    str(lhs_ll),
+                    str(target_b_ll),
                     "pequiv_entry",
                     "--auto-synth",
                     "--emit-bundle",
@@ -312,8 +558,45 @@ def suggest_span_loop(
                 check=False,
             )
             if p_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in p_res.stdout:
-                verifier_errors.append({"candidate": cand.name, "stage": "prove-span", "detail": _err_summary(p_res)})
-                continue
+                err_detail = _err_summary(p_res)
+                if not used_bridge and "loop count mismatch (A=2, B=1)" in err_detail:
+                    shutil.rmtree(b_dir, ignore_errors=True)
+                    if _ensure_1loop_bridge():
+                        used_bridge = True
+                        p_res = subprocess.run(
+                            [
+                                sys.executable,
+                                str(bundle_tool),
+                                "--root",
+                                str(tc.pulse_equiv_root),
+                                "prove-span",
+                                "--a",
+                                str(rhs_ll),
+                                "pequiv_entry",
+                                "--b",
+                                str(scalar2_ll),
+                                "pequiv_entry",
+                                "--auto-synth",
+                                "--emit-bundle",
+                                str(b_dir),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if p_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in p_res.stdout:
+                            verifier_errors.append(
+                                {"candidate": cand.name, "stage": "prove-span-bridge", "detail": _err_summary(p_res)}
+                            )
+                            shutil.rmtree(b_dir, ignore_errors=True)
+                            continue
+                    else:
+                        verifier_errors.append({"candidate": cand.name, "stage": "prove-span-bridge", "detail": bridge_err})
+                        continue
+                else:
+                    verifier_errors.append({"candidate": cand.name, "stage": "prove-span", "detail": err_detail})
+                    shutil.rmtree(b_dir, ignore_errors=True)
+                    continue
 
             r_res = subprocess.run(
                 [
@@ -336,16 +619,35 @@ def suggest_span_loop(
 
             patch_rel = f"span_candidate_{idx:02d}_{cand.name}.h"
             (stage_dir / patch_rel).write_text(cand_c, encoding="utf-8")
-            verified.append(
-                {
-                    "name": cand.name,
-                    "template": cand.template,
-                    "reduction": cand.reduction,
-                    "proof_verdict": "Equal (checked+replayed, every length < 2^63)",
-                    "bundle_dir": str(out_dir / b_rel) if out_dir else None,
-                    "patch_file": str(out_dir / patch_rel) if out_dir else None,
+            cand_entry: dict = {
+                "name": cand.name,
+                "template": cand.template,
+                "reduction": cand.reduction,
+                "proof_verdict": (
+                    "Equal (checked+replayed via 1-loop->2-loop tiled scalar bridge, every length < 2^63)"
+                    if used_bridge
+                    else "Equal (checked+replayed, every length < 2^63)"
+                ),
+                "proof_mode": "two_step_span_bridge" if used_bridge else "direct_span",
+                "bundle_dir": str(out_dir / b_rel) if out_dir else None,
+                "patch_file": str(out_dir / patch_rel) if out_dir else None,
+            }
+            if used_bridge:
+                span_manifest = json.loads((b_dir / "manifest.json").read_text(encoding="utf-8"))
+                cand_entry["lhs_bridge_bundle_dir"] = str(out_dir / bridge_b_rel) if out_dir else None
+                cand_entry["bridge_binding"] = {
+                    "empty_ret": empty_ret,
+                    "hit_set_sha256": hashlib.sha256(bytes(sorted(hit_set))).hexdigest(),
+                    "width_bytes": width_bytes,
+                    "scalar1_ll_sha256": scalar1_ll_sha256,
+                    "scalar2_ll_sha256": scalar2_ll_sha256,
+                    "lhs_bridge_bundle_digest": bridge_bundle_digest,
+                    "span_bundle_digest": str(span_manifest.get("bundle_digest", "")),
                 }
-            )
+            verified.append(cand_entry)
+
+        if not verified and bridge_ok:
+            shutil.rmtree(stage_dir / bridge_b_rel, ignore_errors=True)
 
         result = {
             "schema": SPAN_RESULT_SCHEMA,
@@ -445,7 +747,7 @@ def suggest_span_index(
             timeout=20,
         )
         if r_cc.timed_out or r_cc.returncode != 0:
-            raise RuntimeError(f"span-index probe compile failed: {r_cc.stderr.strip()[:200]}")
+            raise RuntimeError(_format_probe_compile_error(r_cc.stderr or r_cc.stdout, fn_name, "span-index probe"))
         r_run = _run_bounded([str(tmp / "probe")], timeout=10)
         if r_run.timed_out or r_run.returncode != 0:
             raise RuntimeError(f"span-index probe failed (rc={r_run.returncode})")
@@ -484,7 +786,9 @@ def suggest_span_index(
                 timeout=20,
             )
             if rc_c.timed_out or rc_c.returncode != 0:
-                raise ValueError("source function failed multi-length consistency compile")
+                raise ValueError(
+                    _format_probe_compile_error(rc_c.stderr or rc_c.stdout, fn_name, "span-index consistency probe")
+                )
             rc_r = _run_bounded([str(tmp / "cons")], timeout=10)
             if rc_r.timed_out or rc_r.returncode != 0:
                 raise ValueError(
@@ -647,7 +951,7 @@ def suggest_span_transform(
             timeout=20,
         )
         if r_cc.timed_out or r_cc.returncode != 0:
-            raise RuntimeError(f"span-transform probe compile failed: {r_cc.stderr.strip()[:200]}")
+            raise RuntimeError(_format_probe_compile_error(r_cc.stderr or r_cc.stdout, fn_name, "span-transform probe"))
         r_run = _run_bounded([str(tmp / "probe")], timeout=10)
         if r_run.timed_out or r_run.returncode != 0:
             raise RuntimeError(f"span-transform probe failed (rc={r_run.returncode})")
@@ -679,7 +983,9 @@ def suggest_span_transform(
             timeout=20,
         )
         if r_xc.timed_out or r_xc.returncode != 0:
-            raise ValueError("source transform failed multi-length consistency compile")
+            raise ValueError(
+                _format_probe_compile_error(r_xc.stderr or r_xc.stdout, fn_name, "span-transform consistency probe")
+            )
         r_xr = _run_bounded([str(tmp / "cons_xf")], timeout=10)
         if r_xr.timed_out or r_xr.returncode != 0:
             raise ValueError(
@@ -898,7 +1204,7 @@ def suggest_span_count(
             timeout=20,
         )
         if c_res.returncode != 0:
-            raise ValueError(f"failed to compile span-count probe for {fn_name}: {(c_res.stderr or c_res.stdout).strip()[:200]}")
+            raise ValueError(_format_probe_compile_error(c_res.stderr or c_res.stdout, fn_name, "span-count probe"))
         r_res = _run_bounded([str(p_bin)], timeout=10)
         if r_res.returncode != 0:
             raise ValueError(f"span-count probe failed for {fn_name}: {r_res.stderr.strip()[:200]}")

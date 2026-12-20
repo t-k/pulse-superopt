@@ -1,0 +1,9 @@
+PtrKind	RetType	BodyKind	IncludeLayout	ExpectedCmd
+one_const	bool_ret	memchr_multi	sibling_dir	suggest_span
+two_const_cmp	bool_ret	any_true	sibling_dir	suggest_span
+writable_write	void_ret	transform_write	same_dir	suggest_span_transform
+writable_const_ptr_write	void_ret	transform_write	compdb	suggest_span_transform
+writable_no_write	bool_ret	any_true	same_dir	suggest_span
+one_const	size_t_ret	index_return	compdb	suggest_span_index
+one_const	size_t_ret	count_loop	same_dir	suggest_span_count
+two_const_cmp	size_t_ret	memchr_multi	sibling_dir	suggest_span_index

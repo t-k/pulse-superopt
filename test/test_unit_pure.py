@@ -510,6 +510,7 @@ def main() -> int:
     test_tv_validate_pure_helpers()
     test_caller_harness_and_checklist()
     test_v10_p0_p1_negative_guards()
+    test_v223_scan_and_diagnostics()
     # 7. Bench DRIVER_TEMPLATE syntax check (catches undeclared vars / bad C template formatting)
     import shutil
     import subprocess as _sp
@@ -867,6 +868,354 @@ define i32 @after_caller(ptr %0) {
 }
 """
     assert _find_wrapper_non_intrinsic_calls(ll_clean, "pulse_opt_target") == []
+
+
+def test_v223_scan_and_diagnostics() -> None:
+    """Regression tests for v2.2.3: scan readonly-cmp/bool/include inference, probe link errors, bench-caller."""
+    import json as _json
+    import os as _os
+    import subprocess as _sp
+    import tempfile as _tf
+    from pulse_opt.repo_scan import (
+        _classify_byte_ptr_params,
+        _writes_to_param,
+        scan_repository,
+    )
+    from pulse_opt.span_opt import _format_probe_compile_error
+
+    # 1. Byte-pointer classification & write detection unit checks
+    all_p, wr_p = _classify_byte_ptr_params(
+        "_array const uint8_t *s, size_t len, _array const uint8_t *t, size_t n"
+    )
+    assert all_p == ["s", "t"] and wr_p == [], f"const ptrs misclassified: {all_p}, {wr_p}"
+
+    all_p2, wr_p2 = _classify_byte_ptr_params("uint8_t const *a, const uint8_t * const b, uint8_t * const dst")
+    assert all_p2 == ["a", "b", "dst"] and wr_p2 == ["dst"], f"const-ptr-to-mutable misclassified: {all_p2}, {wr_p2}"
+
+    all_p3, wr_p3 = _classify_byte_ptr_params("const uint8_t src[16], uint8_t dst[2 * 8], uint8_t *ptrs[4]")
+    assert all_p3 == ["src", "dst"] and wr_p3 == ["dst"], f"array params misclassified: {all_p3}, {wr_p3}"
+
+    assert not _writes_to_param("{ if (a[i] == b[i]) return true; }", "a")
+    assert _writes_to_param("{ dst[i] = src[i] ^ 1U; }", "dst")
+    assert _writes_to_param("{ dst[idx[i]] = src[i]; }", "dst")
+    assert _writes_to_param("{ *dst++ = *src++; }", "dst")
+    assert _writes_to_param("{ memcpy(dst, src, n); }", "dst")
+
+    # 2. PICT-driven scan classification & include-path inference (all 21 rows when build/pict exists, else 8 seed rows)
+    pict_tsv = REPO / "build" / "pict" / "scan_span_diag.tsv"
+    if not pict_tsv.is_file():
+        pict_tsv = REPO / "verification" / "pict" / "scan_span_diag.seed.tsv"
+    rows = [ln.split("\t") for ln in pict_tsv.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    header, data_rows = rows[0], rows[1:]
+    cmd_map = {
+        "suggest_span": "suggest-span",
+        "suggest_span_index": "suggest-span-index",
+        "suggest_span_count": "suggest-span-count",
+        "suggest_span_transform": "suggest-span-transform",
+    }
+    for idx, row in enumerate(data_rows):
+        case = dict(zip(header, row))
+        with _tf.TemporaryDirectory(prefix=f"popt-scan-pict-{idx}-") as td:
+            root = Path(td)
+            (root / ".git").mkdir()
+            sub = root / "native" / "base"
+            sub.mkdir(parents=True)
+            inc_line = ""
+            expected_inc: str | None = None
+            if case["IncludeLayout"] == "same_dir":
+                (sub / "local.h").write_text("#define LOCAL_OK 1\n", encoding="utf-8")
+                inc_line = '#include "local.h"\n'
+            elif case["IncludeLayout"] == "sibling_dir":
+                rt = root / "native" / "runtime"
+                rt.mkdir(parents=True)
+                (rt / "pal.h").write_text("#define _array\n", encoding="utf-8")
+                inc_line = '#include "pal.h"\n// #include "nonexistent_commented.h"\n'
+                expected_inc = "../runtime"
+            elif case["IncludeLayout"] == "compdb":
+                ext_inc = root / "ext_inc"
+                ext_inc.mkdir(parents=True)
+                (ext_inc / "ext.h").write_text("#define EXT_OK 1\n", encoding="utf-8")
+                src_p = sub / "sample.c"
+                (root / "compile_commands.json").write_text(
+                    _json.dumps(
+                        [
+                            {
+                                "directory": str(root),
+                                "file": str(src_p),
+                                "arguments": ["clang", "-Iext_inc", "-c", str(src_p)],
+                            }
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                inc_line = '#include "ext.h"\n'
+                expected_inc = "../../ext_inc"
+
+            ptr_kind = case["PtrKind"]
+            if ptr_kind == "one_const":
+                params = "_array const uint8_t *s, size_t len"
+            elif ptr_kind == "two_const_cmp":
+                params = "_array const uint8_t *s, size_t len, _array const uint8_t *t, size_t n"
+            elif ptr_kind == "writable_write":
+                params = "const uint8_t *src, uint8_t *dst, size_t len"
+            elif ptr_kind == "writable_const_ptr_write":
+                params = "const uint8_t *src, uint8_t * const dst, size_t len"
+            elif ptr_kind == "writable_no_write":
+                params = "uint8_t *s, size_t len, uint8_t *t"
+            else:
+                raise AssertionError(ptr_kind)
+
+            ret_ty = {"bool_ret": "bool", "size_t_ret": "size_t", "void_ret": "void"}[case["RetType"]]
+            bk = case["BodyKind"]
+            if bk == "any_true":
+                body = "for (size_t j = 0; j < len; j++) { if (s[j] >= 0x80U) return 1; } return 0;"
+            elif bk == "memchr_multi":
+                body = (
+                    "for (size_t j = 0; j < len; j++) { if (s[j] == 10U || s[j] == 13U) return 1; } return 0;"
+                    if ret_ty == "bool"
+                    else "for (size_t j = 0; j < len; j++) { if (s[j] == 10U || s[j] == 13U) return j; } return len;"
+                )
+            elif bk == "index_return":
+                body = "for (size_t i = 0; i < len; i++) { if (s[i] >= 0x80U) return i; } return len;"
+            elif bk == "count_loop":
+                body = "size_t c = 0; for (size_t j = 0; j < len; j++) { if (s[j] >= 0x80U) c++; } return c;"
+            elif bk == "transform_write":
+                body = "for (size_t i = 0; i < len; i++) { dst[i] = (uint8_t)(src[i] ^ 0x20U); }"
+            else:
+                raise AssertionError(bk)
+
+            fname = "sample.c" if case["IncludeLayout"] == "compdb" else "sample.h"
+            (sub / fname).write_text(
+                f"{inc_line}"
+                f"static inline {ret_ty} fn_case({params}) _requires(len <= 1024) {{\n"
+                f"  {body}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = scan_repository(sub, min_score=10)
+            assert len(res["findings"]) == 1, f"PICT row {idx} {case} expected 1 finding, got {res['findings']}"
+            f0 = res["findings"][0]
+            assert f0["recommended_argv"][1] == cmd_map[case["ExpectedCmd"]], (
+                f"PICT row {idx} {case}: got {f0['recommended_argv']}, signals={f0['signals']}"
+            )
+            if ptr_kind in ("one_const", "two_const_cmp", "writable_no_write"):
+                assert "output_buffer" not in f0["signals"], f"false output_buffer on {case}: {f0}"
+                assert f0["category"] != "byte_transform", f"false byte_transform on {case}: {f0}"
+            if expected_inc is not None:
+                assert "-I" in f0["recommended_argv"] and expected_inc in f0["recommended_argv"], (
+                    f"PICT row {idx} missing -I {expected_inc}: {f0['recommended_argv']}"
+                )
+
+    # 3. Real issue repro: femu_bytes_eq, wire_ascii_ieq, wire_prefix_matches, femu_bytes_has_control
+    with _tf.TemporaryDirectory(prefix="popt-scan-issue2-") as td:
+        root = Path(td)
+        (root / "Makefile").write_text("all:\n", encoding="utf-8")
+        (root / "native" / "runtime").mkdir(parents=True)
+        (root / "native" / "runtime" / "pal.h").write_text("#define _array\n", encoding="utf-8")
+        base = root / "native" / "base"
+        base.mkdir(parents=True)
+        (base / "femu_bytes_decide.h").write_text(
+            '#include "pal.h"\n'
+            "static inline bool femu_bytes_eq(_array const uint8_t *s, size_t len, _array const uint8_t *t, size_t n) _requires(len <= 4096) {\n"
+            "  if (len != n) return false;\n"
+            "  for (size_t i = 0; i < len; i++) { if (s[i] != t[i]) return false; }\n"
+            "  return true;\n"
+            "}\n"
+            "static inline bool femu_bytes_has_control(_array const uint8_t *s, size_t len) {\n"
+            "  size_t j = 0U;\n"
+            "  while (j < len) { if (s[j] == 0U || s[j] == 127U) return true; j++; }\n"
+            "  return false;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        sc = scan_repository(base, min_score=10)
+        by_fn = {f["fn_name"]: f for f in sc["findings"]}
+        assert "femu_bytes_eq" in by_fn and "femu_bytes_has_control" in by_fn
+        eq_f = by_fn["femu_bytes_eq"]
+        assert "output_buffer" not in eq_f["signals"]
+        assert eq_f["category"] != "byte_transform"
+        assert eq_f["recommended_argv"][1] == "suggest-span"
+        ctl_f = by_fn["femu_bytes_has_control"]
+        assert ctl_f["recommended_argv"][1] == "suggest-span"
+        assert "-I" in ctl_f["recommended_argv"] and "../runtime" in ctl_f["recommended_argv"]
+        assert "extraction_needed" not in ctl_f["signals"]
+
+    # 3b. tmtpy INPUT GAPs: block-commented #include, external compdb -I outside project_root, forward prototype
+    with _tf.TemporaryDirectory(prefix="popt-scan-tmt-gaps-") as td:
+        ext_only = Path(td) / "external_sdk_inc"
+        ext_only.mkdir()
+        proj = Path(td) / "proj"
+        (proj / ".git").mkdir(parents=True)
+        sub = proj / "src" / "mod"
+        sub.mkdir(parents=True)
+        (proj / "fake_dir").mkdir()
+        (proj / "fake_dir" / "ghost.h").write_text("#define GHOST 1\n", encoding="utf-8")
+        src_f = sub / "m.c"
+        src_f.write_text(
+            '/* #include "ghost.h" */\n'
+            '// #include "ghost.h"\n'
+            "static inline bool proto_only(const uint8_t *s, size_t len);\n"
+            "static inline bool real_scan(const uint8_t *s, size_t len) {\n"
+            "  for (size_t j = 0; j < len; j++) if (s[j] >= 0x80U) return true;\n"
+            "  return false;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (proj / "compile_commands.json").write_text(
+            _json.dumps(
+                [
+                    {
+                        "directory": str(proj),
+                        "file": str(src_f),
+                        "arguments": ["clang", f"-I{ext_only}", "-c", str(src_f)],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        sc_gap = scan_repository(sub, min_score=10)
+        assert [f["fn_name"] for f in sc_gap["findings"]] == ["real_scan"]
+        argv_gap = sc_gap["findings"][0]["recommended_argv"]
+        assert "../../fake_dir" not in argv_gap, f"commented #include leaked into -I: {argv_gap}"
+        assert "../../../external_sdk_inc" in argv_gap, f"compdb external -I missing: {argv_gap}"
+
+    # 3c. Review fixes: compdb -iquote/-I/-isystem precedence over base_includes, -I., intermediate symlink rejection, non-void write
+    with _tf.TemporaryDirectory(prefix="popt-scan-rev-") as td:
+        outside = Path(td) / "outside_dir"
+        outside.mkdir()
+        (outside / "secret_inc").mkdir()
+        proj = Path(td) / "proj"
+        (proj / ".git").mkdir(parents=True)
+        (proj / "include").mkdir()
+        (proj / "q_dir").mkdir()
+        (proj / "i_dir").mkdir()
+        (proj / "sys_dir").mkdir()
+        (proj / "link_parent").symlink_to(outside)
+        sub = proj / "src"
+        sub.mkdir()
+        src_c = sub / "x.c"
+        src_c.write_text(
+            "static inline bool write_with_ret(const uint8_t *src, uint8_t *dst, size_t len) {\n"
+            "  for (size_t i = 0; i < len; i++) dst[i] = src[i];\n"
+            "  return true;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (proj / "compile_commands.json").write_text(
+            _json.dumps(
+                [
+                    {
+                        "directory": str(proj),
+                        "file": str(src_c),
+                        "arguments": [
+                            "clang",
+                            "-isystem", "sys_dir",
+                            "-I", "i_dir",
+                            "-iquote", "q_dir",
+                            "-I", ".",
+                            "-I", "link_parent/secret_inc",
+                            "-c", str(src_c),
+                        ],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        sc_rev = scan_repository(proj, min_score=10)
+        f_rev = sc_rev["findings"][0]
+        assert f_rev["extraction_needed"] is True and "non-void" in f_rev["note"]
+        inc_args = [f_rev["recommended_argv"][i + 1] for i, a in enumerate(f_rev["recommended_argv"]) if a == "-I"]
+        assert inc_args[:4] == ["i_dir", ".", "q_dir", "sys_dir"], f"wrong compdb include precedence: {inc_args}"
+        assert not any("secret_inc" in x for x in inc_args), f"intermediate symlink leaked: {inc_args}"
+
+        # Intermediate symlink for build/compile_commands.json MUST be rejected
+        proj2 = Path(td) / "proj2"
+        (proj2 / ".git").mkdir(parents=True)
+        (outside / "compile_commands.json").write_text(
+            _json.dumps([{"directory": str(outside), "file": str(proj2 / "a.c"), "arguments": ["clang", "-Isecret_inc", "-c", "a.c"]}]),
+            encoding="utf-8",
+        )
+        (proj2 / "build").symlink_to(outside)
+        (proj2 / "a.c").write_text(
+            "static inline bool f(const uint8_t *s, size_t n) { for (size_t i=0;i<n;i++) if (s[i]>=0x80) return true; return false; }\n",
+            encoding="utf-8",
+        )
+        sc_sym_db = scan_repository(proj2, min_score=10)
+        assert not any("secret_inc" in a for a in sc_sym_db["findings"][0]["recommended_argv"])
+
+    # 4. Probe compile/link error formatting (including leading warnings before linker error)
+    ld_err = (
+        "\n".join(f"warn.h:{i}:1: warning: unused variable" for i in range(30))
+        + "\nUndefined symbols for architecture arm64:\n"
+        '  "_femu_wire_helper", referenced from:\n'
+        "      _femu_wire_has_header_ctl in probe-123.o\n"
+        "ld: symbol(s) not found for architecture arm64\n"
+        "clang: error: linker command failed with exit code 1 (use -v to see invocation)\n"
+    )
+    fmt_ld = _format_probe_compile_error(ld_err, "femu_wire_has_header_ctl", "span truth-table probe")
+    assert "_femu_wire_helper" in fmt_ld and "self-contained header" in fmt_ld
+    long_warn_ld = (
+        "\n".join(f"warn_{i}.h:1:1: warning: " + ("x" * 120) for i in range(18))
+        + "\nUndefined symbols for architecture arm64:\n  \"_deep_sym\", referenced from: _fn\n"
+    )
+    assert "_deep_sym" in _format_probe_compile_error(long_warn_ld, "fn", "span truth-table probe")
+    fmt_syn = _format_probe_compile_error("foo.h:3:1: error: expected ';'", "foo", "span truth-table probe")
+    assert "expected ';'" in fmt_syn and "self-contained header" not in fmt_syn
+
+    # 5. bench-caller missing / non-executable / bad shebang / invalid quoting -> clean 1-line stderr, no Traceback
+    bin_p = REPO / "bin" / "pulse-opt"
+    r_nf = _sp.run(
+        [sys.executable, str(bin_p), "bench-caller", "--cmd-old", "./nonexistent_bin_xyz", "--cmd-new", "./nonexistent_bin_xyz2", "--runs", "3"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_nf.returncode == 4, f"expected exit 4, got {r_nf.returncode}: {r_nf.stderr}"
+    assert "Traceback" not in r_nf.stderr and "not found" in r_nf.stderr and "./nonexistent_bin_xyz" in r_nf.stderr
+
+    with _tf.TemporaryDirectory(prefix="popt-bc-perm-") as td:
+        non_exec = Path(td) / "noexec.sh"
+        non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        _os.chmod(non_exec, 0o644)
+        r_pe = _sp.run(
+            [sys.executable, str(bin_p), "bench-caller", "--cmd-old", str(non_exec), "--cmd-new", str(non_exec), "--runs", "3"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_pe.returncode == 4 and "Traceback" not in r_pe.stderr and "permission denied" in r_pe.stderr.lower()
+
+        bad_shebang = Path(td) / "bad_interp.sh"
+        bad_shebang.write_text("#!/nonexistent/interp_xyz\nexit 0\n", encoding="utf-8")
+        _os.chmod(bad_shebang, 0o755)
+        r_bs = _sp.run(
+            [sys.executable, str(bin_p), "bench-caller", "--cmd-old", str(bad_shebang), "--cmd-new", str(bad_shebang), "--runs", "3"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_bs.returncode == 4 and "Traceback" not in r_bs.stderr and "interpreter or executable not found" in r_bs.stderr
+
+    r_q = _sp.run(
+        [sys.executable, str(bin_p), "bench-caller", "--cmd-old", "'unclosed", "--cmd-new", "true", "--runs", "3"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_q.returncode == 4 and "Traceback" not in r_q.stderr and "invalid command syntax" in r_q.stderr
+
+    # 6. suggest --fn-regex invalid regex & OverflowError -> clean exit 4
+    with _tf.TemporaryDirectory(prefix="popt-re-bad-") as td:
+        hdr = Path(td) / "t.h"
+        hdr.write_text("static inline uint32_t f(const uint8_t *p) { return p[0]; }\n", encoding="utf-8")
+        for bad_pat in ("[unclosed", "a{4294967296}"):
+            r_re = _sp.run(
+                [sys.executable, str(bin_p), "suggest", str(hdr), "--fn-regex", bad_pat],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r_re.returncode == 4 and "Traceback" not in r_re.stderr and "invalid --fn-regex" in r_re.stderr
 
 
 if __name__ == "__main__":

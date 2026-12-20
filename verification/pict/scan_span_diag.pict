@@ -1,0 +1,13 @@
+# Repo scan classification, include inference, and CLI/span diagnostics
+PtrKind: one_const, two_const_cmp, writable_write, writable_const_ptr_write, writable_no_write
+RetType: bool_ret, size_t_ret, void_ret
+BodyKind: any_true, memchr_multi, index_return, count_loop, transform_write
+IncludeLayout: same_dir, sibling_dir, compdb
+ExpectedCmd: suggest_span, suggest_span_index, suggest_span_count, suggest_span_transform
+
+IF [PtrKind] IN {"writable_write", "writable_const_ptr_write"} THEN [BodyKind] = "transform_write" AND [RetType] = "void_ret" AND [ExpectedCmd] = "suggest_span_transform";
+IF [PtrKind] IN {"one_const", "two_const_cmp", "writable_no_write"} THEN [BodyKind] <> "transform_write" AND [RetType] <> "void_ret";
+IF [RetType] = "bool_ret" THEN [BodyKind] IN {"any_true", "memchr_multi"} AND [ExpectedCmd] = "suggest_span";
+IF [RetType] = "size_t_ret" AND [BodyKind] = "count_loop" THEN [ExpectedCmd] = "suggest_span_count";
+IF [RetType] = "size_t_ret" AND [BodyKind] IN {"index_return", "memchr_multi"} THEN [ExpectedCmd] = "suggest_span_index";
+IF [RetType] = "size_t_ret" AND [BodyKind] = "any_true" THEN [ExpectedCmd] = "suggest_span_count";

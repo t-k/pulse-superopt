@@ -211,9 +211,50 @@ def main() -> int:
             f"extern-only fn did not fail with expected inline diagnostic: rc={r_ext.returncode} stderr={r_ext.stderr}"
         )
 
+        # 10. O-UX-1: suggest --fn-regex MUST NOT be silent on verifier errors and MUST hint --evidence user-asserted
+        early_ret_h = tmp / "wire_ctl.h"
+        early_ret_h.write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t any_strict_ctl16(const uint8_t *p) {\n"
+            "  for (uint32_t i = 0; i < 16U; i++) {\n"
+            "    uint8_t b = p[i];\n"
+            "    if (b < 32U || b == 127U) return 1U;\n"
+            "  }\n"
+            "  return 0U;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_rx = subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest", str(early_ret_h),
+                "--fn-regex", "^any_strict_ctl16$", "--objective", "pareto",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_rx.returncode == 2, f"expected exit 2, got {r_rx.returncode}"
+        assert "Target: any_strict_ctl16" in r_rx.stdout, f"--fn-regex stdout was silent: {r_rx.stdout!r}"
+        assert "footprint contract violated: lhs-implied" in r_rx.stderr, f"missing verifier error: {r_rx.stderr!r}"
+        assert "--evidence user-asserted" in r_rx.stderr, f"missing actionable hint: {r_rx.stderr!r}"
+
+        r_rx_json = subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest", str(early_ret_h),
+                "--fn-regex", "^any_strict_ctl16$", "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_rx_json.returncode == 2
+        d_rx = json.loads(r_rx_json.stdout)
+        assert d_rx["schema"] == "popt-suggest-batch-v1" and len(d_rx["results"]) == 1
+        assert any("--evidence user-asserted" in h for h in d_rx["results"][0].get("verifier_hints", []))
+
     print(
         "PASS test_g1_suggest: solver unit tests, U1 auto-SWAR (9->5) + solver-free replay, "
-        "U3 auto-json_special (16->13), S1 scalar->SWAR (35->5), Class K (0 winners), --out guard, const cands & non-static inline regression"
+        "U3 auto-json_special (16->13), S1 scalar->SWAR (35->5), Class K (0 winners), --out guard, const cands, non-static inline & fn-regex error diagnostics"
     )
     return 0
 

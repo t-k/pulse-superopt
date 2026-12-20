@@ -137,7 +137,11 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             return 4
         discovered = discover_ptr16_functions(src_p.read_text(encoding="utf-8"))
         if getattr(args, "fn_regex", None):
-            pat = _re.compile(args.fn_regex)
+            try:
+                pat = _re.compile(args.fn_regex)
+            except (_re.error, OverflowError, RecursionError) as exc:
+                print(f"error: invalid --fn-regex {args.fn_regex!r}: {exc}", file=sys.stderr)
+                return 4
             discovered = [f for f in discovered if pat.search(f)]
         if not discovered:
             print(f"error: no matching functions discovered in {src_p}", file=sys.stderr)
@@ -506,6 +510,14 @@ def cmd_suggest(args: argparse.Namespace) -> int:
 
         ms_prove = round((_time.perf_counter() - t_prove0) * 1000.0, 2)
         ms_total = round((_time.perf_counter() - t_all0) * 1000.0, 2)
+        verifier_hints: list[str] = []
+        if any("footprint contract violated: lhs-implied" in e for e in verifier_errors):
+            verifier_hints.append(
+                "LHS appears to contain early returns or conditional loads not covered by lhs-implied footprint; "
+                f"if every caller guarantees a {args.bytes}-byte initialized readable buffer, re-run with "
+                "--evidence user-asserted (or prove the precondition with --evidence pal-derived --pgs-cert <path>)."
+            )
+
         result = {
             "schema": RESULT_SCHEMA,
             "compiler": str(tc.clang),
@@ -558,6 +570,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             "generated_candidates": len(raw_cands),
             "skipped_backend_undo": skipped_backend_undo,
             "verifier_errors": verifier_errors,
+            "verifier_hints": verifier_hints,
             "verified_candidates": verified_winners,
             "caller_guidance": (
                 "For callers that advance 1 byte at a time on hit (e.g. short strings of 1-16B), "
@@ -623,7 +636,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         args._capture_result.append(result)
         if args.json:
             return 2 if (not verified_winners and verifier_errors) else 0
-    elif args.json:
+    if args.json:
         print(json.dumps(result, indent=2))
     else:
         print(
@@ -642,6 +655,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     f"Result: 0 verified candidates due to verifier error(s): {verifier_errors[0]}",
                     file=sys.stderr,
                 )
+                for h in verifier_hints:
+                    print(f"hint: {h}", file=sys.stderr)
             else:
                 print("Result: no strictly improving verified candidates found.")
         else:
@@ -1998,31 +2013,58 @@ def cmd_bench_caller(args: argparse.Namespace) -> int:
     import statistics
     import time
 
-    cmd_old = shlex.split(args.cmd_old)
-    cmd_new = shlex.split(args.cmd_new)
+    try:
+        cmd_old = shlex.split(args.cmd_old)
+        cmd_new = shlex.split(args.cmd_new)
+    except ValueError as exc:
+        print(f"error: invalid command syntax in --cmd-old/--cmd-new: {exc}", file=sys.stderr)
+        return 4
     if not cmd_old or not cmd_new:
         print("error: --cmd-old and --cmd-new must be non-empty", file=sys.stderr)
         return 4
     runs = max(3, int(args.runs))
     old_ms: list[float] = []
     new_ms: list[float] = []
+
+    def _run_bench_cmd(c: list[str], stage: str) -> tuple[subprocess.CompletedProcess[bytes] | None, int]:
+        try:
+            proc = subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except FileNotFoundError:
+            if Path(c[0]).exists() or shutil.which(c[0]) is not None:
+                print(
+                    f"error: failed to execute {stage} command {c[0]!r}: interpreter or executable not found",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"error: {stage} command not found: {c[0]}", file=sys.stderr)
+            return None, 4
+        except PermissionError:
+            print(f"error: {stage} command is not executable (permission denied): {c[0]}", file=sys.stderr)
+            return None, 4
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            print(f"error: failed to execute {stage} command {c[0]!r}: {detail}", file=sys.stderr)
+            return None, 4
+        if proc.returncode != 0:
+            print(f"error: {stage} command failed (rc={proc.returncode}): {c}", file=sys.stderr)
+            return None, 2
+        return proc, 0
+
     # Warmup
     for c in (cmd_old, cmd_new):
-        r = subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        if r.returncode != 0:
-            print(f"error: warmup command failed (rc={r.returncode}): {c}", file=sys.stderr)
-            return 2
+        _, err_rc = _run_bench_cmd(c, "warmup")
+        if err_rc != 0:
+            return err_rc
 
     # Interleaved ABBA/BAAB measurement
     for i in range(runs):
         order = [("old", cmd_old, old_ms), ("new", cmd_new, new_ms)] if (i % 2 == 0) else [("new", cmd_new, new_ms), ("old", cmd_old, old_ms)]
         for _tag, c, lst in order:
             t0 = time.perf_counter_ns()
-            r = subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            _, err_rc = _run_bench_cmd(c, "benchmark")
             dt_ms = (time.perf_counter_ns() - t0) / 1e6
-            if r.returncode != 0:
-                print(f"error: benchmark command failed (rc={r.returncode}): {c}", file=sys.stderr)
-                return 2
+            if err_rc != 0:
+                return err_rc
             lst.append(dt_ms)
 
     # Paired log-ratio bootstrap 95% CI
