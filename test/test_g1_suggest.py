@@ -294,9 +294,83 @@ def main() -> int:
             f"K=-128 signed gt boundary failed: {r_m128['verified_candidates']}"
         )
 
+        # 12. O-KWF-1..3: Full PAL extract-kernel -> emit-kernel (NEON + SSE2 F* LRAT) -> emit-suite --merge -> pequiv-suite.py
+        pal_tu = tmp / "pal_tu.c"
+        pal_tu.write_text(
+            "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+            "extern void unrelated_tu_dep(void);\n"
+            "static inline bool _is_strict_ctl(uint8_t b) { return b < 32U || b == 127U; }\n"
+            "static inline bool pal_has_ctl(_array const uint8_t *s, size_t len)\n"
+            "  _requires(len <= 4096U) _ensures(true)\n"
+            "{\n"
+            "  size_t j = 0U;\n"
+            "  while (j < len) {\n"
+            "    _invariant(j <= len);\n"
+            "    if (_is_strict_ctl(s[j])) return true;\n"
+            "    j++;\n"
+            "  }\n"
+            "  return false;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        extracted_h = tmp / "extracted_ctl.h"
+        r_ex = subprocess.run(
+            [
+                sys.executable, str(BIN), "extract-kernel", str(pal_tu),
+                "--fn", "pal_has_ctl", "--fixed-width", "16", "--out", str(extracted_h), "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        d_ex = json.loads(r_ex.stdout)
+        assert d_ex["wrapper_fn"] == "pal_has_ctl_blk16" and "_is_strict_ctl" in d_ex["helpers_included"]
+
+        ver_dir = tmp / "verification"
+        ver_dir.mkdir()
+        pequiv_json = ver_dir / "pequiv.json"
+        pequiv_json.write_text(
+            json.dumps({"schema_version": 1, "suite": "demo-pal-suite", "base_dir": "..", "builds": {}, "checks": []}),
+            encoding="utf-8",
+        )
+        emitted_h = tmp / "emitted_simd.h"
+        r_emk = subprocess.run(
+            [
+                sys.executable, str(BIN), "emit-kernel", str(extracted_h),
+                "--fn", "pal_has_ctl_blk16",
+                "--out-fn", "demo_simd_any_ctl16",
+                "--neon-macro", "DEMO_SIMD_NEON",
+                "--sse2-macro", "DEMO_SIMD_SSE2",
+                "--scalar-macro", "DEMO_SCALAR_SCANS",
+                "--out", str(emitted_h),
+                "--merge-suite", str(pequiv_json),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        d_emk = json.loads(r_emk.stdout)
+        assert d_emk["neon"]["proof_verdict"] == "Equal (checked+replayed)"
+        assert d_emk["x86"]["proof_verdict"] == "Equal (checked+replayed)"
+        assert d_emk["merged_suite"]["total_builds"] == 4 and d_emk["merged_suite"]["total_checks"] == 3
+        assert "demo_simd_any_ctl16(s + pos)" in d_emk["pal_caller_snippet"]
+
+        # Verify the emitted multi-backend header + merged pequiv.json directly with PulseEquiv's pequiv-suite.py!
+        from pulse_opt.toolchain import load_toolchain
+        suite_tool = load_toolchain().pulse_equiv_root / "tools" / "pequiv-suite.py"
+        if suite_tool.is_file():
+            r_suite = subprocess.run(
+                [sys.executable, str(suite_tool), str(pequiv_json)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r_suite.returncode == 0, f"pequiv-suite.py failed on emitted header: {r_suite.stdout}\n{r_suite.stderr}"
+
     print(
         "PASS test_g1_suggest: solver unit tests, U1 auto-SWAR (9->5) + solver-free replay, "
-        "U3 auto-json_special (16->13), S1 scalar->SWAR (35->5), Class K (0 winners), --out guard, const cands, non-static inline, fn-regex & signed wraparound"
+        "U3 auto-json_special (16->13), S1 scalar->SWAR (35->5), Class K (0 winners), --out guard, const cands, non-static inline, fn-regex, signed wraparound & PAL extract/emit-kernel"
     )
     return 0
 

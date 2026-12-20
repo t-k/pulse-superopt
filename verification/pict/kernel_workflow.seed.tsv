@@ -1,0 +1,9 @@
+Operation	HasPalAnnotations	IncludeFixedWrapper	TargetExists	ForceFlag	ExpectedOutcome
+extract_pal	yes	no	no	no	ok
+extract_plain	no	no	yes	no	error_exists
+extract_plain	no	no	yes	yes	ok
+extract_with_helper	yes	no	no	no	ok
+extract_fixed16	yes	yes	no	no	ok
+merge_new	no	no	yes	no	ok
+merge_update	no	no	yes	no	ok
+merge_invalid_json	no	no	yes	no	error_invalid

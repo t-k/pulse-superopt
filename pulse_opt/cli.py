@@ -56,6 +56,7 @@ from .rust_frontend import suggest_rust_kernel
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
 from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
+from .kernel_workflow import emit_multibackend_kernel, extract_standalone_kernel
 from .supercoder import run_supercode
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
 from .toolchain import ToolchainError, _probe_executable, load_toolchain, resolve_pulse_equiv_root
@@ -773,18 +774,94 @@ def cmd_emit_suite(args: argparse.Namespace) -> int:
             target_os=args.target_os,
             include_cross_arch=not args.no_cross_arch,
             out_path=Path(args.out) if args.out else None,
+            merge_path=Path(args.merge) if args.merge else None,
             force=args.force,
         )
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
-    if args.json or not args.out:
+    dest = args.out or args.merge
+    if args.json or not dest:
         print(json.dumps(cfg, indent=2))
     else:
+        verb = "merged into" if args.merge and not args.out else "wrote"
         print(
-            f"pulse-opt emit-suite: wrote {args.out} "
+            f"pulse-opt emit-suite: {verb} {dest} "
             f"(suite={cfg['suite']}, builds={len(cfg['builds'])}, checks={len(cfg['checks'])})"
         )
+    return 0
+
+
+def cmd_extract_kernel(args: argparse.Namespace) -> int:
+    try:
+        res = extract_standalone_kernel(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            out_path=Path(args.out) if args.out else None,
+            strip_pal=not args.no_strip_pal,
+            fixed_width=args.fixed_width,
+            force=args.force,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.out:
+        helpers_note = f", helpers={res['helpers_included']}" if res["helpers_included"] else ""
+        wrap_note = f", wrapper={res['wrapper_fn']}" if res["wrapper_fn"] else ""
+        print(f"pulse-opt extract-kernel: wrote {args.out} (fn={res['fn']}{helpers_note}{wrap_note})")
+    else:
+        print(res["code"], end="")
+    return 0
+
+
+def cmd_emit_kernel(args: argparse.Namespace) -> int:
+    try:
+        res = emit_multibackend_kernel(
+            source_path=Path(args.source),
+            fn_name=args.fn,
+            out_fn_name=args.out_fn,
+            width_bytes=args.bytes,
+            reduction=args.reduction,
+            use_site=args.use_site,
+            evidence=args.evidence,
+            neon_cpu=args.neon_cpu,
+            x86_cpu=args.x86_cpu,
+            neon_macro=args.neon_macro,
+            sse2_macro=args.sse2_macro,
+            scalar_macro=args.scalar_macro,
+            include_dirs=[Path(p) for p in args.include],
+            out_path=Path(args.out) if args.out else None,
+            merge_suite_path=Path(args.merge_suite) if args.merge_suite else None,
+            force=args.force,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    except (RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        n_s = res["neon"]
+        x_s = res["x86"]
+        print(
+            f"pulse-opt emit-kernel: `{res['out_fn']}` (kind={res['kind']}, width={res['width_bytes']}B, |S|={res['hit_set_size']})"
+        )
+        print(f"  ARM64 ({n_s['cpu']}): {n_s['name']} ({n_s['lhs_insn_count']}->{n_s['insn_count']} insns) [{n_s['proof_verdict']}]")
+        print(f"  x86-64 ({x_s['cpu']}): {x_s['name']} ({x_s['lhs_insn_count']}->{x_s['insn_count']} insns) [{x_s['proof_verdict']}]")
+        if res["out_path"]:
+            print(f"  header      : {res['out_path']}")
+        if res["merged_suite"]:
+            ms = res["merged_suite"]
+            print(f"  pequiv suite: merged into {ms['path']} (builds={ms['total_builds']}, checks={ms['total_checks']})")
+        if not res["out_path"]:
+            print()
+            print(res["code"], end="")
+        print()
+        print(res["pal_caller_snippet"])
     return 0
 
 
@@ -1975,9 +2052,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     cadical_p = shutil.which("cadical")
     z3_ver = _probe_executable(Path(z3_p)) if z3_p else None
     cadical_ver = _probe_executable(Path(cadical_p)) if cadical_p else None
+    argv0 = sys.argv[0] if sys.argv else ""
+    cli_found = shutil.which(argv0) if argv0 and not Path(argv0).exists() else argv0
+    cli_resolved = str(Path(cli_found).resolve()) if cli_found else ""
     payload = {
         "schema": "popt-doctor-v1",
         "version": __version__,
+        "cli": {
+            "argv0": argv0,
+            "resolved": cli_resolved,
+            "package_dir": str(Path(__file__).resolve().parent),
+        },
         "cpu": tc.cpu,
         "arch": tc.arch,
         "target_triple": tc.target_triple(),
@@ -1994,6 +2079,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(f"pulse-superopt doctor (v{__version__}, cpu={tc.cpu}, target={tc.target_triple()})")
+        print(f"  cli         : {cli_resolved or argv0} (v{__version__})")
         print(f"  clang       : {tc.clang} ({payload['clang']['version']})")
         print(f"  objdump     : {tc.objdump} ({payload['objdump']['version']})")
         print(f"  pulse-equiv : {tc.pulse_equiv_root}")
@@ -2566,8 +2652,43 @@ def main(argv: list[str] | None = None) -> int:
     p_es.add_argument("--target-os", default="auto", choices=["auto", "macos", "linux"])
     p_es.add_argument("--no-cross-arch", action="store_true", help="Omit neon=sse2 cross-arch checks")
     p_es.add_argument("--out", default=None, help="Output JSON file path (prints to stdout if omitted)")
+    p_es.add_argument("--merge", default=None, help="Existing pequiv.json to merge new/updated builds & checks into atomically")
     p_es.add_argument("--force", action="store_true")
     p_es.add_argument("--json", action="store_true")
+
+    p_ek = sub.add_parser(
+        "extract-kernel",
+        help="Extract a C function and its same-file helpers into a PAL-stripped standalone header",
+    )
+    p_ek.add_argument("source", help="Path to C source/header file")
+    p_ek.add_argument("--fn", required=True, help="Target function name to extract")
+    p_ek.add_argument("--out", default=None, help="Output standalone header path (prints to stdout if omitted)")
+    p_ek.add_argument("--no-strip-pal", action="store_true", help="Keep PAL annotations (_array, _requires, _ensures, etc.)")
+    p_ek.add_argument("--fixed-width", type=int, default=None, choices=[16, 32, 64], help="Also emit a fixed-width `<fn>_blk<W>(const uint8_t *p)` scalar wrapper")
+    p_ek.add_argument("--force", action="store_true")
+    p_ek.add_argument("--json", action="store_true")
+
+    p_emk = sub.add_parser(
+        "emit-kernel",
+        help="Synthesize & F* LRAT prove both ARM64 NEON and x86-64 SSE2/AVX2 variants into a multi-backend header (+ optional pequiv.json merge)",
+    )
+    p_emk.add_argument("source", help="Path to C source/header containing the reference kernel")
+    p_emk.add_argument("--fn", required=True, help="Reference function name in source")
+    p_emk.add_argument("--out-fn", default=None, help="Emitted multi-backend function name (default: same as --fn)")
+    p_emk.add_argument("--bytes", type=int, default=16, choices=[16, 32], help="Kernel window width in bytes (default: 16)")
+    p_emk.add_argument("--reduction", default="auto", choices=["auto", "any", "first", "count", "mask"])
+    p_emk.add_argument("--use-site", default="none", choices=["none", "ne16", "lt16", "eq16"])
+    p_emk.add_argument("--evidence", default="user-asserted", choices=["user-asserted", "lhs-implied"])
+    p_emk.add_argument("--neon-cpu", default="apple-m5")
+    p_emk.add_argument("--x86-cpu", default="x86-64-v3")
+    p_emk.add_argument("--neon-macro", default="PULSE_SIMD_BACKEND_NEON")
+    p_emk.add_argument("--sse2-macro", default="PULSE_SIMD_BACKEND_SSE2")
+    p_emk.add_argument("--scalar-macro", default="PULSE_SCALAR_SCANS")
+    p_emk.add_argument("-I", "--include", action="append", default=[])
+    p_emk.add_argument("--out", default=None, help="Output multi-backend header path")
+    p_emk.add_argument("--merge-suite", default=None, help="Existing pequiv.json to merge this kernel into (requires --out)")
+    p_emk.add_argument("--force", action="store_true")
+    p_emk.add_argument("--json", action="store_true")
 
     p_bld = sub.add_parser(
         "build",
@@ -2951,6 +3072,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_bench(args)
         if args.cmd == "emit-suite":
             return cmd_emit_suite(args)
+        if args.cmd == "extract-kernel":
+            return cmd_extract_kernel(args)
+        if args.cmd == "emit-kernel":
+            return cmd_emit_kernel(args)
         if args.cmd == "bench-caller":
             return cmd_bench_caller(args)
         if args.cmd == "build":

@@ -512,6 +512,7 @@ def main() -> int:
     test_v10_p0_p1_negative_guards()
     test_v223_scan_and_diagnostics()
     test_v224_signed_wraparound_synth()
+    test_v240_kernel_workflow_and_merge()
     # 7. Bench DRIVER_TEMPLATE syntax check (catches undeclared vars / bad C template formatting)
     import shutil
     import subprocess as _sp
@@ -1337,6 +1338,217 @@ def test_v224_signed_wraparound_synth() -> None:
         assert any(marker in c.c_code for c in cands), (
             f"PICT row {idx} {case} missing {marker!r} in {[c.name for c in cands]}"
         )
+
+
+def test_v240_kernel_workflow_and_merge() -> None:
+    """Regression tests for v2.4.0: extract-kernel, emit-suite --merge, and doctor CLI path."""
+    import json as _json
+    import subprocess as _sp
+    import tempfile as _tf
+    from pulse_opt.kernel_workflow import extract_standalone_kernel, strip_pal_annotations
+    from pulse_opt.suite_gen import emit_pequiv_suite
+
+    # 1. PAL annotation stripping (nested parens, statement invariants, preserves comments/strings)
+    pal_src = (
+        '/* comment with _requires(x) and _array */\n'
+        'static inline bool f(_array const uint8_t *p, size_t n)\n'
+        '  _requires((n > 0U && p != 0))\n'
+        '  _ensures(true)\n'
+        '{\n'
+        '  size_t i = 0U;\n'
+        '  while (i < n) {\n'
+        '    _invariant(i <= n);\n'
+        '    _decreases(n - i);\n'
+        '    if (p[i] < 32U) return true;\n'
+        '    i++;\n'
+        '  }\n'
+        '  return false;\n'
+        '}\n'
+    )
+    stripped = strip_pal_annotations(pal_src)
+    assert "/* comment with _requires(x) and _array */" in stripped
+    assert "_array const" not in stripped
+    assert "_requires(" not in stripped.splitlines()[1]
+    assert "_invariant(" not in stripped and "_decreases(" not in stripped
+    assert ";\n" in stripped
+
+    # 1a. Review fixes: PAL stripping MUST NOT delete C identifiers like `int _out`, and preserves `if (x) _assert(y); else f();`
+    plain_out = "static inline int keep_ident(int _out) { if (_out > 0) _assert(_out < 10); else return 0; return _out; }\n"
+    stripped_out = strip_pal_annotations(plain_out)
+    assert "int _out" in stripped_out and "return _out;" in stripped_out and "if (_out > 0) ; else return 0;" in stripped_out
+
+    # #if 0 skip, duplicate rejection, and void --fixed-width rejection
+    with _tf.TemporaryDirectory(prefix="popt-kwf-rev-") as td:
+        r_dir = Path(td)
+        if0_c = r_dir / "if0.c"
+        if0_c.write_text(
+            "#if 0\nstatic inline int pick_me(const uint8_t *p) { return 1; }\n#endif\n"
+            "static inline int pick_me(const uint8_t *p) { return 2; }\n",
+            encoding="utf-8",
+        )
+        res_if0 = extract_standalone_kernel(if0_c, "pick_me")
+        assert "return 2;" in res_if0["code"] and "return 1;" not in res_if0["code"]
+
+        dup_c = r_dir / "dup.c"
+        dup_c.write_text(
+            "static inline int dup_fn(const uint8_t *p) { return 1; }\n"
+            "static inline int dup_fn(const uint8_t *p) { return 2; }\n",
+            encoding="utf-8",
+        )
+        try:
+            extract_standalone_kernel(dup_c, "dup_fn")
+            raise AssertionError("duplicate active definitions must be rejected")
+        except ValueError as exc:
+            assert "ambiguous" in str(exc)
+
+        void_c = r_dir / "void_fn.c"
+        void_c.write_text("static inline void vfn(const uint8_t *p, size_t n) { (void)p; (void)n; }\n", encoding="utf-8")
+        try:
+            extract_standalone_kernel(void_c, "vfn", fixed_width=16)
+            raise AssertionError("--fixed-width on void fn must be rejected")
+        except ValueError:
+            pass
+
+    # 1b. Unit checks for _build_scalar_fallback_body & _build_pal_caller_snippet across all 5 kinds
+    from pulse_opt.kernel_workflow import _build_pal_caller_snippet, _build_scalar_fallback_body
+    hs_ctl = set(range(32)) | {127}
+    for knd, expected_sub in (
+        ("any_true", "return 1U;"),
+        ("all_false", "return 0U;"),
+        ("first_pos", "return 16U;"),
+        ("count_match", "cnt++"),
+        ("match_mask", "1U << i"),
+    ):
+        sb = _build_scalar_fallback_body(knd, hs_ctl, 16)
+        assert expected_sub in sb, f"scalar fallback missing {expected_sub} for {knd}: {sb}"
+        cs = _build_pal_caller_snippet("demo_fn16", knd, 16)
+        assert "demo_fn16(s + pos)" in cs, f"PAL caller snippet missing call for {knd}: {cs}"
+
+    # 2. PICT-driven tests for extract-kernel and emit-suite --merge (18 rows when build/pict exists, else 8 seed rows)
+    pict_tsv = REPO / "build" / "pict" / "kernel_workflow.tsv"
+    if not pict_tsv.is_file():
+        pict_tsv = REPO / "verification" / "pict" / "kernel_workflow.seed.tsv"
+    rows = [ln.split("\t") for ln in pict_tsv.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    header, data_rows = rows[0], rows[1:]
+    for idx, row in enumerate(data_rows):
+        case = dict(zip(header, row))
+        op = case["Operation"]
+        with _tf.TemporaryDirectory(prefix=f"popt-kwf-{idx}-") as td:
+            root = Path(td)
+            if op.startswith("extract_"):
+                src = root / "src.c"
+                pal_q = "_array " if case["HasPalAnnotations"] == "yes" else ""
+                pal_c = " _requires(len <= 4096U) _ensures(true)" if case["HasPalAnnotations"] == "yes" else ""
+                helper_code = (
+                    "static inline bool is_ctl(uint8_t b) { return b < 32U || b == 127U; }\n"
+                    if op == "extract_with_helper"
+                    else ""
+                )
+                cond = "is_ctl(s[j])" if op == "extract_with_helper" else "(s[j] < 32U || s[j] == 127U)"
+                src.write_text(
+                    "extern void external_tu_only(void);\n"
+                    f"{helper_code}"
+                    f"static inline bool scan_fn({pal_q}const uint8_t *s, size_t len){pal_c} {{\n"
+                    "  for (size_t j = 0U; j < len; j++) { if (" + cond + ") return true; }\n"
+                    "  return false;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                out_h = root / "out.h"
+                if case["TargetExists"] == "yes":
+                    out_h.write_text("/* existing */\n", encoding="utf-8")
+                fw = 16 if case["IncludeFixedWrapper"] == "yes" else None
+                force = case["ForceFlag"] == "yes"
+                if case["ExpectedOutcome"] == "error_exists":
+                    try:
+                        extract_standalone_kernel(src, "scan_fn", out_path=out_h, fixed_width=fw, force=force)
+                        raise AssertionError(f"PICT row {idx} must raise FileExistsError")
+                    except FileExistsError:
+                        pass
+                else:
+                    res = extract_standalone_kernel(src, "scan_fn", out_path=out_h, fixed_width=fw, force=force)
+                    assert out_h.is_file() and "external_tu_only" not in res["code"]
+                    assert "_requires(" not in res["code"] and "_array" not in res["code"]
+                    if op == "extract_with_helper":
+                        assert "is_ctl" in res["helpers_included"] and "is_ctl(" in res["code"]
+                    if fw == 16:
+                        assert res["wrapper_fn"] == "scan_fn_blk16" and "scan_fn_blk16(const uint8_t *p)" in res["code"]
+            else:
+                # merge_new, merge_update, merge_invalid_json
+                hdr = root / "native" / "simd.h"
+                hdr.parent.mkdir(parents=True)
+                hdr.write_text(
+                    "#ifndef DEMO_SCALAR_SCANS\n#endif\n"
+                    "static inline uint32_t new_k16(const uint8_t *p) { return p[0]; }\n",
+                    encoding="utf-8",
+                )
+                ver_dir = root / "verification"
+                ver_dir.mkdir()
+                pequiv_json = ver_dir / "pequiv.json"
+                if op == "merge_invalid_json":
+                    pequiv_json.write_text("{not valid json", encoding="utf-8")
+                    try:
+                        emit_pequiv_suite(hdr, fn_names=["new_k16"], merge_path=pequiv_json)
+                        raise AssertionError(f"PICT row {idx} must reject invalid JSON")
+                    except ValueError:
+                        pass
+                else:
+                    existing = {
+                        "schema_version": 1,
+                        "suite": "custom-suite",
+                        "base_dir": "..",
+                        "extra_meta": "preserve_me",
+                        "builds": {
+                            "old_k16_neon": {"kind": "header", "header": "native/simd.h", "fn": "old_k16", "target": "arm64-apple-macos14"},
+                        },
+                        "checks": [
+                            {"name": "old_k16 neon=scalar", "mode": "checked", "a": {"build": "old_k16_neon"}, "b": {"build": "old_k16_scalar"}, "bytes": 16, "expect": "Equal (checked)"},
+                        ],
+                    }
+                    if op == "merge_update":
+                        existing["builds"]["new_k16_neon"] = {"kind": "header", "header": "stale.h", "fn": "new_k16", "target": "old"}
+                        existing["checks"].append({"name": "new_k16 neon=scalar", "mode": "checked", "bytes": 8})
+                    pequiv_json.write_text(_json.dumps(existing, indent=2), encoding="utf-8")
+                    merged = emit_pequiv_suite(hdr, fn_names=["new_k16"], merge_path=pequiv_json)
+                    assert merged["suite"] == "custom-suite" and merged["extra_meta"] == "preserve_me"
+                    assert "old_k16_neon" in merged["builds"] and "new_k16_neon" in merged["builds"]
+                    assert merged["builds"]["new_k16_neon"]["header"] == "native/simd.h"
+                    names = [c["name"] for c in merged["checks"]]
+                    assert names[0] == "old_k16 neon=scalar"
+                    assert names.count("new_k16 neon=scalar") == 1
+                    assert merged["checks"][names.index("new_k16 neon=scalar")]["bytes"] == 16
+                    if op == "merge_update":
+                        # Merging into a different subdir recomputes base_dir and --no-cross-arch removes stale neon=sse2
+                        alt_out = root / "other" / "sub" / "pequiv.json"
+                        m2 = emit_pequiv_suite(
+                            hdr,
+                            fn_names=["new_k16"],
+                            include_cross_arch=False,
+                            merge_path=pequiv_json,
+                            out_path=alt_out,
+                        )
+                        assert (alt_out.parent / m2["base_dir"]).resolve() == root.resolve()
+                        assert not any(c["name"] == "new_k16 neon=sse2" for c in m2["checks"])
+
+    # 3. Symlink rejection on extract-kernel & emit-suite --merge
+    with _tf.TemporaryDirectory(prefix="popt-kwf-sym-") as td:
+        root = Path(td)
+        real_f = root / "real.json"
+        real_f.write_text('{"schema_version":1,"builds":{},"checks":[]}', encoding="utf-8")
+        sym_f = root / "link.json"
+        sym_f.symlink_to(real_f)
+        hdr = root / "k.h"
+        hdr.write_text("#ifndef DEMO_SCALAR_SCANS\n#endif\nstatic inline uint32_t k16(const uint8_t *p) { return p[0]; }\n", encoding="utf-8")
+        try:
+            emit_pequiv_suite(hdr, fn_names=["k16"], merge_path=sym_f)
+            raise AssertionError("emit-suite --merge must reject symlink")
+        except ValueError:
+            pass
+
+    # 4. pulse-opt doctor exposes CLI binary path & version
+    r_doc = _sp.run([sys.executable, str(REPO / "bin" / "pulse-opt"), "doctor", "--json"], capture_output=True, text=True, check=False)
+    d_doc = _json.loads(r_doc.stdout)
+    assert "cli" in d_doc and d_doc["cli"]["resolved"].endswith("pulse-opt") and d_doc["cli"]["package_dir"]
 
 
 if __name__ == "__main__":

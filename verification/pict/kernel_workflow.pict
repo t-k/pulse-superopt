@@ -1,0 +1,17 @@
+# Kernel extraction, PAL stripping, and emit-suite merge workflow
+Operation: extract_pal, extract_plain, extract_with_helper, extract_fixed16, merge_new, merge_update, merge_invalid_json
+HasPalAnnotations: yes, no
+IncludeFixedWrapper: yes, no
+TargetExists: yes, no
+ForceFlag: yes, no
+ExpectedOutcome: ok, error_exists, error_invalid
+
+IF [Operation] IN {"extract_pal", "extract_plain", "extract_with_helper", "extract_fixed16"} THEN [ExpectedOutcome] <> "error_invalid";
+IF [Operation] = "extract_pal" THEN [HasPalAnnotations] = "yes";
+IF [Operation] = "extract_plain" THEN [HasPalAnnotations] = "no";
+IF [Operation] = "extract_fixed16" THEN [IncludeFixedWrapper] = "yes";
+IF [Operation] IN {"extract_pal", "extract_plain", "extract_with_helper"} THEN [IncludeFixedWrapper] = "no";
+IF [Operation] IN {"extract_pal", "extract_plain", "extract_with_helper", "extract_fixed16"} AND [TargetExists] = "yes" AND [ForceFlag] = "no" THEN [ExpectedOutcome] = "error_exists";
+IF [Operation] IN {"extract_pal", "extract_plain", "extract_with_helper", "extract_fixed16"} AND ([TargetExists] = "no" OR [ForceFlag] = "yes") THEN [ExpectedOutcome] = "ok";
+IF [Operation] IN {"merge_new", "merge_update"} THEN [HasPalAnnotations] = "no" AND [IncludeFixedWrapper] = "no" AND [TargetExists] = "yes" AND [ExpectedOutcome] = "ok";
+IF [Operation] = "merge_invalid_json" THEN [HasPalAnnotations] = "no" AND [IncludeFixedWrapper] = "no" AND [TargetExists] = "yes" AND [ExpectedOutcome] = "error_invalid";

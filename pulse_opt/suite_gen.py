@@ -68,7 +68,9 @@ def emit_pequiv_suite(
     base_dir: Path | None = None,
     target_os: str = "auto",
     include_cross_arch: bool = True,
+    x86_extra_flags: list[str] | None = None,
     out_path: Path | None = None,
+    merge_path: Path | None = None,
     force: bool = False,
 ) -> dict:
     """Build (and optionally atomically write) a `pequiv-suite.py` schema v1 JSON config."""
@@ -112,27 +114,60 @@ def emit_pequiv_suite(
     t_arm64 = _DEFAULT_TARGETS[eff_os]["arm64"]
     t_x86 = _DEFAULT_TARGETS[eff_os]["x86_64"]
 
-    if out_path is not None:
-        _check_no_symlinks_in_path(out_path)
-        if out_path.is_symlink():
-            raise ValueError(f"refusing to overwrite symlink: {out_path}")
-        if out_path.resolve() == src_resolved:
-            raise ValueError(f"refusing to overwrite input source header: {out_path}")
-        if out_path.exists() and not force:
-            raise FileExistsError(f"output file already exists (use --force): {out_path}")
+    existing_cfg: dict | None = None
+    if merge_path is not None:
+        _check_no_symlinks_in_path(merge_path)
+        if merge_path.is_symlink():
+            raise ValueError(f"refusing symlink merge target: {merge_path}")
+        if not merge_path.is_file():
+            raise FileNotFoundError(f"merge suite file not found: {merge_path}")
+        try:
+            parsed = json.loads(merge_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ValueError(f"invalid JSON in merge suite {merge_path}: {exc}") from exc
+        if (
+            not isinstance(parsed, dict)
+            or not isinstance(parsed.get("builds"), dict)
+            or not isinstance(parsed.get("checks"), list)
+        ):
+            raise ValueError(
+                f"invalid pequiv suite schema in {merge_path}: expected object with 'builds' dict and 'checks' list"
+            )
+        existing_cfg = parsed
+
+    write_path = out_path if out_path is not None else merge_path
+    in_place_merge = merge_path is not None and write_path is not None and write_path.resolve() == merge_path.resolve()
+
+    if write_path is not None:
+        _check_no_symlinks_in_path(write_path)
+        if write_path.is_symlink():
+            raise ValueError(f"refusing to overwrite symlink: {write_path}")
+        if write_path.resolve() == src_resolved:
+            raise ValueError(f"refusing to overwrite input source header: {write_path}")
+        if write_path.exists() and not force and not in_place_merge:
+            raise FileExistsError(f"output file already exists (use --force): {write_path}")
 
     # Determine base_dir and relative header path
+    old_eff_base: Path | None = None
+    if existing_cfg is not None and merge_path is not None:
+        if isinstance(existing_cfg.get("base_dir"), str):
+            old_eff_base = (merge_path.resolve().parent / existing_cfg["base_dir"]).resolve()
+        else:
+            old_eff_base = merge_path.resolve().parent
+
     if base_dir is not None:
         eff_base = base_dir.resolve()
-    elif out_path is not None:
-        eff_base = out_path.resolve().parent
+    elif old_eff_base is not None:
+        eff_base = old_eff_base
+    elif write_path is not None:
+        eff_base = write_path.resolve().parent
     else:
         eff_base = src_resolved.parent
 
     header_rel = _rel_or_abs(src_resolved, eff_base)
-    if out_path is not None:
+    if write_path is not None:
         try:
-            base_dir_str = os.path.relpath(str(eff_base), str(out_path.resolve().parent))
+            base_dir_str = os.path.relpath(str(eff_base), str(write_path.resolve().parent))
         except ValueError:
             base_dir_str = str(eff_base)
     else:
@@ -154,12 +189,15 @@ def emit_pequiv_suite(
             "fn": fn,
             "target": t_arm64,
         }
-        builds[b_sse2] = {
+        b_sse2_entry: dict = {
             "kind": "header",
             "header": header_rel,
             "fn": fn,
             "target": t_x86,
         }
+        if x86_extra_flags:
+            b_sse2_entry["flags"] = list(x86_extra_flags)
+        builds[b_sse2] = b_sse2_entry
         builds[b_sc_arm] = {
             "kind": "header",
             "header": header_rel,
@@ -207,28 +245,79 @@ def emit_pequiv_suite(
                 }
             )
 
-    suite_cfg = {
-        "schema_version": 1,
-        "suite": suite_name or f"{src_resolved.stem}-equiv",
-        "base_dir": base_dir_str,
-        "builds": builds,
-        "checks": checks,
-    }
+    if existing_cfg is not None:
+        merged_builds: dict[str, dict] = {}
+        for k, v in existing_cfg["builds"].items():
+            if isinstance(v, dict):
+                entry = dict(v)
+                # Rebase existing relative header paths if eff_base changed from old_eff_base
+                if old_eff_base is not None and old_eff_base != eff_base and isinstance(entry.get("header"), str):
+                    hp = Path(entry["header"])
+                    if not hp.is_absolute():
+                        entry["header"] = _rel_or_abs((old_eff_base / hp).resolve(), eff_base)
+                merged_builds[k] = entry
+            else:
+                merged_builds[k] = v
+        merged_builds.update(builds)
+        stale_cross_names = (
+            {f"{fn} neon=sse2" for fn in selected_fns} if not include_cross_arch else set()
+        )
+        merged_checks: list[dict] = [
+            (dict(c) if isinstance(c, dict) else c)
+            for c in existing_cfg["checks"]
+            if not (isinstance(c, dict) and c.get("name") in stale_cross_names)
+        ]
+        name_to_idx = {
+            c.get("name"): idx
+            for idx, c in enumerate(merged_checks)
+            if isinstance(c, dict) and isinstance(c.get("name"), str)
+        }
+        for chk in checks:
+            cname = chk.get("name")
+            if isinstance(cname, str) and cname in name_to_idx:
+                merged_checks[name_to_idx[cname]] = chk
+            else:
+                if isinstance(cname, str):
+                    name_to_idx[cname] = len(merged_checks)
+                merged_checks.append(chk)
+        suite_cfg = dict(existing_cfg)
+        suite_cfg.setdefault("schema_version", 1)
+        if suite_name is not None:
+            suite_cfg["suite"] = suite_name
+        elif "suite" not in suite_cfg:
+            suite_cfg["suite"] = f"{src_resolved.stem}-equiv"
+        # Recompute base_dir whenever writing to a different directory or base_dir was overridden/missing
+        if (
+            base_dir is not None
+            or "base_dir" not in suite_cfg
+            or (write_path is not None and merge_path is not None and write_path.resolve().parent != merge_path.resolve().parent)
+        ):
+            suite_cfg["base_dir"] = base_dir_str
+        suite_cfg["builds"] = merged_builds
+        suite_cfg["checks"] = merged_checks
+    else:
+        suite_cfg = {
+            "schema_version": 1,
+            "suite": suite_name or f"{src_resolved.stem}-equiv",
+            "base_dir": base_dir_str,
+            "builds": builds,
+            "checks": checks,
+        }
 
-    if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+    if write_path is not None:
+        write_path.parent.mkdir(parents=True, exist_ok=True)
         payload_text = json.dumps(suite_cfg, indent=2) + "\n"
-        if not force:
+        if not force and not in_place_merge:
             # Atomic exclusive creation with O_NOFOLLOW prevents TOCTOU overwrite/symlink attacks
-            fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+            fd = os.open(str(write_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(payload_text)
         else:
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{write_path.name}.", suffix=".tmp", dir=str(write_path.parent))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(payload_text)
-                os.replace(tmp_name, out_path)
+                os.replace(tmp_name, write_path)
             except BaseException:
                 Path(tmp_name).unlink(missing_ok=True)
                 raise

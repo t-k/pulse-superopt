@@ -38,6 +38,8 @@ verify-formal:
 	pict-check verification/pict/scan_span_diag.pict verification/pict/scan_span_diag.seed.tsv build/pict/scan_span_diag.tsv
 	pict verification/pict/signed_wrap_synth.pict /e:verification/pict/signed_wrap_synth.seed.tsv > build/pict/signed_wrap_synth.tsv
 	pict-check verification/pict/signed_wrap_synth.pict verification/pict/signed_wrap_synth.seed.tsv build/pict/signed_wrap_synth.tsv
+	pict verification/pict/kernel_workflow.pict /e:verification/pict/kernel_workflow.seed.tsv > build/pict/kernel_workflow.tsv
+	pict-check verification/pict/kernel_workflow.pict verification/pict/kernel_workflow.seed.tsv build/pict/kernel_workflow.tsv
 	tla2tools -deadlock -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
 
 test: doctor verify-formal
