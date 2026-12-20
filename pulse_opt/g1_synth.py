@@ -253,6 +253,40 @@ def _intervals_of_set(s: set[int]) -> list[tuple[int, int]]:
     return intervals
 
 
+def _decompose_cmp_terms(hit_set: set[int]) -> list[tuple[str, int, int]]:
+    """Decompose `hit_set` into minimal unsigned/signed-int8 comparison terms.
+
+    Each term is one of:
+      - `("s_lt", K, 0)`: `(int8_t)b < K` (`-127 <= K <= 127`)
+      - `("s_gt", K, 0)`: `(int8_t)b > K` (`-128 <= K <= 125`)
+      - `("u_range", lo, hi)`: `lo <= b <= hi` (`0 <= lo <= hi <= 255`)
+
+    Fuses signed wraparound intervals `[0..K-1] U [128..255]` (`1 <= K <= 127`) into
+    a single `s_lt` term and `[0..127] U [lo..255]` (`129 <= lo <= 255`) into a single
+    `s_gt` term, and lowers `[0..127]`, `[lo..127]`, and `[128..hi]` to 1-op signed compares.
+    """
+    if not hit_set or len(hit_set) == 256:
+        return []
+    ivs = _intervals_of_set(hit_set)
+    terms: list[tuple[str, int, int]] = []
+    if len(ivs) >= 2 and ivs[0][0] == 0 and ivs[0][1] <= 126 and ivs[-1] == (128, 255):
+        terms.append(("s_lt", ivs[0][1] + 1, 0))
+        rem = ivs[1:-1]
+    elif len(ivs) >= 2 and ivs[0] == (0, 127) and ivs[-1][0] >= 129 and ivs[-1][1] == 255:
+        terms.append(("s_gt", ivs[-1][0] - 257, 0))
+        rem = ivs[1:-1]
+    else:
+        rem = ivs
+    for lo, hi in rem:
+        if lo == 128 and lo < hi < 255:
+            terms.append(("s_lt", hi - 255, 0))
+        elif hi == 127 and lo < hi:
+            terms.append(("s_gt", lo - 1, 0))
+        else:
+            terms.append(("u_range", lo, hi))
+    return terms
+
+
 def _neon_interval_expr(lo: int, hi: int) -> str:
     if lo == hi:
         if lo == 0:
@@ -269,13 +303,22 @@ def _neon_interval_expr(lo: int, hi: int) -> str:
     return f"vcleq_u8(vsubq_u8(v, vdupq_n_u8({lo}U)), vdupq_n_u8({span}U))"
 
 
+def _neon_term_expr(tag: str, a: int, b: int) -> str:
+    if tag == "s_lt":
+        return f"vcltq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8({a}))"
+    if tag == "s_gt":
+        return f"vcgtq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8({a}))"
+    return _neon_interval_expr(a, b)
+
+
 def solve_single_cmp(hit_set: set[int]) -> str | None:
-    """Solve single-comparison NEON classifier (including affine shift/xor) over 256 bytes."""
+    """Solve single-comparison NEON classifier (including signed wraparound & affine shift/xor) over 256 bytes."""
     if not hit_set or len(hit_set) == 256:
         return None
+    terms = _decompose_cmp_terms(hit_set)
+    if len(terms) == 1:
+        return _neon_term_expr(*terms[0])
     ivs = _intervals_of_set(hit_set)
-    if len(ivs) == 1:
-        return _neon_interval_expr(ivs[0][0], ivs[0][1])
     # Try wrapping interval [lo..255] U [0..hi] -> (v - lo) <= span
     if len(ivs) == 2 and ivs[0][0] == 0 and ivs[1][1] == 255:
         lo = ivs[1][0]
@@ -290,11 +333,15 @@ def solve_single_cmp(hit_set: set[int]) -> str | None:
 
 
 def solve_multi_cmp_or(hit_set: set[int], max_terms: int = 3) -> str | None:
-    """Decompose hit_set into up to `max_terms` NEON interval/equality comparisons combined with vorrq_u8."""
-    ivs = _intervals_of_set(hit_set)
-    if not ivs or len(ivs) > max_terms:
+    """Decompose hit_set into up to `max_terms` NEON signed/unsigned comparisons combined with vorrq_u8."""
+    if not hit_set:
         return None
-    exprs = [_neon_interval_expr(lo, hi) for lo, hi in ivs]
+    if len(hit_set) == 256:
+        return _neon_interval_expr(0, 255)
+    terms = _decompose_cmp_terms(hit_set)
+    if not terms or len(terms) > max_terms:
+        return None
+    exprs = [_neon_term_expr(*t) for t in terms]
     acc = exprs[0]
     for e in exprs[1:]:
         acc = f"vorrq_u8({acc}, {e})"
@@ -390,21 +437,25 @@ def _x86_interval_expr(lo: int, hi: int, prefix: str = "_mm") -> str:
     return f"{prefix}_cmpeq_epi8({prefix}_max_epu8({shifted}, {prefix}_set1_epi8((char){span}U)), {prefix}_set1_epi8((char){span}U))"
 
 
+def _x86_term_expr(tag: str, a: int, b: int, prefix: str = "_mm") -> str:
+    if tag == "s_lt":
+        return f"{prefix}_cmpgt_epi8({prefix}_set1_epi8((char)({a})), v)"
+    if tag == "s_gt":
+        return f"{prefix}_cmpgt_epi8(v, {prefix}_set1_epi8((char)({a})))"
+    return _x86_interval_expr(a, b, prefix=prefix)
+
+
 def _synthesize_x86_candidates(kind: str, hit_set: set[int], fn_name: str) -> list[CandidateSpec]:
     cands: list[CandidateSpec] = []
-    ivs = _intervals_of_set(hit_set)
-    if not ivs or len(ivs) > 3:
+    terms = _decompose_cmp_terms(hit_set)
+    if not terms or len(terms) > 3:
         return cands
-    exprs = [_x86_interval_expr(lo, hi) for lo, hi in ivs]
-    if any(e is None for e in exprs):
-        return cands
+    exprs = [_x86_term_expr(*t) for t in terms]
     acc = exprs[0]
-    assert acc is not None
     for e in exprs[1:]:
-        assert e is not None
         acc = f"_mm_or_si128({acc}, {e})"
 
-    cname = "x86_single_cmp" if len(ivs) == 1 else "x86_multi_cmp_or"
+    cname = "x86_single_cmp" if len(terms) == 1 else "x86_multi_cmp_or"
     if kind in ("any_true", "all_false"):
         cmp_op = "!= 0" if kind == "any_true" else "== 0"
         code = (
@@ -471,17 +522,23 @@ def _x86_avx512_interval_mask_expr(lo: int, hi: int) -> str:
     return f"_mm_cmple_epu8_mask(_mm_sub_epi8(v, _mm_set1_epi8((char){lo}U)), _mm_set1_epi8((char){span}U))"
 
 
+def _x86_avx512_term_mask_expr(tag: str, a: int, b: int, prefix: str = "_mm") -> str:
+    if tag == "s_lt":
+        return f"{prefix}_cmplt_epi8_mask(v, {prefix}_set1_epi8((char)({a})))"
+    if tag == "s_gt":
+        return f"{prefix}_cmpgt_epi8_mask(v, {prefix}_set1_epi8((char)({a})))"
+    return _x86_avx512_wide_interval_mask_expr(a, b, prefix)
+
+
 def _synthesize_x86_avx512_candidates(kind: str, hit_set: set[int], fn_name: str) -> list[CandidateSpec]:
     """Synthesize AVX-512BW/VL (Zen 5 / x86-64-v4) k-mask candidates."""
     cands: list[CandidateSpec] = []
-    ivs = _intervals_of_set(hit_set)
-    if not ivs or len(ivs) > 3:
+    terms = _decompose_cmp_terms(hit_set)
+    if not terms or len(terms) > 3:
         return cands
-    exprs = [_x86_avx512_interval_mask_expr(lo, hi) for lo, hi in ivs]
-    if any(e is None for e in exprs):
-        return cands
-    acc = " | ".join(e for e in exprs if e is not None)
-    cname = "x86_avx512_single_mask" if len(ivs) == 1 else "x86_avx512_multi_mask"
+    exprs = [_x86_avx512_term_mask_expr(*t, prefix="_mm") for t in terms]
+    acc = " | ".join(exprs)
+    cname = "x86_avx512_single_mask" if len(terms) == 1 else "x86_avx512_multi_mask"
     if kind in ("any_true", "all_false"):
         cmp_op = "!= 0" if kind == "any_true" else "== 0"
         code = (
@@ -625,8 +682,8 @@ def _synthesize_wide_candidates(
         cands.append(CandidateSpec(name=f"swar{width_bytes}_msb__any_swar", template=f"swar{width_bytes}_msb", reduction="any_swar", c_code=code))
 
     if arch == "x86_64":
-        ivs = _intervals_of_set(hit_set)
-        if (cpu in AVX512_CPUS or cpu is None) and ivs and len(ivs) <= 4:
+        terms = _decompose_cmp_terms(hit_set)
+        if (cpu in AVX512_CPUS or cpu is None) and terms and len(terms) <= 4:
             if width_bytes == 32:
                 prefix, vtype, mtype, load_fn, zero_lit = "_mm256", "__m256i", "__mmask32", "_mm256_loadu_si256((const __m256i *)p)", "0U"
                 tag = "avx512_ymm32"
@@ -637,7 +694,7 @@ def _synthesize_wide_candidates(
                 tag = "avx512_zmm64"
                 ctz_expr = "m == 0ULL ? 64U : (uint32_t)__builtin_ctzll((unsigned long long)m)"
                 popcnt_expr = "(uint32_t)__builtin_popcountll((unsigned long long)m)"
-            exprs = [_x86_avx512_wide_interval_mask_expr(lo, hi, prefix) for lo, hi in ivs]
+            exprs = [_x86_avx512_term_mask_expr(*t, prefix=prefix) for t in terms]
             acc = " | ".join(exprs)
             if kind == "first_pos":
                 ret_line = f"  return {ctz_expr};"
@@ -664,8 +721,8 @@ def _synthesize_wide_candidates(
             cands.append(CandidateSpec(name=f"{tag}__{red_name}", template=tag, reduction=red_name, c_code=code))
 
         # Pure AVX2 (no AVX-512 required, gated to AVX2-capable CPUs) for 32-byte width
-        if width_bytes == 32 and (cpu in AVX2_CPUS or cpu is None) and ivs and len(ivs) <= 4:
-            avx2_exprs = [_x86_interval_expr(lo, hi, prefix="_mm256") for lo, hi in ivs]
+        if width_bytes == 32 and (cpu in AVX2_CPUS or cpu is None) and terms and len(terms) <= 4:
+            avx2_exprs = [_x86_term_expr(*t, prefix="_mm256") for t in terms]
             acc2 = avx2_exprs[0]
             for e2 in avx2_exprs[1:]:
                 acc2 = f"_mm256_or_si256({acc2}, {e2})"

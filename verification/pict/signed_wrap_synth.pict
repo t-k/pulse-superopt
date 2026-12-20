@@ -1,0 +1,10 @@
+# Signed int8 wraparound interval synthesis across architectures, reductions, and widths
+Pattern: wrap_lt_1, wrap_lt_32_plus_2, wrap_lt_127, wrap_gt_m128, wrap_gt_m2, signed_0_127, signed_32_127, signed_128_191
+Arch: aarch64, x86_sse2, x86_avx2, x86_avx512
+Kind: any_true, all_false, first_pos, count_match, match_mask
+Width: 16, 32, 64
+
+IF [Arch] = "x86_sse2" THEN [Width] = 16;
+IF [Arch] = "x86_avx2" THEN [Width] = 32;
+IF [Arch] = "aarch64" THEN [Width] IN {16, 32};
+IF [Width] = 64 THEN [Kind] <> "match_mask";

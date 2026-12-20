@@ -511,6 +511,7 @@ def main() -> int:
     test_caller_harness_and_checklist()
     test_v10_p0_p1_negative_guards()
     test_v223_scan_and_diagnostics()
+    test_v224_signed_wraparound_synth()
     # 7. Bench DRIVER_TEMPLATE syntax check (catches undeclared vars / bad C template formatting)
     import shutil
     import subprocess as _sp
@@ -1216,6 +1217,126 @@ def test_v223_scan_and_diagnostics() -> None:
                 check=False,
             )
             assert r_re.returncode == 4 and "Traceback" not in r_re.stderr and "invalid --fn-regex" in r_re.stderr
+
+
+def test_v224_signed_wraparound_synth() -> None:
+    """Regression tests for v2.2.4: signed int8 wraparound interval decomposition & synthesis."""
+    from pulse_opt.g1_synth import (
+        _decompose_cmp_terms,
+        solve_multi_cmp_or,
+        solve_single_cmp,
+        synthesize_candidates,
+    )
+
+    def eval_terms(terms: list[tuple[str, int, int]]) -> set[int]:
+        out: set[int] = set()
+        for b in range(256):
+            s = b - 256 if b >= 128 else b
+            hit = False
+            for tag, a, c in terms:
+                if tag == "s_lt":
+                    assert -127 <= a <= 127, f"s_lt out of int8 range: {a}"
+                    hit = hit or (s < a)
+                elif tag == "s_gt":
+                    assert -128 <= a <= 125, f"s_gt out of int8 range: {a}"
+                    hit = hit or (s > a)
+                elif tag == "u_range":
+                    hit = hit or (a <= b <= c)
+                else:
+                    raise AssertionError(f"unknown term tag: {tag}")
+            if hit:
+                out.add(b)
+        return out
+
+    # 1. Exhaustive 256-byte semantic equivalence & exact term shapes on all boundary cases
+    patterns: dict[str, tuple[set[int], str]] = {
+        "wrap_lt_1": (set(range(1)) | set(range(128, 256)), "s_lt"),
+        "wrap_lt_32_plus_2": (set(range(32)) | {34, 92} | set(range(128, 256)), "s_lt"),
+        "wrap_lt_127": (set(range(127)) | set(range(128, 256)), "s_lt"),
+        "wrap_gt_m128": (set(range(128)) | set(range(129, 256)), "s_gt"),
+        "wrap_gt_m2": (set(range(128)) | {255}, "s_gt"),
+        "signed_0_127": (set(range(128)), "s_gt"),
+        "signed_32_127": (set(range(32, 128)), "s_gt"),
+        "signed_128_191": (set(range(128, 192)), "s_lt"),
+    }
+    for pname, (hs, expected_tag) in patterns.items():
+        terms = _decompose_cmp_terms(hs)
+        assert eval_terms(terms) == hs, f"256B mismatch on {pname}: {terms}"
+        assert any(t[0] == expected_tag for t in terms), f"expected {expected_tag} in {pname}: {terms}"
+        if pname == "wrap_lt_32_plus_2":
+            assert terms == [("s_lt", 32, 0), ("u_range", 34, 34), ("u_range", 92, 92)], f"unexpected terms: {terms}"
+            mc = solve_multi_cmp_or(hs, max_terms=3)
+            assert mc is not None and "vcltq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8(32))" in mc
+        else:
+            assert len(terms) == 1, f"expected 1-term signed compare for {pname}: {terms}"
+            sc = solve_single_cmp(hs)
+            assert sc is not None and ("vcltq_s8" in sc or "vcgtq_s8" in sc)
+
+    # Non-255 upper bound MUST NOT falsely fuse into s_lt
+    no_255 = set(range(32)) | set(range(128, 255))
+    t_no255 = _decompose_cmp_terms(no_255)
+    assert eval_terms(t_no255) == no_255 and len(t_no255) == 2
+
+    # Non-128 unsigned wraparound [0..10] U [240..255] still handled by solve_single_cmp unsigned shift
+    u_wrap = set(range(11)) | set(range(240, 256))
+    assert eval_terms(_decompose_cmp_terms(u_wrap)) == u_wrap
+    sc_uw = solve_single_cmp(u_wrap)
+    assert sc_uw is not None and "vsubq_u8" in sc_uw
+
+    # Empty & full sets: _decompose_cmp_terms returns [], while solve_multi_cmp_or preserves full-set behavior
+    assert _decompose_cmp_terms(set()) == []
+    assert _decompose_cmp_terms(set(range(256))) == []
+    assert solve_multi_cmp_or(set(range(256))) is not None
+
+    # Boundary cases surfaced by tmtpy: singleton {127} stays u_range, [126..127] becomes s_gt 125,
+    # 16B x86 caps at 3 terms (and distinguishes single vs multi template names), 32B caps at 4 terms.
+    assert _decompose_cmp_terms({127}) == [("u_range", 127, 127)]
+    assert _decompose_cmp_terms({126, 127}) == [("s_gt", 125, 0)]
+    hs_4 = {1, 3, 5, 7}
+    hs_5 = {1, 3, 5, 7, 9}
+    assert solve_multi_cmp_or(hs_4, max_terms=3) is None
+    assert not any("x86_multi_cmp_or" in c.name for c in synthesize_candidates("any_true", hs_4, arch="x86_64", cpu="x86-64-v2"))
+    assert not any("x86_avx512_multi_mask" in c.name for c in synthesize_candidates("any_true", hs_4, arch="x86_64", cpu="znver5"))
+    assert any("x86_single_cmp" in c.name for c in synthesize_candidates("any_true", patterns["wrap_lt_1"][0], arch="x86_64", cpu="x86-64-v2"))
+    assert any("x86_multi_cmp_or" in c.name for c in synthesize_candidates("any_true", patterns["wrap_lt_32_plus_2"][0], arch="x86_64", cpu="x86-64-v2"))
+    assert any("x86_avx512_single_mask" in c.name for c in synthesize_candidates("any_true", patterns["wrap_lt_1"][0], arch="x86_64", cpu="znver5"))
+    assert any("x86_avx512_multi_mask" in c.name for c in synthesize_candidates("any_true", patterns["wrap_lt_32_plus_2"][0], arch="x86_64", cpu="znver5"))
+    assert any("x86_avx2_ymm32" in c.name for c in synthesize_candidates("any_true", hs_4, arch="x86_64", cpu="x86-64-v3", width_bytes=32))
+    assert not any("x86_avx2_ymm32" in c.name for c in synthesize_candidates("any_true", hs_5, arch="x86_64", cpu="x86-64-v3", width_bytes=32))
+    assert any("avx512_ymm32" in c.name for c in synthesize_candidates("any_true", hs_4, arch="x86_64", cpu="znver5", width_bytes=32))
+    assert not any("avx512_ymm32" in c.name for c in synthesize_candidates("any_true", hs_5, arch="x86_64", cpu="znver5", width_bytes=32))
+
+    # 2. PICT-driven synthesis check across all rows (44 rows when build/pict exists, else 10 seed rows)
+    pict_tsv = REPO / "build" / "pict" / "signed_wrap_synth.tsv"
+    if not pict_tsv.is_file():
+        pict_tsv = REPO / "verification" / "pict" / "signed_wrap_synth.seed.tsv"
+    rows = [ln.split("\t") for ln in pict_tsv.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    header, data_rows = rows[0], rows[1:]
+    for idx, row in enumerate(data_rows):
+        case = dict(zip(header, row))
+        hs, exp_tag = patterns[case["Pattern"]]
+        arch_spec = case["Arch"]
+        width = int(case["Width"])
+        kind = case["Kind"]
+        if arch_spec == "aarch64":
+            arch, cpu = "aarch64", "apple-m5"
+            marker = "vcltq_s8" if exp_tag == "s_lt" else "vcgtq_s8"
+        elif arch_spec == "x86_sse2":
+            arch, cpu = "x86_64", "x86-64-v2"
+            marker = "_mm_cmpgt_epi8"
+        elif arch_spec == "x86_avx2":
+            arch, cpu = "x86_64", "x86-64-v3"
+            marker = "_mm256_cmpgt_epi8"
+        elif arch_spec == "x86_avx512":
+            arch, cpu = "x86_64", "znver5"
+            pfx = "_mm" if width == 16 else ("_mm256" if width == 32 else "_mm512")
+            marker = f"{pfx}_cmplt_epi8_mask" if exp_tag == "s_lt" else f"{pfx}_cmpgt_epi8_mask"
+        else:
+            raise AssertionError(arch_spec)
+        cands = synthesize_candidates(kind, hs, arch=arch, cpu=cpu, width_bytes=width)
+        assert any(marker in c.c_code for c in cands), (
+            f"PICT row {idx} {case} missing {marker!r} in {[c.name for c in cands]}"
+        )
 
 
 if __name__ == "__main__":

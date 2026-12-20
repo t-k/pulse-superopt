@@ -252,9 +252,51 @@ def main() -> int:
         assert d_rx["schema"] == "popt-suggest-batch-v1" and len(d_rx["results"]) == 1
         assert any("--evidence user-asserted" in h for h in d_rx["results"][0].get("verifier_hints", []))
 
+        # 11. O-SGN-1: Signed int8 wraparound interval (`[0..31] U {34, 92} U [128..255]` and `K=-128` boundary)
+        wrap_h = tmp / "signed_wrap.h"
+        wrap_h.write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t any_json_special_or_non_ascii16(const uint8_t *p) {\n"
+            "  for (uint32_t i = 0; i < 16U; i++) {\n"
+            "    uint8_t b = p[i];\n"
+            "    if (b < 32U || b == 34U || b == 92U || b >= 128U) return 1U;\n"
+            "  }\n"
+            "  return 0U;\n"
+            "}\n"
+            "static inline uint32_t any_not_0x80_16(const uint8_t *p) {\n"
+            "  for (uint32_t i = 0; i < 16U; i++) {\n"
+            "    if (p[i] != 128U) return 1U;\n"
+            "  }\n"
+            "  return 0U;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_wrap = run_suggest(
+            [
+                str(wrap_h),
+                "--fn", "any_json_special_or_non_ascii16",
+                "--evidence", "user-asserted",
+                "--objective", "pareto",
+            ]
+        )
+        w_names = [w["name"] for w in r_wrap["verified_candidates"]]
+        assert any(n.startswith("multi_cmp_or__") for n in w_names), (
+            f"signed wraparound multi_cmp_or missing from Pareto winners: {w_names}"
+        )
+        r_m128 = run_suggest(
+            [
+                str(wrap_h),
+                "--fn", "any_not_0x80_16",
+                "--evidence", "user-asserted",
+            ]
+        )
+        assert any(w["name"].startswith("single_cmp__") for w in r_m128["verified_candidates"]), (
+            f"K=-128 signed gt boundary failed: {r_m128['verified_candidates']}"
+        )
+
     print(
         "PASS test_g1_suggest: solver unit tests, U1 auto-SWAR (9->5) + solver-free replay, "
-        "U3 auto-json_special (16->13), S1 scalar->SWAR (35->5), Class K (0 winners), --out guard, const cands, non-static inline & fn-regex error diagnostics"
+        "U3 auto-json_special (16->13), S1 scalar->SWAR (35->5), Class K (0 winners), --out guard, const cands, non-static inline, fn-regex & signed wraparound"
     )
     return 0
 
