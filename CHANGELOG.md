@@ -5,6 +5,14 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-20
+
+### Added
+- **Signed `int8` wraparound interval synthesis across ARM64 NEON, x86-64 SSE2/AVX2, and AVX-512** (`pulse_opt/g1_synth.py`):
+  - Added `_decompose_cmp_terms`, which fuses signed wraparound intervals `[0..K-1] ∪ [128..255]` (`1 <= K <= 127`) into a single signed `< K` comparison (`vcltq_s8`, `_mm*_cmpgt_epi8(K, v)`, `_mm*_cmplt_epi8_mask`), fuses `[0..127] ∪ [lo..255]` (`129 <= lo <= 255`) into a single signed `> K` comparison (`vcgtq_s8`, `_mm*_cmpgt_epi8(v, K)`, `_mm*_cmpgt_epi8_mask`), and lowers `[0..127]`, `[lo..127]`, and `[128..hi]` to 1-instruction signed compares across all 5 reductions (`any_true`, `all_false`, `first_pos`, `count_match`, `match_mask`) and 16B/32B/64B widths.
+  - Enables LUT-free fused JSON-escape + UTF-8 non-ASCII scans (`b < 32 || b == '"' || b == '\\' || b >= 128`, `|S|=162`) to synthesize 3-term `multi_cmp_or` kernels without 32B LUT constant loads (Apple M5: 13 insns / 52B vs 15 insns / 60B + 32B LUT; x86-64-v3: 15 insns; Zen 5 AVX-512: 12 insns, 0 vec-to-GPR transfers), F* LRAT proved and solver-free replayed.
+  - Added 47-row PICT matrix (`verification/pict/signed_wrap_synth.pict`), exhaustive 256-byte decomposition tests, and end-to-end F* LRAT regression tests.
+
 ## [2.2.3] - 2026-12-20
 
 ### Fixed
