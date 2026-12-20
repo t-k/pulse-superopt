@@ -5,6 +5,21 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-20
+
+### Added
+- **PAL-friendly kernel extraction (`pulse-opt extract-kernel`)** (`pulse_opt/kernel_workflow.py`, `pulse_opt/cli.py`):
+  - Extracts a target C function and its transitive same-file `static inline` helpers into a self-contained header, skipping `#if 0` blocks, rejecting ambiguous duplicate definitions, and stripping PAL contract clauses (`_requires`, `_ensures`, `_invariant`, `_decreases`, `_assert`, `_assume`) and type-position qualifiers (`_array`, `_nullable`, `_out`) without touching normal C identifiers or control flow.
+  - Supports `--fixed-width 16|32|64` to emit a flattened `__attribute__((always_inline, flatten))` fixed-width scalar wrapper (`<fn>_blk<W>`) ready for `suggest` / `emit-kernel`.
+- **Single-command multi-backend SIMD header emission (`pulse-opt emit-kernel`)** (`pulse_opt/kernel_workflow.py`, `pulse_opt/cli.py`):
+  - Synthesizes and formally proves (F\* LRAT `prove-pair` + solver-free `replay-pair`) ARM64 NEON, x86-64 SSE2/AVX2/AVX-512, **and** the canonical scalar fallback against the reference LHS in one command.
+  - Emits a self-contained multi-backend header (`#if !defined(<SCALAR_MACRO>) && defined(<NEON_MACRO>) ... #elif ... #else ... #endif` with `<string.h>` for SWAR and exact ISA guards), a PAL-compatible caller chunk loop snippet, and optional `--merge-suite <pequiv.json>` registration.
+- **Idempotent `pequiv.json` merging (`pulse-opt emit-suite --merge <pequiv.json>`)** (`pulse_opt/suite_gen.py`, `pulse_opt/cli.py`):
+  - Atomically merges new/updated kernel `builds` and `checks` into an existing `verification/pequiv.json` while preserving unrelated entries and top-level keys, rebasing relative header paths when `base_dir` or output directory changes, passing x86 ISA flags (`-mavx2` / `-mavx512bw -mavx512vl`) when needed, and removing stale cross-arch checks under `--no-cross-arch`.
+  - Added 18-row PICT matrix (`verification/pict/kernel_workflow.pict`) and end-to-end `extract-kernel` -> `emit-kernel` -> `emit-suite --merge` -> `pequiv-suite.py` verification.
+- **CLI binary path visibility in `pulse-opt doctor`** (`pulse_opt/cli.py`):
+  - Reports the resolved running CLI binary path, `argv0`, `package_dir`, and version in both text and `popt-doctor-v1` JSON output to make stale `uv tool` installations immediately visible.
+
 ## [2.3.0] - 2026-12-20
 
 ### Added
