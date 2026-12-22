@@ -5,6 +5,34 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-22
+
+### Security & Soundness
+- **Eliminated false `VERIFIED` claims in `suggest-span-index`, `suggest-span-transform`, and `suggest-span-count`** (`pulse_opt/span_opt.py`, `pulse_opt/cli.py`, `pulse_opt/assurance.py`, `pulse_opt/ir_pipeline.py`):
+  - Removed the probe-reconstructed synthetic `ref_first_pos` LHS in `suggest-span-index`; it now compiles the user's original function directly at fixed width `W` with full `size_t` return preservation (`sig="ptr_size"`, `__attribute__((always_inline, flatten))`) and proves equivalence against the original function's IR.
+  - Unified `suggest-span-index`, `suggest-span-transform`, and `suggest-span-count` under a strict `BLOCK-ONLY` contract: they never print `VERIFIED`, always set `full_length_verified: false` and `verified_candidates: []` (placing block-proved candidates in `block_verified_candidates`), and exit with code `3` (`EXIT_BLOCK_ONLY`) on block-only proofs or `2` (`EXIT_UNPROVED`) on rejection/counterexample.
+  - Added fail-closed `verify_original_lhs_binding()` across `suggest`, `suggest-span`, `suggest-transform`, `suggest-stateful`, `suggest-rust`, `suggest-span-index`, `suggest-span-transform`, and `suggest-span-count`, verifying byte-for-byte SHA-256 identity of the proof bundle's LHS IR file AND `manifest.json` (`a_ll_sha256` / `b_ll_sha256`).
+  - Fixed a stage-leak bug in `suggest-span-transform` and `suggest-span-count` where rejected 2-block counterexamples could leave intermediate patches or block proof bundles in the output directory.
+  - Added `test/test_span_soundness.py` covering `len == 40` divergence counterexamples, `len == W` byte-pair and upper-32-bit divergence, 2W separability non-leak, and manifest tamper/missing-manifest rejection.
+
+### Changed
+- **Narrowed top-level CLI surface (`pulse-opt experimental <subcmd>`)** (`pulse_opt/cli.py`, `README.md`):
+  - Focused the top-level CLI on the 12 core workflow commands (`scan`, `suggest`, `suggest-span`, `bench`, `bench-caller`, `replay`, `replay-span`, `build`, `inspect`, `extract-kernel`, `doctor`, `setup-checkers`) plus `experimental`.
+  - Moved 28 specialized/experimental subcommands (`supercode`, `k2-*`, `cegis`, `egraph`, `suggest-span-index`, `suggest-span-transform`, `suggest-span-count`, `verify-crc32c-3way`, `verify-dot-sdot`, etc.) under `pulse-opt experimental <subcmd>`. Backward-compatible top-level aliases remain active in v2.6.0 with a deprecation note on stderr.
+  - Reordered `README.md` to lead with strong hand-written baselines (`memchr`, `simdutf`, `llama.cpp`, HW CRC32C), real downstream caller-confirmed results (`fireemu-fstar` `femu_decimal_end`: `+359.70%` / `4.60x` via `bench-caller --require-win`), and the proof-scope/exit-code contract.
+
+### Added
+- **Clang AST-typed, compile-checked `pulse-opt scan` with `(p, len, start)` and `--profile`** (`pulse_opt/repo_scan.py`, `pulse_opt/cli.py`, `test/test_scan_ast.py`):
+  - Replaced regex signature guessing with Clang JSON AST (`-Xclang -ast-dump=json -fsyntax-only`) supporting C11 and C++17 (including `namespace`, `extern "C"`, and UTF-8/CRLF byte-offset accuracy).
+  - Added parallel compile+link verification before emitting C/C++ candidates, filtering out `main` collisions, missing headers, and unresolved externals automatically.
+  - Added native 3-parameter `(p, len, start)` detection (emitting runnable `pulse-opt extract-kernel ... --fixed-width 16 --start-arg 0` commands while filtering out `(p, len, needle)` / `(p, start, len)` mismatches).
+  - Added `--profile <file>` (JSON or `perf report --stdio`) to rank candidates by execution time share.
+- **Caller-level adoption gate in `pulse-opt bench-caller`** (`pulse_opt/cli.py`, `pulse_opt/caller_harness.py`):
+  - Added `--require-win` and `--min-speedup-pct` (default `2.0`, validated finite and `>= 0`) emitting `popt-bench-caller-v2` with `verdict` (`WIN`/`TIE`/`LOSS`) and `gate_passed` (exit `0` on `WIN`, `3` on `TIE`, `2` on `LOSS`, `4` on invalid input/error).
+- **Hardened GitHub Actions CI** (`.github/workflows/ci.yml`, `Makefile`, `scripts/check_pict_seeds.py`):
+  - Added dedicated `formal` job running TLA+ TLC (positive + 2 negative configs on `BundlePublish.tla`) and Microsoft PICT (all 13 models with seed verification).
+  - Added `soundness-linux` and expanded `linux-x86-64` and `macos-arm64` jobs (with Homebrew LLVM on macOS) running `test_span_soundness.py`, `test_audit_soundness.py`, `test_scan_ast.py`, `test_v04_carbon_part2.py`, and portable integration suites in parallel.
+
 ## [2.5.0] - 2026-12-22
 
 ### Security
