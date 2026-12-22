@@ -13,8 +13,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux-x86-64:
-    name: Linux x86-64 (unit + R1 miter + perf_linux)
+  quality:
+    name: Quality (compileall + registry + ty)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check all Python modules & verify test registry
+        run: |
+          python3 -m compileall -q pulse_opt scripts test
+          python3 scripts/check_test_registry.py
+
+      - name: Type-check with ty
+        run: |
+          python3 -m pip install --quiet ty==1.4.0
+          ty check
+
+  formal:
+    name: Formal (TLA+ TLC positive+negative & PICT models)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -28,25 +53,141 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Download pinned tla2tools.jar (v1.8.0) and verify SHA-256
+        run: |
+          mkdir -p /tmp/tla
+          curl -fsSL -o /tmp/tla/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla/tla2tools.jar" | sha256sum -c -
+
+      - name: Run TLA+ TLC model checks (positive + 2 negative configs)
+        run: |
+          mkdir -p build/tla
+          java -XX:+UseParallelGC -jar /tmp/tla/tla2tools.jar -metadir build/tla \
+            -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
+          if java -XX:+UseParallelGC -jar /tmp/tla/tla2tools.jar -metadir build/tla \
+            -config verification/tla/BundlePublish_Broken_StaleChecker.cfg verification/tla/BundlePublish.tla > build/tla/neg_stale.log 2>&1; then
+            echo "FAIL: StaleChecker negative model unexpectedly passed" >&2
+            exit 1
+          fi
+          grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_stale.log
+          if java -XX:+UseParallelGC -jar /tmp/tla/tla2tools.jar -metadir build/tla \
+            -config verification/tla/BundlePublish_Broken_ContextDrift.cfg verification/tla/BundlePublish.tla > build/tla/neg_drift.log 2>&1; then
+            echo "FAIL: ContextDrift negative model unexpectedly passed" >&2
+            exit 1
+          fi
+          grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_drift.log
+
+      - name: Build Microsoft PICT (pinned SHA) & generate/verify all PICT tables
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/microsoft/pict.git /tmp/pict-src
+          git -C /tmp/pict-src checkout 77dfe5117b8191330f842a21ce8512ed53dde948
+          cmake -S /tmp/pict-src -B /tmp/pict-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/pict-build -j"$(nproc)"
+          mkdir -p build/pict
+          for model in verification/pict/*.pict; do
+            base="$(basename "$model" .pict)"
+            seed="verification/pict/${base}.seed.tsv"
+            out="build/pict/${base}.tsv"
+            /tmp/pict-build/cli/pict "$model" "/e:${seed}" > "$out"
+            python3 scripts/check_pict_seeds.py "$seed" "$out"
+          done
+
+      - name: Upload PICT tables artifact
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: pict-tables
+          path: build/pict/
+          retention-days: 1
+
+  soundness-linux:
+    name: Soundness (audit + span + R1 + footprint)
+    runs-on: ubuntu-latest
+    needs: [formal]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Download PICT tables
+        uses: actions/download-artifact@v4.3.0
+        with:
+          name: pict-tables
+          path: build/pict/
+
+      - name: Install clang, llvm, llvm-dev, z3, and cadical
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm llvm-dev z3 cadical
+
+      - name: Set up pinned PulseEquiv v0.10.2
+        run: python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
+
+      - name: Run soundness & formal regression suites
+        env:
+          PULSE_OPT_CLANG: /usr/bin/clang
+          PULSE_EQUIV_ROOT: /tmp/pe-ci
+        run: |
+          python3 test/test_span_soundness.py
+          python3 test/test_audit_soundness.py
+          python3 test/test_r1_refine.py
+          python3 test/test_footprint.py
+
+  linux-x86-64:
+    name: Linux x86-64 (unit + e2e + perf_linux)
+    runs-on: ubuntu-latest
+    needs: [formal]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Download PICT tables
+        uses: actions/download-artifact@v4.3.0
+        with:
+          name: pict-tables
+          path: build/pict/
+
       - name: Install clang, llvm, z3, and cadical
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang llvm z3 cadical
 
-      - name: Compile-check all Python modules & verify test registry
-        run: |
-          python3 -m compileall -q pulse_opt scripts test
-          python3 scripts/check_test_registry.py
+      - name: Set up pinned PulseEquiv v0.10.2
+        run: python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
 
-      - name: Type-check with ty
-        run: |
-          python3 -m pip install --quiet ty==1.4.0
-          ty check
-
-      - name: Run pure-Python unit suite
+      - name: Run pure-Python & Linux integration suites
+        env:
+          PULSE_OPT_CLANG: /usr/bin/clang
+          PULSE_EQUIV_ROOT: /tmp/pe-ci
         run: |
           python3 test/test_unit_pure.py
           python3 test/test_dot_verify.py
+          python3 test/test_pal_contract.py
+          python3 test/test_precond_opt.py
+          python3 test/test_egraph_cegis.py
+          python3 test/test_k2_phase4.py
+          python3 test/test_v03_k2_rewrite.py
+          python3 test/test_v03_lut_avx2.py
+          python3 test/test_v03_replay_reprove.py
+          python3 test/test_v03_span_general.py
+          python3 test/test_v06_polish_and_issues.py
+          python3 test/test_v07_reductions_and_transforms.py
+          python3 test/test_v08_frontier.py
 
       - name: Verify benchmarks/perf_linux.h on Linux glibc
         run: |
@@ -72,14 +213,8 @@ jobs:
           clang -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Ibenchmarks /tmp/test_perf_linux.c -o /tmp/test_perf_linux
           /tmp/test_perf_linux
 
-      - name: Run R1 directional refinement miter tests (Z3 QF_BV)
-        env:
-          PULSE_OPT_CLANG: /usr/bin/clang
-        run: python3 test/test_r1_refine.py
-
-      - name: Verify pinned PulseEquiv v0.10.2 setup-checkers, golden replay, and end-to-end suggest+prove
+      - name: Verify golden replay and end-to-end suggest+prove
         run: |
-          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
           PULSE_EQUIV_ROOT=/tmp/pe-ci PATH=/usr/bin:/bin python3 bin/pulse-opt replay --bundle verification/golden_bundles/pair_ascii16_swar --json
           PULSE_EQUIV_ROOT=/tmp/pe-ci python3 bin/pulse-opt suggest test/fixtures/portable_scalar16.h \
             --fn portable_any_json_special16 --evidence user-asserted --cpu x86-64-v3 --max-verify 1 --out /tmp/ci-sug --json > /tmp/ci-sug.json
@@ -91,8 +226,9 @@ jobs:
           PY
 
   macos-arm64:
-    name: macOS ARM64 (unit + perf fallback)
+    name: macOS ARM64 (unit + soundness + span + perf fallback)
     runs-on: macos-15
+    needs: [formal]
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -105,20 +241,28 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Compile-check all Python modules & verify test registry
-        run: |
-          python3 -m compileall -q pulse_opt scripts test
-          python3 scripts/check_test_registry.py
+      - name: Download PICT tables
+        uses: actions/download-artifact@v4.3.0
+        with:
+          name: pict-tables
+          path: build/pict/
 
-      - name: Type-check with ty
-        run: |
-          python3 -m pip install --quiet ty==1.4.0
-          ty check
+      - name: Install cadical and z3
+        run: brew install cadical z3
 
-      - name: Run pure-Python unit suite
+      - name: Set up pinned PulseEquiv v0.10.2
+        run: python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
+
+      - name: Run unit, soundness, and ARM64 span suites
+        env:
+          PULSE_EQUIV_ROOT: /tmp/pe-ci
         run: |
           python3 test/test_unit_pure.py
           python3 test/test_dot_verify.py
+          python3 test/test_span_soundness.py
+          python3 test/test_span_phase2.py
+          python3 test/test_g1_suggest.py
+          python3 test/test_v02_features.py
 
       - name: Verify benchmarks/perf_linux.h on macOS
         run: |
@@ -130,6 +274,8 @@ jobs:
             popt_perf_ctx_t ctx;
             popt_perf_init(&ctx);
             popt_perf_start(&ctx);
+            volatile uint64_t s = 0;
+            for (uint32_t i = 0; i < 50000U; i++) s += i;
             popt_hw_sample_t smp;
             popt_perf_stop(&ctx, &smp);
             popt_perf_close(&ctx);
@@ -142,7 +288,6 @@ jobs:
           clang -O2 -Wall -Wextra -Werror -Ibenchmarks /tmp/test_perf_macos.c -o /tmp/test_perf_macos
           /tmp/test_perf_macos
 
-      - name: Verify pinned PulseEquiv v0.10.2 setup-checkers & solver-free golden replay
+      - name: Verify solver-free golden replay
         run: |
-          python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
           PULSE_EQUIV_ROOT=/tmp/pe-ci PATH=/usr/bin:/bin python3 bin/pulse-opt replay --bundle verification/golden_bundles/pair_ascii16_swar --json

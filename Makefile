@@ -3,7 +3,7 @@ CLANG ?= /opt/homebrew/opt/llvm@22/bin/clang
 PULSE_EQUIV_ROOT ?= /Users/tk/work/pulse-equiv
 CPU ?= apple-m5
 
-.PHONY: doctor typecheck mutation verify-formal test spike-prove spike-bench spike clean
+.PHONY: doctor typecheck mutation verify-pict verify-tla verify-formal test spike-prove spike-bench spike clean
 
 typecheck:
 	uvx ty check
@@ -14,8 +14,8 @@ mutation:
 doctor:
 	$(PYTHON) scripts/doctor.py
 
-verify-formal:
-	mkdir -p build/pict build/tla
+verify-pict:
+	mkdir -p build/pict
 	pict verification/pict/bundle_tamper.pict /e:verification/pict/bundle_tamper.seed.tsv > build/pict/bundle_tamper.tsv
 	pict-check verification/pict/bundle_tamper.pict verification/pict/bundle_tamper.seed.tsv build/pict/bundle_tamper.tsv
 	pict verification/pict/g1_synth.pict /e:verification/pict/g1_synth.seed.tsv > build/pict/g1_synth.tsv
@@ -42,11 +42,16 @@ verify-formal:
 	pict-check verification/pict/kernel_workflow.pict verification/pict/kernel_workflow.seed.tsv build/pict/kernel_workflow.tsv
 	pict verification/pict/audit_soundness.pict /e:verification/pict/audit_soundness.seed.tsv > build/pict/audit_soundness.tsv
 	pict-check verification/pict/audit_soundness.pict verification/pict/audit_soundness.seed.tsv build/pict/audit_soundness.tsv
+
+verify-tla:
+	mkdir -p build/tla
 	tla2tools -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
 	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_StaleChecker.cfg verification/tla/BundlePublish.tla > build/tla/neg_stale.log 2>&1
 	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_stale.log
 	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_ContextDrift.cfg verification/tla/BundlePublish.tla > build/tla/neg_drift.log 2>&1
 	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_drift.log
+
+verify-formal: verify-pict verify-tla
 
 test: doctor verify-formal
 	$(PYTHON) scripts/check_test_registry.py
