@@ -2213,11 +2213,21 @@ def cmd_bench_caller(args: argparse.Namespace) -> int:
     speedup_pct = (math.exp(sum(ratios) / len(ratios)) - 1.0) * 100.0
     ci_lo = boots[25]
     ci_hi = boots[975]
+    min_sp = float(getattr(args, "min_speedup_pct", 2.0))
+    require_win = bool(getattr(args, "require_win", False))
     status = "WIN" if ci_lo > 0.0 else ("REGRESSION" if ci_hi < 0.0 else "NO_WIN")
+    if ci_lo > min_sp:
+        verdict = "WIN"
+    elif ci_hi < -min_sp:
+        verdict = "LOSS"
+    else:
+        verdict = "TIE"
+    gate_passed = (verdict == "WIN") if require_win else (status != "REGRESSION")
 
     payload = {
-        "schema": "popt-bench-caller-v1",
+        "schema": "popt-bench-caller-v2",
         "runs": runs,
+        "paired_samples": len(ratios),
         "cmd_old": args.cmd_old,
         "cmd_new": args.cmd_new,
         "old_median_ms": round(statistics.median(old_ms), 4),
@@ -2227,17 +2237,27 @@ def cmd_bench_caller(args: argparse.Namespace) -> int:
         "speedup_pct": round(speedup_pct, 2),
         "ci95_lo_pct": round(ci_lo, 2),
         "ci95_hi_pct": round(ci_hi, 2),
+        "min_speedup_pct": min_sp,
+        "require_win": require_win,
         "status": status,
+        "verdict": verdict,
+        "gate_passed": gate_passed,
     }
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
         print(
-            f"pulse-opt bench-caller (runs={runs}): {speedup_pct:+.2f}% "
-            f"[{ci_lo:+.2f}%, {ci_hi:+.2f}%] [{status}]"
+            f"pulse-opt bench-caller (runs={runs}, min={min_sp:+.1f}%): {speedup_pct:+.2f}% "
+            f"[{ci_lo:+.2f}%, {ci_hi:+.2f}%] [verdict={verdict}, status={status}, gate_passed={gate_passed}]"
         )
         print(f"  old: median={payload['old_median_ms']} ms (min={payload['old_min_ms']} ms)")
         print(f"  new: median={payload['new_median_ms']} ms (min={payload['new_min_ms']} ms)")
+    if require_win:
+        if verdict == "WIN":
+            return 0
+        if verdict == "LOSS":
+            return 2
+        return 3
     return 0 if status != "REGRESSION" else 2
 
 
@@ -2623,10 +2643,12 @@ def main(argv: list[str] | None = None) -> int:
     p_doc.add_argument("--cpu", default=None)
     p_doc.add_argument("--json", action="store_true")
 
-    p_bc = sub.add_parser("bench-caller", help="Interleaved ABBA/BAAB end-to-end caller benchmark comparing two commands")
+    p_bc = sub.add_parser("bench-caller", help="Interleaved ABBA/BAAB end-to-end caller benchmark & adoption gate")
     p_bc.add_argument("--cmd-old", required=True, help="Baseline command string")
     p_bc.add_argument("--cmd-new", required=True, help="Candidate command string")
     p_bc.add_argument("--runs", type=int, default=12, help="Number of paired ABBA/BAAB runs (default: 12)")
+    p_bc.add_argument("--min-speedup-pct", type=float, default=2.0, help="Minimum 95%% CI lower-bound speedup %% for WIN verdict (default: 2.0)")
+    p_bc.add_argument("--require-win", action="store_true", help="Adoption gate mode: exit 0 on WIN, 3 on TIE, 2 on LOSS")
     p_bc.add_argument("--json", action="store_true")
 
     p_sspan = sub.add_parser(

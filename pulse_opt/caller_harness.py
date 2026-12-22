@@ -70,7 +70,7 @@ def build_caller_checklist(
             f"and handle the remaining < {width_bytes}B tail."
         )
 
-    bench_caller_cmd = 'pulse-opt bench-caller --cmd-old "<old_binary ...>" --cmd-new "<new_binary ...>" --runs 15'
+    bench_caller_cmd = 'pulse-opt bench-caller --cmd-old "<old_binary ...>" --cmd-new "<new_binary ...>" --runs 15 --require-win --min-speedup-pct 2.0'
     cbmc_cmd = (
         f"cbmc {cbmc_harness_rel} --bounds-check --pointer-check --unwinding-assertions"
         if cbmc_harness_rel
