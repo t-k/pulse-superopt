@@ -69,7 +69,45 @@ flowchart TD
 
 ## Measured Results
 
-All numbers below are from formally verified (`Equal (checked+replayed)`) optimizations:
+All numbers below are from formally verified (`Equal (checked+replayed)`) optimizations with original-function LHS IR binding.
+
+### 1. Head-to-Head vs Strong Hand-Written Baselines (`memchr`, `simdutf`, `llama.cpp`, HW CRC32C)
+
+Comparing against `-O3` scalar code measures automatic lifting, **not** beating hand-tuned production libraries. Below are direct Apple M5 Max ABBA/BAAB comparisons against strong hand-written baselines (including **wins, ties, and losses**) — see [`benchmarks/strong_baselines/README.md`](benchmarks/strong_baselines/README.md) for full details and reproduction:
+
+| Workload | Strong Hand-Written Baseline | `pulse-superopt` (F\* LRAT) | Ratio vs Baseline | Verdict |
+|---|---|---|---:|---|
+| **Rust `memchr2` / `memchr3` (4096B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.09x / 1.06x** (`+8.6%` / `+5.6%`) | **WIN** |
+| **Rust `memchr2` / `memchr3` (512B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.03x / 1.03x** (`+2.6%` / `+3.0%`) | **WIN** |
+| **Real `simdutf v9.5.1` ASCII (32B / 512B / 4KB)** | Linked C++ `simdutf::validate_ascii` | F\* LRAT 4-accum 64B NEON + 16B SWAR | **1.25x / 1.20x / 1.03x** | **WIN / WIN / TIE** |
+| **Real `simdutf v9.5.1` UTF-8 (4KB ASCII)** | Linked C++ `simdutf::validate_utf8` | F\* LRAT 4-accum 64B NEON (ASCII path) | **1.14x** (`+14.2%`) | **WIN** |
+| **`llama.cpp` Q8_0 dot (1K / 4K)** | Upstream ARMv8.2 2-way `vdotq_s32` | Z/2^32Z-proved 4-way `vdotq_s32` (`experimental verify-dot-sdot`) | **1.00x / 1.14x** (`+14.5%` @ 4K) | **TIE / WIN** (beats 2-way `sdot` + ring proof) |
+| **CRC32C (4096B / 16KB)** | Hand-written 1-way 64-bit HW `__crc32cd` | GF(2) model-proved 3-way pipelined `__crc32cd` (model proof; C requires `stripe % 8 == 0`, `bytes >= 3*stripe`) | **1.82x / 2.15x** (`+82%` / `+115%`) | **WIN** (beats 1-way HW + GF(2) model proof) |
+| **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **TIE** (full NEON parity) | **TIE** (parity + F\* proof) |
+| **Base64 (4096B)** | `simdutf`-style 64B `vqtbl1q_u8` | F\* LRAT 64B (4x16B) NEON `vqtbl1q_u8` | **1.01x** (`[1.00x, 1.02x]`) | **TIE** (parity + F\* proof) |
+
+### 2. Real Downstream Caller-Confirmed Win (`fireemu-fstar`)
+
+End-to-end workflow (`scan` -> `extract-kernel` -> `suggest` -> `replay` -> `bench-caller --require-win`) on real downstream C-with-PAL code (`fireemu-fstar` `native/base/femu_decimal_scan.h:femu_decimal_end`, Apple M5 Max, LLVM 22 `-O3 -mcpu=apple-m5`, 15 interleaved ABBA/BAAB pairs on opaque runtime buffers):
+
+| Downstream Function | Proof | Kernel Size | Caller Speedup (`bench-caller --require-win`) | Gate |
+|---|---|---:|---:|---|
+| **`fireemu-fstar` `femu_decimal_end`** | F\* LRAT `Equal (checked+replayed)` (16B `first_pos` block) | 96 -> 10 insns (384 B -> 40 B, **-89.6%**) | **+359.70%** (4.60x, 95% CI `[+357.86%, +361.39%]`, `406.2 ms -> 88.3 ms`) | **WIN** (`gate_passed=True`) |
+
+> **Adoption rule**: Always gate adoption with `pulse-opt bench-caller --require-win --min-speedup-pct 2.0`. Even a formally equivalent kernel can regress caller latency on short inputs or when the caller already uses SIMD (e.g., `femu_bytes_has_control` measured `-5.06%` `LOSS`, rejected by `--require-win`).
+
+### 3. Proof Scope & Exit Codes
+
+Every command reports its exact verification scope and never labels a fixed-width block proof as full-length `VERIFIED`:
+
+| Verdict | Exit Code | Meaning |
+|---|---:|---|
+| `VERIFIED` | `0` | Full requested contract proved against original function IR + solver-free replay (`suggest`, `suggest-span` for all `len < 2^63`) |
+| `BLOCK-ONLY` | `3` | Fixed-width block (and optional 2-block property) proved against original function IR; arbitrary-length equivalence is **UNPROVED** (`experimental suggest-span-index`, `suggest-span-transform`, `suggest-span-count`) |
+| `UNPROVED` / `LOSS` | `2` | No candidate proved, counterexample found, or `bench-caller --require-win` measured regression (`LOSS`) |
+| `ERROR` | `4` | Invalid input, compile error, or unsupported signature |
+
+### 4. Kernel & External OSS Lifting Benchmarks (vs `-O3` Scalar)
 
 | Kernel / Workload | Target CPU | Speedup (4KB) | Instructions | Code Size (`code_bytes`) | Proof Class |
 |---|---|---:|---:|---:|---|
@@ -100,26 +138,11 @@ Head-to-head ABBA/BAAB confirmation benchmarks on Apple M5 Max (`clang -O3 -mcpu
 | **`cJSON`** `print_string_ptr` escape count 32B (`6d9f2443`) | `-O3` scalar (`--reduction count`) | NEON `neon32_multi__count_addv` | **+957.87%** (10.58x) | `+845.03%` mixed | 1194 B -> 80 B (-93.3%) |
 | **`cJSON`** `print_string_ptr` first escape 16B (`6d9f2443`) | `-O3` scalar (`--reduction first`) | NEON `multi_cmp_or__first_pos` | **+1446.59%** (15.47x) | `>= 0 B` (`+35.3%` at 0B) | 1020 B -> 56 B (-94.5%) |
 | **`simdjson`** structural+WS mask 16B (`f46c7b0d`) | `-O3` scalar (`--reduction mask`) | NEON `two_nibble_lut__match_mask_shrn` | **+569.83%** (6.70x) | `+666.79%` mixed | 1128 B -> 88 B (-92.2%) |
-| **`yyjson`** `hex_conv_table[256]` 16B (`2dce7471`) | `-O3` 256B table lookup (`suggest-transform`) | NEON `piecewise_affine_default` (`vbslq_u8`) | **+300.80%** (4.01x) | Table-free | 205 B -> 96 B (-53.2%) |
+| **`yyjson`** `hex_conv_table[256]` 16B (`2dce7471`) | `-O3` 256B table lookup (`experimental suggest-transform`) | NEON `piecewise_affine_default` (`vbslq_u8`) | **+300.80%** (4.01x) | Table-free | 205 B -> 96 B (-53.2%) |
 | **`cJSON`** escape count 32B (**Ryzen 9 9950X**) | `-O3 -march=znver5` scalar (`--reduction count`) | AVX-512 `avx512_ymm32__avx512_count_popcnt` | **+1006.68%** (11.07x) | 0.0% drop | 801 B -> 62 B (-92.3%) |
 | **`cJSON`** first escape 16B (**Ryzen 9 9950X**) | `-O3 -march=znver5` scalar (`--reduction first`) | AVX-512 `x86_avx512_multi_mask__avx512_first_pos` | **+686.51%** (7.87x) | 0.0% drop | 893 B -> 62 B (-93.1%) |
-| **`yyjson`** `hex_conv_table[256]` 16B (**Ryzen 9 9950X**) | `-O3 -march=znver5` 256B LUT (`suggest-transform`) | AVX-512 `avx512_xmm16_piecewise_affine_default` | **+373.60%** (4.74x) | Table-free | 187 B -> 107 B (-42.8%) |
-| **`stateful_xor16`** carry-state scan (**Ryzen 9 9950X**) | `-O3 -march=znver5` scalar (`suggest-stateful`) | AVX-512/XMM vectorized XOR reduce | **+327.78%** (4.28x) | 0.0% drop | Scalar -> AVX-512 |
-
-### Head-to-Head vs Strong Hand-Written Baselines (Rust `memchr`, `llama.cpp`, `simdutf`, HW CRC32C)
-
-Comparing against `-O3` scalar code measures automatic lifting, **not** beating hand-tuned production libraries. Below are direct Apple M5 Max ABBA/BAAB comparisons against strong hand-written baselines (including **wins, ties, and losses**) — see [`benchmarks/strong_baselines/README.md`](benchmarks/strong_baselines/README.md) for full details and reproduction:
-
-| Workload | Strong Hand-Written Baseline | `pulse-superopt` (F\* LRAT) | Ratio vs Baseline | Verdict |
-|---|---|---|---:|---|
-| **Rust `memchr2` / `memchr3` (4096B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.09x / 1.06x** (`+8.6%` / `+5.6%`) | **WIN** |
-| **Rust `memchr2` / `memchr3` (512B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.03x / 1.03x** (`+2.6%` / `+3.0%`) | **WIN** |
-| **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **TIE** (full NEON parity) | **TIE** (parity + F\* proof) |
-| **`llama.cpp` Q8_0 dot (1K / 4K)** | Upstream ARMv8.2 2-way `vdotq_s32` | Z/2^32Z-proved 4-way `vdotq_s32` (`verify-dot-sdot`) | **1.00x / 1.14x** (`+14.5%` @ 4K) | **TIE / WIN** (beats 2-way `sdot` + ring proof) |
-| **CRC32C (4096B / 16KB)** | Hand-written 1-way 64-bit HW `__crc32cd` | GF(2) model-proved 3-way pipelined `__crc32cd` (Python GF(2) model proof; C requires `stripe % 8 == 0`, `bytes >= 3*stripe`) | **1.82x / 2.15x** (`+82%` / `+115%`) | **WIN** (beats 1-way HW + GF(2) model proof) |
-| **Real `simdutf v9.5.1` ASCII (32B / 512B / 4KB)** | Linked C++ `simdutf::validate_ascii` | F\* LRAT 4-accum 64B NEON + 16B SWAR | **1.25x / 1.20x / 1.03x** | **WIN / WIN / TIE** |
-| **Real `simdutf v9.5.1` UTF-8 (4KB ASCII)** | Linked C++ `simdutf::validate_utf8` | F\* LRAT 4-accum 64B NEON (ASCII path) | **1.14x** (`+14.2%`) | **WIN** |
-| **Base64 (4096B)** | `simdutf`-style 64B `vqtbl1q_u8` | F\* LRAT 64B (4x16B) NEON `vqtbl1q_u8` | **1.01x** (`[1.00x, 1.02x]`) | **TIE** (parity + F\* proof) |
+| **`yyjson`** `hex_conv_table[256]` 16B (**Ryzen 9 9950X**) | `-O3 -march=znver5` 256B LUT (`experimental suggest-transform`) | AVX-512 `avx512_xmm16_piecewise_affine_default` | **+373.60%** (4.74x) | Table-free | 187 B -> 107 B (-42.8%) |
+| **`stateful_xor16`** carry-state scan (**Ryzen 9 9950X**) | `-O3 -march=znver5` scalar (`experimental suggest-stateful`) | AVX-512/XMM vectorized XOR reduce | **+327.78%** (4.28x) | 0.0% drop | Scalar -> AVX-512 |
 
 ### Scalar `-O3` Lifting Benchmarks (Domain & Compute Kernels)
 
@@ -167,36 +190,35 @@ Depending on which subcommands you use:
 
 ---
 
-## Quick Start
+## Quick Start (Core Workflow: `scan` -> `suggest` -> `bench-caller` -> `replay`)
 
 ```sh
-# 1. Inspect a kernel or check for Backend-Undo against a candidate
-pulse-opt inspect benchmarks/spike/spike_kernels.h \
-  --fn baseline_first_non_ascii16 --use-site ne16
+# 1. Scan a C/C++/Rust repo (Clang AST typing + compile-check + optional --profile)
+pulse-opt scan path/to/repo --top 10 --profile perf.json
 
-# 2. Synthesize & prove optimizations (Apple Silicon or AMD Zen 5 AVX-512)
-pulse-opt suggest benchmarks/spike/spike_kernels.h \
-  --fn baseline_first_non_ascii16 --use-site ne16 --objective pareto --out build/out_u1
+# 2. Extract a 3-param (p, len, start) kernel if needed, then synthesize & F* LRAT prove
+pulse-opt extract-kernel native/base/femu_decimal_scan.h --fn femu_decimal_end \
+  --fixed-width 16 --start-arg 0 --out build/kernel.h
+pulse-opt suggest build/kernel.h --fn femu_decimal_end_blk16 \
+  --reduction first --evidence user-asserted --out build/out_dec
 
-pulse-opt suggest test/fixtures/portable_scalar16.h \
-  --fn portable_any_json_special16 --evidence user-asserted --cpu znver5 --out build/out_z5
+# 3. Confirm real caller-level speedup (adoption gate: exits 0 only on 95% CI WIN > +2%)
+pulse-opt bench-caller --cmd-old "./bench_old" --cmd-new "./bench_new" \
+  --runs 15 --require-win --min-speedup-pct 2.0
 
-# 3. Confirm real hardware speedup (writes independent perf_record.json; supports Linux perf_event_open & --sweep-runs break-even table)
-pulse-opt bench build/out_u1 --confirm --sweep-runs
-pulse-opt emit-suite native/runtime/my_simd.h --all-fns --out verification/pequiv.json
+# 4. Replay the proof bundle in CI without any SAT solver or Clang
+pulse-opt replay --bundle build/out_dec/bundle_00_single_cmp__first_pos
 
-# 4. Replay a proof bundle in CI without any SAT solver or Clang (`replay` isolates child PATH internally)
-pulse-opt replay --bundle build/out_u1/bundle_00_swar_msb__any_swar
-
-# 5. Drop-in verified build wrapper (budget, profile, persistent ProofCache, --cached-only)
-pulse-opt build --budget 10s --profile perf.txt --cpu znver5 --objective size -- \
-  clang -O3 -march=znver5 app.c -o app
-pulse-opt build --cached-only --require-proof -- \
-  clang -O3 -march=znver5 app.c -o app
-
-# 6. Auto-vectorize arbitrary-length early-exit loops (proved for all len < 2^63)
+# 5. Auto-vectorize arbitrary-length early-exit loops (proved for all len < 2^63)
 pulse-opt suggest-span my_loops.h --fn scalar_is_pure_ascii --out build/out_span
 pulse-opt replay-span --bundle build/out_span/span_bundle_00_swar_msb__any_swar
+
+# 6. Drop-in verified build wrapper (budget, profile, persistent ProofCache, --cached-only)
+pulse-opt build --budget 10s --profile perf.txt --cpu znver5 --objective size -- \
+  clang -O3 -march=znver5 app.c -o app
+```
+
+Specialized & experimental subcommands (`supercode`, `k2-*`, `cegis`, `egraph`, `suggest-span-index`, `suggest-span-transform`, `suggest-span-count`, `verify-crc32c-3way`, `verify-dot-sdot`, etc.) are grouped under `pulse-opt experimental <subcmd>` (run `pulse-opt experimental --help` for the full list; top-level aliases remain deprecated in v2.6.0).
 
 # 7. Cross-project K2 knowledge transfer (every match re-proved by F* LRAT)
 pulse-opt k2-learn build/out_u1 --store build/k2.json

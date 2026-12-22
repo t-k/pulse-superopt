@@ -2570,12 +2570,76 @@ def cmd_verify_dot_sdot(args: argparse.Namespace) -> int:
     return 0 if res.verified else 1
 
 
+CORE_COMMANDS = frozenset(
+    {
+        "scan",
+        "suggest",
+        "suggest-span",
+        "bench",
+        "bench-caller",
+        "replay",
+        "replay-span",
+        "build",
+        "inspect",
+        "extract-kernel",
+        "doctor",
+        "setup-checkers",
+        "experimental",
+    }
+)
+
+EXPERIMENTAL_COMMANDS = frozenset(
+    {
+        "k2-learn",
+        "k2-prove-rule",
+        "egraph",
+        "cegis",
+        "emit-suite",
+        "emit-kernel",
+        "refine",
+        "suggest-transform",
+        "reprove",
+        "multiversion",
+        "prove-mutant",
+        "suggest-span-index",
+        "suggest-span-transform",
+        "suggest-span-count",
+        "suggest-stateful",
+        "ternlog",
+        "narrow-div",
+        "tv-validate",
+        "guarded-opt",
+        "fuse-scans",
+        "maintain",
+        "suggest-rust",
+        "verify-asm",
+        "supercode",
+        "compute-verify",
+        "emit-llvm-manifest",
+        "verify-crc32c-3way",
+        "verify-dot-sdot",
+    }
+)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="pulse-opt", description="Formally verified targeted superoptimizer")
+    parser = argparse.ArgumentParser(
+        prog="pulse-opt",
+        description="Formally verified targeted superoptimizer (core workflow: scan -> suggest -> bench-caller -> replay)",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    p_exp = sub.add_parser(
+        "experimental",
+        help="Experimental & specialized commands (supercode, k2-*, cegis, span-index/transform/count, verify-crc32c-3way, verify-dot-sdot, ...)",
+    )
+    exp_sub = p_exp.add_subparsers(dest="exp_cmd", required=True)
 
-    p_ins = sub.add_parser("inspect", help="Inspect kernel IR, asm features, and optional Backend-Undo comparison")
+    def _add_cmd(name: str, *, help: str | None = None) -> argparse.ArgumentParser:
+        target = sub if name in CORE_COMMANDS else exp_sub
+        return target.add_parser(name, help=help)
+
+    p_ins = _add_cmd("inspect", help="Inspect kernel IR, asm features, and optional Backend-Undo comparison")
     p_ins.add_argument("source", help="Path to C source or header containing the kernel")
     p_ins.add_argument("--fn", required=True, help="Target function name")
     p_ins.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
@@ -2587,7 +2651,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ins.add_argument("--rhs-use-site", default=None, choices=sorted(USE_SITE_EXPRESSIONS))
     p_ins.add_argument("--json", action="store_true")
 
-    p_sug = sub.add_parser(
+    p_sug = _add_cmd(
         "suggest",
         help="Synthesize, filter, and formally prove candidate optimizations (executes trusted local probe binary)",
     )
@@ -2623,7 +2687,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sug.add_argument("--force", action="store_true", help="Overwrite existing --out directory")
     p_sug.add_argument("--json", action="store_true")
 
-    p_rep = sub.add_parser("replay", help="Replay a pequiv-bundle-v1 proof bundle without any SAT solver")
+    p_rep = _add_cmd("replay", help="Replay a pequiv-bundle-v1 proof bundle without any SAT solver")
     p_rep.add_argument("--bundle", required=True)
     p_rep.add_argument("--pin-checker", action="store_true", help="Strictly require exact checker binary SHA-256 match")
     p_rep.add_argument("--source", default=None, help="Optional current C source/header to verify against bundle IR (detects source drift)")
@@ -2639,11 +2703,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rep.add_argument("--cpu", default=None)
     p_rep.add_argument("--json", action="store_true")
 
-    p_doc = sub.add_parser("doctor", help="Inspect resolved clang, llvm-objdump, PulseEquiv, cadical, and z3 paths/versions")
+    p_doc = _add_cmd("doctor", help="Inspect resolved clang, llvm-objdump, PulseEquiv, cadical, and z3 paths/versions")
     p_doc.add_argument("--cpu", default=None)
     p_doc.add_argument("--json", action="store_true")
 
-    p_bc = sub.add_parser("bench-caller", help="Interleaved ABBA/BAAB end-to-end caller benchmark & adoption gate")
+    p_bc = _add_cmd("bench-caller", help="Interleaved ABBA/BAAB end-to-end caller benchmark & adoption gate")
     p_bc.add_argument("--cmd-old", required=True, help="Baseline command string")
     p_bc.add_argument("--cmd-new", required=True, help="Candidate command string")
     p_bc.add_argument("--runs", type=int, default=12, help="Number of paired ABBA/BAAB runs (default: 12)")
@@ -2651,7 +2715,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bc.add_argument("--require-win", action="store_true", help="Adoption gate mode: exit 0 on WIN, 3 on TIE, 2 on LOSS")
     p_bc.add_argument("--json", action="store_true")
 
-    p_sspan = sub.add_parser(
+    p_sspan = _add_cmd(
         "suggest-span",
         help="Automatically SIMD-vectorize an arbitrary-length early-exit loop with F* Span induction proof",
     )
@@ -2667,15 +2731,15 @@ def main(argv: list[str] | None = None) -> int:
     p_sspan.add_argument("--force", action="store_true")
     p_sspan.add_argument("--json", action="store_true")
 
-    p_rspan = sub.add_parser("replay-span", help="Replay a pequiv-span-bundle-v1 without any SAT solver")
+    p_rspan = _add_cmd("replay-span", help="Replay a pequiv-span-bundle-v1 without any SAT solver")
     p_rspan.add_argument("--bundle", required=True)
 
-    p_k2 = sub.add_parser("k2-learn", help="Extract generalized K2 rules from verified suggest output")
+    p_k2 = _add_cmd("k2-learn", help="Extract generalized K2 rules from verified suggest output")
     p_k2.add_argument("dir", help="suggest output directory or result.json")
     p_k2.add_argument("--store", required=True, help="Path to K2 rule store JSON")
     p_k2.add_argument("--json", action="store_true")
 
-    p_k2p = sub.add_parser(
+    p_k2p = _add_cmd(
         "k2-prove-rule",
         help="Prove a (possibly PGS-precondition-guarded) rewrite rule via F* LRAT and store in K2 store",
     )
@@ -2690,7 +2754,7 @@ def main(argv: list[str] | None = None) -> int:
     p_k2p.add_argument("--cpu", default=None)
     p_k2p.add_argument("--json", action="store_true")
 
-    p_eg = sub.add_parser("egraph", help="Simplify bitwise/hash expression via E-Graph and prove with F* LRAT")
+    p_eg = _add_cmd("egraph", help="Simplify bitwise/hash expression via E-Graph and prove with F* LRAT")
     p_eg.add_argument("--expr", required=True, help="Bitwise expression (e.g. '((x | y) - (x & y))')")
     p_eg.add_argument("--width", type=int, default=32, choices=[32, 64])
     p_eg.add_argument("--max-iters", type=int, default=8)
@@ -2701,7 +2765,7 @@ def main(argv: list[str] | None = None) -> int:
     p_eg.add_argument("--force", action="store_true", help="Overwrite existing --out directory")
     p_eg.add_argument("--json", action="store_true")
 
-    p_cg = sub.add_parser("cegis", help="Run CEGIS loop with an external/LLM candidate generator gated by F* LRAT")
+    p_cg = _add_cmd("cegis", help="Run CEGIS loop with an external/LLM candidate generator gated by F* LRAT")
     p_cg.add_argument("--expr", required=True, help="Reference uint32/uint64 bitwise expression")
     p_cg.add_argument("--params", required=True, help="Comma-separated parameter names (e.g. 'a,b,c')")
     p_cg.add_argument("--width", type=int, default=32, choices=[32, 64])
@@ -2713,7 +2777,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cg.add_argument("--force", action="store_true", help="Overwrite existing --out directory")
     p_cg.add_argument("--json", action="store_true")
 
-    p_bnc = sub.add_parser("bench", help="Run independent hardware confirmation benchmarks for suggest output")
+    p_bnc = _add_cmd("bench", help="Run independent hardware confirmation benchmarks for suggest output")
     p_bnc.add_argument("dir", help="Output directory produced by `pulse-opt suggest --out`")
     p_bnc.add_argument("--confirm", action="store_true", help="Run full confirmation protocol (35+ blocks)")
     p_bnc.add_argument("--blocks", type=int, default=35)
@@ -2728,7 +2792,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bnc.add_argument("--cpu", default=None)
     p_bnc.add_argument("--json", action="store_true")
 
-    p_es = sub.add_parser(
+    p_es = _add_cmd(
         "emit-suite",
         help="Generate declarative pequiv-suite.py JSON config (neon=scalar, sse2=scalar, neon=sse2) from a multi-backend C header",
     )
@@ -2747,7 +2811,7 @@ def main(argv: list[str] | None = None) -> int:
     p_es.add_argument("--force", action="store_true")
     p_es.add_argument("--json", action="store_true")
 
-    p_ek = sub.add_parser(
+    p_ek = _add_cmd(
         "extract-kernel",
         help="Extract a C function and its same-file helpers into a PAL-stripped standalone header",
     )
@@ -2760,7 +2824,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ek.add_argument("--force", action="store_true")
     p_ek.add_argument("--json", action="store_true")
 
-    p_emk = sub.add_parser(
+    p_emk = _add_cmd(
         "emit-kernel",
         help="Synthesize & F* LRAT prove both ARM64 NEON and x86-64 SSE2/AVX2 variants into a multi-backend header (+ optional pequiv.json merge)",
     )
@@ -2782,7 +2846,7 @@ def main(argv: list[str] | None = None) -> int:
     p_emk.add_argument("--force", action="store_true")
     p_emk.add_argument("--json", action="store_true")
 
-    p_bld = sub.add_parser(
+    p_bld = _add_cmd(
         "build",
         help="Drop-in verified superoptimization build wrapper (--budget, --cached-only, --profile, --cpu, --objective)",
     )
@@ -2823,7 +2887,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--json", action="store_true")
     p_bld.add_argument("compiler_cmd", nargs=argparse.REMAINDER, help="Wrapped compiler command after '--'")
 
-    p_r1 = sub.add_parser(
+    p_r1 = _add_cmd(
         "refine",
         help="Prove R1 directional refinement (PEquiv.Refine.fst: UB/poison/concrete) via QF_BV miter",
     )
@@ -2834,7 +2898,7 @@ def main(argv: list[str] | None = None) -> int:
     p_r1.add_argument("--force", action="store_true")
     p_r1.add_argument("--json", action="store_true")
 
-    p_xf = sub.add_parser(
+    p_xf = _add_cmd(
         "suggest-transform",
         help="Synthesize & prove SIMD output-buffer transforms (contract: disjoint `restrict` in/out, 16B-aligned out)",
     )
@@ -2847,7 +2911,7 @@ def main(argv: list[str] | None = None) -> int:
     p_xf.add_argument("--force", action="store_true")
     p_xf.add_argument("--json", action="store_true")
 
-    p_sc = sub.add_parser(
+    p_sc = _add_cmd(
         "setup-checkers",
         help="Download & SHA-256 verify pinned PulseEquiv verifier binaries into local cache",
     )
@@ -2859,7 +2923,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sc.add_argument("--allow-partial", action="store_true", help="Exit 0 even if pair-checker/span-checker are missing from archive")
     p_sc.add_argument("--json", action="store_true")
 
-    p_rp = sub.add_parser(
+    p_rp = _add_cmd(
         "reprove",
         help="Re-prove an existing proof bundle under the current checker without re-searching",
     )
@@ -2869,7 +2933,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rp.add_argument("--force", action="store_true")
     p_rp.add_argument("--json", action="store_true")
 
-    p_mv = sub.add_parser(
+    p_mv = _add_cmd(
         "multiversion",
         help="Synthesize & F* LRAT-prove multi-ISA clones (SSE2/AVX2/AVX-512) with portable runtime dispatcher",
     )
@@ -2883,7 +2947,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mv.add_argument("--force", action="store_true")
     p_mv.add_argument("--json", action="store_true")
 
-    p_pm = sub.add_parser(
+    p_pm = _add_cmd(
         "prove-mutant",
         help="Prove TMT-C mutant equivalence via F* LRAT or extract minimal counterexample for targeted-fuzzing",
     )
@@ -2897,7 +2961,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pm.add_argument("--force", action="store_true")
     p_pm.add_argument("--json", action="store_true")
 
-    p_si = sub.add_parser(
+    p_si = _add_cmd(
         "suggest-span-index",
         help="Synthesize arbitrary-length `size_t fn(const uint8_t *p, size_t len)` index scan with F* LRAT block proof",
     )
@@ -2910,7 +2974,7 @@ def main(argv: list[str] | None = None) -> int:
     p_si.add_argument("--force", action="store_true")
     p_si.add_argument("--json", action="store_true")
 
-    p_st = sub.add_parser(
+    p_st = _add_cmd(
         "suggest-span-transform",
         help="Synthesize arbitrary-length `void fn(const uint8_t *in, uint8_t *out, size_t len)` transform with F* LRAT block proof",
     )
@@ -2923,7 +2987,7 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--force", action="store_true")
     p_st.add_argument("--json", action="store_true")
 
-    p_tl = sub.add_parser(
+    p_tl = _add_cmd(
         "ternlog",
         help="Synthesize 3-input Boolean expression to Zen 5 vpternlogd imm8 and F* LRAT-proved NEON vbsl/xor3",
     )
@@ -2934,7 +2998,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tl.add_argument("--force", action="store_true")
     p_tl.add_argument("--json", action="store_true")
 
-    p_nd = sub.add_parser(
+    p_nd = _add_cmd(
         "narrow-div",
         help="Synthesize & F* LRAT-prove narrow-domain unsigned division `x / D => (x * M) >> S` under `x <= max_val`",
     )
@@ -2945,7 +3009,7 @@ def main(argv: list[str] | None = None) -> int:
     p_nd.add_argument("--force", action="store_true")
     p_nd.add_argument("--json", action="store_true")
 
-    p_tv = sub.add_parser(
+    p_tv = _add_cmd(
         "tv-validate",
         help="Final-artifact Translation Validation comparing original vs patched TU IR under exact compiler flags",
     )
@@ -2961,7 +3025,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tv.add_argument("--force", action="store_true")
     p_tv.add_argument("--json", action="store_true")
 
-    p_go = sub.add_parser(
+    p_go = _add_cmd(
         "guarded-opt",
         help="Synthesize & unconditionally F* LRAT-prove runtime-guarded fast path `if (guard) fast else orig`",
     )
@@ -2978,7 +3042,7 @@ def main(argv: list[str] | None = None) -> int:
     p_go.add_argument("--force", action="store_true")
     p_go.add_argument("--json", action="store_true")
 
-    p_fs = sub.add_parser(
+    p_fs = _add_cmd(
         "fuse-scans",
         help="Fuse 2..4 read-only byte-scan predicates into a single-pass SIMD kernel with F* LRAT projection proofs",
     )
@@ -2994,7 +3058,7 @@ def main(argv: list[str] | None = None) -> int:
     p_fs.add_argument("--force", action="store_true")
     p_fs.add_argument("--json", action="store_true")
 
-    p_scnt = sub.add_parser(
+    p_scnt = _add_cmd(
         "suggest-span-count",
         help="Synthesize arbitrary-length SIMD byte-class count loop with F* LRAT block + 2-block additivity proofs (executes trusted local probe binary)",
     )
@@ -3013,7 +3077,7 @@ def main(argv: list[str] | None = None) -> int:
     p_scnt.add_argument("--force", action="store_true")
     p_scnt.add_argument("--json", action="store_true")
 
-    p_stf = sub.add_parser(
+    p_stf = _add_cmd(
         "suggest-stateful",
         help="Synthesize 16B stateful carry-in/carry-out SIMD block scan with F* LRAT 16B + 32B state+carry composition proofs (executes trusted local probe binary)",
     )
@@ -3025,7 +3089,7 @@ def main(argv: list[str] | None = None) -> int:
     p_stf.add_argument("--force", action="store_true")
     p_stf.add_argument("--json", action="store_true")
 
-    p_mt = sub.add_parser(
+    p_mt = _add_cmd(
         "maintain",
         help="Audit persistent ProofCache against current compiler/checker (KEEP / REPROVE / RETIRE / RESEARCH / INVALID)",
     )
@@ -3036,7 +3100,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mt.add_argument("--cpu", default=None)
     p_mt.add_argument("--json", action="store_true")
 
-    p_scan = sub.add_parser(
+    p_scan = _add_cmd(
         "scan",
         help="Scan a C/C++/Rust repository with Clang AST typing + compile-check for actionable byte-scan loops",
     )
@@ -3050,7 +3114,7 @@ def main(argv: list[str] | None = None) -> int:
     p_scan.add_argument("--no-compile-check", action="store_true", help="Skip Clang compile+link verification of suggested candidates")
     p_scan.add_argument("--json", action="store_true")
 
-    p_rs = sub.add_parser(
+    p_rs = _add_cmd(
         "suggest-rust",
         help="Synthesize & F* LRAT prove Rust byte-scan kernels via rustc --emit=llvm-ir (executes trusted local probe binary)",
     )
@@ -3064,7 +3128,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rs.add_argument("--force", action="store_true")
     p_rs.add_argument("--json", action="store_true")
 
-    p_va = sub.add_parser(
+    p_va = _add_cmd(
         "verify-asm",
         help="Verify emitted AArch64 machine code against probed byte-class spec via Z3 QF_BV (executes trusted local probe binary)",
     )
@@ -3078,7 +3142,7 @@ def main(argv: list[str] | None = None) -> int:
     p_va.add_argument("--cpu", default=None)
     p_va.add_argument("--json", action="store_true")
 
-    p_sc = sub.add_parser(
+    p_sc = _add_cmd(
         "supercode",
         help="Verified SuperCoder: untrusted stochastic MCMC + pluggable LLM bitvector search gated by F* LRAT",
     )
@@ -3097,7 +3161,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sc.add_argument("--force", action="store_true")
     p_sc.add_argument("--json", action="store_true")
 
-    p_cv = sub.add_parser(
+    p_cv = _add_cmd(
         "compute-verify",
         help="F* LRAT prove + solver-free replay built-in compute kernels (varint, bitpack, delta, Q4_0/Q4_K/Q8_0, CRC32C, xxHash, ChaCha20, SipHash)",
     )
@@ -3108,7 +3172,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cv.add_argument("--out", default=None, help="Optional directory to emit verified proof bundles")
     p_cv.add_argument("--json", action="store_true")
 
-    p_elm = sub.add_parser(
+    p_elm = _add_cmd(
         "emit-llvm-manifest",
         help="Verify proof bundle + LHS binding and emit a fail-closed LLVM 22 PassPlugin manifest",
     )
@@ -3124,7 +3188,7 @@ def main(argv: list[str] | None = None) -> int:
     p_elm.add_argument("--cpu", default=None)
     p_elm.add_argument("--json", action="store_true")
 
-    p_gf2 = sub.add_parser(
+    p_gf2 = _add_cmd(
         "verify-crc32c-3way",
         help="Prove 3-way pipelined CRC32C equivalence via GF(2) affine normal form (and optionally emit ARM64 C)",
     )
@@ -3133,7 +3197,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gf2.add_argument("--emit-c", default=None, help="Optional path to write proved ARM64 3-way __crc32cd C kernel")
     p_gf2.add_argument("--json", action="store_true")
 
-    p_dot = sub.add_parser(
+    p_dot = _add_cmd(
         "verify-dot-sdot",
         help="Prove ARM64 SDOT (vdotq_s32) Q8_0 int8 dot product via Z/2^32Z polynomial normal form",
     )
@@ -3144,87 +3208,65 @@ def main(argv: list[str] | None = None) -> int:
     p_dot.add_argument("--emit-c", default=None, help="Optional path to write proved ARM64 4-way vdotq_s32 C kernel")
     p_dot.add_argument("--json", action="store_true")
 
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in EXPERIMENTAL_COMMANDS:
+        moved = raw_argv[0]
+        print(
+            f"note: '{moved}' has moved to 'pulse-opt experimental {moved}' (top-level alias deprecated in v2.6.0)",
+            file=sys.stderr,
+        )
+        raw_argv = ["experimental", *raw_argv]
+
+    args = parser.parse_args(raw_argv)
+    eff_cmd = args.exp_cmd if args.cmd == "experimental" else args.cmd
+    dispatch = {
+        "inspect": cmd_inspect,
+        "suggest": cmd_suggest,
+        "suggest-transform": cmd_suggest_transform,
+        "suggest-span": cmd_suggest_span,
+        "suggest-span-index": cmd_suggest_span_index,
+        "suggest-span-transform": cmd_suggest_span_transform,
+        "suggest-span-count": cmd_suggest_span_count,
+        "suggest-stateful": cmd_suggest_stateful,
+        "replay": cmd_replay,
+        "replay-span": cmd_replay_span,
+        "k2-learn": cmd_k2_learn,
+        "k2-prove-rule": cmd_k2_prove_rule,
+        "egraph": cmd_egraph,
+        "cegis": cmd_cegis,
+        "bench": cmd_bench,
+        "emit-suite": cmd_emit_suite,
+        "extract-kernel": cmd_extract_kernel,
+        "emit-kernel": cmd_emit_kernel,
+        "bench-caller": cmd_bench_caller,
+        "build": cmd_build,
+        "refine": cmd_refine,
+        "setup-checkers": cmd_setup_checkers,
+        "doctor": cmd_doctor,
+        "reprove": cmd_reprove,
+        "multiversion": cmd_multiversion,
+        "prove-mutant": cmd_prove_mutant,
+        "ternlog": cmd_ternlog,
+        "narrow-div": cmd_narrow_div,
+        "tv-validate": cmd_tv_validate,
+        "guarded-opt": cmd_guarded_opt,
+        "fuse-scans": cmd_fuse_scans,
+        "maintain": cmd_maintain,
+        "scan": cmd_scan,
+        "suggest-rust": cmd_suggest_rust,
+        "verify-asm": cmd_verify_asm,
+        "supercode": cmd_supercode,
+        "compute-verify": cmd_compute_verify,
+        "emit-llvm-manifest": cmd_emit_llvm_manifest,
+        "verify-crc32c-3way": cmd_verify_crc32c_3way,
+        "verify-dot-sdot": cmd_verify_dot_sdot,
+    }
     try:
-        if args.cmd == "inspect":
-            return cmd_inspect(args)
-        if args.cmd == "suggest":
-            return cmd_suggest(args)
-        if args.cmd == "suggest-transform":
-            return cmd_suggest_transform(args)
-        if args.cmd == "suggest-span":
-            return cmd_suggest_span(args)
-        if args.cmd == "suggest-span-index":
-            return cmd_suggest_span_index(args)
-        if args.cmd == "suggest-span-transform":
-            return cmd_suggest_span_transform(args)
-        if args.cmd == "suggest-span-count":
-            return cmd_suggest_span_count(args)
-        if args.cmd == "suggest-stateful":
-            return cmd_suggest_stateful(args)
-        if args.cmd == "replay-span":
-            return cmd_replay_span(args)
-        if args.cmd == "k2-learn":
-            return cmd_k2_learn(args)
-        if args.cmd == "k2-prove-rule":
-            return cmd_k2_prove_rule(args)
-        if args.cmd == "egraph":
-            return cmd_egraph(args)
-        if args.cmd == "cegis":
-            return cmd_cegis(args)
-        if args.cmd == "bench":
-            return cmd_bench(args)
-        if args.cmd == "emit-suite":
-            return cmd_emit_suite(args)
-        if args.cmd == "extract-kernel":
-            return cmd_extract_kernel(args)
-        if args.cmd == "emit-kernel":
-            return cmd_emit_kernel(args)
-        if args.cmd == "bench-caller":
-            return cmd_bench_caller(args)
-        if args.cmd == "build":
-            return cmd_build(args)
-        if args.cmd == "refine":
-            return cmd_refine(args)
-        if args.cmd == "setup-checkers":
-            return cmd_setup_checkers(args)
-        if args.cmd == "doctor":
-            return cmd_doctor(args)
-        if args.cmd == "reprove":
-            return cmd_reprove(args)
-        if args.cmd == "multiversion":
-            return cmd_multiversion(args)
-        if args.cmd == "prove-mutant":
-            return cmd_prove_mutant(args)
-        if args.cmd == "ternlog":
-            return cmd_ternlog(args)
-        if args.cmd == "narrow-div":
-            return cmd_narrow_div(args)
-        if args.cmd == "tv-validate":
-            return cmd_tv_validate(args)
-        if args.cmd == "guarded-opt":
-            return cmd_guarded_opt(args)
-        if args.cmd == "fuse-scans":
-            return cmd_fuse_scans(args)
-        if args.cmd == "maintain":
-            return cmd_maintain(args)
-        if args.cmd == "scan":
-            return cmd_scan(args)
-        if args.cmd == "suggest-rust":
-            return cmd_suggest_rust(args)
-        if args.cmd == "verify-asm":
-            return cmd_verify_asm(args)
-        if args.cmd == "supercode":
-            return cmd_supercode(args)
-        if args.cmd == "compute-verify":
-            return cmd_compute_verify(args)
-        if args.cmd == "emit-llvm-manifest":
-            return cmd_emit_llvm_manifest(args)
-        if args.cmd == "verify-crc32c-3way":
-            return cmd_verify_crc32c_3way(args)
-        if args.cmd == "verify-dot-sdot":
-            return cmd_verify_dot_sdot(args)
-        return cmd_replay(args)
+        handler = dispatch.get(eff_cmd)
+        if handler is None:
+            print(f"error: unknown command {eff_cmd!r}", file=sys.stderr)
+            return 4
+        return handler(args)
     except (ToolchainError, WrapperInlineError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
