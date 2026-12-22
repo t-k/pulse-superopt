@@ -86,6 +86,7 @@ test: doctor verify-formal
 	$(PYTHON) test/test_v21_evidence.py
 	$(PYTHON) test/test_audit_soundness.py
 	$(PYTHON) test/test_span_soundness.py
+	$(PYTHON) test/test_scan_ast.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

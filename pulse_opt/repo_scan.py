@@ -12,12 +12,16 @@ import os
 import re
 import shlex
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
+import tempfile
 
-from .build_driver import _mask_c_comments_and_strings
+from .build_driver import _mask_c_comments_and_strings, parse_profile
+from .cegis_plug import _run_bounded
+from .toolchain import Toolchain, load_toolchain
 
-SCAN_SCHEMA = "popt-scan-v1"
+SCAN_SCHEMA = "popt-scan-v2"
 MAX_SCAN_FILE_BYTES = 1024 * 1024  # 1 MiB safety limit for static scanning
 
 DEFAULT_EXCLUDE_DIRS = frozenset(
@@ -85,6 +89,9 @@ class ScanFinding:
     recommended_cmd: str
     extraction_needed: bool = False
     note: str = ""
+    compile_verified: bool = False
+    profile_pct: float | None = None
+    signature_kind: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -767,11 +774,24 @@ def _analyze_c_file(
 
         # Build concrete recommended argv & safely quoted shell command
         cli_path = _safe_cli_path(rel_path)
-        param_count = len([p for p in params.split(",") if p.strip() and p.strip() != "void"])
+        param_list = [p.strip() for p in params.split(",") if p.strip() and p.strip() != "void"]
+        param_count = len(param_list)
+        int_param_count = sum(
+            1
+            for p in param_list
+            if "*" not in p
+            and "[" not in p
+            and re.search(r"\b(?:size_t|ssize_t|ptrdiff_t|uint(?:32|64)_t|int(?:32|64)_t|unsigned|int)\b", p)
+        )
+        is_three_param_start = (
+            not has_out_ptr and len(all_byte_ptrs) == 1 and param_count == 3 and int_param_count == 2
+        )
         extraction_needed = False
         notes: list[str] = []
+        sig_kind = ""
         if has_out_ptr and has_len_param:
             argv = ["pulse-opt", "suggest-span-transform", cli_path, "--fn", fn_name, "--bytes", "16"]
+            sig_kind = "span_transform"
             if param_count != 3:
                 extraction_needed = True
                 notes.append(f"signature has {param_count} params (expected 3: in, out, len); extract to standalone kernel")
@@ -780,26 +800,48 @@ def _analyze_c_file(
                 notes.append("function returns non-void value while suggest-span-transform generates void; extract pure transform kernel")
         elif has_out_ptr:
             argv = ["pulse-opt", "suggest-transform", cli_path, "--fn", fn_name, "--bytes", "16"]
+            sig_kind = "fixed_transform"
             if param_count != 2:
                 extraction_needed = True
                 notes.append(f"signature has {param_count} params (expected 2: in, out); extract to standalone kernel")
             if not is_void_ret:
                 extraction_needed = True
                 notes.append("function returns non-void value while suggest-transform generates void; extract pure transform kernel")
+        elif is_three_param_start:
+            sig_kind = "span_start_offset"
+            signals.append("three_param_start_offset")
+            argv = [
+                "pulse-opt",
+                "extract-kernel",
+                cli_path,
+                "--fn",
+                fn_name,
+                "--fixed-width",
+                "16",
+                "--start-arg",
+                "0",
+                "--out",
+                "build/popt_kernel.h",
+            ]
         elif has_len_param:
             if is_bool_ret:
                 argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
+                sig_kind = "span_bool"
             elif is_count and not is_memchr_multi and not returns_idx:
                 argv = ["pulse-opt", "suggest-span-count", cli_path, "--fn", fn_name, "--bytes", "16"]
+                sig_kind = "span_count"
             elif returns_idx or is_memchr_multi:
                 argv = ["pulse-opt", "suggest-span-index", cli_path, "--fn", fn_name, "--bytes", "16"]
+                sig_kind = "span_index"
             else:
                 argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
+                sig_kind = "span_bool"
             if param_count != 2:
                 extraction_needed = True
                 notes.append(f"signature has {param_count} params (expected 2: p, len); extract to standalone kernel")
         else:
             red = "first" if (returns_idx or is_memchr_multi) else "auto"
+            sig_kind = "fixed_scan"
             argv = [
                 "pulse-opt",
                 "suggest",
@@ -818,8 +860,9 @@ def _analyze_c_file(
                 extraction_needed = True
                 notes.append(f"signature has {param_count} params (expected 1: p); extract to standalone kernel")
 
-        for inc in include_dirs or []:
-            argv.extend(["-I", inc])
+        if sig_kind != "span_start_offset":
+            for inc in include_dirs or []:
+                argv.extend(["-I", inc])
         if path.suffix.lower() == ".c":
             notes.append("if TU links external symbols, extract kernel into a self-contained header before running")
         if extraction_needed:
@@ -839,9 +882,410 @@ def _analyze_c_file(
                 recommended_cmd=shlex.join(argv),
                 extraction_needed=extraction_needed,
                 note="; ".join(notes),
+                signature_kind=sig_kind,
             )
         )
     return findings
+
+
+def _ast_type_str(node: dict) -> str:
+    t = node.get("type")
+    if not isinstance(t, dict):
+        return ""
+    return str(t.get("desugaredQualType") or t.get("qualType") or "")
+
+
+def _ast_is_byte_ptr_type(ty: str) -> tuple[bool, bool]:
+    """Return (is_byte_ptr, is_writable_byte_ptr) from a Clang desugared qualType string."""
+    s = " ".join(ty.split())
+    if "**" in s or ")(" in s:
+        return False, False
+    m = re.match(r"^(const\s+)?(?:unsigned\s+char|signed\s+char|char|uint8_t)\s*(const\s+)?\*(?:\s*(?:const|restrict|__restrict|__restrict__))*$", s)
+    if not m:
+        return False, False
+    is_const_pointee = bool(m.group(1) or m.group(2))
+    return True, (not is_const_pointee)
+
+
+def _ast_is_int_len_type(ty: str) -> bool:
+    s = " ".join(ty.split())
+    if "*" in s or "[" in s:
+        return False
+    return s in {
+        "unsigned long",
+        "unsigned long long",
+        "long",
+        "long long",
+        "unsigned int",
+        "int",
+        "size_t",
+        "ssize_t",
+        "ptrdiff_t",
+        "uint32_t",
+        "uint64_t",
+        "int32_t",
+        "int64_t",
+    }
+
+
+def _ast_ret_kind(fn_ty: str) -> str:
+    """Classify Clang FunctionProtoType return type into 'void' | 'bool' | 'int' | 'other'."""
+    head = fn_ty.split("(", 1)[0].strip()
+    if head == "void":
+        return "void"
+    if head in ("bool", "_Bool"):
+        return "bool"
+    if _ast_is_int_len_type(head) or head in ("unsigned char", "signed char", "char", "uint8_t", "uint16_t", "int16_t"):
+        return "int"
+    return "other"
+
+
+def _analyze_c_file_ast(
+    path: Path,
+    rel_path: str,
+    tc: Toolchain,
+    *,
+    base_dir: Path,
+    include_dirs: list[str] | None = None,
+    raw_text: str | None = None,
+    timeout: int = 5,
+) -> tuple[list[ScanFinding] | None, str | None]:
+    """Parse C/C++ file with Clang JSON AST to classify exact function signatures.
+
+    Returns `(findings, None)` on AST success, or `(None, reason)` if Clang AST dump fails.
+    """
+    if raw_text is None:
+        try:
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return None, str(exc)
+
+    src_resolved = path.resolve()
+    is_cpp = path.suffix.lower() in (".cc", ".cpp", ".hpp")
+    cmd = [str(tc.clang)]
+    if tc.sdk_path:
+        cmd.extend(["-isysroot", tc.sdk_path])
+    cmd.extend(["-x", "c++" if is_cpp else "c", "-std=c++17" if is_cpp else "-std=c11"])
+    cmd.append(f"-I{src_resolved.parent}")
+    for inc in include_dirs or []:
+        inc_p = (base_dir / inc).resolve() if not Path(inc).is_absolute() else Path(inc)
+        cmd.append(f"-I{inc_p}")
+    cmd.extend(["-Xclang", "-ast-dump=json", "-fsyntax-only", str(src_resolved)])
+    res = _run_bounded(cmd, timeout=timeout)
+    if res.timed_out or res.returncode != 0 or not res.stdout.strip():
+        err = "ast_timeout" if res.timed_out else ((res.stderr or "").strip().splitlines()[:1] or ["ast_failed"])[0]
+        return None, err
+
+    try:
+        ast = json.loads(res.stdout)
+    except ValueError as exc:
+        return None, f"ast_json_error: {exc}"
+
+    raw_bytes = raw_text.encode("utf-8", errors="replace")
+    masked = _mask_c_comments_and_strings(raw_text)
+    findings: list[ScanFinding] = []
+    cur_file: str | None = None
+
+    for node in ast.get("inner", []):
+        if not isinstance(node, dict):
+            continue
+        loc = node.get("loc")
+        if isinstance(loc, dict) and isinstance(loc.get("file"), str):
+            f_str = loc["file"]
+            cur_file = str(Path(f_str).resolve()) if Path(f_str).exists() else f_str
+        rng = node.get("range")
+        if isinstance(rng, dict) and isinstance(rng.get("begin"), dict) and isinstance(rng["begin"].get("file"), str):
+            f_str = rng["begin"]["file"]
+            cur_file = str(Path(f_str).resolve()) if Path(f_str).exists() else f_str
+
+        if node.get("kind") != "FunctionDecl":
+            continue
+        if cur_file != str(src_resolved):
+            continue
+        fn_name = str(node.get("name") or "")
+        if not fn_name or fn_name == "main":
+            continue
+        inner = node.get("inner") or []
+        body_node = next((c for c in inner if isinstance(c, dict) and c.get("kind") == "CompoundStmt"), None)
+        if body_node is None:
+            continue
+
+        params_nodes = [c for c in inner if isinstance(c, dict) and c.get("kind") == "ParmVarDecl"]
+        param_infos: list[tuple[str, bool, bool, bool]] = []
+        for pn in params_nodes:
+            pname = str(pn.get("name") or "")
+            pty = _ast_type_str(pn)
+            is_bp, is_wbp = _ast_is_byte_ptr_type(pty)
+            is_int = _ast_is_int_len_type(pty)
+            param_infos.append((pname, is_bp, is_wbp, is_int))
+
+        byte_ptrs = [p for p in param_infos if p[1]]
+        if not byte_ptrs:
+            continue
+
+        b_rng = body_node.get("range") or {}
+        b_beg = b_rng.get("begin") or {}
+        b_end = b_rng.get("end") or {}
+        off_beg = b_beg.get("offset")
+        off_end = b_end.get("offset")
+        if not (isinstance(off_beg, int) and isinstance(off_end, int) and 0 <= off_beg <= off_end < len(raw_bytes)):
+            continue
+        body_raw = raw_bytes[off_beg : off_end + 1].decode("utf-8", errors="replace")
+        body_masked = masked[off_beg : min(len(masked), off_end + 1)]
+        body_no_comments = _strip_c_comments(body_raw)
+        line_no = int(loc.get("line", 1)) if isinstance(loc, dict) and isinstance(loc.get("line"), int) else 1
+
+        has_loop = bool(re.search(r"\b(?:for|while)\s*\(", body_masked))
+        has_byte_index = bool(re.search(r"\[[A-Za-z0-9_+\s]+\]", body_masked))
+        if not has_loop and not has_byte_index:
+            continue
+
+        already_simd = bool(_SIMD_MARKER_RE.search(body_masked))
+        ret_kind = _ast_ret_kind(_ast_type_str(node))
+        writable_ptrs = [p[0] for p in param_infos if p[2] and p[0]]
+        has_out_ptr = any(_writes_to_param(body_masked, name) for name in writable_ptrs)
+        returns_idx = bool(re.search(r"\breturn\s+(?:i|pos)\b", body_masked))
+        has_fixed_w = bool(re.search(r"\b(?:16|32|64)U?\b", body_masked))
+
+        # Exact AST signature classification
+        sig_kind = ""
+        extraction_needed = False
+        notes: list[str] = []
+        p_cnt = len(param_infos)
+        int_cnt = sum(1 for p in param_infos if p[3])
+
+        if p_cnt == 1 and param_infos[0][1] and not has_out_ptr and ret_kind in ("int", "bool"):
+            sig_kind = "fixed_scan"
+        elif p_cnt == 2 and param_infos[0][1] and param_infos[1][3] and not has_out_ptr and ret_kind in ("int", "bool"):
+            is_count_sig = bool(re.search(r"\+\+|--|\+=\s*1", body_masked) and ret_kind == "int")
+            eq_cmps_tmp = len(re.findall(r"==\s*(?:'[^']+'|0x[0-9A-Fa-f]+|\d+)", body_no_comments))
+            if ret_kind == "bool":
+                sig_kind = "span_bool"
+            elif is_count_sig and eq_cmps_tmp < 2 and not returns_idx:
+                sig_kind = "span_count"
+            elif returns_idx or eq_cmps_tmp >= 2:
+                sig_kind = "span_index"
+            else:
+                sig_kind = "span_bool"
+        elif p_cnt == 3 and param_infos[0][1] and param_infos[1][3] and param_infos[2][3] and not has_out_ptr and ret_kind in ("int", "bool"):
+            sig_kind = "span_start_offset"
+        elif p_cnt == 2 and param_infos[0][1] and param_infos[1][2] and has_out_ptr and ret_kind == "void":
+            sig_kind = "fixed_transform"
+        elif p_cnt == 3 and param_infos[0][1] and param_infos[1][2] and param_infos[2][3] and has_out_ptr and ret_kind == "void":
+            sig_kind = "span_transform"
+        else:
+            # Incompatible arity or non-byte-pointer/struct signature: skip noisy unactionable candidates
+            continue
+
+        signals: list[str] = ["ast_typed"]
+        score = 0
+        if has_loop:
+            score += 25
+            signals.append("byte_loop")
+        if has_byte_index:
+            score += 10
+            signals.append("byte_indexing")
+
+        is_digits = bool(
+            re.search(r"('0'|0x30|48).{0,30}('9'|0x39|57)", body_no_comments)
+            or re.search(r"\*\s*10U?\s*\+", body_no_comments)
+        )
+        is_utf8 = bool(
+            re.search(r"\b0x(?:80|C0|C2|E0|F0|F4)\b", body_no_comments, re.IGNORECASE)
+            and len(re.findall(r"\b0x(?:80|BF|C0|C2|E0|ED|F0|F4)\b", body_no_comments, re.IGNORECASE)) >= 2
+        )
+        is_base64 = bool(
+            re.search(r"('A'|0x41).{0,40}('Z'|0x5A)", body_no_comments)
+            and re.search(r"('a'|0x61).{0,40}('z'|0x7A)", body_no_comments)
+            and ("'+'" in body_no_comments or "'/'" in body_no_comments or "base64" in fn_name.lower())
+        )
+        is_json_or_esc = bool(
+            ("0x20" in body_no_comments or "< 32" in body_no_comments or "<= 31" in body_no_comments)
+            and (
+                "'\"'" in body_no_comments
+                or "0x22" in body_no_comments
+                or "'\\\\'" in body_no_comments
+                or "0x5C" in body_no_comments
+            )
+        )
+        is_lut = bool(re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\[\s*[A-Za-z_][A-Za-z0-9_]*\s*\[\s*[A-Za-z0-9_]+\s*\]\s*\]", body_masked))
+        eq_cmps = len(re.findall(r"==\s*(?:'[^']+'|0x[0-9A-Fa-f]+|\d+)", body_no_comments))
+        is_memchr_multi = eq_cmps >= 2
+
+        category = "byte_scan"
+        if is_utf8:
+            category = "utf8_validate"
+            score += 35
+            signals.append("utf8_byte_ranges")
+        elif is_base64:
+            category = "base64_scan_or_decode"
+            score += 35
+            signals.append("base64_alphabet")
+        elif is_digits:
+            category = "digit_parse_or_scan"
+            score += 30
+            signals.append("ascii_digits")
+        elif is_json_or_esc:
+            category = "json_escape_scan"
+            score += 30
+            signals.append("control_and_quote_escape")
+        elif is_lut and has_out_ptr:
+            category = "lut_transform"
+            score += 35
+            signals.append("256B_table_transform")
+        elif is_memchr_multi:
+            category = "memchr_multi"
+            score += 25
+            signals.append(f"multi_byte_eq({eq_cmps})")
+        elif re.search(r"\b0x80U?\b|\b0x7FU?\b|>= 128", body_no_comments, re.IGNORECASE):
+            category = "ascii_scan"
+            score += 25
+            signals.append("ascii_msb_check")
+
+        if has_out_ptr and category == "byte_scan":
+            category = "byte_transform"
+            score += 20
+            signals.append("output_buffer")
+        if has_fixed_w and int_cnt == 0:
+            score += 15
+            signals.append("fixed_width_block")
+        elif int_cnt > 0:
+            score += 10
+            signals.append("arbitrary_length_span")
+        if sig_kind == "span_start_offset":
+            signals.append("three_param_start_offset")
+        if already_simd:
+            score = max(10, score - 25)
+            signals.append("already_uses_simd")
+
+        cli_path = _safe_cli_path(rel_path)
+        if sig_kind == "fixed_scan":
+            red = "first" if (returns_idx or is_memchr_multi) else "auto"
+            argv = [
+                "pulse-opt", "suggest", cli_path, "--fn", fn_name,
+                "--reduction", red, "--evidence", "user-asserted",
+                "--emit-cbmc-harness", "--out", "build/popt_out",
+            ]
+        elif sig_kind == "span_bool":
+            argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
+        elif sig_kind == "span_start_offset":
+            argv = [
+                "pulse-opt", "extract-kernel", cli_path, "--fn", fn_name,
+                "--fixed-width", "16", "--start-arg", "0", "--out", "build/popt_kernel.h",
+            ]
+        elif sig_kind == "span_index":
+            argv = ["pulse-opt", "experimental", "suggest-span-index", cli_path, "--fn", fn_name, "--bytes", "16"]
+        elif sig_kind == "span_count":
+            argv = ["pulse-opt", "experimental", "suggest-span-count", cli_path, "--fn", fn_name, "--bytes", "16"]
+        elif sig_kind == "fixed_transform":
+            argv = ["pulse-opt", "experimental", "suggest-transform", cli_path, "--fn", fn_name, "--bytes", "16"]
+        else:
+            argv = ["pulse-opt", "experimental", "suggest-span-transform", cli_path, "--fn", fn_name, "--bytes", "16"]
+
+        if sig_kind != "span_start_offset":
+            for inc in include_dirs or []:
+                argv.extend(["-I", inc])
+
+        findings.append(
+            ScanFinding(
+                path=rel_path,
+                line=line_no,
+                lang="c",
+                fn_name=fn_name,
+                category=category,
+                score=min(100, score),
+                already_simd=already_simd,
+                signals=signals,
+                recommended_argv=argv,
+                recommended_cmd=shlex.join(argv),
+                extraction_needed=extraction_needed,
+                note="; ".join(notes),
+                signature_kind=sig_kind,
+            )
+        )
+    return findings, None
+
+
+def _compile_check_c_candidate(
+    finding: ScanFinding,
+    base_dir: Path,
+    tc: Toolchain,
+    *,
+    extra_include_dirs: list[str] | None = None,
+    timeout: int = 5,
+) -> tuple[bool, str]:
+    """Verify candidate compiles and links cleanly against a tiny probe harness (never executed)."""
+    src_path = (base_dir / finding.path).resolve()
+    if not src_path.is_file():
+        return False, "missing_source"
+
+    fn = finding.fn_name
+    sk = finding.signature_kind
+    if sk == "fixed_scan":
+        call_stmt = f"volatile unsigned long long r = (unsigned long long){fn}(buf); (void)r;"
+    elif sk in ("span_bool", "span_index", "span_count"):
+        call_stmt = f"volatile unsigned long long r = (unsigned long long){fn}(buf, 16U); (void)r;"
+    elif sk == "span_start_offset":
+        call_stmt = f"volatile unsigned long long r = (unsigned long long){fn}(buf, 16U, 0U); (void)r;"
+    elif sk == "fixed_transform":
+        call_stmt = f"{fn}(buf, out);"
+    elif sk == "span_transform":
+        call_stmt = f"{fn}(buf, out, 16U);"
+    else:
+        return False, f"unsupported_signature_kind:{sk}"
+
+    harness_c = (
+        "#include <stddef.h>\n#include <stdint.h>\n"
+        "int main(void) {\n"
+        "  uint8_t buf[32] = {0};\n"
+        "  uint8_t out[32] = {0};\n"
+        "  (void)out;\n"
+        f"  {call_stmt}\n"
+        "  return 0;\n"
+        "}\n"
+    )
+
+    inc_flags = [f"-I{src_path.parent}"]
+    seen_inc = {str(src_path.parent)}
+    argv = finding.recommended_argv
+    i = 0
+    while i < len(argv):
+        if argv[i] == "-I" and i + 1 < len(argv):
+            inc_p = (base_dir / argv[i + 1]).resolve() if not Path(argv[i + 1]).is_absolute() else Path(argv[i + 1])
+            if str(inc_p) not in seen_inc:
+                seen_inc.add(str(inc_p))
+                inc_flags.append(f"-I{inc_p}")
+            i += 2
+        else:
+            i += 1
+    for inc in extra_include_dirs or []:
+        inc_p = (base_dir / inc).resolve() if not Path(inc).is_absolute() else Path(inc)
+        if str(inc_p) not in seen_inc:
+            seen_inc.add(str(inc_p))
+            inc_flags.append(f"-I{inc_p}")
+
+    with tempfile.TemporaryDirectory(prefix="popt-scan-chk-") as td:
+        tmp = Path(td)
+        c_file = tmp / "chk.c"
+        bin_file = tmp / "chk"
+        c_file.write_text(harness_c, encoding="utf-8")
+        cmd = tc.clang_host_flags() + [
+            "-std=c11",
+            *inc_flags,
+            "-include",
+            str(src_path),
+            str(c_file),
+            "-o",
+            str(bin_file),
+        ]
+        res = _run_bounded(cmd, timeout=timeout)
+        if res.timed_out:
+            return False, "compile_timeout"
+        if res.returncode != 0:
+            err_lines = [ln.strip() for ln in (res.stderr or res.stdout).splitlines() if ln.strip()]
+            first_err = err_lines[0] if err_lines else f"rc={res.returncode}"
+            return False, first_err[:160]
+    return True, "ok"
 
 
 def _analyze_rust_file(path: Path, rel_path: str) -> list[ScanFinding]:
@@ -915,6 +1359,10 @@ def scan_repository(
     min_score: int = 35,
     top: int = 25,
     include_simd: bool = False,
+    use_ast: bool = False,
+    verify_compile: bool = False,
+    profile_path: Path | None = None,
+    tc: Toolchain | None = None,
 ) -> dict:
     """Scan a file or directory for high-potential byte-scanning / parsing / transform functions."""
     try:
@@ -924,6 +1372,10 @@ def scan_repository(
     if stat.S_ISLNK(orig_st.st_mode):
         raise ValueError(f"refusing symlink scan target: {target_path}")
     root = target_path.resolve()
+
+    profile_weights: dict[str, float] = {}
+    if profile_path is not None:
+        profile_weights = parse_profile(profile_path)
 
     files: list[Path] = []
     skipped_files = 0
@@ -970,9 +1422,17 @@ def scan_repository(
     else:
         compdb_by_file, compdb_subtree_incs, header_index = {}, [], {}
 
+    if (use_ast or verify_compile) and has_c_files and tc is None:
+        try:
+            tc = load_toolchain()
+        except Exception:
+            tc = None
+
     all_detected_includes: list[str] = list(base_includes)
     seen_detected: set[str] = set(base_includes)
+    file_incs_by_rel: dict[str, list[str]] = {}
     all_findings: list[ScanFinding] = []
+    ast_failed_files = 0
     for fp in files:
         rel = os.path.relpath(fp, base_dir)
         ext = fp.suffix.lower()
@@ -990,30 +1450,128 @@ def scan_repository(
                 compdb_subtree_incs,
                 header_index,
             )
+            file_incs_by_rel[rel] = file_incs
             for inc in file_incs:
                 if inc not in seen_detected:
                     seen_detected.add(inc)
                     all_detected_includes.append(inc)
-            all_findings.extend(_analyze_c_file(fp, rel, include_dirs=file_incs, raw_text=raw_text))
+            if use_ast and tc is not None:
+                ast_findings, ast_err = _analyze_c_file_ast(
+                    fp, rel, tc, base_dir=base_dir, include_dirs=file_incs, raw_text=raw_text
+                )
+                if ast_findings is not None:
+                    all_findings.extend(ast_findings)
+                else:
+                    ast_failed_files += 1
+                    if not verify_compile:
+                        all_findings.extend(_analyze_c_file(fp, rel, include_dirs=file_incs, raw_text=raw_text))
+            else:
+                all_findings.extend(_analyze_c_file(fp, rel, include_dirs=file_incs, raw_text=raw_text))
         elif ext in RUST_EXTENSIONS and lang in ("auto", "rust"):
             all_findings.extend(_analyze_rust_file(fp, rel))
 
-    filtered = [
-        f
-        for f in all_findings
-        if f.score >= min_score and (include_simd or not f.already_simd)
-    ]
-    filtered.sort(key=lambda f: (-f.score, f.path, f.line, f.fn_name))
-    shown = filtered[: max(1, top)]
+    # Attach profile weights if provided
+    enriched: list[ScanFinding] = []
+    for f in all_findings:
+        if f.score < min_score or (not include_simd and f.already_simd):
+            continue
+        pct = profile_weights.get(f"{f.path}:{f.fn_name}", profile_weights.get(f.fn_name))
+        if pct is not None:
+            enriched.append(
+                ScanFinding(
+                    path=f.path,
+                    line=f.line,
+                    lang=f.lang,
+                    fn_name=f.fn_name,
+                    category=f.category,
+                    score=f.score,
+                    already_simd=f.already_simd,
+                    signals=list(f.signals) + [f"profile={pct:.2f}%"],
+                    recommended_argv=f.recommended_argv,
+                    recommended_cmd=f.recommended_cmd,
+                    extraction_needed=f.extraction_needed,
+                    note=f.note,
+                    compile_verified=f.compile_verified,
+                    profile_pct=pct,
+                    signature_kind=f.signature_kind,
+                )
+            )
+        else:
+            enriched.append(f)
+
+    if profile_weights:
+        enriched.sort(key=lambda f: (-(f.profile_pct if f.profile_pct is not None else -1.0), -f.score, f.path, f.line, f.fn_name))
+    else:
+        enriched.sort(key=lambda f: (-f.score, f.path, f.line, f.fn_name))
+
+    limit = max(1, top)
+    checked_count = 0
+    filtered_uncompilable = 0
+    if verify_compile and tc is not None:
+        final_findings: list[ScanFinding] = []
+        # Compile-check C candidates in parallel batches until we fill `limit` (bounded cap for speed)
+        c_cands = [f for f in enriched if f.lang == "c"]
+        other_cands = [f for f in enriched if f.lang != "c"]
+        max_checks = max(limit * 4, 40)
+        batch = c_cands[:max_checks]
+        checked_count = len(batch)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(
+                pool.map(
+                    lambda f: _compile_check_c_candidate(
+                        f, base_dir, tc, extra_include_dirs=file_incs_by_rel.get(f.path)
+                    ),
+                    batch,
+                )
+            )
+        for f, (ok, _reason) in zip(batch, results):
+            if ok:
+                final_findings.append(
+                    ScanFinding(
+                        path=f.path,
+                        line=f.line,
+                        lang=f.lang,
+                        fn_name=f.fn_name,
+                        category=f.category,
+                        score=f.score,
+                        already_simd=f.already_simd,
+                        signals=list(f.signals) + ["compile_verified"],
+                        recommended_argv=f.recommended_argv,
+                        recommended_cmd=f.recommended_cmd,
+                        extraction_needed=f.extraction_needed,
+                        note=f.note,
+                        compile_verified=True,
+                        profile_pct=f.profile_pct,
+                        signature_kind=f.signature_kind,
+                    )
+                )
+            else:
+                filtered_uncompilable += 1
+        final_findings.extend(other_cands)
+        if profile_weights:
+            final_findings.sort(key=lambda f: (-(f.profile_pct if f.profile_pct is not None else -1.0), -f.score, f.path, f.line, f.fn_name))
+        else:
+            final_findings.sort(key=lambda f: (-f.score, f.path, f.line, f.fn_name))
+        shown = final_findings[:limit]
+        total_matches = len(final_findings)
+    else:
+        shown = enriched[:limit]
+        total_matches = len(enriched)
+
     return {
         "schema": SCAN_SCHEMA,
         "target": str(target_path),
         "cwd": str(base_dir),
         "lang": lang,
+        "ast_enabled": bool(use_ast and tc is not None),
+        "compile_check_enabled": bool(verify_compile and tc is not None),
         "files_scanned": len(files),
         "skipped_files": skipped_files,
+        "ast_failed_files": ast_failed_files,
+        "compile_checked": checked_count,
+        "filtered_uncompilable": filtered_uncompilable,
         "detected_include_dirs": all_detected_includes,
-        "caller_note": "SIMD can regress on short runs; confirm end-to-end speedup with `pulse-opt bench-caller`.",
-        "total_matches": len(filtered),
+        "caller_note": "SIMD can regress on short runs; confirm end-to-end speedup with `pulse-opt bench-caller --require-win`.",
+        "total_matches": total_matches,
         "findings": [f.to_dict() for f in shown],
     }

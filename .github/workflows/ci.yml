@@ -137,6 +137,7 @@ jobs:
         run: |
           python3 test/test_span_soundness.py
           python3 test/test_audit_soundness.py
+          python3 test/test_scan_ast.py
           python3 test/test_r1_refine.py
           python3 test/test_footprint.py
 

@@ -2249,6 +2249,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
             min_score=args.min_score,
             top=args.top,
             include_simd=args.include_simd,
+            use_ast=not getattr(args, "no_ast", False),
+            verify_compile=not getattr(args, "no_compile_check", False),
+            profile_path=Path(args.profile) if getattr(args, "profile", None) else None,
         )
     except (FileNotFoundError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -2258,17 +2261,19 @@ def cmd_scan(args: argparse.Namespace) -> int:
         return 0
     print(
         f"pulse-opt scan ({res['target']}): scanned {res['files_scanned']} files "
-        f"(skipped={res.get('skipped_files', 0)}), found {res['total_matches']} candidate(s) "
-        f"(showing {len(res['findings'])})"
+        f"(skipped={res.get('skipped_files', 0)}, ast={res.get('ast_enabled')}, "
+        f"compile_checked={res.get('compile_checked', 0)}, filtered_uncompilable={res.get('filtered_uncompilable', 0)}), "
+        f"found {res['total_matches']} actionable candidate(s) (showing {len(res['findings'])})"
     )
     print(f"  cwd: {res['cwd']} (run suggested commands from this directory)")
     if not res["findings"]:
-        print("  No high-potential byte-scan loops found (try --min-score 20 or --include-simd).")
+        print("  No compilable high-potential byte-scan loops found (try --min-score 20 or --include-simd).")
         return 0
     for idx, f in enumerate(res["findings"], start=1):
         simd_tag = " [SIMD]" if f["already_simd"] else ""
+        prof_tag = f" [prof={f['profile_pct']:.1f}%]" if f.get("profile_pct") is not None else ""
         sigs = ", ".join(f["signals"])
-        print(f"  {idx:2d}. [{f['score']:3d}] {f['path']}:{f['line']} `{f['fn_name']}` ({f['category']}){simd_tag}")
+        print(f"  {idx:2d}. [{f['score']:3d}]{prof_tag} {f['path']}:{f['line']} `{f['fn_name']}` ({f['category']}){simd_tag}")
         print(f"      signals: {sigs}")
         print(f"      try    : {f['recommended_cmd']}")
     return 0
@@ -3011,13 +3016,16 @@ def main(argv: list[str] | None = None) -> int:
 
     p_scan = sub.add_parser(
         "scan",
-        help="Statically scan a C/C++/Rust repository for high-potential byte-scan loops (profile-free)",
+        help="Scan a C/C++/Rust repository with Clang AST typing + compile-check for actionable byte-scan loops",
     )
     p_scan.add_argument("target", help="File or directory to scan")
     p_scan.add_argument("--lang", default="auto", choices=["auto", "c", "rust"])
     p_scan.add_argument("--min-score", type=int, default=35)
     p_scan.add_argument("--top", type=int, default=25)
     p_scan.add_argument("--include-simd", action="store_true", help="Include functions that already use SIMD intrinsics")
+    p_scan.add_argument("--profile", default=None, help="Optional profile file (JSON or perf report --stdio) to rank by execution share")
+    p_scan.add_argument("--no-ast", action="store_true", help="Disable Clang AST signature inspection (fall back to static regex)")
+    p_scan.add_argument("--no-compile-check", action="store_true", help="Skip Clang compile+link verification of suggested candidates")
     p_scan.add_argument("--json", action="store_true")
 
     p_rs = sub.add_parser(
