@@ -5,6 +5,37 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-22
+
+### Security
+- **Fail-closed proof-to-application binding in `emit-llvm-manifest` and `PulseSuperoptPass`** (`pulse_opt/llvm_manifest.py`, `llvm_plugin/PulseSuperoptPass.cpp`, `pulse_opt/cli.py`):
+  - Propagates `--flag` (`extra_cflags`) to LHS canonical IR verification and enforces preprocessing context consistency (`-include` proof context vs. direct host compilation) to block `-D` drift, CPU-macro drift, and `__INCLUDE_LEVEL__` divergence.
+  - Unconditionally rejects `use_site != "none"` (preventing body replacement with a use-site-fused proof).
+  - Rejects `footprint="none"` and missing `footprint`/`schema_version` in both the manifest builder and PassPlugin; requires explicit `--allow-window` at manifest creation and `PULSE_OPT_ALLOW_WINDOW=1` at PassPlugin apply time for `footprint="window"` bundles. In `PULSE_OPT_STRICT=1`, any malformed entry in a manifest now fails compilation.
+- **Poisoned proof-cache hardening & default Translation Validation (`--validate-tu`)** (`pulse_opt/build_driver.py`, `pulse_opt/tv_validate.py`, `pulse_opt/cli.py`):
+  - Enabled post-patch Translation Validation (`--validate-tu`) **by default** in `pulse-opt build` (added `--no-validate-tu` for explicit opt-out).
+  - Hardened cached `c_code` validation to reject non-allowlisted preprocessor directives, `__INCLUDE_LEVEL__` and other context-sensitive macros, line continuations, digraphs (`%:`), trigraphs (`??`), and leading/trailing declarations outside a single `pulse_opt_cand` definition, blocking context-dependent cache tampering in both default and `--cached-only` modes.
+  - `--cached-only` no longer reports `verified: true` for unexecuted full-TU TV and fails closed if `require_proof=False`.
+
+### Changed
+- **Pinned PulseEquiv upgraded to `v0.10.2`** (`pulse_opt/checker_setup.py`, `toolchain.lock`, `pulse_opt/cli.py`, `README.md`, `.github/workflows/ci.yml`):
+  - Updated SHA-256-pinned `setup-checkers` archives (`linux-x86_64` and `macos-arm64`) and `toolchain.lock` to PulseEquiv `v0.10.2`.
+- **Strict input validation for `verify-crc32c-3way` and `verify-dot-sdot`** (`pulse_opt/gf2_verify.py`, `pulse_opt/dot_verify.py`, `pulse_opt/cli.py`, `README.md`):
+  - `verify-crc32c-3way` now requires `stripe > 0`, `stripe % 8 == 0` (matching 8-byte `__crc32cd` loads), and `bytes >= 3 * stripe` (preventing vacuous proofs that skip the 3-way split/combine path), and documents that GF(2) verification proves the Python algorithm model.
+  - `verify-dot-sdot` now requires `elems >= 16 * ways`, refuses `--emit-c` when verification fails or when combined with `--ir` or `--ways != 4`, and uses unsigned `uint32_t` accumulation in the scalar tail to avoid signed overflow UB.
+
+### Fixed
+- **Safe `pulse-opt build` patching and automatic compile fallback** (`pulse_opt/build_driver.py`, `pulse_opt/ast_usesite.py`, `pulse_opt/tv_validate.py`):
+  - Eliminated parameter/local variable name collisions (e.g. `v`, `hits`, `m`) via `_popt_p` aliasing and local identifier renaming (verified under `-Wall -Wextra -Wshadow -Werror`).
+  - Added pre-compilation validation under the user's flags (stripping dependency-output flags such as `-MMD`/`-MF`) that automatically reverts a TU to its original source (`compile_fallback_reverted`) if patching would break a valid build (e.g. `--cpu znver5` without `-march` in the user command).
+  - Inserted `#include` directives after `#define _GNU_SOURCE` / `#ifndef _GNU_SOURCE ... #endif` / `#define _POSIX_C_SOURCE` and outside platform `#if` conditionals, preserving `__LINE__` via `#line` restoration.
+  - Added modular congruence checking (preserving line counts and checking attribute groups) and higher default `--fuel` in `tv_validate.py` so `static` target functions inlined by `-O3` validate cleanly.
+- **Explicit assumption header in `emit-kernel`** (`pulse_opt/kernel_workflow.py`):
+  - Emitted multi-backend C headers now explicitly document `evidence` (`user-asserted` vs. `lhs-implied`), `footprint`, and the required readable byte window at `p`.
+- **Formal verification, test registry lint, and CI coverage** (`verification/tla/BundlePublish.tla`, `Makefile`, `scripts/check_test_registry.py`, `.github/workflows/ci.yml`):
+  - Upgraded `BundlePublish.tla` to a 3-step concurrent protocol checked without `-deadlock`, plus two negative `.cfg` models (`StaleChecker`, `ContextDrift`) enforced in `make verify-formal`.
+  - Registered all 30 `test/test_*.py` suites in `Makefile`, added `scripts/check_test_registry.py` lint to `Makefile` and CI, fixed stale expectations in `test_v03_lut_avx2.py` and `test_build_and_avx512.py`, and added end-to-end `suggest`+`prove` verification to Linux CI.
+
 ## [2.4.1] - 2026-12-21
 
 ### Fixed

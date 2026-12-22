@@ -2798,7 +2798,7 @@ def main(argv: list[str] | None = None) -> int:
         "setup-checkers",
         help="Download & SHA-256 verify pinned PulseEquiv verifier binaries into local cache",
     )
-    p_sc.add_argument("--dir", default=None, help="Destination directory (default: ~/.cache/pulse-superopt/pulse-equiv/v0.10.0)")
+    p_sc.add_argument("--dir", default=None, help="Destination directory (default: ~/.cache/pulse-superopt/pulse-equiv/v0.10.2)")
     p_sc.add_argument("--archive", default=None, help="Optional local .tar.gz archive (requires --sha256)")
     p_sc.add_argument("--url", default=None, help="Optional HTTPS archive URL override")
     p_sc.add_argument("--sha256", default=None, help="Expected SHA-256 hex digest (defaults to pinned release digest)")

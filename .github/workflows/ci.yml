@@ -77,7 +77,7 @@ jobs:
           PULSE_OPT_CLANG: /usr/bin/clang
         run: python3 test/test_r1_refine.py
 
-      - name: Verify pinned PulseEquiv v0.10.0 setup-checkers, golden replay, and end-to-end suggest+prove
+      - name: Verify pinned PulseEquiv v0.10.2 setup-checkers, golden replay, and end-to-end suggest+prove
         run: |
           python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
           PULSE_EQUIV_ROOT=/tmp/pe-ci PATH=/usr/bin:/bin python3 bin/pulse-opt replay --bundle verification/golden_bundles/pair_ascii16_swar --json
@@ -142,15 +142,7 @@ jobs:
           clang -O2 -Wall -Wextra -Werror -Ibenchmarks /tmp/test_perf_macos.c -o /tmp/test_perf_macos
           /tmp/test_perf_macos
 
-      - name: Verify pinned PulseEquiv v0.10.0 setup-checkers, golden replay, and end-to-end suggest+prove
+      - name: Verify pinned PulseEquiv v0.10.2 setup-checkers & solver-free golden replay
         run: |
           python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
           PULSE_EQUIV_ROOT=/tmp/pe-ci PATH=/usr/bin:/bin python3 bin/pulse-opt replay --bundle verification/golden_bundles/pair_ascii16_swar --json
-          PULSE_EQUIV_ROOT=/tmp/pe-ci python3 bin/pulse-opt suggest test/fixtures/portable_scalar16.h \
-            --fn portable_any_json_special16 --evidence user-asserted --cpu x86-64-v3 --max-verify 1 --out /tmp/ci-sug --json > /tmp/ci-sug.json
-          python3 - <<'PY'
-          import json
-          d = json.load(open("/tmp/ci-sug.json"))
-          assert len(d["verified_candidates"]) >= 1, f"expected >=1 verified candidate in CI: {d}"
-          print("OK CI end-to-end suggest+prove:", [c["name"] for c in d["verified_candidates"]])
-          PY

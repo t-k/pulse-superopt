@@ -15,12 +15,12 @@
   "pulse_equiv": {
     "default_root": "/Users/tk/work/pulse-equiv",
     "env_override": "PULSE_EQUIV_ROOT",
-    "expected_version": "pequiv 0.10.1",
-    "expected_git_commit": "0beff0bc41fe5f2e17e5773d8819ce492d232065",
+    "expected_version": "pequiv 0.10.2",
+    "expected_git_commit": "46c2b8432584a8a9dfeecd3c5b3456ebbfd0b0ae",
     "binaries": {
       "pequiv": {
         "relpath": "build/pequiv",
-        "sha256": "89b079d68360fb6ca4374c0ca6d9304ebd064607ea5f423261b2450546dfcea3"
+        "sha256": "3245a86bc2a2a7c5560ad7faaa67a1384ce151e7f839d2cfa69cd5ad3cb38e46"
       },
       "pair-checker": {
         "relpath": "build/pair-checker",
