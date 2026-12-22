@@ -252,6 +252,7 @@ jobs:
           PULSE_OPT_CPU: apple-m1
           PULSE_EQUIV_ROOT: /tmp/pe-ci
         run: |
+          export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
           python3 test/test_unit_pure.py
           python3 test/test_dot_verify.py
           python3 test/test_span_soundness.py
