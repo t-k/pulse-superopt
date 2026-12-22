@@ -96,8 +96,16 @@ CLEAN_SPAN_H = """#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 static inline bool clean_is_ascii(const uint8_t *p, size_t len) {
-  for (size_t i = 0; i < len; i++) {
-    if (p[i] >= 0x80U) return false;
+  size_t pos = 0U;
+  while (len - pos >= 16U) {
+    for (size_t k = 0U; k < 16U; k++) {
+      if (p[pos + k] >= 0x80U) return false;
+    }
+    pos += 16U;
+  }
+  while (pos < len) {
+    if (p[pos] >= 0x80U) return false;
+    pos++;
   }
   return true;
 }
