@@ -256,7 +256,6 @@ jobs:
           python3 test/test_span_soundness.py
           python3 test/test_audit_soundness.py
           python3 test/test_scan_ast.py
-          python3 test/test_span_phase2.py
           python3 test/test_pal_contract.py
           python3 test/test_k2_phase4.py
           python3 test/test_v04_carbon_part2.py

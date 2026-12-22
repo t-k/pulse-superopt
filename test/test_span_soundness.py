@@ -260,11 +260,25 @@ def main() -> int:
             assert "manifest" in str(exc).lower(), exc
         print("OK   lhs-binding/tamper    : verify_original_lhs_binding rejects mismatched LHS IR, manifest tamper, and missing manifest")
 
-        # 8. Full-length suggest-span still returns VERIFIED and rc=0
-        r8 = _run_cli(["suggest-span", str(f_clean), "--fn", "clean_is_ascii", "--bytes", "16"])
-        assert r8.returncode == 0, f"suggest-span failed: {r8.stdout}{r8.stderr}"
-        assert "VERIFIED" in r8.stdout, f"expected VERIFIED from full-length suggest-span:\n{r8.stdout}"
-        print("OK   suggest-span/full     : full-length inductive proof still VERIFIED (rc=0)")
+        # 8. Full-contract `suggest` still returns VERIFIED, rc=0, and verified original-LHS binding
+        f_blk = tmp / "clean_blk16.h"
+        f_blk.write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t clean_any_non_ascii16(const uint8_t *p) {\n"
+            "  for (int i = 0; i < 16; i++) if (p[i] >= 0x80U) return 1U;\n"
+            "  return 0U;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r8 = _run_cli(["suggest", str(f_blk), "--fn", "clean_any_non_ascii16", "--evidence", "user-asserted", "--max-verify", "1"])
+        assert r8.returncode == 0, f"suggest failed: {r8.stdout}{r8.stderr}"
+        assert "VERIFIED" in r8.stdout, f"expected VERIFIED from full-contract suggest:\n{r8.stdout}"
+        r8j = _run_cli(["suggest", str(f_blk), "--fn", "clean_any_non_ascii16", "--evidence", "user-asserted", "--max-verify", "1", "--json"])
+        assert r8j.returncode == 0
+        d8 = json.loads(r8j.stdout)
+        assert d8["verified_candidates"] and d8["verified_candidates"][0]["lhs_origin"] == "original_function"
+        assert d8["verified_candidates"][0]["lhs_binding"]["verified_binding"] is True
+        print("OK   suggest/full          : full-contract proof still VERIFIED (rc=0, original-LHS bound)")
 
     print("PASS test_span_soundness: all span soundness and LHS-binding checks passed")
     return 0
