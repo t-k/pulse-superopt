@@ -249,6 +249,7 @@ jobs:
         env:
           PULSE_OPT_CLANG: /opt/homebrew/opt/llvm/bin/clang
           PULSE_OPT_OBJDUMP: /opt/homebrew/opt/llvm/bin/llvm-objdump
+          PULSE_OPT_CPU: apple-m1
           PULSE_EQUIV_ROOT: /tmp/pe-ci
         run: |
           python3 test/test_unit_pure.py

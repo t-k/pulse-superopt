@@ -193,7 +193,7 @@ def load_toolchain(lock_path: Path | None = None, cpu_override: str | None = Non
 
     objdump = _resolve_working_binary(objdump_candidates, "PULSE_OPT_OBJDUMP", "llvm-objdump")
 
-    cpu = cpu_override or default_cpu
+    cpu = cpu_override or os.environ.get("PULSE_OPT_CPU") or default_cpu
     arch = arch_for_cpu(cpu)
 
     sdk_path: str | None = None
