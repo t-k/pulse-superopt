@@ -28,10 +28,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install clang, z3, and cadical
+      - name: Install clang, llvm, z3, and cadical
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang z3 cadical
+          sudo apt-get install -y --no-install-recommends clang llvm z3 cadical
 
       - name: Compile-check all Python modules & verify test registry
         run: |
