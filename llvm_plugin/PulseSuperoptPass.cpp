@@ -56,6 +56,8 @@ struct ManifestEntry {
   std::string target_triple;
   std::string data_layout;
   unsigned calling_conv = 0;
+  std::string footprint;
+  int64_t window_bytes = 0;
 };
 
 static std::string sha256Hex(StringRef data) {
@@ -163,7 +165,9 @@ static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
   return true;
 }
 
-static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries) {
+static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
+                         bool &hadInvalidEntry) {
+  hadInvalidEntry = false;
   auto bufOrErr = MemoryBuffer::getFile(path);
   if (!bufOrErr) {
     errs() << "[pulse-superopt-pass] cannot open manifest: " << path << "\n";
@@ -178,12 +182,10 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries) {
   const auto *root = parsed->getAsObject();
   if (!root)
     return false;
-  if (auto sv = root->getInteger("schema_version")) {
-    if (*sv != 1) {
-      errs() << "[pulse-superopt-pass] unsupported manifest schema_version: "
-             << *sv << "\n";
-      return false;
-    }
+  auto sv = root->getInteger("schema_version");
+  if (!sv || *sv != 1) {
+    errs() << "[pulse-superopt-pass] missing or unsupported manifest schema_version\n";
+    return false;
   }
   const auto *arr = root->getArray("entries");
   if (!arr)
@@ -191,8 +193,10 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries) {
 
   for (const auto &item : *arr) {
     const auto *obj = item.getAsObject();
-    if (!obj)
+    if (!obj) {
+      hadInvalidEntry = true;
       continue;
+    }
     auto fn = obj->getString("fn_name");
     auto lhs_sha = obj->getString("lhs_ir_sha256");
     auto rhs_path = obj->getString("rhs_ll_path");
@@ -201,13 +205,30 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries) {
     auto triple = obj->getString("target_triple");
     auto dl = obj->getString("data_layout");
     auto cc = obj->getInteger("calling_conv");
+    auto fp = obj->getString("footprint");
     if (!fn || !lhs_sha || !rhs_path || !rhs_fn || !rhs_sha || !triple || !dl ||
-        !cc) {
-      errs() << "[pulse-superopt-pass] skipping incomplete manifest entry\n";
+        !cc || !fp) {
+      errs() << "[pulse-superopt-pass] skipping incomplete manifest entry (missing required fields or footprint)\n";
+      hadInvalidEntry = true;
+      continue;
+    }
+    if (*fp != "lhs-implied" && *fp != "window") {
+      errs() << "[pulse-superopt-pass] skipping entry with unsupported footprint: "
+             << *fp << " (only 'lhs-implied' and opted-in 'window' are allowed)\n";
+      hadInvalidEntry = true;
+      continue;
+    }
+    int64_t wb = 0;
+    if (auto wbOpt = obj->getInteger("window_bytes"))
+      wb = *wbOpt;
+    if (*fp == "window" && wb <= 0) {
+      errs() << "[pulse-superopt-pass] skipping window entry without positive window_bytes\n";
+      hadInvalidEntry = true;
       continue;
     }
     if (lhs_sha->size() != 64 || rhs_sha->size() != 64) {
       errs() << "[pulse-superopt-pass] skipping entry with invalid SHA-256\n";
+      hadInvalidEntry = true;
       continue;
     }
     ManifestEntry e;
@@ -219,6 +240,8 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries) {
     e.target_triple = triple->str();
     e.data_layout = dl->str();
     e.calling_conv = static_cast<unsigned>(*cc);
+    e.footprint = fp->str();
+    e.window_bytes = wb;
     entries.push_back(std::move(e));
   }
   return true;
@@ -226,6 +249,15 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries) {
 
 static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
                                         const ManifestEntry &E) {
+  if (E.footprint == "window") {
+    const char *allowWin = std::getenv("PULSE_OPT_ALLOW_WINDOW");
+    if (!allowWin || StringRef(allowWin) != "1") {
+      errs() << "[pulse-superopt-pass] reject " << E.fn_name
+             << ": manifest entry assumes caller-guaranteed " << E.window_bytes
+             << "B read window (footprint='window'); set PULSE_OPT_ALLOW_WINDOW=1 to opt in\n";
+      return false;
+    }
+  }
   if (TargetF.isDeclaration() || hasUnsupportedAbiAttrs(TargetF)) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
            << ": declaration or unsupported ABI attributes\n";
@@ -465,9 +497,11 @@ public:
     const bool strictMode = (strictEnv && StringRef(strictEnv) == "1");
 
     std::vector<ManifestEntry> entries;
-    if (!loadManifest(manifestPath, entries) || entries.empty()) {
+    bool hadInvalidEntry = false;
+    if (!loadManifest(manifestPath, entries, hadInvalidEntry) || entries.empty() ||
+        (strictMode && hadInvalidEntry)) {
       if (strictMode)
-        report_fatal_error("[pulse-superopt-pass] PULSE_OPT_STRICT=1: failed to load manifest");
+        report_fatal_error("[pulse-superopt-pass] PULSE_OPT_STRICT=1: failed to load manifest or encountered invalid entry");
       return PreservedAnalyses::all();
     }
 

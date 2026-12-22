@@ -236,5 +236,8 @@ def patch_use_site_calls_ast(
     out_text = out_bytes.decode("utf-8")
     helper = re.sub(r"\bpulse_opt_cand\b", fused_name, cand_c_code)
     if fused_name not in src_text:
-        out_text = helper + "\n" + out_text
+        from .build_driver import _find_safe_include_insert_offset
+
+        ins_off = _find_safe_include_insert_offset(out_text)
+        out_text = out_text[:ins_off] + helper + "\n" + out_text[ins_off:]
     return out_text, sorted(callers)

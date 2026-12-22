@@ -116,7 +116,7 @@ Comparing against `-O3` scalar code measures automatic lifting, **not** beating 
 | **Rust `memchr2` / `memchr3` (512B)** | `memchr = 2.7.4` (64B unrolled NEON) | F\* LRAT 64B (4x16B) NEON | **1.03x / 1.03x** (`+2.6%` / `+3.0%`) | **WIN** |
 | **`llama.cpp` Q4_0 unpack** | Upstream ARM64 NEON (`vsubq_s8`) | NEON `dequant_q4_0_i8x32` | **TIE** (full NEON parity) | **TIE** (parity + F\* proof) |
 | **`llama.cpp` Q8_0 dot (1K / 4K)** | Upstream ARMv8.2 2-way `vdotq_s32` | Z/2^32Z-proved 4-way `vdotq_s32` (`verify-dot-sdot`) | **1.00x / 1.14x** (`+14.5%` @ 4K) | **TIE / WIN** (beats 2-way `sdot` + ring proof) |
-| **CRC32C (4096B / 16KB)** | Hand-written 1-way 64-bit HW `__crc32cd` | GF(2)-proved 3-way pipelined `__crc32cd` | **1.82x / 2.15x** (`+82%` / `+115%`) | **WIN** (beats 1-way HW + GF(2) proof) |
+| **CRC32C (4096B / 16KB)** | Hand-written 1-way 64-bit HW `__crc32cd` | GF(2) model-proved 3-way pipelined `__crc32cd` (Python GF(2) model proof; C requires `stripe % 8 == 0`, `bytes >= 3*stripe`) | **1.82x / 2.15x** (`+82%` / `+115%`) | **WIN** (beats 1-way HW + GF(2) model proof) |
 | **Real `simdutf v9.5.1` ASCII (32B / 512B / 4KB)** | Linked C++ `simdutf::validate_ascii` | F\* LRAT 4-accum 64B NEON + 16B SWAR | **1.25x / 1.20x / 1.03x** | **WIN / WIN / TIE** |
 | **Real `simdutf v9.5.1` UTF-8 (4KB ASCII)** | Linked C++ `simdutf::validate_utf8` | F\* LRAT 4-accum 64B NEON (ASCII path) | **1.14x** (`+14.2%`) | **WIN** |
 | **Base64 (4096B)** | `simdutf`-style 64B `vqtbl1q_u8` | F\* LRAT 64B (4x16B) NEON `vqtbl1q_u8` | **1.01x** (`[1.00x, 1.02x]`) | **TIE** (parity + F\* proof) |
@@ -261,9 +261,14 @@ pulse-opt verify-asm my_scan.h --fn my_scan16 --bytes 16
 pulse-opt supercode --expr '((x | y) - (x & y))' --params x,y --width 32 --engine mcmc --steps 2000
 pulse-opt compute-verify --domain all --arch arm64
 pulse-opt verify-crc32c-3way --bytes 1024 --stripe 256 --emit-c build/crc32c_3way.c
-pulse-opt emit-llvm-manifest --bundle build/out_u1/bundle_00 --source app.c --fn my_scan --plugin llvm_plugin/build/libPulseSuperoptPass.dylib --out build/manifest.json
+# PassPlugin manifest (only `use_site=none` and `footprint=lhs-implied`, or explicitly opted-in `--allow-window`)
+pulse-opt emit-llvm-manifest --bundle build/out_window/bundle_00 --source app.c --fn my_scan --allow-window --plugin llvm_plugin/build/libPulseSuperoptPass.dylib --out build/manifest.json
+# Apply with PassPlugin (set PULSE_OPT_ALLOW_WINDOW=1 when using a `footprint=window` manifest)
+PULSE_OPT_MANIFEST=build/manifest.json PULSE_OPT_STRICT=1 PULSE_OPT_ALLOW_WINDOW=1 clang -O3 -fpass-plugin=llvm_plugin/build/libPulseSuperoptPass.dylib app.c -o app_opt
 cargo pulse-opt scan --top 10
 ```
+
+> Note: `pulse-opt build` runs post-patch Translation Validation (`--validate-tu`) **by default** (pass `--no-validate-tu` only to opt out explicitly) and automatically reverts any TU to the original source if pre-compilation fails under the user's flags.
 
 > **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered concretely, and gated by F\*-extracted LRAT proof + solver-free replay in an isolated staging directory before publishing.
 

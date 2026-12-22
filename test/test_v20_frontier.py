@@ -322,7 +322,21 @@ def test_track4_integrations(tc) -> None:
             )
             man = td / "man.json"
             man.write_text(
-                json.dumps({"entries": [{**meta, "rhs_ll_path": str(rhs_ll), "rhs_fn_name": "rhs_f", "rhs_ir_sha256": rhs_sha}]}),
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "entries": [
+                            {
+                                **meta,
+                                "rhs_ll_path": str(rhs_ll),
+                                "rhs_fn_name": "rhs_f",
+                                "rhs_ir_sha256": rhs_sha,
+                                "footprint": "lhs-implied",
+                                "window_bytes": 16,
+                            }
+                        ],
+                    }
+                ),
                 encoding="utf-8",
             )
             ro = subprocess.run(

@@ -2429,6 +2429,7 @@ def cmd_emit_llvm_manifest(args: argparse.Namespace) -> int:
             include_dirs=inc_dirs,
             extra_cflags=list(args.flag or []),
             use_site=args.use_site,
+            allow_window=args.allow_window,
         )
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -2446,13 +2447,17 @@ def cmd_emit_llvm_manifest(args: argparse.Namespace) -> int:
 
 
 def cmd_verify_crc32c_3way(args: argparse.Namespace) -> int:
-    res = verify_crc32c_3way_gf2(nbytes=args.bytes, stripe_bytes=args.stripe)
-    c_out = None
-    if res.verified and args.emit_c:
-        p = Path(args.emit_c)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(render_crc32c_3way_arm64_c(args.stripe), encoding="utf-8")
-        c_out = str(p)
+    try:
+        res = verify_crc32c_3way_gf2(nbytes=args.bytes, stripe_bytes=args.stripe)
+        c_out = None
+        if res.verified and args.emit_c:
+            p = Path(args.emit_c)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(render_crc32c_3way_arm64_c(args.stripe), encoding="utf-8")
+            c_out = str(p)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
     d = {
         "schema": "popt-gf2-verify-v1",
         "status": res.status,
@@ -2474,16 +2479,26 @@ def cmd_verify_crc32c_3way(args: argparse.Namespace) -> int:
 def cmd_verify_dot_sdot(args: argparse.Namespace) -> int:
     from .dot_verify import emit_q8_0_sdot_4way_c, verify_q8_0_sdot_equivalence, verify_sdot_llvm_ir
 
-    if args.ir:
-        ir_text = Path(args.ir).read_text(encoding="utf-8")
-        res = verify_sdot_llvm_ir(ir_text, args.fn, int(args.elems))
-    else:
-        res = verify_q8_0_sdot_equivalence(int(args.elems), ways=int(args.ways))
-    c_out: str | None = None
-    if args.emit_c:
-        c_code = emit_q8_0_sdot_4way_c()
-        Path(args.emit_c).write_text(c_code, encoding="utf-8")
-        c_out = str(args.emit_c)
+    try:
+        if args.emit_c and args.ir:
+            raise ValueError("--emit-c cannot be combined with --ir (input IR verification does not prove the fixed 4-way C template)")
+        if args.emit_c and not args.ir and int(args.ways) != 4:
+            raise ValueError(f"--emit-c only emits the 4-way SDOT kernel; pass --ways 4 (got {args.ways})")
+        if args.ir:
+            ir_text = Path(args.ir).read_text(encoding="utf-8")
+            res = verify_sdot_llvm_ir(ir_text, args.fn, int(args.elems))
+        else:
+            res = verify_q8_0_sdot_equivalence(int(args.elems), ways=int(args.ways))
+        c_out: str | None = None
+        if res.verified and args.emit_c:
+            c_code = emit_q8_0_sdot_4way_c()
+            out_p = Path(args.emit_c)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(c_code, encoding="utf-8")
+            c_out = str(out_p)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
     d = {
         "schema": "popt-dot-verify-v1",
         "status": res.status,
@@ -2733,8 +2748,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_bld.add_argument(
         "--validate-tu",
+        dest="validate_tu",
         action="store_true",
-        help="Run post-patch Translation Validation on the full TU under exact user compiler flags",
+        default=True,
+        help="Run post-patch Translation Validation on the full TU under exact user compiler flags (default: enabled)",
+    )
+    p_bld.add_argument(
+        "--no-validate-tu",
+        dest="validate_tu",
+        action="store_false",
+        help="Disable post-patch Translation Validation on the full TU (not recommended)",
     )
     p_bld.add_argument("--objective", default="latency", choices=["latency", "size", "pareto"])
     p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "pal-derived"])
@@ -2775,10 +2798,10 @@ def main(argv: list[str] | None = None) -> int:
         "setup-checkers",
         help="Download & SHA-256 verify pinned PulseEquiv verifier binaries into local cache",
     )
-    p_sc.add_argument("--dir", default=None, help="Destination directory (default: ~/.cache/pulse-superopt/pulse-equiv/v0.5.0)")
+    p_sc.add_argument("--dir", default=None, help="Destination directory (default: ~/.cache/pulse-superopt/pulse-equiv/v0.10.0)")
     p_sc.add_argument("--archive", default=None, help="Optional local .tar.gz archive (requires --sha256)")
     p_sc.add_argument("--url", default=None, help="Optional HTTPS archive URL override")
-    p_sc.add_argument("--sha256", default=None, help="Expected SHA-256 hex digest (defaults to pinned v0.5.0 digest)")
+    p_sc.add_argument("--sha256", default=None, help="Expected SHA-256 hex digest (defaults to pinned release digest)")
     p_sc.add_argument("--force", action="store_true")
     p_sc.add_argument("--allow-partial", action="store_true", help="Exit 0 even if pair-checker/span-checker are missing from archive")
     p_sc.add_argument("--json", action="store_true")
@@ -3039,6 +3062,7 @@ def main(argv: list[str] | None = None) -> int:
     p_elm.add_argument("--plugin", required=True, help="Path to built libPulseSuperoptPass.dylib/.so")
     p_elm.add_argument("--out", required=True, help="Output manifest JSON path")
     p_elm.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
+    p_elm.add_argument("--allow-window", action="store_true", help="Explicitly opt in to bundles with footprint='window' (caller-guaranteed read window)")
     p_elm.add_argument("-I", "--include", action="append", default=[])
     p_elm.add_argument("--flag", action="append", default=[], help="Extra compiler flag (repeatable)")
     p_elm.add_argument("--cpu", default=None)

@@ -381,7 +381,7 @@ def main() -> int:
         )
         bnc_data = json.loads(r_bnc.stdout)
         assert (bnc_out / "perf_record.json").is_file()
-        assert len(bnc_data["candidates"]) >= 1 and len(bnc_data["candidates"][0]["scenarios"]) == 2
+        assert len(bnc_data["candidates"]) >= 1 and len(bnc_data["candidates"][0]["scenarios"]) == 3
         print("OK   bench/end_to_end  : pulse-opt bench compiled, executed, and wrote perf_record.json")
 
     print("PASS test_build_and_avx512: all 12 PICT rows + cache IR binding + pareto + -D/-E + MF-1/MF-2 + Zen 5 AVX-512 + perf_linux verified")

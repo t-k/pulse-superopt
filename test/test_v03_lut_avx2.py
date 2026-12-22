@@ -119,7 +119,7 @@ def main() -> int:
         d_a2 = json.loads(r_a2.stdout)
         assert d_a2["verified_candidates"], "pure AVX2 32B failed"
         top_a2 = d_a2["verified_candidates"][0]
-        assert top_a2["name"] == "x86_avx2_ymm32__movemask" and top_a2["features"]["avx512_insns"] == 0
+        assert top_a2["name"] == "x86_avx2_ymm32__x86_movemask" and top_a2["features"]["avx512_insns"] == 0
         r_rep2 = subprocess.run(
             [sys.executable, str(BIN), "replay", "--bundle", top_a2["bundle_dir"]],
             capture_output=True, text=True, env=env_nosolver, check=False,

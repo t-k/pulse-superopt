@@ -30,12 +30,16 @@ static inline uint32_t first_non_ascii16(const uint8_t *p) {
   return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
 }
 
+uint32_t has_non_ascii_block(const uint8_t *p) {
+  /* comment containing fake call: first_non_ascii16(p) != 16U */
+  return (first_non_ascii16(p) != 16U) ? 1U : 0U;
+}
+
 int main(void) {
   uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};
   uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};
-  /* comment containing fake call: first_non_ascii16(clean) != 16U */
-  if (first_non_ascii16(clean) != 16U) return 1;
-  if (!(first_non_ascii16(dirty) != 16U)) return 2;
+  if (has_non_ascii_block(clean) != 0U) return 1;
+  if (has_non_ascii_block(dirty) == 0U) return 2;
   printf("USE_SITE_APP_OK\\n");
   return 0;
 }

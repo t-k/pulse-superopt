@@ -128,6 +128,41 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _stub_functions_in_c(src_text: str, fn_names: list[str]) -> str:
+    """Replace definitions of `fn_names` with external declarations (no body) for modular congruence checking."""
+    from .build_driver import _mask_c_comments_and_strings
+
+    out = src_text
+    for fn in fn_names:
+        masked = _mask_c_comments_and_strings(out)
+        sig_re = re.compile(
+            rf"((?:(?:static|inline|__inline__|__always_inline|extern|__attribute__\s*\(\([^)]*\)\))\s+)*)"
+            rf"((?:int|uint32_t|uint64_t|size_t|bool|void)\s+{re.escape(fn)}\s*\([^)]*\)\s*)\{{"
+        )
+        m = sig_re.search(masked)
+        if not m:
+            continue
+        open_brace = m.end() - 1
+        depth = 0
+        end_idx = -1
+        for i in range(open_brace, len(masked)):
+            ch = masked[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i + 1
+                    break
+        if end_idx < 0:
+            continue
+        # Preserve exact newline count so subsequent `__LINE__` / `assert()` values do not drift
+        orig_newlines = out[m.start() : end_idx].count("\n")
+        decl = "extern " + out[m.start(2) : open_brace].strip() + ";" + ("\n" * orig_newlines)
+        out = out[: m.start()] + decl + out[end_idx:]
+    return out
+
+
 def _emit_tu_ir(
     src_path: Path,
     orig_dir: Path,
@@ -137,6 +172,7 @@ def _emit_tu_ir(
     *,
     force_keep_fns: list[str] | None = None,
     timeout: int = 20,
+    stub_fns: list[str] | None = None,
 ) -> tuple[bool, str]:
     """Compile a translation unit to LLVM IR using exact normalized flags.
 
@@ -146,6 +182,8 @@ def _emit_tu_ir(
     """
     tmp_src = out_ll.with_suffix(".c")
     src_text = src_path.read_text(encoding="utf-8")
+    if stub_fns:
+        src_text = _stub_functions_in_c(src_text, stub_fns)
     wrappers: list[str] = []
     for fn in force_keep_fns or []:
         validate_c_identifier(fn, "tv_fn")
@@ -171,6 +209,7 @@ def _emit_tu_ir(
                 decl_params = params_raw
             ret_kw = "" if ret_t == "void" else "return "
             wrappers.append(
+                f"__attribute__((noinline, used)) {ret_t} __popt_tv_entry_{fn}({decl_params});\n"
                 f"__attribute__((noinline, used)) {ret_t} __popt_tv_entry_{fn}({decl_params}) "
                 f"{{ {ret_kw}{fn}({call_args}); }}\n"
             )
@@ -185,7 +224,7 @@ def _emit_tu_ir(
     # Preserve original quote-include directory and exact user flags (never silently alter aliasing semantics)
     cmd.append(f"-iquote{orig_dir}")
     cmd.extend(ir_flags)
-    cmd.extend(["-S", "-emit-llvm", str(tmp_src), "-o", str(out_ll)])
+    cmd.extend(["-Wno-unused-command-line-argument", "-S", "-emit-llvm", str(tmp_src), "-o", str(out_ll)])
 
     res = _run_bounded(cmd, timeout=timeout)
     if res.timed_out:
@@ -279,19 +318,19 @@ def validate_tu_patch(
 
         # Check non-target functions (modified, removed, or unexpectedly added) and module globals for drift
         allowed_changed = set(fn_names) | {f"__popt_tv_entry_{fn}" for fn in fn_names}
+        non_target_fn_diffs: list[str] = []
+        raw_global_diffs: list[str] = []
         for sym, (o_hash, o_body) in orig_defs.items():
             if sym in allowed_changed or sym.startswith("_popt_fused_") or sym.startswith("__popt_tv_entry_"):
                 continue
             p_entry = patched_defs.get(sym)
             if p_entry is None or p_entry[0] != o_hash:
-                unchanged_preserved = False
-                unexpected_diffs.append(sym)
+                non_target_fn_diffs.append(sym)
                 continue
             # Also verify any `#N` attribute group referenced by this non-target function is unchanged
             for ref in set(re.findall(r"#\d+", o_body)):
                 if orig_attrs.get(ref) != patched_attrs.get(ref):
-                    unchanged_preserved = False
-                    unexpected_diffs.append(f"attr:{sym}:{ref}")
+                    non_target_fn_diffs.append(f"attr:{sym}:{ref}")
         for sym in patched_defs:
             if sym in orig_defs or sym in allowed_changed or sym.startswith("_popt_fused_") or sym.startswith("__popt_tv_entry_"):
                 continue
@@ -299,12 +338,62 @@ def validate_tu_patch(
             unexpected_diffs.append(f"added_fn:{sym}")
         for sym, o_ghash in orig_globals.items():
             if patched_globals.get(sym) != o_ghash:
-                unchanged_preserved = False
-                unexpected_diffs.append(f"global:{sym}")
+                raw_global_diffs.append(f"global:{sym}")
         for sym in patched_globals:
             if sym not in orig_globals:
+                raw_global_diffs.append(f"added_global:{sym}")
+
+        # Modular congruence check: if non-target callers or module globals drifted only because
+        # `-O3` inlined/specialized a `static` target function or because target-local constants
+        # (e.g. LUT tables / local string literals) changed inside `fn_names`, re-emit both TUs
+        # with `fn_names` abstracted as external declarations (no bodies). If every non-target
+        # function and every non-target global is byte-identical under abstraction, the drift is
+        # proved to come solely from the verified target functions.
+        if non_target_fn_diffs or raw_global_diffs:
+            orig_st_ll = tmp / "orig_stub.ll"
+            patched_st_ll = tmp / "patched_stub.ll"
+            ok_ost, _ = _emit_tu_ir(
+                orig_src, orig_src.parent, ir_flags, tc, orig_st_ll,
+                force_keep_fns=[], timeout=timeout, stub_fns=fn_names,
+            )
+            ok_pst, _ = _emit_tu_ir(
+                patched_src, orig_src.parent, ir_flags, tc, patched_st_ll,
+                force_keep_fns=[], timeout=timeout, stub_fns=fn_names,
+            )
+            if ok_ost and ok_pst:
+                ost_text = orig_st_ll.read_text(encoding="utf-8")
+                pst_text = patched_st_ll.read_text(encoding="utf-8")
+                ost_defs = _extract_defined_ir_functions(ost_text)
+                pst_defs = _extract_defined_ir_functions(pst_text)
+                ost_attrs = _extract_attr_groups(ost_text)
+                pst_attrs = _extract_attr_groups(pst_text)
+                ost_globals = _extract_module_globals(ost_text)
+                pst_globals = _extract_module_globals(pst_text)
+                for diff_item in non_target_fn_diffs:
+                    sym = diff_item.split(":", 2)[1] if diff_item.startswith("attr:") else diff_item
+                    o_st = ost_defs.get(sym)
+                    p_st = pst_defs.get(sym)
+                    if o_st is None or p_st is None or o_st[0] != p_st[0]:
+                        unchanged_preserved = False
+                        unexpected_diffs.append(diff_item)
+                        continue
+                    # Also verify every `#N` attribute group referenced by `sym` matches in the stubbed IR
+                    for ref in set(re.findall(r"#\d+", o_st[1])):
+                        if ost_attrs.get(ref) != pst_attrs.get(ref):
+                            unchanged_preserved = False
+                            unexpected_diffs.append(f"attr:{sym}:{ref}")
+                for sym, o_ghash in ost_globals.items():
+                    if pst_globals.get(sym) != o_ghash:
+                        unchanged_preserved = False
+                        unexpected_diffs.append(f"global:{sym}")
+                for sym in pst_globals:
+                    if sym not in ost_globals:
+                        unchanged_preserved = False
+                        unexpected_diffs.append(f"added_global:{sym}")
+            else:
                 unchanged_preserved = False
-                unexpected_diffs.append(f"added_global:{sym}")
+                unexpected_diffs.extend(non_target_fn_diffs)
+                unexpected_diffs.extend(raw_global_diffs)
 
         env_nosolver = dict(os.environ)
         env_nosolver["PATH"] = "/usr/bin:/bin"
@@ -365,7 +454,7 @@ def validate_tu_patch(
                 "--bytes",
                 str(width_bytes),
                 "--fuel",
-                str(max(64, width_bytes * 4)),
+                str(max(256, width_bytes * 16)),
                 "--footprint",
                 fp_mode,
                 "--emit-bundle",

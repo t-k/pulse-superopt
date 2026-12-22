@@ -61,9 +61,15 @@ def emit_llvm_manifest(
     include_dirs: list[Path] | None = None,
     extra_cflags: list[str] | None = None,
     use_site: str = "none",
+    allow_window: bool = False,
 ) -> dict:
     """Verify bundle + LHS binding, capture early-pipeline metadata, and write PassPlugin manifest."""
     validate_c_identifier(fn_name, "fn_name")
+    if use_site != "none":
+        raise ValueError(
+            f"emit-llvm-manifest refuses use_site={use_site!r}: replacing the function body with a "
+            f"use-site-fused proof would change the return semantics of {fn_name!r}; only use_site='none' is allowed"
+        )
     bdir = bundle_dir.resolve()
     src_p = source_path.resolve()
     plug_p = plugin_path.resolve()
@@ -91,6 +97,26 @@ def emit_llvm_manifest(
         raise RuntimeError(f"bundle failed solver-free F* LRAT replay: {(rep.stderr or rep.stdout).strip()[:240]}")
 
     bnd_meta = json.loads(manifest_p.read_text(encoding="utf-8"))
+    if bnd_meta.get("schema") != "pequiv-bundle-v1":
+        raise ValueError(f"unsupported proof bundle schema: {bnd_meta.get('schema')!r}")
+    if bnd_meta.get("out_param") is not None:
+        raise ValueError("emit-llvm-manifest does not support output-buffer transform bundles (out_param != null)")
+    footprint = str(bnd_meta.get("footprint") or "")
+    if footprint not in ("lhs-implied", "window"):
+        raise ValueError(
+            f"emit-llvm-manifest requires bundle footprint 'lhs-implied' or 'window' "
+            f"(refusing unverified footprint={footprint!r}; pulse-equiv 'none' skips footprint checks)"
+        )
+    window_bytes = int(bnd_meta.get("bytes") or 0)
+    if footprint == "window":
+        if not allow_window:
+            raise ValueError(
+                f"bundle assumes a caller-guaranteed {window_bytes}B read window (footprint='window'); "
+                "pass allow_window=True / --allow-window to explicitly opt in"
+            )
+        if window_bytes <= 0:
+            raise ValueError(f"bundle with footprint='window' must specify positive bytes, got {window_bytes}")
+
     fn_a = str(bnd_meta.get("fn_a") or "pulse_opt_target")
     fn_b = str(bnd_meta.get("fn_b") or "pulse_opt_target")
     expected_a_sha = _extract_fn_ir_sha256(a_ll, fn_a)
@@ -101,11 +127,12 @@ def emit_llvm_manifest(
         lhs_art = compile_kernel(
             source_path=src_p,
             fn_name=fn_name,
-            use_site=use_site,
+            use_site="none",
             out_dir=tmp / "lhs",
             toolchain=tc,
             include_dirs=include_dirs or [],
             wrapper_sym=fn_a,
+            extra_flags=list(extra_cflags or []),
         )
         assert lhs_art.ll_path is not None
         actual_a_sha = _extract_fn_ir_sha256(Path(lhs_art.ll_path), fn_a)
@@ -115,9 +142,31 @@ def emit_llvm_manifest(
                 f"does not match bundle a.ll ({expected_a_sha[:12]}); refusing to emit unproved manifest"
             )
 
+        # 2b. Ensure preprocessing context of `src_p` agrees between proof context (`clang_base_flags`
+        #     with `-include`, matching `compile_kernel`) and PassPlugin direct compilation
+        #     (`clang_host_flags`), catching CPU-macro (`#ifdef __AVX512F__`) and `__INCLUDE_LEVEL__`
+        #     drift in both the source file and any transitively included headers.
+        inc_flags = [f"-I{src_p.parent}"] + [f"-I{d}" for d in (include_dirs or [])]
+        empty_c = tmp / "pp_probe.c"
+        empty_c.write_text("\n", encoding="utf-8")
+        pp_base_cmd = (
+            tc.clang_base_flags() + [*inc_flags, *(extra_cflags or []), "-include", str(src_p), "-E", "-P", str(empty_c)]
+        )
+        pp_host_cmd = (
+            tc.clang_host_flags() + [*inc_flags, *(extra_cflags or []), "-E", "-P", str(src_p)]
+        )
+        r_ppb = subprocess.run(pp_base_cmd, capture_output=True, text=True, check=False)
+        r_pph = subprocess.run(pp_host_cmd, capture_output=True, text=True, check=False)
+        if r_ppb.returncode != 0 or r_pph.returncode != 0:
+            raise RuntimeError("failed to preprocess LHS source for context consistency check")
+        if r_ppb.stdout.strip() != r_pph.stdout.strip():
+            raise ValueError(
+                f"LHS preprocessing drift between proof context ({tc.cpu}) and target build flags for {src_p.name}; "
+                "pass matching -march/-mcpu via --flag and avoid __INCLUDE_LEVEL__-dependent code"
+            )
+
         # 3. Capture early-pipeline LHS metadata via dedicated PULSE_OPT_DUMP_LHS_FILE
         dump_json = tmp / "lhs_meta.json"
-        inc_flags = [f"-I{d}" for d in (include_dirs or [])]
         cmd = (
             tc.clang_host_flags()
             + ["-O3", f"-fpass-plugin={plug_p}", *inc_flags, *(extra_cflags or []), "-c", str(src_p), "-o", str(tmp / "probe.o")]
@@ -150,6 +199,9 @@ def emit_llvm_manifest(
         "target_triple": lhs_meta["target_triple"],
         "data_layout": lhs_meta["data_layout"],
         "calling_conv": lhs_meta["calling_conv"],
+        "footprint": footprint,
+        "window_bytes": window_bytes,
+        "use_site": "none",
         "bundle_dir": str(bdir),
         "bundle_digest": bundle_digest,
     }

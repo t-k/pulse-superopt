@@ -16,7 +16,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .ir_pipeline import validate_c_identifier
+
 CRC32C_POLY = 0x82F63B78
+
+
+def _validate_crc32c_stripe(stripe_bytes: int) -> None:
+    if stripe_bytes <= 0 or (stripe_bytes % 8) != 0:
+        raise ValueError(
+            f"stripe_bytes must be a positive multiple of 8 (required by 8-byte __crc32cd loads), got {stripe_bytes}"
+        )
 
 
 def crc32c_u8_ref(crc: int, byte_val: int) -> int:
@@ -128,10 +137,15 @@ def verify_crc32c_3way_gf2(
 ) -> Gf2VerifyResult:
     """Mathematically prove 3-way pipelined CRC32C == serial Castagnoli CRC32C over all 2^(32+8*nbytes) inputs.
 
-    Uses the GF(2) affine normal-form theorem: two GF(2)-affine maps agree on all 2^(32+8*N)
-    inputs iff they agree on (0, 0^N), all 32 initial-CRC basis vectors, and all 8*N message
-    bit basis vectors.
+    Uses the GF(2) affine normal-form theorem on the Python 3-way algorithm model: two
+    GF(2)-affine maps agree on all 2^(32+8*N) inputs iff they agree on (0, 0^N), all 32
+    initial-CRC basis vectors, and all 8*N message bit basis vectors.
     """
+    _validate_crc32c_stripe(stripe_bytes)
+    if nbytes < 3 * stripe_bytes:
+        raise ValueError(
+            f"nbytes ({nbytes}) must be >= 3 * stripe_bytes ({3 * stripe_bytes}) so the 3-way split/combine path is exercised"
+        )
     zeros = bytes(nbytes)
     checked = 0
 
@@ -196,15 +210,21 @@ def verify_crc32c_3way_gf2(
         stripe_bytes=stripe_bytes,
         input_bits_proved=total_bits,
         basis_vectors_checked=checked,
-        detail=f"GF(2) affine normal-form proved exact equivalence across all 2^{total_bits} inputs ({checked} basis vectors)",
+        detail=f"GF(2) affine normal-form proved Python 3-way model equivalence across all 2^{total_bits} inputs ({checked} basis vectors)",
     )
 
 
 def render_crc32c_3way_arm64_c(stripe_bytes: int = 1024, fn_name: str = "crc32c_3way_arm64") -> str:
     """Emit self-contained C11 ARMv8 3-way pipelined `__crc32cd` + GF(2) combine kernel."""
+    _validate_crc32c_stripe(stripe_bytes)
+    validate_c_identifier(fn_name, "fn_name")
     mat = crc32c_zero_operator(stripe_bytes)
     mat_init = ", ".join(f"0x{row:08X}U" for row in mat)
     return f"""\
+/* 3-way pipelined ARMv8 CRC32C kernel (stripe={stripe_bytes}B, multiple of 8).
+ * Note: GF(2) affine verification proves the Python 3-way algorithm model and GF(2) combine matrix;
+ * validate this emitted C against the serial reference on your target toolchain.
+ */
 #include <arm_acle.h>
 #include <stddef.h>
 #include <stdint.h>

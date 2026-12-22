@@ -1,0 +1,5 @@
+ManifestFlags	ManifestUseSite	ManifestFootprint	CrcParams	BuildParamName	CacheMode
+none	none	lhs_implied	valid_1024_256	p	clean_default_tv
+define_mismatch	none	lhs_implied	bad_stripe_100	v	tampered_include_level_default
+none	ne16	window_denied	short_bytes_100	hits	tampered_include_level_cached_only
+define_match	none	window_allowed	valid_1024_256	m	clean_default_tv

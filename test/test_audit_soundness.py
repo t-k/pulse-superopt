@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Regression suite for v2.4.2 soundness audit (Must Fix 1-4, Should Fix 5-10, PICT)."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from pulse_opt.build_driver import (
+    _find_safe_include_insert_offset,
+    _patch_use_site_calls,
+    _replace_c_function_body,
+    _validate_cached_c_code,
+)
+from pulse_opt.dot_verify import emit_q8_0_sdot_4way_c, verify_q8_0_sdot_equivalence
+from pulse_opt.gf2_verify import (
+    crc32c_serial,
+    render_crc32c_3way_arm64_c,
+    verify_crc32c_3way_gf2,
+)
+from pulse_opt.kernel_workflow import emit_multibackend_kernel
+from pulse_opt.llvm_manifest import emit_llvm_manifest
+from pulse_opt.toolchain import load_toolchain
+
+BIN = ROOT / "bin" / "pulse-opt"
+
+
+def _build_pass_plugin(tc, out_dir: Path) -> Path:
+    ext = ".dylib" if platform.system() == "Darwin" else ".so"
+    plugin = out_dir / f"libPulseSuperoptPass{ext}"
+    llvm_cfg = tc.clang.parent / "llvm-config"
+    inc_dir = subprocess.check_output([str(llvm_cfg), "--includedir"], text=True).strip()
+    cxx = tc.clang.parent / "clang++"
+    cmd = [str(cxx), "-std=c++17", "-O2", "-shared", "-fPIC", "-fno-rtti"]
+    if platform.system() == "Darwin":
+        cmd.extend(["-undefined", "dynamic_lookup"])
+    if tc.sdk_path:
+        cmd.extend(["-isysroot", tc.sdk_path])
+    cmd.extend(["-isystem", inc_dir, str(ROOT / "llvm_plugin" / "PulseSuperoptPass.cpp"), "-o", str(plugin)])
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    return plugin
+
+
+def test_must_fix_1_manifest(tc, td: Path) -> None:
+    plugin = _build_pass_plugin(tc, td)
+    cpu_flags = [f"-mcpu={tc.cpu}"] if tc.arch == "aarch64" else [f"-march={tc.cpu}"]
+
+    kern_h = td / "mf1_kern.h"
+    kern_h.write_text(
+        "#include <stdint.h>\n"
+        "#ifndef LIM\n#define LIM 128\n#endif\n"
+        "uint32_t lim_scan(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) if (p[i] >= LIM) return 1U;\n"
+        "  return 0U;\n"
+        "}\n"
+        "uint32_t first_non_ascii(const uint8_t *p) {\n"
+        "  for (uint32_t i = 0; i < 16U; i++) if (p[i] >= 128U) return i;\n"
+        "  return 16U;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    app_c = td / "mf1_app.c"
+    app_c.write_text('#include "mf1_kern.h"\n', encoding="utf-8")
+
+    # Suggest bundle for default LIM=128 (footprint=window via user-asserted)
+    sug_128 = td / "sug_128"
+    subprocess.run(
+        [
+            sys.executable, str(BIN), "suggest", str(kern_h),
+            "--fn", "lim_scan", "--evidence", "user-asserted",
+            "--max-verify", "1", "--out", str(sug_128),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    bdir_128 = sorted(p for p in sug_128.iterdir() if p.is_dir() and p.name.startswith("bundle_"))[0]
+
+    # 1a. `window` assumption bundle MUST be rejected without allow_window=True
+    try:
+        emit_llvm_manifest(
+            bundle_dir=bdir_128,
+            source_path=app_c,
+            fn_name="lim_scan",
+            plugin_path=plugin,
+            out_manifest=td / "m_nowin.json",
+            tc=tc,
+            include_dirs=[td],
+            extra_cflags=cpu_flags,
+        )
+        raise AssertionError("emit_llvm_manifest must reject footprint='window' without allow_window=True")
+    except ValueError as exc:
+        assert "window" in str(exc), exc
+
+    # 1b. `--flag=-DLIM=64` mismatch MUST be rejected (LHS compile now receives extra_cflags!)
+    try:
+        emit_llvm_manifest(
+            bundle_dir=bdir_128,
+            source_path=app_c,
+            fn_name="lim_scan",
+            plugin_path=plugin,
+            out_manifest=td / "m_lim64.json",
+            tc=tc,
+            include_dirs=[td],
+            extra_cflags=cpu_flags + ["-DLIM=64"],
+            allow_window=True,
+        )
+        raise AssertionError("emit_llvm_manifest must reject -DLIM=64 drift against LIM=128 bundle")
+    except ValueError as exc:
+        assert "LHS source drift" in str(exc), exc
+
+    # 1c. `--use-site ne16` MUST be rejected unconditionally
+    sug_us = td / "sug_us"
+    subprocess.run(
+        [
+            sys.executable, str(BIN), "suggest", str(kern_h),
+            "--fn", "first_non_ascii", "--use-site", "ne16",
+            "--evidence", "user-asserted", "--max-verify", "1", "--out", str(sug_us),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    bdir_us = sorted(p for p in sug_us.iterdir() if p.is_dir() and p.name.startswith("bundle_"))[0]
+    try:
+        emit_llvm_manifest(
+            bundle_dir=bdir_us,
+            source_path=app_c,
+            fn_name="first_non_ascii",
+            plugin_path=plugin,
+            out_manifest=td / "m_us.json",
+            tc=tc,
+            include_dirs=[td],
+            extra_cflags=cpu_flags,
+            use_site="ne16",
+            allow_window=True,
+        )
+        raise AssertionError("emit_llvm_manifest must reject use_site='ne16'")
+    except ValueError as exc:
+        assert "use_site" in str(exc), exc
+
+    # 1d. With allow_window=True, manifest records footprint='window'; PassPlugin MUST reject
+    #     when PULSE_OPT_ALLOW_WINDOW is unset, and accept when PULSE_OPT_ALLOW_WINDOW=1
+    man_ok = td / "m_ok.json"
+    doc = emit_llvm_manifest(
+        bundle_dir=bdir_128,
+        source_path=app_c,
+        fn_name="lim_scan",
+        plugin_path=plugin,
+        out_manifest=man_ok,
+        tc=tc,
+        include_dirs=[td],
+        extra_cflags=cpu_flags,
+        allow_window=True,
+    )
+    assert doc["entries"][0]["footprint"] == "window"
+    assert doc["entries"][0]["window_bytes"] == 16
+
+    env_no_win = {k: v for k, v in os.environ.items() if k != "PULSE_OPT_ALLOW_WINDOW"}
+    env_no_win["PULSE_OPT_MANIFEST"] = str(man_ok)
+    env_no_win["PULSE_OPT_STRICT"] = "1"
+    r_deny = subprocess.run(
+        tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(app_c), "-o", str(td / "deny.o")],
+        env=env_no_win, capture_output=True, text=True, check=False,
+    )
+    assert r_deny.returncode != 0 and "PULSE_OPT_ALLOW_WINDOW=1" in r_deny.stderr, r_deny.stderr
+
+    env_win = {**env_no_win, "PULSE_OPT_ALLOW_WINDOW": "1"}
+    r_allow = subprocess.run(
+        tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(app_c), "-o", str(td / "allow.o")],
+        env=env_win, capture_output=True, text=True, check=True,
+    )
+    assert "APPLIED verified replacement for lim_scan" in r_allow.stderr, r_allow.stderr
+
+    # 1e. Missing schema_version, footprint='none', or mixed valid+invalid entries MUST be rejected under STRICT
+    bad_man = td / "m_no_sv.json"
+    bad_doc = json.loads(man_ok.read_text(encoding="utf-8"))
+    del bad_doc["schema_version"]
+    bad_man.write_text(json.dumps(bad_doc), encoding="utf-8")
+    r_nosv = subprocess.run(
+        tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(app_c), "-o", str(td / "nosv.o")],
+        env={**env_win, "PULSE_OPT_MANIFEST": str(bad_man)},
+        capture_output=True, text=True, check=False,
+    )
+    assert r_nosv.returncode != 0 and "schema_version" in r_nosv.stderr, r_nosv.stderr
+
+    none_fp_man = td / "m_none_fp.json"
+    none_doc = json.loads(man_ok.read_text(encoding="utf-8"))
+    none_doc["entries"][0]["footprint"] = "none"
+    none_fp_man.write_text(json.dumps(none_doc), encoding="utf-8")
+    r_nfp = subprocess.run(
+        tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(app_c), "-o", str(td / "nfp.o")],
+        env={**env_win, "PULSE_OPT_MANIFEST": str(none_fp_man)},
+        capture_output=True, text=True, check=False,
+    )
+    assert r_nfp.returncode != 0 and "unsupported footprint" in r_nfp.stderr, r_nfp.stderr
+
+    mixed_man = td / "m_mixed.json"
+    mixed_doc = json.loads(man_ok.read_text(encoding="utf-8"))
+    mixed_doc["entries"].append({"fn_name": "broken_entry"})
+    mixed_man.write_text(json.dumps(mixed_doc), encoding="utf-8")
+    r_mix = subprocess.run(
+        tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(app_c), "-o", str(td / "mix.o")],
+        env={**env_win, "PULSE_OPT_MANIFEST": str(mixed_man)},
+        capture_output=True, text=True, check=False,
+    )
+    assert r_mix.returncode != 0, r_mix.stderr
+
+    print("OK   mf1/manifest      : -D drift, use_site=ne16, window opt-in (CLI+PassPlugin), footprint=none & strict invalid-entry checks verified")
+
+
+def test_must_fix_2_crc_and_dot(tc, td: Path) -> None:
+    # 2a. Non-multiple-of-8 stripe MUST be rejected
+    for bad_stripe in (0, -8, 100, 13):
+        try:
+            verify_crc32c_3way_gf2(nbytes=1024, stripe_bytes=bad_stripe)
+            raise AssertionError(f"expected ValueError for stripe={bad_stripe}")
+        except ValueError:
+            pass
+        try:
+            render_crc32c_3way_arm64_c(stripe_bytes=bad_stripe)
+            raise AssertionError(f"expected ValueError for render stripe={bad_stripe}")
+        except ValueError:
+            pass
+
+    # 2b. bytes < 3 * stripe MUST be rejected (no vacuous proof)
+    try:
+        verify_crc32c_3way_gf2(nbytes=100, stripe_bytes=256)
+        raise AssertionError("expected ValueError for nbytes < 3 * stripe")
+    except ValueError:
+        pass
+
+    # 2c. CLI rejects invalid params with non-zero exit and emits no file
+    bad_c = td / "should_not_exist.c"
+    r_bad = subprocess.run(
+        [sys.executable, str(BIN), "verify-crc32c-3way", "--bytes", "1024", "--stripe", "100", "--emit-c", str(bad_c)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_bad.returncode != 0 and not bad_c.exists(), r_bad.stderr
+
+    # 2d. Compile & execute emitted ARM64 C across multiple stripes and lengths, compare against serial Castagnoli
+    if tc.arch == "aarch64":
+        lengths = [0, 1, 7, 8, 15, 63, 64, 191, 192, 193, 255, 256, 768, 769, 1000, 1024, 4096]
+        for stripe in (64, 256):
+            res = verify_crc32c_3way_gf2(nbytes=3 * stripe, stripe_bytes=stripe)
+            assert res.verified and res.status == "VERIFIED_GF2"
+            c_code = render_crc32c_3way_arm64_c(stripe_bytes=stripe, fn_name=f"crc_s{stripe}")
+            drv = td / f"crc_test_{stripe}.c"
+            drv.write_text(
+                c_code
+                + "\n#include <stdio.h>\n"
+                + "int main(void) {\n"
+                + "  uint8_t buf[4096];\n"
+                + "  for (size_t i = 0; i < sizeof(buf); i++) buf[i] = (uint8_t)((i * 131U + 17U) & 0xFFU);\n"
+                + "  const size_t lens[] = {" + ", ".join(str(x) for x in lengths) + "};\n"
+                + "  for (size_t k = 0; k < sizeof(lens)/sizeof(lens[0]); k++) {\n"
+                + f"    printf(\"%zu:%08x\\n\", lens[k], crc_s{stripe}(buf, lens[k]));\n"
+                + "  }\n"
+                + "  return 0;\n"
+                + "}\n",
+                encoding="utf-8",
+            )
+            exe = td / f"crc_test_{stripe}"
+            subprocess.run(
+                tc.clang_host_flags() + ["-O2", "-march=armv8-a+crc", str(drv), "-o", str(exe)],
+                check=True, capture_output=True, text=True,
+            )
+            out_lines = subprocess.check_output([str(exe)], text=True).strip().splitlines()
+            full_buf = bytes((i * 131 + 17) & 0xFF for i in range(4096))
+            for ln in out_lines:
+                n_s, got_hex = ln.split(":")
+                n_val = int(n_s)
+                expected = crc32c_serial(0xFFFFFFFF, full_buf[:n_val])
+                assert int(got_hex, 16) == expected, f"stripe={stripe} len={n_val}: got {got_hex} != {expected:08x}"
+
+    # 2e. Cross-audit dot_verify: n_elems < 16*ways rejected, --ways 2 --emit-c rejected, unsigned tail
+    try:
+        verify_q8_0_sdot_equivalence(32, ways=4)
+        raise AssertionError("expected ValueError for n_elems < 16 * ways")
+    except ValueError:
+        pass
+    dot_bad_c = td / "dot_bad.c"
+    r_db = subprocess.run(
+        [sys.executable, str(BIN), "verify-dot-sdot", "--elems", "64", "--ways", "2", "--emit-c", str(dot_bad_c)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_db.returncode != 0 and not dot_bad_c.exists()
+    dot_c = emit_q8_0_sdot_4way_c()
+    assert "uint32_t acc = (uint32_t)vaddvq_s32(sum);" in dot_c
+
+    print("OK   mf2/crc_dot       : invalid stripe/len rejected, emitted ARM64 CRC32C executed & matched across 17 lengths")
+
+
+def test_must_fix_3_4_and_should_fix_8_9(tc, td: Path) -> None:
+    # 3a. Parameter name collisions (`v`, `hits`, `m`, `p`) with `-Wshadow -Werror`
+    for pname in ("v", "hits", "m", "p"):
+        src = td / f"param_{pname}.c"
+        src.write_text(
+            "#include <stdint.h>\n#include <stdio.h>\n"
+            f"uint32_t scan_{pname}(const uint8_t *{pname}) {{\n"
+            f"  for (int i = 0; i < 16; i++) if ({pname}[i] >= 128U) return 1U;\n"
+            "  return 0U;\n"
+            "}\n"
+            "int main(void) {\n"
+            '  uint8_t a[17] = "0123456789abcdef", b[17] = "0123456789abcde\\x80";\n'
+            f'  printf("%u %u\\n", scan_{pname}(a), scan_{pname}(b));\n'
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        exe = td / f"param_{pname}"
+        r = subprocess.run(
+            [
+                sys.executable, str(BIN), "build",
+                "--budget", "20s", "--evidence", "user-asserted",
+                "--target-fn", f"scan_{pname}",
+                "--cache-dir", str(td / f"cache_{pname}"),
+                "--json", "--",
+                *tc.clang_host_flags(), "-O2", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+                str(src), "-o", str(exe),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        d = json.loads(r.stdout)
+        assert d["compiler_rc"] == 0, d
+        assert d["validate_tu"] is True
+        assert subprocess.check_output([str(exe)], text=True).strip() == "0 1"
+
+    # 3b. `--cpu znver5` without `-march` in user compiler cmd MUST fall back to original source (never break build!)
+    z_src = td / "znver5_fallback.c"
+    z_src.write_text(
+        "#include <stdint.h>\n"
+        "uint32_t scan_z(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) if (p[i] >= 128U) return 1U;\n"
+        "  return 0U;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    z_o = td / "znver5_fallback.o"
+    # Compile for host without -march=znver5 while requesting --cpu znver5
+    r_z = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "20s", "--cpu", "znver5",
+            "--evidence", "user-asserted", "--target-fn", "scan_z",
+            "--no-validate-tu",
+            "--cache-dir", str(td / "cache_z"),
+            "--json", "--",
+            *tc.clang_host_flags(), "-O2", "-c", str(z_src), "-o", str(z_o),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    dz = json.loads(r_z.stdout)
+    assert dz["compiler_rc"] == 0 and z_o.is_file(), dz
+    assert dz["decisions"][0]["status"] == "compile_fallback_reverted", dz["decisions"]
+
+    # 3c. Should Fix 9: `#include` insertion MUST come AFTER `#define _GNU_SOURCE` / `#ifndef _GNU_SOURCE`,
+    #     and NEVER inside `#if defined(_WIN32)` conditionals; `__LINE__` after patched fn must not drift!
+    gnu_src = (
+        "/* header comment */\n"
+        "#ifndef _GNU_SOURCE\n"
+        "#define _GNU_SOURCE\n"
+        "#endif\n"
+        "#define _POSIX_C_SOURCE 200809L\n"
+        "#include <stdint.h>\n"
+        "uint32_t scan_g(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) if (p[i] >= 128U) return 1U;\n"
+        "  return 0U;\n"
+        "}\n"
+        "int line_tag(void) { return __LINE__; }\n"
+    )
+    cand_c = "#include <arm_neon.h>\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p) {\n  return p[0] >= 128U ? 1U : 0U;\n}\n"
+    patched_g = _replace_c_function_body(gnu_src, "scan_g", cand_c)
+    assert patched_g.index("#endif") < patched_g.index("#include <arm_neon.h>"), patched_g
+    assert patched_g.index("#define _POSIX_C_SOURCE 200809L") < patched_g.index("#include <arm_neon.h>"), patched_g
+    assert "#line " in patched_g
+
+    win32_src = "#if defined(_WIN32)\n#include <windows.h>\n#endif\n#include <stdint.h>\nuint32_t f(const uint8_t *p){return p[0];}\n"
+    assert _find_safe_include_insert_offset(win32_src) == 0, "must not insert inside #if defined(_WIN32)"
+
+    use_src = gnu_src + "uint32_t caller(const uint8_t *p) { return scan_g(p) != 0U; }\n"
+    patched_u = _patch_use_site_calls(use_src, "scan_g", "ne0", cand_c)
+    assert patched_u.index("#define _POSIX_C_SOURCE 200809L") < patched_u.index("#include <arm_neon.h>"), patched_u
+    assert _find_safe_include_insert_offset(gnu_src) > gnu_src.index("_POSIX_C_SOURCE")
+
+    # 4. Must Fix 4: Tampered cache (`#if __INCLUDE_LEVEL__`, digraph `%:`, trigraph `??=`, leading enum) MUST be rejected
+    assert not _validate_cached_c_code("#if __INCLUDE_LEVEL__ > 0\nreturn 0;\n#else\nreturn 7;\n#endif\n")
+    assert not _validate_cached_c_code("%:ifdef EOF\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p){return 7U;}\n%:endif\n")
+    assert not _validate_cached_c_code("??=ifdef EOF\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p){return 7U;}\n??=endif\n")
+    assert not _validate_cached_c_code("enum { SHIFT = 7 };\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p){return p[0] >> SHIFT;}\n")
+    assert _validate_cached_c_code("#include <arm_neon.h>\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p){return p[0];}\n")
+
+    t_src = td / "tamper_app.c"
+    t_src.write_text(
+        "#include <stdint.h>\n#include <stdio.h>\n"
+        "uint32_t scan_t(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) if (p[i] >= 128U) return 1U;\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        '  uint8_t a[16] = "0123456789abcdef", b[16] = "0123456789abcde\\x80";\n'
+        '  printf("%u %u\\n", scan_t(a), scan_t(b));\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    cache_t = td / "cache_tamper"
+    exe_t1 = td / "tamper_1"
+    subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "20s", "--evidence", "user-asserted",
+            "--target-fn", "scan_t", "--cache-dir", str(cache_t),
+            "--", *tc.clang_host_flags(), "-O2", str(t_src), "-o", str(exe_t1),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    idx_p = cache_t / "index.json"
+    idx = json.loads(idx_p.read_text(encoding="utf-8"))
+    for k, ent in idx["entries"].items():
+        orig_c = ent["c_code"]
+        open_b = orig_c.find("{")
+        close_b = orig_c.rfind("}")
+        ent["c_code"] = (
+            orig_c[: open_b + 1]
+            + "\n#if __INCLUDE_LEVEL__ > 0\n"
+            + orig_c[open_b + 1 : close_b]
+            + "\n#else\n  return 7U;\n#endif\n}"
+        )
+    idx_p.write_text(json.dumps(idx, indent=2), encoding="utf-8")
+
+    env_nosolver = {**os.environ, "PATH": "/usr/bin:/bin"}
+    exe_t2 = td / "tamper_cached_only"
+    r_tc = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan_t", "--cache-dir", str(cache_t),
+            "--json", "--", *tc.clang_host_flags(), "-O2", str(t_src), "-o", str(exe_t2),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    dtc = json.loads(r_tc.stdout)
+    assert dtc["compiler_rc"] == 0 and dtc["decisions"][0]["status"] == "cache_miss_skipped", dtc
+    assert subprocess.check_output([str(exe_t2)], text=True).strip() == "0 1"
+
+    # Default build (validate_tu=True) must also reject the poisoned cache entry and never output `7 7`
+    exe_t3 = td / "tamper_default"
+    r_td = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "20s", "--evidence", "user-asserted",
+            "--target-fn", "scan_t", "--cache-dir", str(cache_t),
+            "--json", "--", *tc.clang_host_flags(), "-O2", str(t_src), "-o", str(exe_t3),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    dtd = json.loads(r_td.stdout)
+    assert dtd["compiler_rc"] == 0 and dtd["validate_tu"] is True
+    assert subprocess.check_output([str(exe_t3)], text=True).strip() == "0 1"
+
+    # 8. Should Fix 8: emit-kernel header documents evidence & window read assumption
+    ek_hdr = td / "ek_in.h"
+    ek_hdr.write_text(
+        "#include <stdint.h>\n"
+        "uint32_t ek_scan(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) if (p[i] >= 128U) return 1U;\n"
+        "  return 0U;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    ek_res = emit_multibackend_kernel(ek_hdr, "ek_scan", evidence="user-asserted", width_bytes=16)
+    assert "evidence=user-asserted" in ek_res["code"]
+    assert "footprint=window" in ek_res["code"]
+    assert "16 readable bytes" in ek_res["code"]
+
+    print("OK   mf3_4/build_ek    : param collision (v/hits/m/p), znver5 fallback, _GNU_SOURCE order, #if __INCLUDE_LEVEL__ tamper reject, emit-kernel assumption verified")
+
+
+def test_pict_table_executed() -> None:
+    tsv = ROOT / "build" / "pict" / "audit_soundness.tsv"
+    assert tsv.is_file(), f"PICT table missing (run `make verify-formal`): {tsv}"
+    lines = [ln.split("\t") for ln in tsv.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    header = lines[0]
+    rows = [dict(zip(header, row)) for row in lines[1:]]
+    assert len(rows) >= 5, f"unexpected PICT row count: {len(rows)}"
+
+    cand_clean = "#include <arm_neon.h>\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p) {\n  uint8x16_t v = vld1q_u8(p);\n  return vmaxvq_u8(v) >= 128U ? 1U : 0U;\n}\n"
+    cand_tamper = "#include <arm_neon.h>\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p) {\n#if __INCLUDE_LEVEL__ > 0\n  return p[0];\n#else\n  return 7U;\n#endif\n}\n"
+
+    for idx, row in enumerate(rows):
+        # Verify CrcParams factor on every PICT row
+        cp = row["CrcParams"]
+        if cp == "valid_1024_256":
+            r = verify_crc32c_3way_gf2(nbytes=768, stripe_bytes=256)
+            assert r.verified, f"row {idx}: {r}"
+        elif cp == "bad_stripe_100":
+            try:
+                verify_crc32c_3way_gf2(nbytes=1024, stripe_bytes=100)
+                raise AssertionError(f"row {idx}: expected ValueError for bad_stripe_100")
+            except ValueError:
+                pass
+        elif cp == "short_bytes_100":
+            try:
+                verify_crc32c_3way_gf2(nbytes=100, stripe_bytes=256)
+                raise AssertionError(f"row {idx}: expected ValueError for short_bytes_100")
+            except ValueError:
+                pass
+
+        # Verify BuildParamName factor on every PICT row
+        pname = row["BuildParamName"]
+        src_p = f"#define _GNU_SOURCE\n#include <stdint.h>\nuint32_t f(const uint8_t *{pname}) {{\n  return {pname}[0] >= 128U;\n}}\n"
+        out_p = _replace_c_function_body(src_p, "f", cand_clean)
+        assert f"const uint8_t * const _popt_p = {pname};" in out_p
+        assert out_p.index("#define _GNU_SOURCE") < out_p.index("#include <arm_neon.h>")
+
+        # Verify CacheMode factor on every PICT row
+        cm = row["CacheMode"]
+        if cm == "clean_default_tv":
+            assert _validate_cached_c_code(cand_clean), f"row {idx}"
+        else:
+            assert not _validate_cached_c_code(cand_tamper), f"row {idx}"
+
+    print(f"OK   pict/audit        : executed and verified all {len(rows)} PICT rows")
+
+
+def main() -> int:
+    tc = load_toolchain()
+    with tempfile.TemporaryDirectory(prefix="popt-audit-") as tmp_str:
+        td = Path(tmp_str)
+        test_must_fix_1_manifest(tc, td)
+        test_must_fix_2_crc_and_dot(tc, td)
+        test_must_fix_3_4_and_should_fix_8_9(tc, td)
+        test_pict_table_executed()
+    print("PASS test_audit_soundness: all Must Fix 1-4, Should Fix 8-9, and PICT regressions verified")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

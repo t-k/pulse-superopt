@@ -188,11 +188,13 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
             tc=tc,
             include_dirs=[td],
             extra_cflags=cpu_flags,
+            allow_window=True,
         )
         assert doc["schema_version"] == 1 and len(doc["entries"]) == 1
+        assert doc["entries"][0]["footprint"] == "window" and doc["entries"][0]["window_bytes"] == 16
         r_apply = subprocess.run(
             tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", str(src_c), "-o", str(td / "app_opt")],
-            env={**os.environ, "PULSE_OPT_MANIFEST": str(man_p), "PULSE_OPT_STRICT": "1"},
+            env={**os.environ, "PULSE_OPT_MANIFEST": str(man_p), "PULSE_OPT_STRICT": "1", "PULSE_OPT_ALLOW_WINDOW": "1"},
             capture_output=True,
             text=True,
             check=True,
@@ -210,10 +212,11 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
             out_manifest=man_low,
             tc=tc,
             include_dirs=[td],
+            allow_window=True,
         )
         r_sigill = subprocess.run(
             tc.clang_host_flags() + ["-O3", f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(src_c), "-o", str(td / "low.o")],
-            env={**os.environ, "PULSE_OPT_MANIFEST": str(man_low), "PULSE_OPT_STRICT": "1"},
+            env={**os.environ, "PULSE_OPT_MANIFEST": str(man_low), "PULSE_OPT_STRICT": "1", "PULSE_OPT_ALLOW_WINDOW": "1"},
             capture_output=True,
             text=True,
             check=False,
@@ -231,6 +234,7 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
                 tc=tc,
                 include_dirs=[td],
                 extra_cflags=cpu_flags,
+                allow_window=True,
             )
             raise AssertionError("emit_llvm_manifest should have rejected mismatched function `other_fn`")
         except ValueError as exc:

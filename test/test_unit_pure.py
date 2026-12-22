@@ -166,7 +166,7 @@ def test_build_driver_pure_helpers() -> None:
         "real_fn",
         "#include <stdint.h>\nstatic inline uint32_t pulse_opt_cand(const uint8_t *p) { return p[0] >> 7; }\n",
     )
-    assert "return buf[0] >> 7;" in patched and "skip64" in patched
+    assert "const uint8_t * const _popt_p = buf;" in patched and "return _popt_p[0] >> 7;" in patched and "skip64" in patched
 
 
 def test_k2_and_bench_helpers() -> None:

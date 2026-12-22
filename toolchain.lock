@@ -15,20 +15,20 @@
   "pulse_equiv": {
     "default_root": "/Users/tk/work/pulse-equiv",
     "env_override": "PULSE_EQUIV_ROOT",
-    "expected_version": "pequiv 0.5.0",
-    "expected_git_commit": "c87a4b1c69c66da2d655a1fe3c0a98f241f7d534",
+    "expected_version": "pequiv 0.10.1",
+    "expected_git_commit": "0beff0bc41fe5f2e17e5773d8819ce492d232065",
     "binaries": {
       "pequiv": {
         "relpath": "build/pequiv",
-        "sha256": "957e20ab8f4b1632d8d11f5a34f543ab5c5fc7a4f09cee04f3c091b1d6f41e09"
+        "sha256": "89b079d68360fb6ca4374c0ca6d9304ebd064607ea5f423261b2450546dfcea3"
       },
       "pair-checker": {
         "relpath": "build/pair-checker",
-        "sha256": "625d86afdbf787383e899b21bd390b297f4461a785558b8aff0b1a14d467072f"
+        "sha256": "7d31271a84d4755a16ee9cee838ad45245cc10299b786d9b99f0a62b48d15961"
       },
       "span-checker": {
         "relpath": "build/span-checker",
-        "sha256": "8e96a68e0d91e491fb669a288cebb49e8f9ebed3a33e87022291a078e6eaa810"
+        "sha256": "32bff9c1dffbc1164eecc3308ecca608ab844ee3c43a865d565307f1d6ca3cba"
       }
     }
   },

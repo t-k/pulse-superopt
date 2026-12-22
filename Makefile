@@ -40,9 +40,16 @@ verify-formal:
 	pict-check verification/pict/signed_wrap_synth.pict verification/pict/signed_wrap_synth.seed.tsv build/pict/signed_wrap_synth.tsv
 	pict verification/pict/kernel_workflow.pict /e:verification/pict/kernel_workflow.seed.tsv > build/pict/kernel_workflow.tsv
 	pict-check verification/pict/kernel_workflow.pict verification/pict/kernel_workflow.seed.tsv build/pict/kernel_workflow.tsv
-	tla2tools -deadlock -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
+	pict verification/pict/audit_soundness.pict /e:verification/pict/audit_soundness.seed.tsv > build/pict/audit_soundness.tsv
+	pict-check verification/pict/audit_soundness.pict verification/pict/audit_soundness.seed.tsv build/pict/audit_soundness.tsv
+	tla2tools -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
+	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_StaleChecker.cfg verification/tla/BundlePublish.tla > build/tla/neg_stale.log 2>&1
+	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_stale.log
+	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_ContextDrift.cfg verification/tla/BundlePublish.tla > build/tla/neg_drift.log 2>&1
+	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_drift.log
 
 test: doctor verify-formal
+	$(PYTHON) scripts/check_test_registry.py
 	$(PYTHON) test/test_bundle_replay.py
 	$(PYTHON) test/test_footprint.py
 	$(PYTHON) test/test_inspect.py
@@ -56,6 +63,7 @@ test: doctor verify-formal
 	$(PYTHON) test/test_build_and_avx512.py
 	$(PYTHON) test/test_r1_refine.py
 	$(PYTHON) test/test_unit_pure.py
+	$(PYTHON) test/test_dot_verify.py
 	$(PYTHON) test/test_v02_features.py
 	$(PYTHON) test/test_v03_replay_reprove.py
 	$(PYTHON) test/test_v03_lut_avx2.py
@@ -66,6 +74,12 @@ test: doctor verify-formal
 	$(PYTHON) test/test_v04_carbon_part2.py
 	$(PYTHON) test/test_v05_astra_features.py
 	$(PYTHON) test/test_v06_polish_and_issues.py
+	$(PYTHON) test/test_v07_reductions_and_transforms.py
+	$(PYTHON) test/test_v08_frontier.py
+	$(PYTHON) test/test_v10_pillars.py
+	$(PYTHON) test/test_v20_frontier.py
+	$(PYTHON) test/test_v21_evidence.py
+	$(PYTHON) test/test_audit_soundness.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

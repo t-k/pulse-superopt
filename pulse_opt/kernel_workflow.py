@@ -880,8 +880,20 @@ def emit_multibackend_kernel(
         x86_extra_flags = []
     guard = f"POPT_KERNEL_{re.sub(r'[^A-Za-z0-9_]', '_', eff_out_fn).upper()}_H"
 
+    if evidence == "user-asserted":
+        assumption_comment = (
+            f" * Assumption (evidence=user-asserted, footprint=window): caller MUST guarantee at least\n"
+            f" * {width_bytes} readable bytes at `p` (SIMD backends read all {width_bytes} bytes unconditionally).\n"
+        )
+    else:
+        assumption_comment = (
+            f" * Assumption (evidence=lhs-implied, footprint=lhs-implied): no additional read footprint\n"
+            f" * beyond the reference LHS over the {width_bytes}-byte block.\n"
+        )
+
     header_code = (
         f"/* Multi-backend SIMD kernel `{eff_out_fn}` synthesized and F* LRAT proved by pulse-superopt.\n"
+        f"{assumption_comment}"
         f" * ARM64 NEON ({neon_summary['cpu']}): {neon_summary['name']} ({neon_summary['insn_count']} insns)\n"
         f" * x86-64 ({x86_summary['cpu']}): {x86_summary['name']} ({x86_summary['insn_count']} insns)\n"
         " * Scalar fallback: F* LRAT proved equal to reference LHS.\n"

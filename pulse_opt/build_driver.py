@@ -174,6 +174,235 @@ def discover_ptr16_functions(src_text: str) -> list[str]:
     return found
 
 
+_ALLOWED_CACHE_INCLUDES = frozenset({
+    "<arm_neon.h>",
+    "<emmintrin.h>",
+    "<immintrin.h>",
+    "<stdint.h>",
+    "<stddef.h>",
+    "<string.h>",
+})
+_FORBIDDEN_CACHE_MACROS_RE = re.compile(
+    r"\b(?:__INCLUDE_LEVEL__|__FILE__|__LINE__|__COUNTER__|__BASE_FILE__|__DATE__|__TIME__|__TIMESTAMP__)\b"
+)
+
+
+def _validate_cached_c_code(c_code: str) -> bool:
+    """Reject cached candidate C code containing conditional/context-sensitive preprocessor directives or macros.
+
+    Prevents attacks where `c_code` behaves differently when `#include`d during proof replay
+    vs. spliced directly into a TU (e.g. `#if __INCLUDE_LEVEL__ > 0`, digraphs `%:`, trigraphs `??=`,
+    or leading `enum`/helper declarations outside `pulse_opt_cand`).
+    """
+    if not c_code or not c_code.strip():
+        return False
+    # Reject line-splicing backslashes, C digraphs (`%:`), and trigraphs (`??`)
+    if "\\\n" in c_code or "\\\r\n" in c_code or "%:" in c_code or "??" in c_code:
+        return False
+    masked = _mask_c_comments_and_strings(c_code)
+    if _FORBIDDEN_CACHE_MACROS_RE.search(masked):
+        return False
+    for raw_ln in masked.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            m = re.fullmatch(r"#\s*include\s+(<[A-Za-z0-9_./-]+>)", s)
+            if not m or m.group(1) not in _ALLOWED_CACHE_INCLUDES:
+                return False
+    # Verify exactly one `pulse_opt_cand` function definition with ONLY allowed `#include`s before it
+    try:
+        _extract_cand_function_body(c_code, strict_leading=True)
+    except ValueError:
+        return False
+    return True
+
+
+def _extract_cand_function_body(c_code: str, *, strict_leading: bool = False) -> str:
+    """Extract the inner body of the unique `pulse_opt_cand` definition using comment/string-masked brace matching."""
+    masked = _mask_c_comments_and_strings(c_code)
+    sig_re = re.compile(
+        r"(?:static\s+inline|static|inline|extern)?\s*(?:uint32_t|int|bool)\s+pulse_opt_cand\s*\([^)]*\)\s*\{"
+    )
+    matches = list(sig_re.finditer(masked))
+    if len(matches) != 1:
+        raise ValueError(f"expected unique pulse_opt_cand definition in candidate C, found {len(matches)}")
+    if strict_leading:
+        for raw_ln in masked[: matches[0].start()].splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            m = re.fullmatch(r"#\s*include\s+(<[A-Za-z0-9_./-]+>)", s)
+            if not m or m.group(1) not in _ALLOWED_CACHE_INCLUDES:
+                raise ValueError(f"unexpected leading declaration before pulse_opt_cand: {s!r}")
+    open_brace = matches[0].end() - 1
+    depth = 0
+    end_idx = -1
+    for i in range(open_brace, len(masked)):
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_idx = i
+                break
+    if end_idx <= open_brace:
+        raise ValueError("unbalanced braces in candidate C function body")
+    trailing = masked[end_idx + 1 :].strip()
+    if trailing:
+        raise ValueError("unexpected trailing declarations/code after pulse_opt_cand definition")
+    return c_code[open_brace + 1 : end_idx]
+
+
+def _find_safe_include_insert_offset(src_text: str) -> int:
+    """Return char offset after leading comments, `#pragma once`, include guards, and feature-test `#define`s.
+
+    Handles line continuations (`\\`) and guarded feature-test macros such as:
+        #ifndef _GNU_SOURCE
+        #define _GNU_SOURCE
+        #endif
+    Only inserts inside an outer conditional when it is a header include guard (`#ifndef X` + `#define X`),
+    never inside platform conditionals like `#if defined(_WIN32)`.
+    """
+    masked = _mask_c_comments_and_strings(src_text)
+    pos = 0
+    insert_at = 0
+    cond_depth = 0
+    in_continuation = False
+    guard_macro: str | None = None
+    guard_defined = False
+    lines = src_text.splitlines(keepends=True)
+    masked_lines = masked.splitlines(keepends=True)
+    for raw_ln, m_ln in zip(lines, masked_lines):
+        s = m_ln.strip()
+        line_end = pos + len(raw_ln)
+        if in_continuation:
+            in_continuation = raw_ln.rstrip("\r\n").endswith("\\")
+            if cond_depth == 0 and not in_continuation:
+                insert_at = line_end
+            pos = line_end
+            continue
+        if not s:
+            pos = line_end
+            continue
+        if re.match(r"^#\s*pragma\s+once\b", s):
+            if cond_depth == 0:
+                insert_at = line_end
+            pos = line_end
+            continue
+        m_ifndef = re.match(r"^#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)\b", s)
+        if m_ifndef:
+            if cond_depth == 0:
+                guard_macro = m_ifndef.group(1)
+                guard_defined = False
+            cond_depth += 1
+            in_continuation = raw_ln.rstrip("\r\n").endswith("\\")
+            pos = line_end
+            continue
+        if re.match(r"^#\s*(?:ifdef|if)\b", s):
+            if cond_depth == 0:
+                guard_macro = None
+                guard_defined = False
+            cond_depth += 1
+            in_continuation = raw_ln.rstrip("\r\n").endswith("\\")
+            pos = line_end
+            continue
+        m_def = re.match(r"^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\b", s)
+        if m_def or re.match(r"^#\s*undef\b", s):
+            in_continuation = raw_ln.rstrip("\r\n").endswith("\\")
+            if cond_depth == 1 and guard_macro and m_def and m_def.group(1) == guard_macro:
+                guard_defined = True
+            if cond_depth == 0 and not in_continuation:
+                insert_at = line_end
+            pos = line_end
+            continue
+        if re.match(r"^#\s*endif\b", s) and cond_depth > 0:
+            cond_depth -= 1
+            if cond_depth == 0:
+                guard_macro = None
+                guard_defined = False
+                insert_at = line_end
+            pos = line_end
+            continue
+        # Only insert inside `cond_depth == 1` when it is an established header include guard
+        if cond_depth == 1 and guard_defined and re.match(r"^#\s*include\b", s):
+            return pos
+        break
+    return insert_at
+
+
+def _rename_c_identifier_in_body(body: str, old_ident: str, new_ident: str) -> str:
+    """Replace standalone identifier `old_ident` with `new_ident` outside C comments/strings and member accesses."""
+    if old_ident == new_ident:
+        return body
+    masked = _mask_c_comments_and_strings(body)
+    pat = re.compile(rf"(?<!\.)(?<!->)\b{re.escape(old_ident)}\b(?!\s*\()")
+    spans = [(m.start(), m.end()) for m in pat.finditer(masked)]
+    if not spans:
+        return body
+    parts: list[str] = []
+    cur = 0
+    for s, e in spans:
+        parts.append(body[cur:s])
+        parts.append(new_ident)
+        cur = e
+    parts.append(body[cur:])
+    return "".join(parts)
+
+
+def _precompile_check_tu(
+    patched_src: Path,
+    src_path: Path,
+    compiler_cmd: list[str],
+    extra_iquote: str,
+    probe_obj: Path,
+) -> tuple[bool, str]:
+    """Compile `patched_src` with the user's compilation flags to ensure patching never breaks a valid build."""
+    check_cmd: list[str] = [compiler_cmd[0], extra_iquote]
+    i = 1
+    skip_next = False
+    while i < len(compiler_cmd):
+        tok = compiler_cmd[i]
+        if skip_next:
+            skip_next = False
+            i += 1
+            continue
+        if tok == "-o":
+            skip_next = True
+            i += 1
+            continue
+        if tok.startswith("-o") and len(tok) > 2:
+            i += 1
+            continue
+        if tok in ("-c", "-shared", "-pie", "-rdynamic", "-M", "-MM", "-MD", "-MMD", "-MP", "-MG", "-MV"):
+            i += 1
+            continue
+        if tok in ("-l", "-L", "-rpath", "-framework", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics"):
+            skip_next = True
+            i += 1
+            continue
+        if tok.startswith(("-l", "-L", "-Wl,", "-MF", "-MT", "-MQ", "-MJ")):
+            i += 1
+            continue
+        if tok in _FLAGS_WITH_ARG:
+            check_cmd.append(tok)
+            if i + 1 < len(compiler_cmd):
+                check_cmd.append(compiler_cmd[i + 1])
+                i += 2
+                continue
+        if not tok.startswith("-") and tok.endswith((".c", ".cc", ".cpp", ".cxx", ".o", ".a", ".so", ".dylib", ".s", ".S")):
+            i += 1
+            continue
+        check_cmd.append(tok)
+        i += 1
+    check_cmd.extend(["-Wno-unused-command-line-argument", "-c", str(patched_src), "-o", str(probe_obj)])
+    proc = subprocess.run(check_cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout).strip()[:400]
+    return True, ""
+
+
 def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) -> str:
     """Replace the unique definition of `fn_name` using comment/string-masked C lexing.
 
@@ -202,11 +431,7 @@ def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) ->
     if end_idx < 0:
         raise ValueError(f"unbalanced braces in definition of {fn_name!r}")
 
-    c_open = new_body_fn_c.find("{")
-    c_close = new_body_fn_c.rfind("}")
-    if c_open < 0 or c_close <= c_open:
-        raise ValueError("malformed candidate C function body")
-    cand_body = new_body_fn_c[c_open : c_close + 1]
+    cand_inner = _extract_cand_function_body(new_body_fn_c)
 
     prefix = ""
     for hdr in ("<arm_neon.h>", "<emmintrin.h>", "<immintrin.h>", "<string.h>"):
@@ -221,11 +446,28 @@ def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) ->
     )
     if not pm:
         raise ValueError(f"cannot determine pointer parameter name for {fn_name}")
-    if pm.group(1) != "p":
-        orig_param = pm.group(1)
-        cand_body = re.sub(r"\bp\b", orig_param, cand_body)
+    orig_param = pm.group(1)
+    alias = "_popt_p" if orig_param != "_popt_p" else "_popt_p_arg"
+    # Rename any local variable in the candidate body that would collide with `orig_param`
+    if orig_param != "p":
+        local_safe = f"_popt_l_{orig_param}"
+        cand_inner = _rename_c_identifier_in_body(cand_inner, orig_param, local_safe)
+    cand_inner = _rename_c_identifier_in_body(cand_inner, "p", alias)
+    cand_body = "{\n  const uint8_t * const " + alias + " = " + orig_param + ";\n" + cand_inner + "\n}"
 
-    return prefix + src_text[:open_brace] + cand_body + src_text[end_idx:]
+    # Preserve exact `__LINE__` numbering for all subsequent code in the TU
+    orig_line_after_fn = src_text[:end_idx].count("\n") + 1
+    suffix = src_text[end_idx:]
+    if suffix.startswith("\n"):
+        line_restore = f"\n#line {orig_line_after_fn + 1}"
+    else:
+        line_restore = f"\n#line {orig_line_after_fn}\n"
+    replaced = src_text[:open_brace] + cand_body + line_restore + suffix
+    if prefix:
+        ins_off = _find_safe_include_insert_offset(replaced)
+        orig_line_at_ins = src_text[:ins_off].count("\n") + 1
+        replaced = replaced[:ins_off] + prefix + f"#line {orig_line_at_ins}\n" + replaced[ins_off:]
+    return replaced
 
 
 _USE_SITE_CALL_OPS: dict[str, tuple[str, str]] = {
@@ -306,7 +548,8 @@ def _patch_use_site_calls(src_text: str, fn_name: str, use_site: str, cand_c_cod
 
     helper = re.sub(r"\bpulse_opt_cand\b", fused_name, cand_c_code)
     if fused_name not in src_text:
-        out = helper + "\n" + out
+        ins_off = _find_safe_include_insert_offset(out)
+        out = out[:ins_off] + helper + "\n" + out[ins_off:]
     return out
 
 
@@ -683,7 +926,7 @@ def run_build_driver(
     require_proof: bool = True,
     require_perf: bool = False,
     perf_policy: str = "reject-regression",
-    validate_tu: bool = False,
+    validate_tu: bool = True,
     objective: str = "latency",
     evidence: str = "lhs-implied",
     width_bytes: int = 16,
@@ -801,8 +1044,9 @@ def run_build_driver(
                     cached = cache.lookup(cache_key)
                     if cached is not None:
                         b_dir = cache.bundle_path_for_key(cache_key)
-                        proof_ok = True
-                        if require_proof:
+                        cached_c = str(cached.get("c_code", ""))
+                        proof_ok = _validate_cached_c_code(cached_c)
+                        if proof_ok and require_proof:
                             try:
                                 lhs_art = compile_kernel(
                                     source_path=src_shadow,
@@ -815,7 +1059,7 @@ def run_build_driver(
                                     extra_flags=pp_flags,
                                 )
                                 c_hdr = fn_tmp / "cache_rhs.h"
-                                c_hdr.write_text(str(cached.get("c_code", "")), encoding="utf-8")
+                                c_hdr.write_text(cached_c, encoding="utf-8")
                                 rhs_art = compile_kernel(
                                     source_path=c_hdr,
                                     fn_name="pulse_opt_cand",
@@ -1113,38 +1357,95 @@ def run_build_driver(
                     patched_src.write_text(f'#line 1 "{escaped_orig}"\n' + cur_text, encoding="utf-8")
                     tv_ok = True
                     if validate_tu:
-                        tv_targets = list(dict.fromkeys(patched_body_fns + patched_caller_fns))
-                        if patched_use_site_unverified_callers or not tv_targets:
-                            # Fail closed if lexical fallback ran without AST caller discovery
-                            tv_reports.append(
-                                {
-                                    "schema": "popt-tv-report-v1",
-                                    "verified": False,
-                                    "error": "use_site_tv_missing_ast_callers_fail_closed",
-                                    "patched_use_site_fns": list(patched_use_site_unverified_callers),
-                                }
-                            )
-                            tv_ok = False
+                        if cached_only:
+                            # `--cached-only` must remain 100% solver-free: it cannot run `prove-pair` TV.
+                            # Require `require_proof=True` (so solver-free LRAT replay + `_validate_cached_c_code`
+                            # ran for every entry) and fail closed on lexical use-site fallback.
+                            # Never falsely report `verified: True` for unexecuted full-TU TV.
+                            if (not require_proof) or patched_use_site_unverified_callers:
+                                tv_reports.append(
+                                    {
+                                        "schema": "popt-tv-report-v1",
+                                        "verified": False,
+                                        "mode": "cached_only_solver_free",
+                                        "error": (
+                                            "cached_only_without_require_proof_refused"
+                                            if not require_proof
+                                            else "use_site_tv_missing_ast_callers_fail_closed"
+                                        ),
+                                        "patched_use_site_fns": list(patched_use_site_unverified_callers),
+                                    }
+                                )
+                                tv_ok = False
+                            else:
+                                tv_reports.append(
+                                    {
+                                        "schema": "popt-tv-report-v1",
+                                        "verified": None,
+                                        "tu_tv_skipped": True,
+                                        "mode": "cached_only_replay_only",
+                                    }
+                                )
                         else:
-                            tv_rep = validate_tu_patch(
-                                orig_src=src_path,
-                                patched_src=patched_src,
-                                fn_names=tv_targets,
-                                compiler_cmd=compiler_cmd,
-                                tc=tc,
-                                width_bytes=width_bytes,
-                                fp_mode=fp_mode,
-                            )
-                            tv_reports.append(tv_rep)
-                            tv_ok = bool(tv_rep.get("verified"))
+                            tv_targets = list(dict.fromkeys(patched_body_fns + patched_caller_fns))
+                            if patched_use_site_unverified_callers or not tv_targets:
+                                # Fail closed if lexical fallback ran without AST caller discovery
+                                tv_reports.append(
+                                    {
+                                        "schema": "popt-tv-report-v1",
+                                        "verified": False,
+                                        "error": "use_site_tv_missing_ast_callers_fail_closed",
+                                        "patched_use_site_fns": list(patched_use_site_unverified_callers),
+                                    }
+                                )
+                                tv_ok = False
+                            else:
+                                tv_rep = validate_tu_patch(
+                                    orig_src=src_path,
+                                    patched_src=patched_src,
+                                    fn_names=tv_targets,
+                                    compiler_cmd=compiler_cmd,
+                                    tc=tc,
+                                    width_bytes=width_bytes,
+                                    fp_mode=fp_mode,
+                                )
+                                tv_reports.append(tv_rep)
+                                tv_ok = bool(tv_rep.get("verified"))
                     if tv_ok:
-                        patched_cmd[arg_idx] = str(patched_src)
                         iq = f"-iquote{src_path.parent}"
-                        if iq not in extra_iquotes:
-                            extra_iquotes.append(iq)
-                        # If `-c` without `-o`, preserve default `<stem>.o` output filename
-                        if has_compile_only and not has_output_flag and len(c_indices) == 1:
-                            patched_cmd.extend(["-o", f"{src_path.stem}.o"])
+                        pre_ok, _pre_err = _precompile_check_tu(
+                            patched_src=patched_src,
+                            src_path=src_path,
+                            compiler_cmd=compiler_cmd,
+                            extra_iquote=iq,
+                            probe_obj=tmp / f"precheck_{arg_idx}.o",
+                        )
+                        if pre_ok:
+                            patched_cmd[arg_idx] = str(patched_src)
+                            if iq not in extra_iquotes:
+                                extra_iquotes.append(iq)
+                            # If `-c` without `-o`, preserve default `<stem>.o` output filename
+                            if has_compile_only and not has_output_flag and len(c_indices) == 1:
+                                patched_cmd.extend(["-o", f"{src_path.stem}.o"])
+                        else:
+                            # Pre-compile failed (e.g. missing `-march` for target CPU intrinsics):
+                            # revert to original source so a valid user build is never broken.
+                            src_resolved = str(src_path.resolve())
+                            decisions = [
+                                BuildDecision(
+                                    fn_name=d.fn_name,
+                                    use_site=d.use_site,
+                                    status="compile_fallback_reverted",
+                                    candidate=d.candidate,
+                                    insn_delta=d.insn_delta,
+                                    bytes_delta=d.bytes_delta,
+                                    bundle_dir=d.bundle_dir,
+                                    source_path=d.source_path,
+                                )
+                                if (d.source_path == src_resolved and d.status in ("cache_hit_applied", "synthesized_applied"))
+                                else d
+                                for d in decisions
+                            ]
                     else:
                         # Fail closed: downgrade any *_applied decisions for this TU to tv_rejected
                         # so neither build reports nor derived PGS certificates claim unvalidated patches.
@@ -1207,7 +1508,11 @@ def run_build_driver(
         "cached_only": cached_only,
         "require_proof": require_proof,
         "validate_tu": validate_tu,
-        "tv_verified": all(bool(r.get("verified")) for r in tv_reports) if tv_reports else None,
+        "tv_verified": (
+            None
+            if not tv_reports or all(r.get("verified") is None for r in tv_reports)
+            else all(bool(r.get("verified")) for r in tv_reports if r.get("verified") is not None)
+        ),
         "tv_reports": tv_reports,
         "output_artifact": str(output_artifact_path) if output_artifact_path else None,
         "output_sha256": output_sha256,

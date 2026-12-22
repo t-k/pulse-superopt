@@ -1,0 +1,7 @@
+# PICT model for v2.4.2 soundness audit fixes
+ManifestFlags: none, define_mismatch, define_match
+ManifestUseSite: none, ne16
+ManifestFootprint: lhs_implied, window_denied, window_allowed
+CrcParams: valid_1024_256, bad_stripe_100, short_bytes_100
+BuildParamName: p, v, hits, m
+CacheMode: clean_default_tv, tampered_include_level_default, tampered_include_level_cached_only
