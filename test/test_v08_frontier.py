@@ -85,14 +85,20 @@ def main() -> int:
         hdr = tmp / "v08_kernels.h"
         hdr.write_text(V08_KERNELS_H, encoding="utf-8")
 
-        # 1. suggest-span-count (16B block + 32B 2-block additivity F* LRAT)
-        d_sc = _run_json([
-            "suggest-span-count", str(hdr), "--fn", "utf8_count_noncont_span",
-            "--bytes", "16", "--out", str(tmp / "out_sc"), "--json",
-        ])
-        assert d_sc["verified_candidates"], f"expected verified span-count candidate: {d_sc}"
-        assert d_sc["verified_candidates"][0]["additivity_2block_proved"] is True
-        print(f"OK   span-count      : verified={d_sc['verified_candidates'][0]['name']}, 2-block additivity F* LRAT proved")
+        # 1. suggest-span-count (16B block + 32B 2-block additivity F* LRAT -> BLOCK-ONLY rc=3)
+        r_sc = subprocess.run(
+            [
+                sys.executable, str(BIN), "suggest-span-count", str(hdr), "--fn", "utf8_count_noncont_span",
+                "--bytes", "16", "--out", str(tmp / "out_sc"), "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_sc.returncode == 3, f"expected BLOCK-ONLY rc=3: {r_sc.stdout}{r_sc.stderr}"
+        d_sc = json.loads(r_sc.stdout)
+        assert d_sc["verdict"] == "BLOCK-ONLY" and d_sc["verified_candidates"] == []
+        assert d_sc["block_verified_candidates"], f"expected block-verified span-count candidate: {d_sc}"
+        assert d_sc["block_verified_candidates"][0]["additivity_2block_proved"] is True
+        print(f"OK   span-count      : block_verified={d_sc['block_verified_candidates'][0]['name']}, 2-block additivity F* LRAT proved (BLOCK-ONLY rc=3)")
 
         # 2. fuse-scans --mode mask (3 JSON masks from single load -> uint64_t)
         d_fm = _run_json([

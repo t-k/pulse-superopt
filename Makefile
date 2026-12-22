@@ -80,6 +80,7 @@ test: doctor verify-formal
 	$(PYTHON) test/test_v20_frontier.py
 	$(PYTHON) test/test_v21_evidence.py
 	$(PYTHON) test/test_audit_soundness.py
+	$(PYTHON) test/test_span_soundness.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

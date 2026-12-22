@@ -33,6 +33,8 @@ X86_ZMM_RE = re.compile(r"%zmm(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
 BRANCH_OPS = {"b", "bl", "br", "blr", "cbz", "cbnz", "tbz", "tbnz", "jmp", "jmpq", "call", "callq"}
 
 _WRAPPER_INLINE_PROLOGUE = (
+    "#include <stddef.h>\n"
+    "#include <stdint.h>\n"
     "#if defined(__clang__) && defined(__has_c_attribute)\n"
     "#if __has_c_attribute(clang::always_inline)\n"
     "#define _POPT_ALWAYS_INLINE_STMT [[clang::always_inline]]\n"
@@ -99,6 +101,10 @@ def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str)
         if use_site != "none":
             raise ValueError("use_site wrappers other than 'none' are not supported for outbuf kernels")
         body = f"void {wrapper_sym}(const uint8_t *restrict in, uint8_t *restrict out) {{ _POPT_ALWAYS_INLINE_STMT {fn_name}(in, out); }}\n"
+    elif sig == "ptr_size":
+        if use_site != "none":
+            raise ValueError("use_site wrappers other than 'none' are not supported for ptr_size kernels")
+        body = f"size_t {wrapper_sym}(const uint8_t *p) {{ _POPT_ALWAYS_INLINE_STMT return {fn_name}(p); }}\n"
     else:
         expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
         body = f"uint32_t {wrapper_sym}(const uint8_t *p) {{ _POPT_ALWAYS_INLINE_STMT return {expr}; }}\n"

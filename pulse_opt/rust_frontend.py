@@ -511,6 +511,12 @@ def suggest_rust_kernel(
             if r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
                 verifier_errors.append(f"{cand.name} replay failed")
                 continue
+
+            from .assurance import verify_original_lhs_binding
+
+            lhs_binding = verify_original_lhs_binding(
+                b_dir, lhs_ll, role="a", fn_name=fn_name, source_path=src_resolved
+            )
             patch_rel = f"candidate_{idx:02d}_{cand.name}.rs"
             (stage / patch_rel).write_text(cand.rust_code, encoding="utf-8")
             verified.append(
@@ -518,6 +524,8 @@ def suggest_rust_kernel(
                     "name": cand.name,
                     "template": cand.template,
                     "reduction": cand.reduction,
+                    "lhs_origin": "original_function",
+                    "lhs_binding": lhs_binding,
                     "rust_code": cand.rust_code,
                     "proof_verdict": "Equal (checked+replayed, rustc LLVM IR)",
                     "rhs_ir_sha256_raw": rhs_raw_sha,

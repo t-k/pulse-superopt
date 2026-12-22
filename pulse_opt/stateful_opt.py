@@ -302,6 +302,10 @@ def suggest_stateful_scan(
                 verifier_errors.append({"candidate": cand.name, "stage": "replay_16b", "detail": "replay failed"})
                 continue
 
+            from .assurance import verify_original_lhs_binding
+
+            verify_original_lhs_binding(blk_bundle, lhs_ll, role="a", fn_name=fn_name, source_path=src_resolved)
+
             # 32B 2-block state-transition composition proof (includes 32-bit mask AND final carry_out in bit 32)
             rhs_2blk_c = tmp / f"rhs_2blk_{idx}.c"
             rhs_2blk_ll = tmp / f"rhs_2blk_{idx}.ll"

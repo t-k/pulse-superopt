@@ -557,6 +557,13 @@ def suggest_transform(
             if r_res.timed_out or r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
                 continue
 
+            from .assurance import verify_original_lhs_binding
+
+            assert lhs_art.ll_path is not None
+            lhs_binding = verify_original_lhs_binding(
+                staged, Path(lhs_art.ll_path), role="a", fn_name=fn_name, source_path=source_path
+            )
+
             pub_path = None
             if out_dir is not None:
                 pub = publish_bundle_dir(staged, out_dir / f"bundle_{idx:02d}_{cand.name}", force=force)
@@ -565,6 +572,8 @@ def suggest_transform(
                 {
                     "name": cand.name,
                     "transform_kind": spec.kind,
+                    "lhs_origin": "original_function",
+                    "lhs_binding": lhs_binding,
                     "features": {
                         "insn_count": rhs_art.features.insn_count,
                         "code_bytes": rhs_art.features.code_bytes,

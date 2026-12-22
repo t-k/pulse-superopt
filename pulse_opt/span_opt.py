@@ -617,12 +617,25 @@ def suggest_span_loop(
                 shutil.rmtree(b_dir, ignore_errors=True)
                 continue
 
+            from .assurance import verify_original_lhs_binding
+
+            if used_bridge:
+                lhs_binding = verify_original_lhs_binding(
+                    stage_dir / bridge_b_rel, lhs_ll, role="b", fn_name=fn_name, source_path=src_resolved
+                )
+            else:
+                lhs_binding = verify_original_lhs_binding(
+                    b_dir, lhs_ll, role="b", fn_name=fn_name, source_path=src_resolved
+                )
+
             patch_rel = f"span_candidate_{idx:02d}_{cand.name}.h"
             (stage_dir / patch_rel).write_text(cand_c, encoding="utf-8")
             cand_entry: dict = {
                 "name": cand.name,
                 "template": cand.template,
                 "reduction": cand.reduction,
+                "lhs_origin": "original_function",
+                "lhs_binding": lhs_binding,
                 "proof_verdict": (
                     "Equal (checked+replayed via 1-loop->2-loop tiled scalar bridge, every length < 2^63)"
                     if used_bridge
@@ -796,26 +809,25 @@ def suggest_span_index(
                 )
 
         tail_cond = _build_scalar_byte_cond(hit_set)
-        ref_block_h = tmp / "ref_block.h"
-        ref_block_h.write_text(
-            "#include <stdint.h>\n"
-            f"static inline uint32_t ref_first_pos(const uint8_t *p) {{\n"
-            f"  uint32_t res = {width_bytes}U;\n"
-            f"  for (int i = {width_bytes - 1}; i >= 0; i--) {{\n"
-            "    uint8_t b = p[i];\n"
-            f"    if ({tail_cond}) res = (uint32_t)i;\n"
-            "  }\n"
-            "  return res;\n"
-            "}\n",
+        # Compile the user's ORIGINAL function at fixed width W (never a synthetic probe-reconstructed reference).
+        orig_blk_h = tmp / "orig_blk.h"
+        orig_blk_h.write_text(
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            f'#include "{src_resolved}"\n'
+            f"__attribute__((always_inline, flatten)) static inline size_t _popt_orig_span_idx_blk(const uint8_t *p) {{\n"
+            f"  return (size_t){fn_name}(p, {width_bytes}U);\n"
+            f"}}\n",
             encoding="utf-8",
         )
         lhs_blk = compile_kernel(
-            ref_block_h,
-            "ref_first_pos",
+            orig_blk_h,
+            "_popt_orig_span_idx_blk",
             "none",
             tmp / "lhs_blk",
             tc,
             wrapper_sym="pulse_opt_target",
+            sig="ptr_size",
+            include_dirs=[src_resolved.parent, *(include_dirs or [])],
             extra_flags=["-fno-vectorize", "-fno-slp-vectorize"],
         )
 
@@ -823,16 +835,32 @@ def suggest_span_index(
         bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
         env_ns = dict(_os.environ)
         env_ns["PATH"] = "/usr/bin:/bin"
-        fuel = max(128, width_bytes * 16)
+        fuel = max(256, width_bytes * 16)
 
         stage = tmp / "stage"
         stage.mkdir(parents=True, exist_ok=True)
-        verified: list[dict] = []
+        block_verified: list[dict] = []
+        verifier_errors: list[dict] = []
         for idx, cand in enumerate(raw_cands):
             c_hdr = tmp / f"cand_{idx}.h"
-            c_hdr.write_text(cand.c_code, encoding="utf-8")
+            c_hdr.write_text(
+                "#include <stddef.h>\n#include <stdint.h>\n"
+                f"{cand.c_code}\n"
+                "static inline size_t _popt_cand_span_idx_blk(const uint8_t *p) {\n"
+                "  return (size_t)pulse_opt_cand(p);\n"
+                "}\n",
+                encoding="utf-8",
+            )
             try:
-                rhs_blk = compile_kernel(c_hdr, "pulse_opt_cand", "none", tmp / f"rhs_{idx}", tc, wrapper_sym="pulse_opt_target")
+                rhs_blk = compile_kernel(
+                    c_hdr,
+                    "_popt_cand_span_idx_blk",
+                    "none",
+                    tmp / f"rhs_{idx}",
+                    tc,
+                    wrapper_sym="pulse_opt_target",
+                    sig="ptr_size",
+                )
             except Exception:
                 continue
             b_rel = f"block_bundle_{idx:02d}_{cand.name}"
@@ -848,13 +876,26 @@ def suggest_span_index(
                 timeout=60,
             )
             if p_res.timed_out or p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
+                verifier_errors.append(
+                    {"candidate": cand.name, "stage": "block_prove", "detail": (p_res.stderr or p_res.stdout).strip()[-160:]}
+                )
+                shutil.rmtree(b_stage, ignore_errors=True)
                 continue
             r_res = _run_bounded(
                 [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(b_stage)],
                 env=env_ns, timeout=30,
             )
             if r_res.timed_out or r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
+                verifier_errors.append({"candidate": cand.name, "stage": "block_replay", "detail": "replay failed"})
+                shutil.rmtree(b_stage, ignore_errors=True)
                 continue
+
+            from .assurance import verify_original_lhs_binding
+
+            assert lhs_blk.ll_path is not None
+            lhs_binding = verify_original_lhs_binding(
+                b_stage, Path(lhs_blk.ll_path), role="a", fn_name=fn_name, source_path=src_resolved
+            )
 
             span_c = (
                 "#include <stddef.h>\n#include <stdint.h>\n"
@@ -876,30 +917,62 @@ def suggest_span_index(
             )
             patch_rel = f"span_index_{idx:02d}_{cand.name}.h"
             (stage / patch_rel).write_text(span_c, encoding="utf-8")
-            verified.append(
+            block_verified.append(
                 {
                     "name": cand.name,
                     "width_bytes": width_bytes,
+                    "proved_lengths": [width_bytes],
+                    "lhs_origin": "original_function",
+                    "lhs_binding": lhs_binding,
+                    "full_length_verified": False,
                     "block_lhs_insns": lhs_blk.features.insn_count,
                     "block_rhs_insns": rhs_blk.features.insn_count,
                     "avx512_insns": rhs_blk.features.avx512_insns,
-                    "proof_scope": "block_level_fstar_lrat",
-                    "proof_verdict": f"Block Equal (F* LRAT checked+replayed for {width_bytes}B block; arbitrary-length loop assumes byte-independent scan)",
+                    "proof_scope": "block_only",
+                    "proof_verdict": (
+                        f"BLOCK-ONLY (F* LRAT checked+replayed for original function at {width_bytes}B; "
+                        "arbitrary-length equivalence is UNPROVED)"
+                    ),
                     "bundle_dir": str(out_dir / b_rel) if out_dir else None,
                     "patch_file": str(out_dir / patch_rel) if out_dir else None,
                 }
             )
             break
 
+        verdict = "BLOCK-ONLY" if block_verified else "UNPROVED"
         result = {
-            "schema": "popt-span-index-v1",
+            "schema": "popt-span-index-v2",
+            "verdict": verdict,
+            "full_length_verified": False,
+            "proof_scope": "block_only",
+            "guarantee_scope": "block_only",
+            "lhs_origin": "original_function",
             "cpu": tc.cpu,
             "arch": tc.arch,
             "width_bytes": width_bytes,
             "source": str(src_resolved),
             "fn": fn_name,
             "hit_set_size": len(hit_set),
-            "verified_candidates": verified,
+            "assurance": (
+                make_assurance(
+                    "certificate_checked",
+                    f"fixed_width_{width_bytes}B_block_only",
+                    [
+                        "lhs_ir_mode=scalar_no_vectorize (original function compiled at fixed width W with -fno-vectorize -fno-slp-vectorize)",
+                        f"footprint=window (initialized {width_bytes}B read window)",
+                        f"UNPROVED: arbitrary-length equivalence beyond {width_bytes}B is NOT proved",
+                    ],
+                )
+                if block_verified
+                else None
+            ),
+            "assumption_notice": (
+                f"BLOCK-ONLY: F* LRAT proved original function at fixed length {width_bytes}B only; "
+                "arbitrary-length equivalence is UNPROVED."
+            ),
+            "verified_candidates": [],
+            "block_verified_candidates": block_verified,
+            "verifier_errors": verifier_errors,
         }
         if out_dir is not None:
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -958,7 +1031,18 @@ def suggest_span_transform(
         table = [int(x) for x in r_run.stdout.strip().splitlines()]
         spec = classify_byte_transform(table)
         if spec is None:
-            return {"schema": "popt-span-transform-v1", "fn": fn_name, "width_bytes": width_bytes, "verified_candidates": []}
+            return {
+                "schema": "popt-span-transform-v2",
+                "verdict": "UNPROVED",
+                "full_length_verified": False,
+                "proof_scope": "block_only",
+                "guarantee_scope": "block_only",
+                "lhs_origin": "original_function",
+                "fn": fn_name,
+                "width_bytes": width_bytes,
+                "verified_candidates": [],
+                "block_verified_candidates": [],
+            }
 
         # Multi-length & position-independence check on original function (rejects index- or length-dependent transforms)
         tbl_lit = ", ".join(f"{x}U" for x in table)
@@ -1002,7 +1086,7 @@ def suggest_span_transform(
         blk_out = stage / "block_proof"
         blk_res = suggest_transform(blk_h, "_popt_blk_xform", width_bytes, tc, include_dirs=include_dirs, out_dir=blk_out, force=True)
 
-        verified: list[dict] = []
+        block_verified: list[dict] = []
         for idx, cand in enumerate(blk_res.get("verified_candidates", [])):
             cand_code = str(cand["c_code"])
             span_c = (
@@ -1020,8 +1104,6 @@ def suggest_span_transform(
                 "  }\n"
                 "}\n"
             )
-            patch_rel = f"span_transform_{idx:02d}_{cand['name']}.h"
-            (stage / patch_rel).write_text(span_c, encoding="utf-8")
             # A-5: Machine-check 2-block separability T(x ++ y) == T(x) ++ T(y) via F* LRAT when 2*W <= 64
             sep_proved = False
             sep_verdict = "skipped(2*W > 64)"
@@ -1088,22 +1170,37 @@ def suggest_span_transform(
                             env=env_ns,
                         )
                         if (not r_sep.timed_out) and r_sep.returncode == 0 and "verdict: Equal (replayed)" in r_sep.stdout:
+                            from .assurance import verify_original_lhs_binding
+
+                            verify_original_lhs_binding(
+                                sep_bundle, lhs_2w_ll, role="a", fn_name=fn_name, source_path=src_resolved
+                            )
                             sep_proved = True
                             sep_verdict = f"Equal (checked+replayed, {two_w}B 2-block separability)"
                         else:
+                            shutil.rmtree(sep_bundle, ignore_errors=True)
                             sep_verdict = "replay_failed"
                     elif "verdict: NotEqual" in (p_sep.stdout + "\n" + p_sep.stderr):
                         # Counterexample found at 2*W: source is NOT separable; refuse to publish this candidate!
+                        shutil.rmtree(sep_bundle, ignore_errors=True)
                         sep_verdict = "NotEqual (counterexample at 2*W; rejected)"
                         continue
                     else:
+                        shutil.rmtree(sep_bundle, ignore_errors=True)
                         sep_verdict = "not_proved"
 
-            verified.append(
+            # Only emit patch AFTER 2-block separability check passes (prevents leaking rejected patches).
+            patch_rel = f"span_transform_{idx:02d}_{cand['name']}.h"
+            (stage / patch_rel).write_text(span_c, encoding="utf-8")
+            proved_lengths = [width_bytes, 2 * width_bytes] if sep_proved else [width_bytes]
+            block_verified.append(
                 {
                     "name": cand["name"],
                     "transform_kind": spec.kind,
                     "width_bytes": width_bytes,
+                    "proved_lengths": proved_lengths,
+                    "lhs_origin": "original_function",
+                    "full_length_verified": False,
                     "block_proof_verdict": cand["proof_verdict"],
                     "separability_2block_proved": sep_proved,
                     "separability_2block_verdict": sep_verdict,
@@ -1113,38 +1210,44 @@ def suggest_span_transform(
             )
             break
 
-        any_sep = any(v.get("separability_2block_proved") for v in verified)
+        any_sep = any(v.get("separability_2block_proved") for v in block_verified)
+        verdict = "BLOCK-ONLY" if block_verified else "UNPROVED"
         result = {
-            "schema": "popt-span-transform-v1",
+            "schema": "popt-span-transform-v2",
+            "verdict": verdict,
+            "full_length_verified": False,
+            "guarantee_scope": "block_only",
+            "lhs_origin": "original_function",
             "cpu": tc.cpu,
             "arch": tc.arch,
             "width_bytes": width_bytes,
             "source": str(src_resolved),
             "fn": fn_name,
             "transform_kind": spec.kind,
-            "proof_scope": "block_and_2block_separability_fstar_lrat" if any_sep else "block_level_fstar_lrat",
+            "proof_scope": "block_and_2block_separability_fstar_lrat" if any_sep else "block_only",
             "assurance": (
                 make_assurance(
                     "certificate_checked",
-                    f"fixed_width_{width_bytes}B_and_{2*width_bytes}B_separability" if any_sep else f"fixed_width_{width_bytes}B_block",
+                    f"fixed_width_{width_bytes}B_and_{2*width_bytes}B_block_only" if any_sep else f"fixed_width_{width_bytes}B_block_only",
                     [
                         "disjoint restrict in/out buffers",
                         "16-byte aligned out buffer",
                         "arbitrary-length tail delegates to original function",
+                        f"UNPROVED: arbitrary-length separability beyond {2*width_bytes if any_sep else width_bytes}B is NOT proved",
                     ],
                 )
-                if verified
+                if block_verified
                 else None
             ),
             "assumption_notice": (
-                f"Block-level ({width_bytes}B) and 2-block separability ({2*width_bytes}B) F* LRAT proved; "
-                "arbitrary-length loop assumes general separability for arbitrary len, disjoint restrict, and 16B-aligned out."
+                f"BLOCK-ONLY: fixed-width ({width_bytes}B) and 2-block ({2*width_bytes}B) separability are F* LRAT proved; "
+                "arbitrary-length equivalence is UNPROVED (assumes general separability, disjoint restrict, and 16B-aligned out)."
                 if any_sep
-                else f"Block-level F* LRAT proof covers {width_bytes}-byte chunks only; arbitrary-length loop "
-                "assumes source transform is separable (T(x++y)=T(x)++T(y)), disjoint restrict, and 16B-aligned out."
+                else f"BLOCK-ONLY: F* LRAT proof covers {width_bytes}-byte chunks only; "
+                "arbitrary-length equivalence is UNPROVED (assumes separability, disjoint restrict, and 16B-aligned out)."
             ),
-            "block_verified_candidates": verified,
-            "verified_candidates": verified,
+            "verified_candidates": [],
+            "block_verified_candidates": block_verified,
         }
         if out_dir is not None:
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -1363,12 +1466,26 @@ def suggest_span_count(
                     verifier_errors.append({"candidate": cand.name, "stage": "boundary_check", "detail": "concrete boundary check failed"})
                     continue
 
+            from .assurance import verify_original_lhs_binding
+
+            lhs_binding = verify_original_lhs_binding(
+                blk_bundle, lhs_w_ll, role="a", fn_name=fn_name, source_path=src_resolved
+            )
+            if add_proved:
+                verify_original_lhs_binding(
+                    add_bundle, lhs_2w_ll, role="a", fn_name=fn_name, source_path=src_resolved
+                )
+
             patch_rel = f"span_count_{idx:02d}_{cand.name}.h"
             (stage / patch_rel).write_text(span_c, encoding="utf-8")
             verified.append(
                 {
                     "name": cand.name,
                     "width_bytes": width_bytes,
+                    "proved_lengths": [width_bytes, two_w] if add_proved else [width_bytes],
+                    "lhs_origin": "original_function",
+                    "lhs_binding": lhs_binding,
+                    "full_length_verified": False,
                     "block_proof_verdict": f"Equal (checked+replayed, {width_bytes}B block, lhs=-fno-vectorize)",
                     "additivity_2block_proved": add_proved,
                     "additivity_2block_verdict": add_verdict,
@@ -1380,6 +1497,7 @@ def suggest_span_count(
             )
 
         any_add = any(v.get("additivity_2block_proved") for v in verified)
+        verdict = "BLOCK-ONLY" if verified else "UNPROVED"
         guarantee_scope = "full_length_user_assumed" if assume_additive else "block_only"
         assumptions = [
             "lhs_ir_mode=scalar_no_vectorize (proved against -fno-vectorize -fno-slp-vectorize LHS IR)",
@@ -1395,15 +1513,17 @@ def suggest_span_count(
                 "(e.g. saturating counters can diverge on longer inputs; pass --assume-additive only if additivity is guaranteed)"
             )
         result = {
-            "schema": "popt-span-count-v1",
+            "schema": "popt-span-count-v2",
+            "verdict": verdict,
             "cpu": tc.cpu,
             "arch": tc.arch,
             "width_bytes": width_bytes,
             "source": str(src_resolved),
             "fn": fn_name,
             "hit_set_size": len(hit_set),
-            "proof_scope": "block_and_2block_additivity_fstar_lrat" if any_add else "block_level_fstar_lrat",
+            "proof_scope": "block_and_2block_additivity_fstar_lrat" if any_add else "block_only",
             "guarantee_scope": guarantee_scope,
+            "lhs_origin": "original_function",
             "full_length_verified": False,
             "assume_additive": assume_additive,
             "assurance": (
@@ -1424,14 +1544,15 @@ def suggest_span_count(
                 else None
             ),
             "assumption_notice": (
-                f"Block-level ({width_bytes}B) and 2-block additivity ({two_w}B) are F* LRAT proved over full size_t width; "
+                f"BLOCK-ONLY: fixed-width ({width_bytes}B) and 2-block additivity ({two_w}B) are F* LRAT proved over full size_t width; "
                 + (
                     "full-length loop relies on USER-ASSERTED arbitrary-length additivity (--assume-additive)."
                     if assume_additive
-                    else "BLOCK-VERIFIED ONLY: arbitrary-length additivity is NOT proved (saturating/non-additive counters are not ruled out)."
+                    else "arbitrary-length additivity is UNPROVED (saturating/non-additive counters are not ruled out)."
                 )
             ),
-            "verified_candidates": verified,
+            "verified_candidates": [],
+            "block_verified_candidates": verified,
             "verifier_errors": verifier_errors,
         }
         if out_dir is not None:

@@ -335,15 +335,17 @@ def main() -> int:
             text=True,
             check=False,
         )
-        assert r_sc.returncode == 0, f"suggest-span-count failed: {r_sc.stdout}{r_sc.stderr}"
-        assert "BLOCK-VERIFIED ONLY" in r_sc.stdout and "UNPROVED" in r_sc.stdout
+        assert r_sc.returncode == 3, f"suggest-span-count expected BLOCK-ONLY rc=3, got {r_sc.returncode}: {r_sc.stdout}{r_sc.stderr}"
+        assert "BLOCK-ONLY" in r_sc.stdout and "UNPROVED" in r_sc.stdout and "VERIFIED" not in r_sc.stdout
         r_sc_j = subprocess.run(
             [sys.executable, str(BIN), "suggest-span-count", str(cnt_h), "--fn", "sat_count_hi", "--bytes", "16", "--json"],
             capture_output=True,
             text=True,
             check=False,
         )
+        assert r_sc_j.returncode == 3
         sc_data = json.loads(r_sc_j.stdout)
+        assert sc_data["verdict"] == "BLOCK-ONLY" and sc_data["verified_candidates"] == []
         assert sc_data["guarantee_scope"] == "block_only" and sc_data["full_length_verified"] is False
         assert "block_only" in sc_data["assurance"]["scope"]
         assert any("UNPROVED" in a for a in sc_data["assurance"]["assumptions"])

@@ -466,6 +466,12 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 shutil.rmtree(b_dir, ignore_errors=True)
                 continue
 
+            from .assurance import verify_original_lhs_binding
+
+            lhs_binding = verify_original_lhs_binding(
+                b_dir, Path(lhs_ll_used), role="a", fn_name=args.fn, source_path=Path(args.source)
+            )
+
             patch_rel = f"candidate_{rank_idx:02d}_{cand.name}.h"
             (stage_dir / patch_rel).write_text(cand.c_code, encoding="utf-8")
 
@@ -474,6 +480,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     "name": cand.name,
                     "template": cand.template,
                     "reduction": cand.reduction,
+                    "lhs_origin": "original_function",
+                    "lhs_binding": lhs_binding,
                     "features": art.to_dict(include_paths=False)["features"],
                     "comparison": cmp,
                     "bundle_dir": str(out_dir / b_rel) if out_dir else None,
@@ -1419,6 +1427,8 @@ def cmd_prove_mutant(args: argparse.Namespace) -> int:
 
 
 def cmd_suggest_span_index(args: argparse.Namespace) -> int:
+    from .assurance import EXIT_BLOCK_ONLY, EXIT_ERROR, EXIT_UNPROVED
+
     tc = load_toolchain(cpu_override=args.cpu)
     inc_dirs = [Path(p) for p in args.include]
     try:
@@ -1433,17 +1443,23 @@ def cmd_suggest_span_index(args: argparse.Namespace) -> int:
         )
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 4
+        return EXIT_ERROR
+    cands = res.get("block_verified_candidates") or []
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(f"Span-Index: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, |S|={res['hit_set_size']})")
-        for w in res["verified_candidates"]:
-            print(f"  VERIFIED {w['name']}: block insns={w['block_lhs_insns']}->{w['block_rhs_insns']} [{w['proof_verdict']}]")
-    return 0
+        print(f"Scope: {res.get('assumption_notice', '')}")
+        if not cands:
+            print("Result: UNPROVED (no block-level equivalence proved against original function).")
+        for w in cands:
+            print(f"  BLOCK-ONLY {w['name']}: block insns={w['block_lhs_insns']}->{w['block_rhs_insns']} [{w['proof_verdict']}]")
+    return EXIT_BLOCK_ONLY if cands else EXIT_UNPROVED
 
 
 def cmd_suggest_span_transform(args: argparse.Namespace) -> int:
+    from .assurance import EXIT_BLOCK_ONLY, EXIT_ERROR, EXIT_UNPROVED
+
     tc = load_toolchain(cpu_override=args.cpu)
     inc_dirs = [Path(p) for p in args.include]
     try:
@@ -1458,14 +1474,21 @@ def cmd_suggest_span_transform(args: argparse.Namespace) -> int:
         )
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 4
+        return EXIT_ERROR
+    cands = res.get("block_verified_candidates") or []
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(f"Span-Transform: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, kind={res.get('transform_kind')})")
-        for w in res["verified_candidates"]:
-            print(f"  VERIFIED {w['name']}: [{w['block_proof_verdict']}]")
-    return 0
+        print(f"Scope: {res.get('assumption_notice', '')}")
+        if not cands:
+            print("Result: UNPROVED (no block-level transform equivalence proved).")
+        for w in cands:
+            print(
+                f"  BLOCK-ONLY {w['name']}: [{w['block_proof_verdict']}] | "
+                f"sep2=[{w.get('separability_2block_verdict', 'n/a')}]"
+            )
+    return EXIT_BLOCK_ONLY if cands else EXIT_UNPROVED
 
 
 def cmd_ternlog(args: argparse.Namespace) -> int:
@@ -1623,6 +1646,8 @@ def cmd_fuse_scans(args: argparse.Namespace) -> int:
 
 
 def cmd_suggest_span_count(args: argparse.Namespace) -> int:
+    from .assurance import EXIT_BLOCK_ONLY, EXIT_ERROR, EXIT_UNPROVED
+
     tc = load_toolchain(cpu_override=args.cpu)
     inc_dirs = [Path(p) for p in args.include]
     try:
@@ -1639,28 +1664,29 @@ def cmd_suggest_span_count(args: argparse.Namespace) -> int:
         )
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 4
+        return EXIT_ERROR
     v_errs = res.get("verifier_errors") or []
+    cands = res.get("block_verified_candidates") or []
     if args.json:
         print(json.dumps(res, indent=2))
-        return 2 if (not res["verified_candidates"] and v_errs) else 0
+        return EXIT_BLOCK_ONLY if cands else EXIT_UNPROVED
     print(f"Span-Count Target: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, |S|={res['hit_set_size']})")
     print(f"Scope: {res['assumption_notice']}")
-    if not res["verified_candidates"]:
+    if not cands:
         if v_errs:
             summary = "; ".join(f"{e['candidate']} ({e['stage']}): {e['detail']}" for e in v_errs[:3])
-            print(f"Result: 0 verified candidates due to verifier error(s): {summary}")
-            return 2
-        print("Result: no verified count candidates found.")
-    else:
-        tag = (
-            "VERIFIED (user-assumed additivity)"
-            if res.get("assume_additive")
-            else "BLOCK-VERIFIED ONLY (full-length additivity UNPROVED)"
-        )
-        for w in res["verified_candidates"]:
-            print(f"  {tag} {w['name']}: [{w['block_proof_verdict']}] | add2=[{w['additivity_2block_verdict']}]")
-    return 0
+            print(f"Result: 0 block-verified candidates due to verifier error(s): {summary}")
+            return EXIT_UNPROVED
+        print("Result: no block-verified count candidates found.")
+        return EXIT_UNPROVED
+    tag = (
+        "BLOCK-ONLY (user-assumed additivity; full-length UNPROVED)"
+        if res.get("assume_additive")
+        else "BLOCK-ONLY (full-length additivity UNPROVED)"
+    )
+    for w in cands:
+        print(f"  {tag} {w['name']}: [{w['block_proof_verdict']}] | add2=[{w['additivity_2block_verdict']}]")
+    return EXIT_BLOCK_ONLY
 
 
 def cmd_suggest_stateful(args: argparse.Namespace) -> int:

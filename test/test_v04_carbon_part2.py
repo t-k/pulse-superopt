@@ -73,11 +73,13 @@ def main() -> int:
                     "--fn", "scalar_find_quote", "--bytes", str(wb), "--cpu", cpu,
                     "--out", str(out_si), "--json",
                 ],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True, check=False,
             )
+            assert r_si.returncode == 3, f"expected BLOCK-ONLY rc=3 on {cpu}/{wb}, got {r_si.returncode}: {r_si.stdout}{r_si.stderr}"
             d_si = json.loads(r_si.stdout)
-            assert d_si["verified_candidates"], f"span-index failed on {cpu}/{wb}: {d_si}"
-            w0 = d_si["verified_candidates"][0]
+            assert d_si["verdict"] == "BLOCK-ONLY" and d_si["verified_candidates"] == []
+            assert d_si["block_verified_candidates"], f"span-index failed on {cpu}/{wb}: {d_si}"
+            w0 = d_si["block_verified_candidates"][0]
             if expect_avx512:
                 assert w0["avx512_insns"] > 0
             else:
@@ -124,11 +126,13 @@ def main() -> int:
                     "--fn", "scalar_tolower_span", "--bytes", str(wb), "--cpu", cpu,
                     "--out", str(out_st), "--json",
                 ],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True, check=False,
             )
+            assert r_st.returncode == 3, f"expected BLOCK-ONLY rc=3 on {cpu}/{wb}, got {r_st.returncode}: {r_st.stdout}{r_st.stderr}"
             d_st = json.loads(r_st.stdout)
-            assert d_st["verified_candidates"], f"span-transform failed on {cpu}/{wb}"
-            w0 = d_st["verified_candidates"][0]
+            assert d_st["verdict"] == "BLOCK-ONLY" and d_st["verified_candidates"] == []
+            assert d_st["block_verified_candidates"], f"span-transform failed on {cpu}/{wb}"
+            w0 = d_st["block_verified_candidates"][0]
             print(f"OK   span-xform ({cpu:9s}, {wb}B): {w0['name']} [{w0['block_proof_verdict']}]")
 
         # 3. `ternlog`: SHA-256 Ch (0xCA) & Maj (0xE8)
