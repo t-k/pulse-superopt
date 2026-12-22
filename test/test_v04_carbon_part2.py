@@ -114,7 +114,7 @@ def main() -> int:
                     "}\n",
                     encoding="utf-8",
                 )
-                subprocess.run(tc_m5.clang_base_flags() + [str(chk_c), "-o", str(chk_exe)], check=True)
+                subprocess.run(tc_m5.clang_host_flags() + [str(chk_c), "-o", str(chk_exe)], check=True)
                 subprocess.run([str(chk_exe)], check=True)
 
         # 2. `suggest-span-transform` (M5 Max 16B NEON & Zen 5 64B AVX-512)
