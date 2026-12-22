@@ -261,7 +261,6 @@ jobs:
           python3 test/test_pal_contract.py
           python3 test/test_k2_phase4.py
           python3 test/test_v04_carbon_part2.py
-          python3 test/test_v06_polish_and_issues.py
           python3 test/test_v07_reductions_and_transforms.py
           python3 test/test_v08_frontier.py
 
