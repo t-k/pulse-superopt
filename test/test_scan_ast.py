@@ -116,6 +116,55 @@ def main() -> int:
         assert dp["findings"][0]["profile_pct"] == 42.5, dp["findings"][0]
         print("OK   scan/profile      : --profile ranks hotter function first (42.5% > 3.1%)")
 
+        # 5. UTF-8 multibyte comments + C++ namespace + 3-param needle (not start offset)
+        extra_dir = tmp / "extra"
+        extra_dir.mkdir()
+        (extra_dir / "utf8_and_cpp.hpp").write_text(
+            "/* 日本語コメント — UTF-8マルチバイト文字が関数の前にある場合 */\n"
+            "#include <cstddef>\n#include <cstdint>\n"
+            "namespace demo {\n"
+            "static inline bool cpp_is_ascii(const uint8_t *p, size_t len) {\n"
+            "  for (size_t i = 0; i < len; i++) if (p[i] >= 0x80U) return false;\n"
+            "  return true;\n"
+            "}\n"
+            "static inline size_t find_needle(const uint8_t *p, size_t len, uint32_t needle) {\n"
+            "  for (size_t i = 0; i < len; i++) if (p[i] == needle) return i;\n"
+            "  return len;\n"
+            "}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_cpp = subprocess.run(
+            [sys.executable, str(BIN), "scan", str(extra_dir), "--min-score", "20", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        d_cpp = json.loads(r_cpp.stdout)
+        cpp_names = {f["fn_name"]: f for f in d_cpp["findings"]}
+        assert "demo::cpp_is_ascii" in cpp_names, f"C++ namespace + UTF-8 scan failed: {d_cpp}"
+        assert cpp_names["demo::cpp_is_ascii"]["line"] == 5, cpp_names["demo::cpp_is_ascii"]
+        assert "demo::find_needle" not in cpp_names, "3-param needle must not be misclassified as start offset"
+        print("OK   scan/utf8+cpp     : UTF-8 offsets, C++17 namespace compile-check, and needle filter verified")
+
+        # 6. bench-caller --min-speedup-pct rejects negative/NaN & CLI experimental routing works
+        r_neg = subprocess.run(
+            [
+                sys.executable, str(BIN), "bench-caller",
+                "--cmd-old", "true", "--cmd-new", "true",
+                "--require-win", "--min-speedup-pct", "-5",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_neg.returncode == 4, f"negative --min-speedup-pct must fail with rc=4, got {r_neg.returncode}"
+        r_exp = subprocess.run(
+            [sys.executable, str(BIN), "experimental", "verify-crc32c-3way", "--bytes", "768", "--stripe", "256", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(r_exp.stdout)["verified"] is True
+        assert "deprecated" not in r_exp.stderr
+        print("OK   cli/gate+exp      : negative --min-speedup-pct rejected (rc=4) and experimental subcommand works")
+
     print("PASS test_scan_ast: Clang AST typing, compile-check filtering, (p, len, start), and --profile verified")
     return 0
 

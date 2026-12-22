@@ -103,7 +103,7 @@ Every command reports its exact verification scope and never labels a fixed-widt
 | Verdict | Exit Code | Meaning |
 |---|---:|---|
 | `VERIFIED` | `0` | Full requested contract proved against original function IR + solver-free replay (`suggest`, `suggest-span` for all `len < 2^63`) |
-| `BLOCK-ONLY` | `3` | Fixed-width block (and optional 2-block property) proved against original function IR; arbitrary-length equivalence is **UNPROVED** (`experimental suggest-span-index`, `suggest-span-transform`, `suggest-span-count`) |
+| `BLOCK-ONLY` / `TIE` | `3` | Fixed-width block (and optional 2-block property) proved against original function IR; arbitrary-length equivalence is **UNPROVED** (`experimental suggest-span-index`, `suggest-span-transform`, `suggest-span-count`). Also returned by `bench-caller --require-win` when 95% CI is `TIE` |
 | `UNPROVED` / `LOSS` | `2` | No candidate proved, counterexample found, or `bench-caller --require-win` measured regression (`LOSS`) |
 | `ERROR` | `4` | Invalid input, compile error, or unsupported signature |
 
@@ -220,6 +220,7 @@ pulse-opt build --budget 10s --profile perf.txt --cpu znver5 --objective size --
 
 Specialized & experimental subcommands (`supercode`, `k2-*`, `cegis`, `egraph`, `suggest-span-index`, `suggest-span-transform`, `suggest-span-count`, `verify-crc32c-3way`, `verify-dot-sdot`, etc.) are grouped under `pulse-opt experimental <subcmd>` (run `pulse-opt experimental --help` for the full list; top-level aliases remain deprecated in v2.6.0).
 
+```sh
 # 7. Cross-project K2 knowledge transfer (every match re-proved by F* LRAT)
 pulse-opt k2-learn build/out_u1 --store build/k2.json
 pulse-opt suggest unseen_project.h --fn unseen_scan --evidence user-asserted \
@@ -309,7 +310,7 @@ pulse-opt suggest my_kernels.h --fn my_scalar_scan \
 
 ```sh
 make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make test    # doctor + PICT (12 models) + TLA+ TLC + all 23 test suites
+make test    # doctor + PICT (13 models) + TLA+ TLC + all 32 test suites
 make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
 

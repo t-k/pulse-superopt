@@ -201,7 +201,9 @@ def main() -> int:
         assert d5["block_verified_candidates"] == [] and d5["verified_candidates"] == [], d5
         leaked = list(out_sep.glob("span_transform_*.h")) if out_sep.exists() else []
         assert not leaked, f"rejected 2W counterexample leaked patch files: {leaked}"
-        print("OK   span-transform/sep2w  : rejected with zero leaked patch files (rc=2)")
+        assert not (out_sep / "block_proof").exists(), "rejected 2W counterexample leaked block_proof dir"
+        assert d5["assumption_notice"].startswith("UNPROVED"), d5["assumption_notice"]
+        print("OK   span-transform/sep2w  : rejected with zero leaked patch/bundle files (rc=2)")
 
         # 6. Clean span-count also returns BLOCK-ONLY (rc=3) and verified_candidates=[]
         f_clean = tmp / "clean.h"
@@ -225,8 +227,30 @@ def main() -> int:
             verify_original_lhs_binding(bdir, fake_ll, role="a", fn_name="clean_find_quote")
             raise AssertionError("verify_original_lhs_binding must reject mismatched LHS IR")
         except ValueError as exc:
-            assert "LHS IR mismatch" in str(exc) or "mismatch" in str(exc).lower(), exc
-        print("OK   lhs-binding/tamper    : verify_original_lhs_binding rejects mismatched LHS IR")
+            assert "mismatch" in str(exc).lower(), exc
+
+        # 7b. Tampered manifest.json a_ll_sha256 MUST be rejected even if a.ll matches
+        import shutil as _sh
+        tampered_bdir = tmp / "tampered_bundle"
+        _sh.copytree(bdir, tampered_bdir)
+        m_path = tampered_bdir / "manifest.json"
+        m_data = json.loads(m_path.read_text(encoding="utf-8"))
+        m_data["a_ll_sha256"] = "0" * 64
+        m_path.write_text(json.dumps(m_data), encoding="utf-8")
+        try:
+            verify_original_lhs_binding(tampered_bdir, tampered_bdir / "a.ll", role="a", fn_name="clean_find_quote")
+            raise AssertionError("verify_original_lhs_binding must reject tampered manifest a_ll_sha256")
+        except ValueError as exc:
+            assert "manifest" in str(exc).lower(), exc
+
+        # 7c. Missing manifest.json MUST fail closed
+        m_path.unlink()
+        try:
+            verify_original_lhs_binding(tampered_bdir, tampered_bdir / "a.ll", role="a", fn_name="clean_find_quote")
+            raise AssertionError("verify_original_lhs_binding must reject missing manifest.json")
+        except ValueError as exc:
+            assert "manifest" in str(exc).lower(), exc
+        print("OK   lhs-binding/tamper    : verify_original_lhs_binding rejects mismatched LHS IR, manifest tamper, and missing manifest")
 
         # 8. Full-length suggest-span still returns VERIFIED and rc=0
         r8 = _run_cli(["suggest-span", str(f_clean), "--fn", "clean_is_ascii", "--bytes", "16"])

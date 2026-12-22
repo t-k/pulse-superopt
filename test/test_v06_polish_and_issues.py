@@ -231,7 +231,7 @@ def test_suggest_ci_batch_and_bench_caller() -> None:
     )
     assert r_bc.returncode in (0, 2), f"bench-caller failed: {r_bc.stderr}"
     d_bc = json.loads(r_bc.stdout)
-    assert d_bc["schema"] == "popt-bench-caller-v1" and d_bc["runs"] == 4
+    assert d_bc["schema"] == "popt-bench-caller-v2" and d_bc["runs"] == 4
     print("OK   ci_batch/caller   : suggest --all-fns --fail-on-improvement (exit 10) + bench-caller verified")
 
 

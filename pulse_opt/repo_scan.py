@@ -783,8 +783,13 @@ def _analyze_c_file(
             and "[" not in p
             and re.search(r"\b(?:size_t|ssize_t|ptrdiff_t|uint(?:32|64)_t|int(?:32|64)_t|unsigned|int)\b", p)
         )
+        p3_tok = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", param_list[2])[-1].lower() if param_count == 3 else ""
         is_three_param_start = (
-            not has_out_ptr and len(all_byte_ptrs) == 1 and param_count == 3 and int_param_count == 2
+            not has_out_ptr
+            and len(all_byte_ptrs) == 1
+            and param_count == 3
+            and int_param_count == 2
+            and p3_tok not in {"len", "length", "n", "size", "count", "cap", "limit", "needle", "ch", "c", "byte"}
         )
         extraction_needed = False
         notes: list[str] = []
@@ -954,11 +959,10 @@ def _analyze_c_file_ast(
 
     Returns `(findings, None)` on AST success, or `(None, reason)` if Clang AST dump fails.
     """
-    if raw_text is None:
-        try:
-            raw_text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            return None, str(exc)
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        return None, str(exc)
 
     src_resolved = path.resolve()
     is_cpp = path.suffix.lower() in (".cc", ".cpp", ".hpp")
@@ -981,29 +985,39 @@ def _analyze_c_file_ast(
     except ValueError as exc:
         return None, f"ast_json_error: {exc}"
 
-    raw_bytes = raw_text.encode("utf-8", errors="replace")
-    masked = _mask_c_comments_and_strings(raw_text)
     findings: list[ScanFinding] = []
     cur_file: str | None = None
 
-    for node in ast.get("inner", []):
-        if not isinstance(node, dict):
-            continue
-        loc = node.get("loc")
-        if isinstance(loc, dict) and isinstance(loc.get("file"), str):
-            f_str = loc["file"]
-            cur_file = str(Path(f_str).resolve()) if Path(f_str).exists() else f_str
-        rng = node.get("range")
-        if isinstance(rng, dict) and isinstance(rng.get("begin"), dict) and isinstance(rng["begin"].get("file"), str):
-            f_str = rng["begin"]["file"]
-            cur_file = str(Path(f_str).resolve()) if Path(f_str).exists() else f_str
+    def _collect_fn_decls(nodes: list[dict], ns_prefix: str = "") -> list[tuple[dict, str]]:
+        nonlocal cur_file
+        out_decls: list[tuple[dict, str]] = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            loc = node.get("loc")
+            if isinstance(loc, dict) and isinstance(loc.get("file"), str):
+                f_str = loc["file"]
+                cur_file = str(Path(f_str).resolve()) if Path(f_str).exists() else f_str
+            rng = node.get("range")
+            if isinstance(rng, dict) and isinstance(rng.get("begin"), dict) and isinstance(rng["begin"].get("file"), str):
+                f_str = rng["begin"]["file"]
+                cur_file = str(Path(f_str).resolve()) if Path(f_str).exists() else f_str
 
-        if node.get("kind") != "FunctionDecl":
-            continue
-        if cur_file != str(src_resolved):
-            continue
-        fn_name = str(node.get("name") or "")
-        if not fn_name or fn_name == "main":
+            kind = node.get("kind")
+            if kind == "FunctionDecl" and cur_file == str(src_resolved):
+                out_decls.append((node, ns_prefix))
+            elif kind == "NamespaceDecl":
+                ns_name = str(node.get("name") or "")
+                child_prefix = f"{ns_prefix}{ns_name}::" if ns_name else ns_prefix
+                out_decls.extend(_collect_fn_decls(node.get("inner") or [], child_prefix))
+            elif kind == "LinkageSpecDecl":
+                out_decls.extend(_collect_fn_decls(node.get("inner") or [], ns_prefix))
+        return out_decls
+
+    for node, ns_prefix in _collect_fn_decls(ast.get("inner", [])):
+        raw_fn_name = str(node.get("name") or "")
+        fn_name = f"{ns_prefix}{raw_fn_name}" if ns_prefix else raw_fn_name
+        if not raw_fn_name or raw_fn_name == "main":
             continue
         inner = node.get("inner") or []
         body_node = next((c for c in inner if isinstance(c, dict) and c.get("kind") == "CompoundStmt"), None)
@@ -1031,9 +1045,9 @@ def _analyze_c_file_ast(
         if not (isinstance(off_beg, int) and isinstance(off_end, int) and 0 <= off_beg <= off_end < len(raw_bytes)):
             continue
         body_raw = raw_bytes[off_beg : off_end + 1].decode("utf-8", errors="replace")
-        body_masked = masked[off_beg : min(len(masked), off_end + 1)]
+        body_masked = _mask_c_comments_and_strings(body_raw)
         body_no_comments = _strip_c_comments(body_raw)
-        line_no = int(loc.get("line", 1)) if isinstance(loc, dict) and isinstance(loc.get("line"), int) else 1
+        line_no = raw_bytes[:off_beg].count(b"\n") + 1
 
         has_loop = bool(re.search(r"\b(?:for|while)\s*\(", body_masked))
         has_byte_index = bool(re.search(r"\[[A-Za-z0-9_+\s]+\]", body_masked))
@@ -1068,6 +1082,16 @@ def _analyze_c_file_ast(
             else:
                 sig_kind = "span_bool"
         elif p_cnt == 3 and param_infos[0][1] and param_infos[1][3] and param_infos[2][3] and not has_out_ptr and ret_kind in ("int", "bool"):
+            p3_name = param_infos[2][0]
+            p3_low = p3_name.lower()
+            looks_like_start = (
+                p3_low in {"start", "off", "offset", "pos", "idx", "begin", "from", "i", "j", "k", "cur"}
+                or "start" in p3_low
+                or "off" in p3_low
+                or (bool(p3_name) and bool(re.search(rf"(?<![=!<>])=\s*{re.escape(p3_name)}\b", body_masked)))
+            )
+            if not looks_like_start:
+                continue
             sig_kind = "span_start_offset"
         elif p_cnt == 2 and param_infos[0][1] and param_infos[1][2] and has_out_ptr and ret_kind == "void":
             sig_kind = "fixed_transform"
@@ -1234,8 +1258,10 @@ def _compile_check_c_candidate(
     else:
         return False, f"unsupported_signature_kind:{sk}"
 
+    is_cpp = src_path.suffix.lower() in (".cc", ".cpp", ".hpp")
     harness_c = (
-        "#include <stddef.h>\n#include <stdint.h>\n"
+        "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+        f'#include "{src_path}"\n'
         "int main(void) {\n"
         "  uint8_t buf[32] = {0};\n"
         "  uint8_t out[32] = {0};\n"
@@ -1266,14 +1292,13 @@ def _compile_check_c_candidate(
 
     with tempfile.TemporaryDirectory(prefix="popt-scan-chk-") as td:
         tmp = Path(td)
-        c_file = tmp / "chk.c"
+        c_file = tmp / ("chk.cpp" if is_cpp else "chk.c")
         bin_file = tmp / "chk"
         c_file.write_text(harness_c, encoding="utf-8")
+        std_flags = ["-x", "c++", "-std=c++17"] if is_cpp else ["-std=c11"]
         cmd = tc.clang_host_flags() + [
-            "-std=c11",
+            *std_flags,
             *inc_flags,
-            "-include",
-            str(src_path),
             str(c_file),
             "-o",
             str(bin_file),
@@ -1425,8 +1450,10 @@ def scan_repository(
     if (use_ast or verify_compile) and has_c_files and tc is None:
         try:
             tc = load_toolchain()
-        except Exception:
-            tc = None
+        except Exception as exc:
+            raise RuntimeError(
+                f"Clang toolchain unavailable for AST/compile-checked scan (pass --no-ast --no-compile-check to fall back): {exc}"
+            ) from exc
 
     all_detected_includes: list[str] = list(base_includes)
     seen_detected: set[str] = set(base_includes)

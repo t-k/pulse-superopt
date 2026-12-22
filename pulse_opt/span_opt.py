@@ -969,6 +969,8 @@ def suggest_span_index(
             "assumption_notice": (
                 f"BLOCK-ONLY: F* LRAT proved original function at fixed length {width_bytes}B only; "
                 "arbitrary-length equivalence is UNPROVED."
+                if block_verified
+                else f"UNPROVED: no {width_bytes}B block-level equivalence was proved against original function."
             ),
             "verified_candidates": [],
             "block_verified_candidates": block_verified,
@@ -1126,7 +1128,7 @@ def suggest_span_transform(
                     f"}}\n",
                     encoding="utf-8",
                 )
-                cc_flags = tc.clang_base_flags() + [*inc_flags, "-S", "-emit-llvm"]
+                cc_flags = tc.clang_base_flags() + ["-fno-vectorize", "-fno-slp-vectorize", *inc_flags, "-S", "-emit-llvm"]
                 c_a = _run_bounded(cc_flags + [str(lhs_2w_c), "-o", str(lhs_2w_ll)], timeout=20)
                 c_b = _run_bounded(cc_flags + [str(rhs_2w_c), "-o", str(rhs_2w_ll)], timeout=20)
                 if c_a.returncode == 0 and c_b.returncode == 0:
@@ -1200,6 +1202,7 @@ def suggest_span_transform(
                     "width_bytes": width_bytes,
                     "proved_lengths": proved_lengths,
                     "lhs_origin": "original_function",
+                    "lhs_binding": cand.get("lhs_binding"),
                     "full_length_verified": False,
                     "block_proof_verdict": cand["proof_verdict"],
                     "separability_2block_proved": sep_proved,
@@ -1210,8 +1213,22 @@ def suggest_span_transform(
             )
             break
 
+        if not block_verified and blk_out.exists():
+            shutil.rmtree(blk_out, ignore_errors=True)
         any_sep = any(v.get("separability_2block_proved") for v in block_verified)
         verdict = "BLOCK-ONLY" if block_verified else "UNPROVED"
+        if not block_verified:
+            xf_notice = f"UNPROVED: no {width_bytes}B block-level transform equivalence was proved."
+        elif any_sep:
+            xf_notice = (
+                f"BLOCK-ONLY: fixed-width ({width_bytes}B) and 2-block ({2*width_bytes}B) separability are F* LRAT proved; "
+                "arbitrary-length equivalence is UNPROVED (assumes general separability, disjoint restrict, and 16B-aligned out)."
+            )
+        else:
+            xf_notice = (
+                f"BLOCK-ONLY: F* LRAT proof covers {width_bytes}-byte chunks only; "
+                "arbitrary-length equivalence is UNPROVED (assumes separability, disjoint restrict, and 16B-aligned out)."
+            )
         result = {
             "schema": "popt-span-transform-v2",
             "verdict": verdict,
@@ -1239,13 +1256,7 @@ def suggest_span_transform(
                 if block_verified
                 else None
             ),
-            "assumption_notice": (
-                f"BLOCK-ONLY: fixed-width ({width_bytes}B) and 2-block ({2*width_bytes}B) separability are F* LRAT proved; "
-                "arbitrary-length equivalence is UNPROVED (assumes general separability, disjoint restrict, and 16B-aligned out)."
-                if any_sep
-                else f"BLOCK-ONLY: F* LRAT proof covers {width_bytes}-byte chunks only; "
-                "arbitrary-length equivalence is UNPROVED (assumes separability, disjoint restrict, and 16B-aligned out)."
-            ),
+            "assumption_notice": xf_notice,
             "verified_candidates": [],
             "block_verified_candidates": block_verified,
         }
@@ -1414,6 +1425,7 @@ def suggest_span_count(
                     add_proved = True
                     add_verdict = f"Equal (checked+replayed, {two_w}B 2-block additivity)"
             if not add_proved:
+                shutil.rmtree(blk_bundle, ignore_errors=True)
                 shutil.rmtree(add_bundle, ignore_errors=True)
                 verifier_errors.append(
                     {
@@ -1463,6 +1475,8 @@ def suggest_span_count(
                     timeout=20,
                 )
                 if cc_chk.returncode != 0 or _run_bounded([str(chk_bin)], timeout=10).returncode != 0:
+                    shutil.rmtree(blk_bundle, ignore_errors=True)
+                    shutil.rmtree(add_bundle, ignore_errors=True)
                     verifier_errors.append({"candidate": cand.name, "stage": "boundary_check", "detail": "concrete boundary check failed"})
                     continue
 
@@ -1544,11 +1558,19 @@ def suggest_span_count(
                 else None
             ),
             "assumption_notice": (
-                f"BLOCK-ONLY: fixed-width ({width_bytes}B) and 2-block additivity ({two_w}B) are F* LRAT proved over full size_t width; "
-                + (
-                    "full-length loop relies on USER-ASSERTED arbitrary-length additivity (--assume-additive)."
-                    if assume_additive
-                    else "arbitrary-length additivity is UNPROVED (saturating/non-additive counters are not ruled out)."
+                f"UNPROVED: no {width_bytes}B block-level count equivalence was proved."
+                if not verified
+                else (
+                    (
+                        f"BLOCK-ONLY: fixed-width ({width_bytes}B) and 2-block additivity ({two_w}B) are F* LRAT proved over full size_t width; "
+                        if any_add
+                        else f"BLOCK-ONLY: fixed-width ({width_bytes}B) block is F* LRAT proved over full size_t width; "
+                    )
+                    + (
+                        "full-length loop relies on USER-ASSERTED arbitrary-length additivity (--assume-additive)."
+                        if assume_additive
+                        else "arbitrary-length additivity is UNPROVED (saturating/non-additive counters are not ruled out)."
+                    )
                 )
             ),
             "verified_candidates": [],

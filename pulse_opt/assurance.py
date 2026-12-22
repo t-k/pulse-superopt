@@ -75,20 +75,34 @@ def verify_original_lhs_binding(
         )
 
     manifest_path = Path(bundle_dir) / "manifest.json"
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"invalid proof bundle manifest {manifest_path}: {exc}") from exc
-        files_map = manifest.get("files") if isinstance(manifest, dict) else None
+    if not manifest_path.is_file():
+        raise ValueError(f"proof bundle missing manifest.json: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"invalid proof bundle manifest {manifest_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"invalid proof bundle manifest root (expected object): {manifest_path}")
+
+    recorded_sha: str | None = None
+    top_key = f"{role}_ll_sha256"
+    if isinstance(manifest.get(top_key), str) and manifest.get(top_key):
+        recorded_sha = str(manifest[top_key])
+    else:
+        files_map = manifest.get("files")
         if isinstance(files_map, dict):
             entry = files_map.get(f"{role}.ll")
-            recorded_sha = entry.get("sha256") if isinstance(entry, dict) else (entry if isinstance(entry, str) else None)
-            if isinstance(recorded_sha, str) and recorded_sha and recorded_sha != expected_sha:
-                raise ValueError(
-                    f"manifest LHS IR hash mismatch for {role}.ll: "
-                    f"expected {expected_sha[:12]}, manifest has {recorded_sha[:12]}"
-                )
+            if isinstance(entry, dict) and isinstance(entry.get("sha256"), str):
+                recorded_sha = entry["sha256"]
+            elif isinstance(entry, str) and entry:
+                recorded_sha = entry
+    if not recorded_sha:
+        raise ValueError(f"manifest missing LHS IR hash ({top_key}) in {manifest_path}")
+    if recorded_sha != expected_sha:
+        raise ValueError(
+            f"manifest LHS IR hash mismatch for {role}.ll: "
+            f"expected {expected_sha[:12]}, manifest has {recorded_sha[:12]}"
+        )
 
     binding: dict = {
         "lhs_origin": "original_function",

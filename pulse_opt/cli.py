@@ -2157,6 +2157,10 @@ def cmd_bench_caller(args: argparse.Namespace) -> int:
     if not cmd_old or not cmd_new:
         print("error: --cmd-old and --cmd-new must be non-empty", file=sys.stderr)
         return 4
+    min_sp = float(getattr(args, "min_speedup_pct", 2.0))
+    if not math.isfinite(min_sp) or min_sp < 0.0:
+        print(f"error: --min-speedup-pct must be finite and >= 0 (got {min_sp})", file=sys.stderr)
+        return 4
     runs = max(3, int(args.runs))
     old_ms: list[float] = []
     new_ms: list[float] = []
@@ -2282,7 +2286,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     print(
         f"pulse-opt scan ({res['target']}): scanned {res['files_scanned']} files "
         f"(skipped={res.get('skipped_files', 0)}, ast={res.get('ast_enabled')}, "
-        f"compile_checked={res.get('compile_checked', 0)}, filtered_uncompilable={res.get('filtered_uncompilable', 0)}), "
+        f"ast_failed={res.get('ast_failed_files', 0)}, compile_checked={res.get('compile_checked', 0)}, "
+        f"filtered_uncompilable={res.get('filtered_uncompilable', 0)}), "
         f"found {res['total_matches']} actionable candidate(s) (showing {len(res['findings'])})"
     )
     print(f"  cwd: {res['cwd']} (run suggested commands from this directory)")

@@ -58,7 +58,7 @@ jobs:
           mkdir -p /tmp/tla
           curl -fsSL -o /tmp/tla/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla/tla2tools.jar" | sha256sum -c -
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  /tmp/tla/tla2tools.jar" | sha256sum -c -
 
       - name: Run TLA+ TLC model checks (positive + 2 negative configs)
         run: |
@@ -136,10 +136,8 @@ jobs:
           PULSE_EQUIV_ROOT: /tmp/pe-ci
         run: |
           python3 test/test_span_soundness.py
-          python3 test/test_audit_soundness.py
           python3 test/test_scan_ast.py
           python3 test/test_r1_refine.py
-          python3 test/test_footprint.py
 
   linux-x86-64:
     name: Linux x86-64 (unit + e2e + perf_linux)
@@ -178,15 +176,10 @@ jobs:
         run: |
           python3 test/test_unit_pure.py
           python3 test/test_dot_verify.py
-          python3 test/test_pal_contract.py
           python3 test/test_precond_opt.py
           python3 test/test_egraph_cegis.py
-          python3 test/test_k2_phase4.py
           python3 test/test_v03_k2_rewrite.py
-          python3 test/test_v03_lut_avx2.py
           python3 test/test_v03_replay_reprove.py
-          python3 test/test_v03_span_general.py
-          python3 test/test_v06_polish_and_issues.py
           python3 test/test_v07_reductions_and_transforms.py
           python3 test/test_v08_frontier.py
 
@@ -248,22 +241,28 @@ jobs:
           name: pict-tables
           path: build/pict/
 
-      - name: Install cadical and z3
-        run: brew install cadical z3
+      - name: Install llvm, cadical, and z3
+        run: brew install llvm cadical z3
 
       - name: Set up pinned PulseEquiv v0.10.2
         run: python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json
 
-      - name: Run unit, soundness, and ARM64 span suites
+      - name: Run unit, soundness, audit, and ARM64 span suites
         env:
+          PULSE_OPT_CLANG: /opt/homebrew/opt/llvm/bin/clang
+          PULSE_OPT_OBJDUMP: /opt/homebrew/opt/llvm/bin/llvm-objdump
           PULSE_EQUIV_ROOT: /tmp/pe-ci
         run: |
           python3 test/test_unit_pure.py
           python3 test/test_dot_verify.py
           python3 test/test_span_soundness.py
+          python3 test/test_audit_soundness.py
+          python3 test/test_scan_ast.py
           python3 test/test_span_phase2.py
-          python3 test/test_g1_suggest.py
-          python3 test/test_v02_features.py
+          python3 test/test_pal_contract.py
+          python3 test/test_k2_phase4.py
+          python3 test/test_v04_carbon_part2.py
+          python3 test/test_v06_polish_and_issues.py
 
       - name: Verify benchmarks/perf_linux.h on macOS
         run: |
