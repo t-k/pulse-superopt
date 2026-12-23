@@ -26,6 +26,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -345,13 +346,14 @@ def test_span_opt_fixes() -> None:
             f"expected rc=4 cross-target error, got rc={rc_cross}: {err_buf.getvalue()}"
         )
 
-        # 6. End-to-end 1-loop suggest-span proof succeeds
+        # 6. End-to-end 1-loop suggest-span proof succeeds (explicitly using tc.clang / LLVM 22)
         out_sp = tmp / "sp_out"
         r_sp = subprocess.run(
             [
                 sys.executable, str(BIN), "suggest-span", str(ok_h),
                 "--fn", "ok_fn", "--max-verify", "1", "--out", str(out_sp), "--json",
             ],
+            env={**os.environ, "PEQUIV_CC": str(tc.clang)},
             capture_output=True,
             text=True,
             check=False,
