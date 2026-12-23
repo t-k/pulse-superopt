@@ -349,11 +349,13 @@ def test_asm_verify_reloc_scope_and_cnt() -> None:
             src.write_text(
                 "#include <stdint.h>\n"
                 "#include <stdio.h>\n"
+                "#include <string.h>\n"
                 "void unrelated_caller(const char *p) { puts(p); }\n"
                 "uint32_t target_nul16(const uint8_t *p) {\n"
-                "  uint32_t hit = 0U;\n"
-                "  for (int i = 0; i < 16; i++) hit |= (p[i] == 0U);\n"
-                "  return hit;\n"
+                "  uint64_t a, b;\n"
+                "  memcpy(&a, p, 8);\n"
+                "  memcpy(&b, p + 8, 8);\n"
+                "  return (((a | b) & 0x8080808080808080ULL) != 0ULL) ? 1U : 0U;\n"
                 "}\n",
                 encoding="utf-8",
             )
