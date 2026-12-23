@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import platform
+import re
+import shlex
 import shutil
 import subprocess
+import tempfile
+import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +46,105 @@ def arch_for_cpu(cpu: str) -> str:
 
 class ToolchainError(RuntimeError):
     """Raised when a required external tool (`clang`, `llvm-objdump`) cannot be located or executed."""
+
+
+_CADICAL_WRAPPER_LOCK = threading.Lock()
+_CADICAL_WRAPPER_CACHE: dict[tuple[str, int, int], Path] = {}
+_CADICAL_WRAPPER_DIRS: list[Path] = []
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def _cleanup_cadical_wrappers() -> None:
+    with _CADICAL_WRAPPER_LOCK:
+        dirs = set(_CADICAL_WRAPPER_CACHE.values()) | set(_CADICAL_WRAPPER_DIRS)
+        _CADICAL_WRAPPER_CACHE.clear()
+        _CADICAL_WRAPPER_DIRS.clear()
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_cadical_wrappers)
+
+
+def _parse_version_tuple(text: str | None) -> tuple[int, int, int] | None:
+    if not text:
+        return None
+    m = _VERSION_RE.search(text)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def cadical_needs_ascii_lrat(cadical_path: str | Path | None) -> bool:
+    """Return True if the CaDiCaL binary is `< 2.0.0` (e.g. Ubuntu 24.04's 1.7.3).
+
+    CaDiCaL 1.x emits raw clause IDs (including odd values) in binary LRAT proofs,
+    which PulseEquiv's `lrat_trim.ml` rejects. Passing `--no-binary` switches 1.x
+    to ASCII LRAT, which verifies cleanly across CaDiCaL 1.x and 3.x.
+    """
+    if cadical_path is None:
+        return False
+    p = Path(cadical_path)
+    if not p.is_file():
+        return False
+    ver = _parse_version_tuple(_probe_executable(p))
+    return ver is not None and ver < (2, 0, 0)
+
+
+def prove_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a subprocess environment suitable for running PulseEquiv proofs.
+
+    When `cadical` in PATH reports version `< 2.0.0`, prepends a private cached
+    directory (`0o700`) containing a `cadical` wrapper that injects `--no-binary`
+    for `--lrat` invocations. Newer CaDiCaL versions (`>= 2.0.0`) pass through unchanged.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    found = shutil.which("cadical", path=env.get("PATH"))
+    if not found:
+        return env
+    found_path = Path(found)
+    with _CADICAL_WRAPPER_LOCK:
+        cached_dirs = set(_CADICAL_WRAPPER_CACHE.values())
+    if found_path.parent in cached_dirs:
+        return env
+    if not cadical_needs_ascii_lrat(found_path):
+        return env
+    try:
+        real = found_path.resolve()
+        st = real.stat()
+    except OSError:
+        return env
+    key = (str(real), st.st_mtime_ns, st.st_size)
+    with _CADICAL_WRAPPER_LOCK:
+        wrap_dir = _CADICAL_WRAPPER_CACHE.get(key)
+        wrap_bin = wrap_dir / "cadical" if wrap_dir is not None else None
+        if wrap_dir is None or wrap_bin is None or not wrap_bin.is_file():
+            wrap_dir = Path(tempfile.mkdtemp(prefix="pulse-opt-cadical-"))
+            _CADICAL_WRAPPER_DIRS.append(wrap_dir)
+            try:
+                os.chmod(wrap_dir, 0o700)
+                wrap_bin = wrap_dir / "cadical"
+                quoted = shlex.quote(str(real))
+                script = (
+                    "#!/bin/sh\n"
+                    "for arg in \"$@\"; do\n"
+                    "  case \"$arg\" in\n"
+                    "    --lrat|--lrat=*)\n"
+                    f"      exec {quoted} --no-binary \"$@\"\n"
+                    "      ;;\n"
+                    "  esac\n"
+                    "done\n"
+                    f"exec {quoted} \"$@\"\n"
+                )
+                wrap_bin.write_text(script, encoding="utf-8")
+                os.chmod(wrap_bin, 0o700)
+            except BaseException:
+                shutil.rmtree(wrap_dir, ignore_errors=True)
+                raise
+            _CADICAL_WRAPPER_CACHE[key] = wrap_dir
+    cur_path = env.get("PATH", "")
+    env["PATH"] = f"{wrap_dir}{os.pathsep}{cur_path}" if cur_path else str(wrap_dir)
+    return env
 
 
 def _probe_executable(path: Path) -> str | None:

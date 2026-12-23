@@ -332,11 +332,22 @@ static inline uint32_t demo_any_non_ascii16(const uint8_t *p) {
         assert "Traceback" not in r_nb.stderr and "bool" in r_nb.stderr.lower()
 
         # 4. suggest-span surfaces verifier_errors and exits 2 when prove-span fails
+        # (use a genuinely length-dependent predicate where fixed-byte scan candidates cannot be proved equal)
+        len_dep_hdr = tmp / "len_dep_span.h"
+        len_dep_hdr.write_text(
+            "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+            "static inline bool has_hi_unless_len7(const uint8_t *p, size_t len) {\n"
+            "  if (len == 7) return false;\n"
+            "  for (size_t i = 0; i < len; i++) { if (p[i] >= 0x80U) return true; }\n"
+            "  return false;\n"
+            "}\n",
+            encoding="utf-8",
+        )
         r_ve = subprocess.run(
             [
                 sys.executable, str(BIN), "suggest-span",
-                str(ROOT / "benchmarks" / "oss_challenge" / "oss_kernels.h"),
-                "--fn", "cjson_any_escape_span", "--json",
+                str(len_dep_hdr),
+                "--fn", "has_hi_unless_len7", "--json",
             ],
             capture_output=True, text=True, check=False,
         )

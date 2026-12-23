@@ -50,7 +50,7 @@ from .mutant_prove import prove_mutant_pair
 from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
-from .repo_scan import scan_repository
+from .repo_scan import format_scan_text, scan_repository
 from .reprove import reprove_bundle
 from .rust_frontend import suggest_rust_kernel
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
@@ -59,48 +59,186 @@ from .suite_gen import emit_pequiv_suite
 from .kernel_workflow import _emit_undef_free_lhs_ll, emit_multibackend_kernel, extract_standalone_kernel
 from .supercoder import run_supercode
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
-from .toolchain import ToolchainError, _probe_executable, load_toolchain, resolve_pulse_equiv_root
+from .toolchain import (
+    ToolchainError,
+    _probe_executable,
+    cadical_needs_ascii_lrat,
+    load_toolchain,
+    prove_subprocess_env,
+    resolve_pulse_equiv_root,
+)
 from .tv_validate import validate_tu_patch
 
 RESULT_SCHEMA = "popt-result-v1"
 
 
+def _format_compile_error(exc: Exception) -> str:
+    if isinstance(exc, subprocess.CalledProcessError):
+        raw = exc.stderr or exc.stdout or ""
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if lines:
+            for ln in lines:
+                if "error:" in ln.lower():
+                    return ln[:300]
+            return lines[-1][:300]
+        return f"command failed (rc={exc.returncode}): {exc.cmd}"
+    msg = str(exc).strip().splitlines()
+    return msg[0][:300] if msg else exc.__class__.__name__
+
+
+def _lrat_solver_hint(verifier_errors: list[str]) -> str | None:
+    if not any(
+        ("proof: 0 steps" in e or "the proof was rejected" in e or "solver exit 20" in e)
+        for e in verifier_errors
+    ):
+        return None
+    cadical_p = shutil.which("cadical")
+    cadical_ver = _probe_executable(Path(cadical_p)) if cadical_p else "MISSING"
+    return (
+        f"LRAT proof rejection detected (cadical={cadical_ver}); this may indicate a solver/LRAT "
+        "incompatibility (e.g. CaDiCaL 1.x binary LRAT) rather than an invalid candidate. "
+        "Run 'pulse-opt doctor' to verify the proof toolchain."
+    )
+
+
+def _run_prove_self_check(pe_root: Path, prove_env: dict[str, str]) -> dict:
+    """Verify end-to-end non-trivial LRAT proof generation and solver-free replay."""
+    bundle_tool = pe_root / "tools" / "pequiv-bundle.py"
+    if not bundle_tool.is_file():
+        return {"ok": False, "detail": f"pequiv-bundle.py missing at {bundle_tool}"}
+    dl = 'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+    ll_a = dl + "define i8 @f(i8 %x, i8 %y) {\n  %1 = add i8 %x, %y\n  ret i8 %1\n}\n"
+    ll_b = (
+        dl
+        + "define i8 @f(i8 %x, i8 %y) {\n"
+        + "  %1 = xor i8 %x, %y\n"
+        + "  %2 = and i8 %x, %y\n"
+        + "  %3 = shl i8 %2, 1\n"
+        + "  %4 = add i8 %1, %3\n"
+        + "  ret i8 %4\n"
+        + "}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="pulse-opt-doctor-") as td:
+        p = Path(td)
+        a_ll = p / "a.ll"
+        b_ll = p / "b.ll"
+        bnd = p / "bundle"
+        a_ll.write_text(ll_a, encoding="utf-8")
+        b_ll.write_text(ll_b, encoding="utf-8")
+        try:
+            p_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(bundle_tool),
+                    "--root",
+                    str(pe_root),
+                    "prove-pair",
+                    "--a",
+                    str(a_ll),
+                    "f",
+                    "--b",
+                    str(b_ll),
+                    "f",
+                    "--bytes",
+                    "0",
+                    "--fuel",
+                    "64",
+                    "--emit-bundle",
+                    str(bnd),
+                ],
+                capture_output=True,
+                text=True,
+                env=prove_env,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "detail": f"prove self-check failed: {exc}"}
+        out_p = (p_res.stdout + "\n" + p_res.stderr).strip()
+        if p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
+            summary = " | ".join(ln.strip() for ln in out_p.splitlines() if ln.strip())[:220]
+            return {"ok": False, "detail": summary or f"prove exit={p_res.returncode}"}
+        manifest_path = bnd / "manifest.json"
+        if not manifest_path.is_file():
+            return {"ok": False, "detail": "prove self-check bundle missing manifest.json"}
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {"ok": False, "detail": f"invalid manifest.json: {exc}"}
+        if manifest.get("trivial_empty_clause") is not False or not manifest.get("lrat_sha256"):
+            return {"ok": False, "detail": "self-check proof did not exercise LRAT solver path"}
+        env_nosolver = dict(os.environ)
+        env_nosolver["PATH"] = "/usr/bin:/bin"
+        try:
+            r_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(bundle_tool),
+                    "--root",
+                    str(pe_root),
+                    "replay-pair",
+                    "--bundle",
+                    str(bnd),
+                ],
+                capture_output=True,
+                text=True,
+                env=env_nosolver,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "detail": f"replay self-check failed: {exc}"}
+        if r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
+            out_r = (r_res.stdout + "\n" + r_res.stderr).strip()
+            summary = " | ".join(ln.strip() for ln in out_r.splitlines() if ln.strip())[:220]
+            return {"ok": False, "detail": f"replay failed: {summary or f'exit={r_res.returncode}'}"}
+    return {"ok": True, "detail": "Equal (checked+replayed, non-trivial LRAT)"}
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
-    tc = load_toolchain(cpu_override=args.cpu)
-    inc_dirs = [Path(p) for p in args.include]
+    try:
+        tc = load_toolchain(cpu_override=args.cpu)
+        inc_dirs = [Path(p) for p in args.include]
 
-    with tempfile.TemporaryDirectory(prefix="pulse-opt-inspect-") as tmp_str:
-        tmp = Path(tmp_str)
-        lhs = compile_kernel(
-            source_path=Path(args.source),
-            fn_name=args.fn,
-            use_site=args.use_site,
-            out_dir=tmp / "lhs",
-            toolchain=tc,
-            include_dirs=inc_dirs,
-            sig=args.sig,
-            wrapper_sym="pulse_opt_target",
-        )
-        payload: dict = {
-            "cpu": tc.cpu,
-            "lhs": lhs.to_dict(include_paths=False),
-        }
-
-        if args.compare:
-            rhs_fn = args.rhs_fn or args.fn
-            rhs_use_site = args.rhs_use_site if args.rhs_use_site is not None else args.use_site
-            rhs = compile_kernel(
-                source_path=Path(args.compare),
-                fn_name=rhs_fn,
-                use_site=rhs_use_site,
-                out_dir=tmp / "rhs",
+        with tempfile.TemporaryDirectory(prefix="pulse-opt-inspect-") as tmp_str:
+            tmp = Path(tmp_str)
+            lhs = compile_kernel(
+                source_path=Path(args.source),
+                fn_name=args.fn,
+                use_site=args.use_site,
+                out_dir=tmp / "lhs",
                 toolchain=tc,
                 include_dirs=inc_dirs,
                 sig=args.sig,
                 wrapper_sym="pulse_opt_target",
             )
-            payload["rhs"] = rhs.to_dict(include_paths=False)
-            payload["comparison"] = compare_artifacts(lhs, rhs)
+            payload: dict = {
+                "cpu": tc.cpu,
+                "lhs": lhs.to_dict(include_paths=False),
+            }
+
+            if args.compare:
+                rhs_fn = args.rhs_fn or args.fn
+                rhs_use_site = args.rhs_use_site if args.rhs_use_site is not None else args.use_site
+                rhs = compile_kernel(
+                    source_path=Path(args.compare),
+                    fn_name=rhs_fn,
+                    use_site=rhs_use_site,
+                    out_dir=tmp / "rhs",
+                    toolchain=tc,
+                    include_dirs=inc_dirs,
+                    sig=args.sig,
+                    wrapper_sym="pulse_opt_target",
+                )
+                payload["rhs"] = rhs.to_dict(include_paths=False)
+                payload["comparison"] = compare_artifacts(lhs, rhs)
+    except (ToolchainError, WrapperInlineError):
+        raise
+    except (subprocess.CalledProcessError, ValueError, RuntimeError, OSError) as exc:
+        print(f"error: {_format_compile_error(exc)}", file=sys.stderr)
+        return 4
 
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -393,6 +531,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                     ],
                     capture_output=True,
                     text=True,
+                    env=prove_subprocess_env(),
                     check=False,
                 )
 
@@ -442,7 +581,14 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             if p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
                 err_txt = (p_res.stderr or p_res.stdout).strip()
                 if "binary not found" in err_txt or "No such file or directory" in err_txt or p_res.returncode not in (0, 1):
-                    verifier_errors.append(f"{cand.name}: {err_txt.splitlines()[-1] if err_txt else f'exit={p_res.returncode}'}")
+                    lines = [ln.strip() for ln in err_txt.splitlines() if ln.strip()]
+                    if any("proof: 0 steps" in ln or "solver exit 20" in ln for ln in lines):
+                        summary = " | ".join(
+                            ln for ln in lines if ("solver exit" in ln or "proof:" in ln or "verdict:" in ln)
+                        )
+                    else:
+                        summary = lines[-1] if lines else f"exit={p_res.returncode}"
+                    verifier_errors.append(f"{cand.name}: {summary}")
                 continue
 
             # Immediately self-verify solver-free replay before accepting.
@@ -548,6 +694,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 f"if every caller guarantees a {args.bytes}-byte initialized readable buffer, re-run with "
                 "--evidence user-asserted (or prove the precondition with --evidence pal-derived --pgs-cert <path>)."
             )
+        lrat_hint = _lrat_solver_hint(verifier_errors)
+        if not verified_winners and lrat_hint:
+            verifier_hints.append(lrat_hint)
 
         result = {
             "schema": RESULT_SCHEMA,
@@ -1207,7 +1356,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         if report.get("assumption_notice"):
             print(f"  [ASSUMPTION] {report['assumption_notice']}")
         for d in report["decisions"]:
-            print(f"  {d['fn_name']}: {d['status']} cand={d['candidate']} insns={d['insn_delta']:+d} bytes={d['bytes_delta']:+d}")
+            reason_suffix = f" ({d['reason']})" if d.get("reason") else ""
+            print(f"  {d['fn_name']}: {d['status']} cand={d['candidate']} insns={d['insn_delta']:+d} bytes={d['bytes_delta']:+d}{reason_suffix}")
     return rc
 
 
@@ -1292,6 +1442,12 @@ def cmd_suggest_transform(args: argparse.Namespace) -> int:
         print(f"  Contract: {res.get('contract')}")
         for c in res["verified_candidates"]:
             print(f"  + {c['name']}: insns={c['features']['insn_count']} bytes={c['features']['code_bytes']} [{c['proof_verdict']}]")
+        v_errs = res.get("verifier_errors") or []
+        if v_errs and not res["verified_candidates"]:
+            print(f"  verifier error(s): {v_errs[0]}", file=sys.stderr)
+            lrat_hint = _lrat_solver_hint(v_errs)
+            if lrat_hint:
+                print(f"hint: {lrat_hint}", file=sys.stderr)
     return 0 if res["verified_candidates"] else 2
 
 
@@ -1874,7 +2030,19 @@ def cmd_replay(args: argparse.Namespace) -> int:
         if not getattr(args, "fn", None):
             print("error: --source requires --fn <function_name>", file=sys.stderr)
             return 4
-        tc = load_toolchain(cpu_override=getattr(args, "cpu", None))
+        if Path(args.source).suffix.lower() == ".rs":
+            print(
+                f"error: replay --source currently supports C/C++ sources only (got Rust source: {args.source})",
+                file=sys.stderr,
+            )
+            return 4
+        try:
+            tc = load_toolchain(cpu_override=getattr(args, "cpu", None))
+        except ToolchainError:
+            raise
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"error: {_format_compile_error(exc)}", file=sys.stderr)
+            return 4
         inc_dirs = [Path(p) for p in getattr(args, "include", [])]
         side = getattr(args, "bind_side", "rhs")
         target_sym = str(orig_manifest.get("fn_a" if side == "lhs" else "fn_b") or "pulse_opt_target")
@@ -1884,15 +2052,21 @@ def cmd_replay(args: argparse.Namespace) -> int:
         semantic_err: str | None = None
         with tempfile.TemporaryDirectory(prefix="popt-replay-src-") as tmp_str:
             tmp_p = Path(tmp_str)
-            cur_art = compile_kernel(
-                source_path=Path(args.source).resolve(),
-                fn_name=args.fn,
-                use_site=getattr(args, "use_site", "none"),
-                out_dir=tmp_p / "cur",
-                toolchain=tc,
-                include_dirs=inc_dirs,
-                wrapper_sym=target_sym,
-            )
+            try:
+                cur_art = compile_kernel(
+                    source_path=Path(args.source).resolve(),
+                    fn_name=args.fn,
+                    use_site=getattr(args, "use_site", "none"),
+                    out_dir=tmp_p / "cur",
+                    toolchain=tc,
+                    include_dirs=inc_dirs,
+                    wrapper_sym=target_sym,
+                )
+            except (ToolchainError, WrapperInlineError):
+                raise
+            except (subprocess.CalledProcessError, ValueError, RuntimeError, OSError) as exc:
+                print(f"error: {_format_compile_error(exc)}", file=sys.stderr)
+                return 4
             snap_ll_p = tmp_p / target_name
             snap_ll_p.write_bytes(snap_ll_bytes)
             assert cur_art.ll_path is not None
@@ -1929,6 +2103,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                     ],
                     capture_output=True,
                     text=True,
+                    env=prove_subprocess_env(),
                     check=False,
                 )
                 if p_drift.returncode == 0 and "verdict: Equal (checked)" in p_drift.stdout:
@@ -2099,8 +2274,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     chk = inspect_checker_root(tc.pulse_equiv_root)
     z3_p = shutil.which("z3")
     cadical_p = shutil.which("cadical")
+    rustc_p = shutil.which("rustc")
     z3_ver = _probe_executable(Path(z3_p)) if z3_p else None
     cadical_ver = _probe_executable(Path(cadical_p)) if cadical_p else None
+    rustc_ver = _probe_executable(Path(rustc_p)) if rustc_p else None
+    ascii_lrat_wrapper = bool(cadical_p and cadical_needs_ascii_lrat(cadical_p))
+    if chk.get("replay_ready") and cadical_ver:
+        prove_self_check = _run_prove_self_check(tc.pulse_equiv_root, prove_subprocess_env())
+    else:
+        prove_self_check = {"ok": False, "detail": "skipped (replay checker or cadical missing)"}
     argv0 = sys.argv[0] if sys.argv else ""
     cli_found = shutil.which(argv0) if argv0 and not Path(argv0).exists() else argv0
     cli_resolved = str(Path(cli_found).resolve()) if cli_found else ""
@@ -2120,9 +2302,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "sdk_path": tc.sdk_path,
         "pulse_equiv": chk,
         "z3": {"path": z3_p, "version": z3_ver},
-        "cadical": {"path": cadical_p, "version": cadical_ver},
+        "cadical": {"path": cadical_p, "version": cadical_ver, "ascii_lrat_wrapper": ascii_lrat_wrapper},
+        "rustc": {"path": rustc_p, "version": rustc_ver},
+        "prove_self_check": prove_self_check,
         "ready_for_replay": bool(chk.get("replay_ready")),
-        "ready_for_prove": bool(chk.get("replay_ready") and cadical_ver),
+        "ready_for_prove": bool(chk.get("replay_ready") and cadical_ver and prove_self_check["ok"]),
     }
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -2135,8 +2319,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  pequiv      : {chk['pequiv'] or 'MISSING'}")
         print(f"  pair-checker: {chk['pair_checker'] or 'MISSING'}")
         print(f"  span-checker: {chk['span_checker'] or 'MISSING'}")
-        print(f"  cadical     : {cadical_p or 'MISSING (needed for prove, not replay)'}")
-        print(f"  z3          : {z3_p or 'MISSING (needed for refine / CEGIS)'}")
+        if cadical_p:
+            wrap_note = " [ascii-lrat wrapper]" if ascii_lrat_wrapper else ""
+            print(f"  cadical     : {cadical_p} ({cadical_ver}){wrap_note}")
+        else:
+            print("  cadical     : MISSING (needed for prove, not replay)")
+        if z3_p:
+            print(f"  z3          : {z3_p} ({z3_ver})")
+        else:
+            print("  z3          : MISSING (needed for refine / CEGIS)")
+        if rustc_p:
+            print(f"  rustc       : {rustc_p} ({rustc_ver})")
+        else:
+            print("  rustc       : MISSING (optional, needed for suggest-rust)")
+        print(f"  prove_check : {'OK' if prove_self_check['ok'] else 'FAIL'} ({prove_self_check['detail']})")
         print(f"  replay_ready: {payload['ready_for_replay']}  prove_ready: {payload['ready_for_prove']}")
     return 0 if payload["ready_for_replay"] else 2
 
@@ -2219,13 +2415,15 @@ def cmd_bench_caller(args: argparse.Namespace) -> int:
     ci_hi = boots[975]
     min_sp = float(getattr(args, "min_speedup_pct", 2.0))
     require_win = bool(getattr(args, "require_win", False))
-    status = "WIN" if ci_lo > 0.0 else ("REGRESSION" if ci_hi < 0.0 else "NO_WIN")
     if ci_lo > min_sp:
         verdict = "WIN"
-    elif ci_hi < -min_sp:
+        status = "WIN"
+    elif ci_hi < 0.0:
         verdict = "LOSS"
+        status = "REGRESSION"
     else:
         verdict = "TIE"
+        status = "NO_WIN"
     gate_passed = (verdict == "WIN") if require_win else (status != "REGRESSION")
 
     payload = {
@@ -2283,24 +2481,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, indent=2))
         return 0
-    print(
-        f"pulse-opt scan ({res['target']}): scanned {res['files_scanned']} files "
-        f"(skipped={res.get('skipped_files', 0)}, ast={res.get('ast_enabled')}, "
-        f"ast_failed={res.get('ast_failed_files', 0)}, compile_checked={res.get('compile_checked', 0)}, "
-        f"filtered_uncompilable={res.get('filtered_uncompilable', 0)}), "
-        f"found {res['total_matches']} actionable candidate(s) (showing {len(res['findings'])})"
-    )
-    print(f"  cwd: {res['cwd']} (run suggested commands from this directory)")
-    if not res["findings"]:
-        print("  No compilable high-potential byte-scan loops found (try --min-score 20 or --include-simd).")
-        return 0
-    for idx, f in enumerate(res["findings"], start=1):
-        simd_tag = " [SIMD]" if f["already_simd"] else ""
-        prof_tag = f" [prof={f['profile_pct']:.1f}%]" if f.get("profile_pct") is not None else ""
-        sigs = ", ".join(f["signals"])
-        print(f"  {idx:2d}. [{f['score']:3d}]{prof_tag} {f['path']}:{f['line']} `{f['fn_name']}` ({f['category']}){simd_tag}")
-        print(f"      signals: {sigs}")
-        print(f"      try    : {f['recommended_cmd']}")
+    print(format_scan_text(res), end="")
     return 0
 
 
@@ -2330,11 +2511,22 @@ def cmd_suggest_rust(args: argparse.Namespace) -> int:
     if not res["verified_candidates"]:
         if res["verifier_errors"]:
             print(f"Result: 0 verified candidates due to verifier error(s): {res['verifier_errors'][0]}", file=sys.stderr)
+            lrat_hint = _lrat_solver_hint(res["verifier_errors"])
+            if lrat_hint:
+                print(f"hint: {lrat_hint}", file=sys.stderr)
             return 2
         print("Result: no verified Rust candidates found.")
         return 0
     for w in res["verified_candidates"]:
         print(f"  VERIFIED {w['name']} ({w['template']}): [{w['proof_verdict']}]")
+    print(f"  Proved scope: Fixed-width {res['width_bytes']}-byte kernel equivalence only ({args.fn})")
+    print("  Caller checks:")
+    print(
+        f"    - Ensure slice length >= {res['width_bytes']} bytes before calling the kernel "
+        f"(shorter slices require a scalar tail or bounds check to avoid out-of-bounds reads)."
+    )
+    print(f"    - Handle the remaining < {res['width_bytes']}-byte tail consistently with the scalar reference.")
+    print("    - Confirm end-to-end throughput on real workloads with `pulse-opt bench-caller`.")
     return 0
 
 

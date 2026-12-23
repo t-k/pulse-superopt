@@ -18,7 +18,7 @@ from typing import Any
 from .cegis_plug import _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec
 from .ir_pipeline import compare_artifacts, compile_kernel, validate_c_identifier
-from .toolchain import Toolchain
+from .toolchain import Toolchain, prove_subprocess_env
 
 
 @dataclass(frozen=True)
@@ -470,6 +470,19 @@ def synthesize_transform_candidates(
     return cands
 
 
+def _summarize_verifier_output(out_txt: str, returncode: int, timed_out: bool) -> str:
+    if timed_out:
+        return "timed out"
+    lines = [ln.strip() for ln in out_txt.splitlines() if ln.strip()]
+    if not lines:
+        return f"exit={returncode}"
+    for key in ("noalias", "unsupported", "rejected", "proof: 0 steps", "error:"):
+        for ln in lines:
+            if key in ln.lower():
+                return ln[:200]
+    return lines[-1][:200]
+
+
 def suggest_transform(
     source_path: Path,
     fn_name: str,
@@ -484,14 +497,22 @@ def suggest_transform(
     table = probe_byte_transform_table(source_path, fn_name, width_bytes, tc, include_dirs=include_dirs)
     spec = classify_byte_transform(table)
     if spec is None:
-        return {"schema": "popt-transform-v1", "fn": fn_name, "width_bytes": width_bytes, "verified_candidates": []}
+        return {
+            "schema": "popt-transform-v1",
+            "fn": fn_name,
+            "width_bytes": width_bytes,
+            "verified_candidates": [],
+            "verifier_errors": [],
+        }
 
     cands = synthesize_transform_candidates(spec, width_bytes, arch=tc.arch, cpu=tc.cpu)
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    env_prove = prove_subprocess_env()
     env_nosolver = dict(os.environ)
     env_nosolver["PATH"] = "/usr/bin:/bin"
 
     verified = []
+    verifier_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="popt-xform-") as tmp_str:
         tmp = Path(tmp_str)
         lhs_art = compile_kernel(
@@ -545,9 +566,11 @@ def suggest_transform(
                     str(staged),
                 ],
                 timeout=30,
+                env=env_prove,
             )
             out_txt = (p_res.stdout + "\n" + p_res.stderr).strip()
             if p_res.timed_out or p_res.returncode != 0 or "verdict: Equal (checked)" not in out_txt:
+                verifier_errors.append(f"{cand.name}: {_summarize_verifier_output(out_txt, p_res.returncode, p_res.timed_out)}")
                 continue
             r_res = _run_bounded(
                 [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(staged)],
@@ -555,6 +578,8 @@ def suggest_transform(
                 env=env_nosolver,
             )
             if r_res.timed_out or r_res.returncode != 0 or "verdict: Equal (replayed)" not in r_res.stdout:
+                r_txt = (r_res.stdout + "\n" + r_res.stderr).strip()
+                verifier_errors.append(f"{cand.name} replay: {_summarize_verifier_output(r_txt, r_res.returncode, r_res.timed_out)}")
                 continue
 
             from .assurance import verify_original_lhs_binding
@@ -600,4 +625,5 @@ def suggest_transform(
                 "code_bytes": lhs_art.features.code_bytes,
             },
             "verified_candidates": verified,
+            "verifier_errors": verifier_errors,
         }

@@ -268,8 +268,18 @@ def _extract_machine_fingerprint(
     lines = res.stdout.splitlines()
     sym_pat = re.compile(rf"^([0-9a-fA-F]+)\s+<_?{re.escape(wrapper_sym)}>:$")
     other_sym_pat = re.compile(r"^[0-9a-fA-F]+\s+<[^>]+>:$")
-    # Format: "0: 3dc00000     ldr q0, [x0]" (AArch64) or "0: 48 b8 ... \tmovabsq ..." (x86-64 single tab)
-    insn_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]+(?:\s+[0-9a-fA-F]+)*)(?:\t+|\s{2,})(.+)$")
+    # Strict fixed-width hex encodings so hex-only mnemonics like AArch64 `add` are never absorbed into raw_hex:
+    # - 8-hex-digit words (AArch64/RISC-V/ARM): "0: 0b010000     add w0, w0, w1" or "0: 0b010000\tadd\tw0, w0, w1"
+    # - 2- or 4-hex-digit units (x86-64/Thumb): require tab or >=2 spaces before mnemonic ("0: 48 b8 ... \tmovabsq ...")
+    insn_pat = re.compile(
+        r"^\s*([0-9a-fA-F]+):\s+"
+        r"(?:"
+        r"([0-9a-fA-F]{8}(?: [0-9a-fA-F]{8})*)(?:\t+|\s+)"
+        r"|"
+        r"([0-9a-fA-F]{4}(?: [0-9a-fA-F]{4})*|[0-9a-fA-F]{2}(?: [0-9a-fA-F]{2})*)(?:\t+|\s{2,})"
+        r")"
+        r"(.+)$"
+    )
     reloc_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([A-Z0-9_]+)\s+(.+)$")
 
     in_fn = False
@@ -305,10 +315,11 @@ def _extract_machine_fingerprint(
         if base_addr is None:
             base_addr = addr
         rel_off = addr - base_addr
-        raw_hex = "".join(m.group(2).split()).lower()
+        raw_hex_grp = m.group(2) if m.group(2) is not None else m.group(3)
+        raw_hex = "".join(raw_hex_grp.split()).lower()
         total_code_bytes += len(raw_hex) // 2
 
-        body = re.split(r"\s*(?:;|//)", m.group(3), maxsplit=1)[0].strip()
+        body = re.split(r"\s*(?:;|//)", m.group(4), maxsplit=1)[0].strip()
 
         # Replace absolute hex target address with function-relative offset `<+0xNN>` instead of collapsing to `<REL>`.
         def _rel_target(match: re.Match) -> str:

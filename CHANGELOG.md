@@ -5,6 +5,44 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-12-23
+
+### Security & Soundness
+- **Eliminated `--cached-only` TU Translation Validation bypass and C/C++ language-mode confusion in `pulse-opt build`** (`pulse_opt/build_driver.py`, `pulse_opt/tv_validate.py`, `verification/tla/BundlePublish.tla`, `test/test_v27_build_soundness.py`):
+  - Detected C++ compiler drivers (`clang++`, `g++`, `em++`, `mpicxx`, `zig c++`, `ccache`/`env` wrappers, `--driver-mode=g++`), `-x c++` / `-x objective-c++`, and C++ source extensions (`.cpp`, `.cc`, `.cxx`, `.hpp`), failing closed (`skipped_cpp`) even when `-x c` is combined with a C++ driver.
+  - Persisted TU Translation Validation (`tv_records`) in `ProofCache` bound to 10 fields (`orig_tu_sha256`, `orig_pp_sha256`, `patched_tu_sha256`, `patched_pp_sha256`, `compiler_flags_hash`, `checker_digest` including Clang version + binary SHA-256, `fp_mode`, `evidence`, `width_bytes`, and `sorted(set(tv_targets))`). Preprocessing hashes use the exact `tv_validate.extract_ir_build_flags` (including `-pthread`, `-ffast-math`, `-imacros`, `-Wp,...`), and failed preprocessing never writes or reuses a TV pass record.
+  - Required an exact `tv_verified=True` record under `--cached-only`, rejected `--cached-only --no-validate-tu` fail-closed, rejected response files (`@file` in any argument position) fail-closed (`skipped_response_file`), and skipped patching when mixed-language multi-TU inputs span multiple source directories (preventing `-iquote` search-order drift in untouched C++ TUs).
+  - Extended `verification/tla/BundlePublish.tla` with `CachedOnlyTVBypass` and `TVContextDrift` models (4.96M states explored, 4 negative configs verified in TLC) and added `verification/pict/dogfood_v27.pict`.
+- **Hardened `extract-kernel` against macro scope corruption and uncompilable output** (`pulse_opt/kernel_workflow.py`, `test/test_v27_scan_extract.py`):
+  - Carried over `#include`s (deduplicated from raw lines rather than string-masked text), `#define`s, `#undef`s, `#pragma pack`, and `typedef`s strictly preceding extracted functions; failed closed (`ValueError`) on inter-function `#define`/`#undef`/`#include`/`#pragma pack` and replaced name-based include-guard skipping with structural `#ifndef X` / `#define X` detection.
+  - Added fail-closed post-generation `clang -fsyntax-only -Werror=macro-redefined` validation before writing output headers.
+- **Hardened `suggest-rust` IR normalization and proof-scope reporting** (`pulse_opt/rust_frontend.py`, `pulse_opt/cli.py`, `test/test_v27_span_rust.py`):
+  - Restricted `!range !N` stripping in `_sanitize_rustc_ll` to `@llvm.cttz.*` / `@llvm.ctlz.*` calls whose resolved `!N = !{iW lo, iW hi}` metadata covers the full natural bit-width range; narrower ranges and unresolved metadata IDs are preserved untouched.
+  - Added `Proved scope: Fixed-width <N>-byte kernel equivalence only` and `Caller checks` output to `pulse-opt experimental suggest-rust`.
+
+### Added
+- **Automatic CaDiCaL `< 2.0` ASCII LRAT compatibility and real-proof `pulse-opt doctor` self-check** (`pulse_opt/toolchain.py`, `pulse_opt/cli.py`, `pulse_opt/cegis_plug.py`, `test/test_v27_toolchain_cli_misc.py`):
+  - Added thread-safe `prove_subprocess_env()` that transparently wraps CaDiCaL `< 2.0` (e.g. Ubuntu 24.04 apt `1.7.3`, whose binary LRAT clause-ID encoding differs from CaDiCaL 3.x) with `--no-binary` for `--lrat` / `--lrat=*` invocations across all `prove-pair` and `prove-span` call sites.
+  - Upgraded `pulse-opt doctor` to display `cadical`, `z3`, and `rustc` versions and execute a live non-trivial UNSAT `prove-pair` + solver-free `replay-pair` self-check before reporting `prove_ready: True`.
+- **Linux/AArch64 (LLVM 22) `suggest-span` CFG compatibility** (`pulse_opt/span_opt.py`, `test/test_v27_span_rust.py`):
+  - Guarded 1-byte reference/candidate loops with `if (pos < len) { do { ... } while (pos < len); }` so LLVM 22 on Linux/AArch64 preserves the induction CFG expected by `span-synth.py`, preserved leading feature-test macros (`_POSIX_C_SOURCE`/`_GNU_SOURCE`) before standard headers, and unified internal compilation to `-std=gnu11`.
+- **Faster, typedef-aware, explainable `pulse-opt scan`** (`pulse_opt/repo_scan.py`, `pulse_opt/cargo_subcommand.py`, `pulse_opt/cli.py`, `test/test_v27_scan_extract.py`):
+  - Added loop/indexing pre-filtering and `ThreadPoolExecutor` parallelism for C/C++ AST scanning (reducing include-only test-heavy repos from ~41s / 1.7 GB RSS to <0.2s).
+  - Added `TypedefDecl` resolution for byte pointers, feature-test macro preservation (`_POSIX_C_SOURCE`) in compile-checks, C++ `.cxx`/`.hh` and class/method/template discovery (marked `extraction_needed=True`), Rust `.chars().all`/`.any` and `&[u8; N]` discovery with return-type filtering, and `format_scan_text()` showing `ast_failed_details` and `filtered_reasons`.
+
+### Fixed
+- **Build wrapper diagnostics, extern-TU probes, and lazy cache** (`pulse_opt/build_driver.py`, `pulse_opt/maintain.py`, `pulse_opt/cli.py`):
+  - Surfaced `BuildDecision.reason` (including `!tbaa` `-fno-strict-aliasing` hints and `target_fn_not_found`) on stdout, enabled extern-symbol-referencing C TUs to probe via dead-stripping / IR fallback, suppressed `PROVED` notices when 0 patches are applied, avoided creating empty `.pulse-opt-cache/` directories, and handled missing cache directories cleanly in `pulse-opt maintain`.
+- **Rust frontend `rustc 1.75` NEON compatibility & `cargo pulse-opt scan`** (`pulse_opt/rust_frontend.py`, `pulse_opt/cargo_subcommand.py`):
+  - Rewrote `@llvm.aarch64.neon.{umaxv,uaddv}.i8.v16i8` to `@llvm.vector.reduce.{umax,add}.v16i8`, materialized `@pulse_opt_target = ... alias ...` definitions for `#[no_mangle] pub unsafe extern "C" fn`, supported lifetime generics and `&[u8; N]` array references, and fixed `cargo pulse-opt scan` text output keys (`None:29 None (None)`).
+- **CLI error handling, `suggest-transform`, `ir_pipeline`, `asm_verify`, and packaging** (`pulse_opt/cli.py`, `pulse_opt/outbuf_opt.py`, `pulse_opt/ir_pipeline.py`, `pulse_opt/asm_verify.py`, `pulse_opt/span_opt.py`, `pyproject.toml`):
+  - Replaced raw Python tracebacks with 1-line errors (exit 4) in `inspect`, `replay --source *.rs`, and cross-target `suggest-span`; fixed `stage` directory creation in `suggest-span-transform --out`.
+  - Surfaced `verifier_errors` (e.g. `noalias.scope.decl` on `restrict` functions) in `suggest-transform`.
+  - Fixed `ir_pipeline.py` `insn_pat` misparsing AArch64 `add` mnemonics as hex machine-code bytes (non-multiple-of-4 `code_bytes`).
+  - Scoped `asm_verify.py` relocation checks to the target symbol's address range and modeled AArch64 NEON `cnt` (`vcntq_u8`).
+  - Aligned `bench-caller` `verdict` and `status` (`ci_hi < 0` -> `LOSS`/`REGRESSION` exit 2, `ci_lo > min_sp` -> `WIN`/`WIN` exit 0, else `TIE`/`NO_WIN`).
+  - Updated `pyproject.toml` (`setuptools>=68.0`, `license = { text = "Apache-2.0" }`) for Ubuntu 24.04 system `setuptools` compatibility.
+
 ## [2.6.0] - 2026-12-22
 
 ### Security & Soundness

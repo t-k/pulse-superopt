@@ -36,21 +36,62 @@ class RustCandidate:
     rust_code: str
 
 
-def _detect_rust_sig(src_text: str, fn_name: str) -> tuple[str, str]:
-    """Detect `(param_kind, ret_kind)` for `fn <fn_name>(...)` in Rust source.
+def _detect_rust_sig(src_text: str, fn_name: str, width_bytes: int = 16) -> tuple[str, str]:
+    """Detect `(param_kind, ret_kind)` for `fn <fn_name>[<...>](...)` in Rust source.
 
+    Distinguishes `&[u8]`, `&[u8; W]`, and `*const u8` (including lifetime parameters such as
+    `fn f<'a>(s: &'a [u8]) -> bool`). Rejects `&str` (arbitrary-byte probes include invalid
+    UTF-8, so constructing `&str` via `from_utf8_unchecked` would be UB) and `self` methods.
     Strictly limits return types to `bool`, `u32`, or `Option<usize>` so 64-bit return
     values (`u64`/`i64`/`usize`) are never silently truncated to `u32`.
     """
     m = re.search(
-        rf"\bfn\s+{re.escape(fn_name)}\s*\(([^)]*)\)\s*(?:->\s*([^{{]+))?\{{",
+        rf"\bfn\s+{re.escape(fn_name)}\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?:->\s*([^{{]+?))?\s*(?:\bwhere\b[^{{]*)?\{{",
         src_text,
     )
     if not m:
         raise ValueError(f"Rust function `{fn_name}` not found in source")
-    params = m.group(1)
+    params_clean = re.sub(r"//.*", "", m.group(1)).strip()
     ret_raw = (m.group(2) or "").strip()
-    param_kind = "ptr" if "*const u8" in params else "slice"
+
+    if re.search(r"&\s*(?:'[A-Za-z_]\w*\s+)?(?:mut\s+)?self\b|^\s*(?:mut\s+)?self\s*(?:,|$)", params_clean):
+        raise ValueError(
+            f"Rust method `{fn_name}` with a `self` receiver is not supported directly; "
+            "extract a free function taking `&[u8]`, `&[u8; N]`, or `*const u8`"
+        )
+
+    param_parts = [p.strip() for p in params_clean.split(",") if p.strip()]
+    if len(param_parts) != 1 or ":" not in param_parts[0]:
+        raise ValueError(
+            f"unsupported Rust parameter list {params_clean!r} for `{fn_name}` "
+            f"(supported: single parameter of type `&[u8]`, `&[u8; {width_bytes}]`, or `*const u8`)"
+        )
+    ty_norm = re.sub(r"\s+", " ", param_parts[0].split(":", 1)[1].strip())
+    if re.fullmatch(r"\*\s*const\s+u8", ty_norm):
+        param_kind = "ptr"
+    elif re.fullmatch(r"&\s*(?:'[A-Za-z_]\w*\s+)?str", ty_norm):
+        raise ValueError(
+            f"unsupported Rust parameter type `{ty_norm}` for `{fn_name}`: "
+            "pulse-opt probes and proves equivalence over arbitrary raw bytes (including invalid UTF-8), "
+            "so constructing `&str` via `from_utf8_unchecked` would be undefined behavior; "
+            "extract or wrap a `&[u8]` function (e.g. calling `.as_bytes()` at the caller)"
+        )
+    elif (arr_m := re.fullmatch(r"&\s*(?:'[A-Za-z_]\w*\s+)?\[\s*u8\s*;\s*(\d+)\s*\]", ty_norm)):
+        arr_len = int(arr_m.group(1))
+        if arr_len != width_bytes:
+            raise ValueError(
+                f"Rust fixed-array parameter length {arr_len} in `{ty_norm}` does not match "
+                f"width {width_bytes}B for `{fn_name}`"
+            )
+        param_kind = "array_ref"
+    elif re.fullmatch(r"&\s*(?:'[A-Za-z_]\w*\s+)?\[\s*u8\s*\]", ty_norm):
+        param_kind = "slice"
+    else:
+        raise ValueError(
+            f"unsupported Rust parameter type `{ty_norm}` for `{fn_name}` "
+            f"(supported: `&[u8]`, `&[u8; {width_bytes}]`, `*const u8`)"
+        )
+
     if ret_raw == "bool":
         ret_kind = "bool"
     elif ret_raw == "u32":
@@ -66,7 +107,12 @@ def _detect_rust_sig(src_text: str, fn_name: str) -> tuple[str, str]:
 
 
 def _rust_call_expr(fn_name: str, param_kind: str, ret_kind: str, width_bytes: int) -> str:
-    arg = "p" if param_kind == "ptr" else f"core::slice::from_raw_parts(p, {width_bytes})"
+    if param_kind == "ptr":
+        arg = "p"
+    elif param_kind == "array_ref":
+        arg = f"&*(p as *const [u8; {width_bytes}])"
+    else:
+        arg = f"core::slice::from_raw_parts(p, {width_bytes})"
     call = f"{fn_name}({arg})"
     if ret_kind == "bool":
         return f"if {call} {{ 1u32 }} else {{ 0u32 }}"
@@ -264,6 +310,153 @@ def _synthesize_rust_candidates(kind: str, hit_set: set[int], width_bytes: int, 
 
 _EH_INSN_RE = re.compile(r"\b(?:invoke|landingpad|resume|catchswitch|catchpad|cleanuppad)\b")
 
+_LLVM_ALIAS_LINE_RE = re.compile(
+    r'^@(?P<name>"[^"]+"|[A-Za-z0-9_.$-]+)\s*=\s*(?:[^\n]*?\s+)?alias\s+[^,\n]+,\s*(?:bitcast\s*\(\s*)?ptr\s+@(?P<target>"[^"]+"|[A-Za-z0-9_.$-]+)\s*\)?\s*$',
+    flags=re.MULTILINE,
+)
+
+_NEON_REDUCE_REWRITES: tuple[tuple[str, str, str], ...] = (
+    ("@llvm.aarch64.neon.umaxv.i8.v16i8", "@llvm.vector.reduce.umax.v16i8", "rewrite_neon_umaxv"),
+    ("@llvm.aarch64.neon.uaddv.i8.v16i8", "@llvm.vector.reduce.add.v16i8", "rewrite_neon_uaddv"),
+)
+
+
+_RANGE_MD_DEF_RE = re.compile(
+    r"^!(\d+)\s*=\s*!\{\s*i(\d+)\s+(-?\d+)\s*,\s*i(\d+)\s+(-?\d+)\s*\}\s*$"
+)
+_CTTZ_CTLZ_CALL_RE = re.compile(
+    r"@llvm\.(?:cttz|ctlz)\.i(\d+)\s*\([^,)]+,\s*i1(?:\s+(?:immarg|noundef))*\s+(true|false|0|1)\s*\)"
+)
+
+
+def _strip_safe_intrinsic_range(txt: str) -> tuple[str, bool]:
+    """Strip `!range !N` metadata ONLY on `@llvm.cttz.iW` / `@llvm.ctlz.iW` calls whose
+    resolved `!N = !{iW lo, iW hi}` metadata covers the intrinsic's full natural range:
+      - `is_zero_poison == false` (`0`): `lo == 0` and `hi == W + 1` (`[0, W+1)`)
+      - `is_zero_poison == true` (`1`): `lo == 0` and `W <= hi < 2^W` (`[0, W)` or wider, non-wrapping)
+
+    Narrower ranges (e.g. `!{i32 0, i32 8}`), unresolved/ambiguous `!N`, type mismatches,
+    `load` ranges, and arbitrary function call `!range` metadata are strictly preserved.
+    """
+    md_defs: dict[int, tuple[int, int, int] | None] = {}
+    for raw_line in txt.splitlines():
+        code_line = raw_line.split(";", 1)[0].strip()
+        if not code_line.startswith("!"):
+            continue
+        dm = _RANGE_MD_DEF_RE.match(code_line)
+        if not dm:
+            continue
+        md_id = int(dm.group(1))
+        w1 = int(dm.group(2))
+        lo = int(dm.group(3))
+        w2 = int(dm.group(4))
+        hi = int(dm.group(5))
+        if md_id in md_defs or w1 != w2 or w1 <= 0:
+            md_defs[md_id] = None
+        else:
+            md_defs[md_id] = (w1, lo, hi)
+
+    changed = False
+    out_lines: list[str] = []
+    for line in txt.splitlines(keepends=True):
+        code = line.split(";", 1)[0]
+        stripped = code.lstrip()
+        if (
+            stripped
+            and not stripped.startswith("declare")
+            and re.search(r"\bcall\b", code)
+        ):
+            cm = _CTTZ_CTLZ_CALL_RE.search(code)
+            if cm:
+                rm = re.search(r",\s*!range\s+!(\d+)\b", code[cm.end():])
+                if rm:
+                    width = int(cm.group(1))
+                    is_zero_poison = cm.group(2) in ("true", "1")
+                    md_id = int(rm.group(1))
+                    info = md_defs.get(md_id)
+                    if info is not None:
+                        mw, lo, hi = info
+                        if mw == width and lo == 0:
+                            covers_natural = (
+                                (width <= hi < (1 << width))
+                                if is_zero_poison
+                                else (hi == width + 1)
+                            )
+                            if covers_natural:
+                                r_start = cm.end() + rm.start()
+                                r_end = cm.end() + rm.end()
+                                comment = line[len(code):]
+                                new_code = code[:r_start] + code[r_end:]
+                                if new_code != code:
+                                    changed = True
+                                    line = new_code + comment
+        out_lines.append(line)
+    return "".join(out_lines), changed
+
+
+def _rewrite_neon_reductions(txt: str) -> tuple[str, list[str]]:
+    """Rewrite legacy AArch64 NEON reduction intrinsics emitted by rustc 1.75 / LLVM 17."""
+    applied: list[str] = []
+    for old_name, new_name, tag in _NEON_REDUCE_REWRITES:
+        pat = re.compile(rf"{re.escape(old_name)}(?![A-Za-z0-9_.])")
+        if not pat.search(txt):
+            continue
+        new_decl_pat = re.compile(rf"^declare\b[^\n]*{re.escape(new_name)}(?![A-Za-z0-9_.])", flags=re.MULTILINE)
+        has_new_decl = bool(new_decl_pat.search(txt))
+        if has_new_decl:
+            old_decl_pat = re.compile(
+                rf"^declare\b[^\n]*{re.escape(old_name)}(?![A-Za-z0-9_.])[^\n]*\n?",
+                flags=re.MULTILINE,
+            )
+            txt = old_decl_pat.sub("", txt)
+        txt = pat.sub(new_name, txt)
+        applied.append(tag)
+    return txt, applied
+
+
+def _resolve_target_alias(txt: str, target_sym: str = "pulse_opt_target") -> tuple[str, bool]:
+    """Materialize a real `define ... @pulse_opt_target` when LLVM MergeFunctions aliases it."""
+    if re.search(rf"^define\b[^\n]*@{re.escape(target_sym)}\s*\(", txt, flags=re.MULTILINE):
+        return txt, False
+    alias_map: dict[str, str] = {}
+    target_alias_match: re.Match[str] | None = None
+    for am in _LLVM_ALIAS_LINE_RE.finditer(txt):
+        alias_map[am.group("name")] = am.group("target")
+        if am.group("name") == target_sym:
+            target_alias_match = am
+    if target_alias_match is None:
+        return txt, False
+
+    cur = alias_map[target_sym]
+    visited = {target_sym}
+    while cur in alias_map:
+        if cur in visited:
+            raise ValueError(f"cyclic LLVM alias chain while resolving @{target_sym}")
+        visited.add(cur)
+        cur = alias_map[cur]
+
+    def_pat = re.compile(rf"^define\b[^\n]*@{re.escape(cur)}\s*\(", flags=re.MULTILINE)
+    def_m = def_pat.search(txt)
+    if not def_m:
+        raise ValueError(f"alias @{target_sym} points to missing definition @{cur}")
+    end_m = re.search(r"^\}", txt[def_m.start():], flags=re.MULTILINE)
+    if not end_m:
+        raise ValueError(f"unterminated definition body for alias target @{cur}")
+    def_end = def_m.start() + end_m.end()
+    orig_def = txt[def_m.start():def_end]
+    cloned_def = re.sub(
+        rf"@{re.escape(cur)}(?=\s*\()",
+        f"@{target_sym}",
+        orig_def,
+        count=1,
+    )
+    # Remove only the target alias line and place the materialized definition in its place.
+    a_start, a_end = target_alias_match.start(), target_alias_match.end()
+    if a_end < len(txt) and txt[a_end] == "\n":
+        a_end += 1
+    txt = txt[:a_start] + cloned_def + "\n\n" + txt[a_end:]
+    return txt, True
+
 
 def _sanitize_rustc_ll(ll_path: Path) -> tuple[str, str, list[str]]:
     """Normalize rustc ModuleID/source_filename and benign LLVM metadata for PulseEquiv.
@@ -282,6 +475,18 @@ def _sanitize_rustc_ll(ll_path: Path) -> tuple[str, str, list[str]]:
     applied: list[str] = []
     txt = re.sub(r"^; ModuleID = '.*'$", "; ModuleID = 'pulse_opt_target.rs'", raw_txt, count=1, flags=re.MULTILINE)
     txt = re.sub(r'^source_filename = ".*"$', 'source_filename = "pulse_opt_target.rs"', txt, count=1, flags=re.MULTILINE)
+
+    txt, resolved_alias = _resolve_target_alias(txt, "pulse_opt_target")
+    if resolved_alias:
+        applied.append("resolve_target_alias")
+
+    txt, stripped_range = _strip_safe_intrinsic_range(txt)
+    if stripped_range:
+        applied.append("strip_cttz_ctlz_range_md")
+
+    txt, neon_tags = _rewrite_neon_reductions(txt)
+    applied.extend(neon_tags)
+
     # Strip benign `nofree`, `personality ptr @...` (safe only because EH insns were rejected above), and `!guid !N`
     t2 = re.sub(r"^(define\b[^\n]*\([^)\n]*\bptr\s+[^)\n]*)\bnofree\s+", r"\1", txt, flags=re.MULTILINE)
     if t2 != txt:
@@ -349,7 +554,7 @@ def suggest_rust_kernel(
         raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
 
     src_text = src_resolved.read_text(encoding="utf-8")
-    param_kind, ret_kind = _detect_rust_sig(src_text, fn_name)
+    param_kind, ret_kind = _detect_rust_sig(src_text, fn_name, width_bytes=width_bytes)
     call_expr = _rust_call_expr(fn_name, param_kind, ret_kind, width_bytes)
 
     with tempfile.TemporaryDirectory(prefix="popt-rust-") as tmp_str:

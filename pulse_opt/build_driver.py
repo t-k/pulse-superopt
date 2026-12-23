@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,7 @@ from pathlib import Path
 from .ast_usesite import patch_use_site_calls_ast
 from .bench import _analyze_tsv, render_driver_c
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
-from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
+from .g1_synth import CandidateSpec, _classify_mixed_probe, extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import (
     USE_SITE_EXPRESSIONS,
     KernelArtifact,
@@ -46,7 +47,14 @@ from .k2_store import pareto_frontier
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .pgs_bridge import emit_pgs_derived_cert
 from .toolchain import Toolchain
-from .tv_validate import validate_tu_patch
+from .tv_validate import (
+    _compiler_driver_index,
+    _detect_unsafe_wrapper,
+    _is_cpp_std_flag,
+    extract_ir_build_flags,
+    normalize_single_c_compiler_cmd,
+    validate_tu_patch,
+)
 
 CACHE_SCHEMA = "popt-proof-cache-v1"
 REPORT_SCHEMA = "popt-build-report-v1"
@@ -67,6 +75,592 @@ _SEMANTIC_FLAGS = frozenset({
     "-fshort-enums",
     "-fshort-wchar",
 })
+_C_LANG_MODES = frozenset({"c", "c-header", "c-cpp-output"})
+_CPP_LANG_MODES = frozenset({
+    "c++",
+    "c++-header",
+    "c++-cpp-output",
+    "objective-c++",
+    "objective-c++-header",
+    "objective-c++-cpp-output",
+})
+_CPP_EXTENSIONS = frozenset({".cpp", ".cc", ".cxx", ".c++", ".cp", ".hpp", ".hh", ".hxx", ".mm"})
+_OTHER_SOURCE_EXTENSIONS = frozenset({".m", ".i", ".ii", ".mi", ".mii", ".s", ".asm", ".sx", ".f", ".f90", ".f95", ".for", ".cu", ".cl"})
+_OBJECT_OR_LIB_EXTENSIONS = frozenset({".o", ".obj", ".a", ".lib", ".so", ".dylib", ".dll"})
+_CPP_DRIVER_RE = re.compile(
+    r"(?:\+\+|(?:^|[-_])(?:[a-z0-9]*cxx|icpc|icpx))(?:-\d+(?:\.\d+)*)?(?:\.exe)?$"
+)
+_NON_CLANG_DRIVER_RE = re.compile(
+    r"^(?:.*[-_])?(?:x?gcc|g\+\+|tcc|icc|icpc|icx|icpx|nvc|nvc\+\+|cl)(?:-\d+(?:\.\d+)*)?(?:\.exe)?$"
+)
+_CPP_DRIVER_MODES = frozenset({"--driver-mode=g++", "--driver-mode=c++"})
+_CONTROL_KEYWORDS = frozenset({"if", "else", "while", "for", "switch", "return", "do", "case", "sizeof", "alignof", "_Alignof"})
+
+
+def _resolve_driver_path(driver_tok: str) -> Path | None:
+    """Resolve compiler driver token to a concrete executable path, or None if not found."""
+    if not driver_tok:
+        return None
+    found = shutil.which(driver_tok)
+    if found:
+        try:
+            return Path(found).resolve()
+        except OSError:
+            return Path(found)
+    p = Path(driver_tok)
+    if p.is_file():
+        try:
+            return p.resolve()
+        except OSError:
+            return p
+    return None
+
+
+def _inspect_driver_clang(compiler_cmd: list[str], driver_idx: int) -> tuple[bool, str | None, Path | None]:
+    """Verify that the real compiler driver at `driver_idx` is a Clang-family executable."""
+    if not compiler_cmd or driver_idx < 0 or driver_idx >= len(compiler_cmd):
+        return False, "missing_driver", None
+    driver_tok = compiler_cmd[driver_idx]
+    driver_name = Path(driver_tok).name.lower()
+    if driver_idx > 0 and Path(compiler_cmd[driver_idx - 1]).name.lower() == "zig":
+        return False, f"unsupported_zig_driver:{driver_name}", _resolve_driver_path(compiler_cmd[driver_idx - 1])
+    if _NON_CLANG_DRIVER_RE.match(driver_name):
+        return False, f"non_clang_driver_name:{driver_name}", _resolve_driver_path(driver_tok)
+    driver_path = _resolve_driver_path(driver_tok)
+    if driver_path is None:
+        return False, f"driver_not_found:{driver_tok}", None
+    fp_bytes = _clang_fingerprint_bytes(driver_path)
+    ver_bytes = fp_bytes.split(b"\0", 1)[0]
+    if b"clang" not in ver_bytes.lower():
+        return False, f"non_clang_driver_version:{driver_name}", driver_path
+    return True, None, driver_path
+
+
+def _is_cpp_compiler_driver(argv0: str) -> bool:
+    """Return True when the compiler executable invokes C++ mode by default (e.g. clang++, g++, c++, em++, mpicxx)."""
+    name = Path(argv0).name.lower()
+    return name in ("c++", "cc++", "g++", "clang++", "icpc", "icpx", "nvc++") or bool(_CPP_DRIVER_RE.search(name))
+
+
+def _is_cpp_compiler_cmd(compiler_cmd: list[str]) -> bool:
+    """Return True if a compiler invocation uses a C++ driver (including via ccache/sccache) or --driver-mode=g++."""
+    if not compiler_cmd:
+        return False
+    driver_idx = _compiler_driver_index(compiler_cmd)
+    if _is_cpp_compiler_driver(compiler_cmd[driver_idx]):
+        return True
+    i = driver_idx + 1
+    while i < len(compiler_cmd):
+        tok = compiler_cmd[i]
+        if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
+            i += 2
+            continue
+        if tok.lower() in _CPP_DRIVER_MODES:
+            return True
+        i += 1
+    return False
+
+
+def _probe_gc_flags() -> list[str]:
+    """Return dead-code-stripping flags so truth-table probes ignore unrelated extern references in a TU."""
+    if sys.platform == "darwin":
+        return ["-ffunction-sections", "-fdata-sections", "-Wl,-dead_strip"]
+    if sys.platform.startswith("linux"):
+        return ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
+    return []
+
+
+def _skip_balanced_parens(text: str, open_idx: int) -> int:
+    """Given `text[open_idx] == '('`, return index of matching `')'`, or -1 if unbalanced."""
+    depth = 0
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _strip_gnu_attributes(decl: str) -> str:
+    """Remove `__attribute__((...))` blocks from a C declaration header using balanced paren matching."""
+    out: list[str] = []
+    i = 0
+    n = len(decl)
+    while i < n:
+        if decl.startswith("__attribute__", i):
+            k = i + len("__attribute__")
+            while k < n and decl[k].isspace():
+                k += 1
+            if k < n and decl[k] == "(":
+                end_a = _skip_balanced_parens(decl, k)
+                if end_a > 0:
+                    out.append(" ")
+                    i = end_a + 1
+                    continue
+        out.append(decl[i])
+        i += 1
+    return "".join(out)
+
+
+def _strip_pp_lines(text: str) -> str:
+    """Remove `#...` preprocessor directive lines (including `\\` line continuations)."""
+    kept: list[str] = []
+    in_pp = False
+    for ln in text.splitlines():
+        if in_pp:
+            in_pp = ln.rstrip("\r\n").endswith("\\")
+            continue
+        if ln.lstrip().startswith("#"):
+            in_pp = ln.rstrip("\r\n").endswith("\\")
+            continue
+        kept.append(ln)
+    return "\n".join(kept)
+
+
+def _has_c_function_definition(src_text: str, fn_name: str) -> bool:
+    """Return True if `src_text` contains a C function definition body for `fn_name` outside comments/strings.
+
+    Rejects call-site/control-flow patterns such as `if (my_fn(p)) {`, `while (my_fn(p)) {`,
+    `switch (my_fn(p)) {`, and nested bodies, while accepting qualifiers and `__attribute__((...))`.
+    """
+    masked = _mask_c_comments_and_strings(src_text)
+    name_re = re.compile(rf"\b{re.escape(fn_name)}\s*\(")
+    n = len(masked)
+    for m in name_re.finditer(masked):
+        open_p = m.end() - 1
+        close_p = _skip_balanced_parens(masked, open_p)
+        if close_p < 0:
+            continue
+        params = masked[open_p:close_p]
+        if ";" in params or "{" in params or "}" in params:
+            continue
+
+        # Allow trailing `__attribute__((...))` between `)` and `{`
+        j = close_p + 1
+        while j < n:
+            while j < n and masked[j].isspace():
+                j += 1
+            if masked.startswith("__attribute__", j):
+                k = j + len("__attribute__")
+                while k < n and masked[k].isspace():
+                    k += 1
+                if k < n and masked[k] == "(":
+                    end_a = _skip_balanced_parens(masked, k)
+                    if end_a > 0:
+                        j = end_a + 1
+                        continue
+            break
+        if j >= n or masked[j] != "{":
+            continue
+
+        prefix_end = m.start()
+        # Reject immediately if preceded by non-declaration punctuation like `(`, `,`, `=`, `!`, `?`, `&`, `|`
+        ws_back = prefix_end - 1
+        while ws_back >= 0 and masked[ws_back].isspace():
+            ws_back -= 1
+        if ws_back < 0:
+            continue
+        prev_ch = masked[ws_back]
+        if not (prev_ch.isalnum() or prev_ch in ("_", "*", ")")):
+            continue
+
+        # Scan backward to previous `;` or `}` (reject if inside another `{` body)
+        k = prefix_end - 1
+        while k >= 0 and masked[k] not in (";", "}"):
+            if masked[k] == "{":
+                break
+            k -= 1
+        if k >= 0 and masked[k] == "{":
+            continue
+
+        raw_decl = _strip_pp_lines(masked[k + 1 : prefix_end])
+        decl_clean = " ".join(_strip_gnu_attributes(raw_decl).split())
+        if not decl_clean:
+            continue
+        if any(ch in decl_clean for ch in ("(", ")", "=", "?", ":", "&", "|", ",")):
+            continue
+        decl_tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", decl_clean)
+        if not decl_tokens or any(tok in _CONTROL_KEYWORDS for tok in decl_tokens):
+            continue
+        return True
+    return False
+
+
+def _preprocessed_source_text(
+    src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain
+) -> str | None:
+    """Run `clang -E -P` on `src_path` and return preprocessed text, or None on failure."""
+    cmd = [str(tc.clang)]
+    if tc.sdk_path:
+        cmd.extend(["-isysroot", tc.sdk_path])
+    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", str(src_path)])
+    res = _run_bounded(cmd, timeout=15)
+    if res.returncode == 0 and not res.timed_out:
+        return res.stdout
+    return None
+
+
+def _extract_truth_table_for_build(
+    src_shadow: Path,
+    fn_name: str,
+    use_site: str,
+    tc: Toolchain,
+    *,
+    include_dirs: list[Path],
+    extra_flags: list[str],
+    width_bytes: int,
+    lhs_art: KernelArtifact | None = None,
+) -> tuple[str, set[int]]:
+    """Extract byte truth table while stripping unreachable TU symbols that reference other TUs.
+
+    First links the probe with dead-section garbage collection (`-Wl,-dead_strip` / `-Wl,--gc-sections`)
+    so unrelated functions calling `extern` helpers do not fail probe linking. If that fails on the host
+    architecture and `lhs_art.ll_path` is available, falls back to linking the probe directly against the
+    self-contained `pulse_opt_target` IR module.
+    """
+    validate_c_identifier(fn_name, "fn_name")
+    if use_site not in USE_SITE_EXPRESSIONS:
+        raise ValueError(f"unsupported use_site: {use_site!r}")
+    expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
+    gc_flags = _probe_gc_flags()
+
+    def _probe_main(eval_expr: str, decl: str = "") -> str:
+        return (
+            "#include <stdint.h>\n"
+            "#include <stdio.h>\n"
+            "#include <string.h>\n"
+            f"{decl}"
+            f"static uint32_t probe_eval(const uint8_t *p) {{ return {eval_expr}; }}\n"
+            "int main(void) {\n"
+            f"  _Alignas(64) uint8_t buf[{width_bytes}];\n"
+            "  uint32_t vals[256];\n"
+            "  for (unsigned b = 0; b < 256U; b++) {\n"
+            f"    memset(buf, (int)b, {width_bytes});\n"
+            "    vals[b] = probe_eval(buf);\n"
+            '    printf("%u\\n", vals[b]);\n'
+            "  }\n"
+            "  int b0 = 0, b1 = -1;\n"
+            "  for (int b = 1; b < 256; b++) {\n"
+            "    if (vals[b] != vals[b0]) { b1 = b; break; }\n"
+            "  }\n"
+            '  if (b1 < 0) {\n    printf("SAME\\n");\n  } else {\n'
+            f"    memset(buf, b0, {width_bytes}); buf[0] = (uint8_t)b1; uint32_t r1 = probe_eval(buf);\n"
+            f"    memset(buf, b0, {width_bytes}); buf[1] = (uint8_t)b1; uint32_t r2 = probe_eval(buf);\n"
+            f"    memset(buf, b0, {width_bytes}); buf[0] = (uint8_t)b1; buf[2] = (uint8_t)b1; uint32_t r3 = probe_eval(buf);\n"
+            f"    memset(buf, b1, {width_bytes}); buf[0] = (uint8_t)b0; uint32_t r4 = probe_eval(buf);\n"
+            f"    memset(buf, b1, {width_bytes}); buf[1] = (uint8_t)b0; uint32_t r5 = probe_eval(buf);\n"
+            f"    memset(buf, b1, {width_bytes}); buf[0] = (uint8_t)b0; buf[2] = (uint8_t)b0; uint32_t r6 = probe_eval(buf);\n"
+            '    printf("MIX %d %d %u %u %u %u %u %u\\n", b0, b1, r1, r2, r3, r4, r5, r6);\n'
+            "  }\n"
+            "  return 0;\n"
+            "}\n"
+        )
+
+    def _parse_probe_output(out: str) -> tuple[str, set[int]]:
+        lines = [ln.strip() for ln in out.strip().splitlines() if ln.strip()]
+        if len(lines) != 257:
+            raise RuntimeError(f"probe_run_failed: expected 257 lines, got {len(lines)}")
+        vals = [int(x) for x in lines[:256]]
+        mixed: dict[str, int] | None = None
+        if lines[256].startswith("MIX "):
+            parts = [int(x) for x in lines[256].split()[1:]]
+            mixed = {
+                "b0": parts[0],
+                "b1": parts[1],
+                "b1_at_0": parts[2],
+                "b1_at_1": parts[3],
+                "b1_at_02": parts[4],
+                "b0_at_0": parts[5],
+                "b0_at_1": parts[6],
+                "b0_at_02": parts[7],
+            }
+        uniq = set(vals)
+        if use_site == "none":
+            return _classify_mixed_probe(vals, mixed, width_bytes, "auto")
+        if use_site in ("ne16", "lt16", "ne0"):
+            if not (uniq <= {0, 1}):
+                raise ValueError(f"expected boolean outputs for {use_site}, got {sorted(uniq)}")
+            return "any_true", {b for b, v in enumerate(vals) if v == 1}
+        if not (uniq <= {0, 1}):
+            raise ValueError(f"expected boolean outputs for {use_site}, got {sorted(uniq)}")
+        return "all_false", {b for b, v in enumerate(vals) if v == 0}
+
+    with tempfile.TemporaryDirectory(prefix="popt-probe-") as tmp_str:
+        tmp = Path(tmp_str)
+        src_c = tmp / "probe.c"
+        bin_p = tmp / "probe"
+        src_c.write_text(_probe_main(expr), encoding="utf-8")
+        inc_flags = [f"-I{src_shadow.resolve().parent}"] + [f"-I{d.resolve()}" for d in include_dirs]
+        cmd = (
+            tc.clang_host_flags()
+            + inc_flags
+            + extra_flags
+            + gc_flags
+            + ["-include", str(src_shadow.resolve()), str(src_c), "-o", str(bin_p)]
+        )
+        c_res = _run_bounded(cmd, timeout=30)
+        if c_res.timed_out:
+            raise RuntimeError("probe_link_failed: timed out compiling probe")
+        first_err = ""
+        if c_res.returncode == 0:
+            r_res = _run_bounded([str(bin_p)], timeout=10)
+            if r_res.timed_out or r_res.returncode != 0:
+                raise RuntimeError(f"probe_run_failed: exit={r_res.returncode}")
+            return _parse_probe_output(r_res.stdout)
+
+        err_lines = [ln.strip() for ln in (c_res.stderr or c_res.stdout).splitlines() if ln.strip()]
+        first_err = err_lines[0][:200] if err_lines else f"exit={c_res.returncode}"
+
+        # Fallback: link probe directly against self-contained `pulse_opt_target` IR on host arch
+        host_arch = "x86_64" if os.uname().machine.lower() in ("x86_64", "amd64") else "aarch64"
+        if tc.arch == host_arch and lhs_art is not None and lhs_art.ll_path and Path(lhs_art.ll_path).is_file():
+            ir_probe_c = tmp / "probe_ir.c"
+            ir_bin_p = tmp / "probe_ir"
+            decl = f"extern uint32_t {lhs_art.wrapper_symbol}(const uint8_t *p);\n"
+            ir_probe_c.write_text(_probe_main(f"{lhs_art.wrapper_symbol}(p)", decl=decl), encoding="utf-8")
+            ir_cmd = tc.clang_host_flags() + gc_flags + [str(ir_probe_c), str(lhs_art.ll_path), "-o", str(ir_bin_p)]
+            ir_c_res = _run_bounded(ir_cmd, timeout=30)
+            if not ir_c_res.timed_out and ir_c_res.returncode == 0:
+                ir_r_res = _run_bounded([str(ir_bin_p)], timeout=10)
+                if not ir_r_res.timed_out and ir_r_res.returncode == 0:
+                    return _parse_probe_output(ir_r_res.stdout)
+                raise RuntimeError(f"probe_run_failed: exit={ir_r_res.returncode}")
+
+        raise RuntimeError(f"probe_link_failed: {first_err}")
+
+
+def _summarize_tv_failure(tv_rep: dict) -> str:
+    """Extract a concise single-line reason from a TV validation report (e.g. !tbaa hint)."""
+    err = tv_rep.get("error")
+    if isinstance(err, str) and err.strip():
+        line = err.strip().splitlines()[0][:240]
+        if "!tbaa" in line and "-fno-strict-aliasing" not in line:
+            line += " (compile with -fno-strict-aliasing)"
+        return line
+    for fn_r in tv_rep.get("functions") or []:
+        if isinstance(fn_r, dict) and not fn_r.get("verified"):
+            verdict = str(fn_r.get("verdict") or "tv_failed").strip().splitlines()[0][:220]
+            if "!tbaa" in verdict and "-fno-strict-aliasing" not in verdict:
+                verdict += " (compile with -fno-strict-aliasing)"
+            return f"{fn_r.get('fn_name', '?')}: {verdict}"
+    diffs = tv_rep.get("unexpected_symbol_diffs") or []
+    if diffs:
+        return "unchanged_symbols_diff: " + ", ".join(str(x) for x in diffs[:3])
+    return "tv_validation_failed"
+
+
+def _tv_compiler_flags_hash(
+    compiler_cmd: list[str],
+    orig_src: Path,
+    patched_src: Path | None = None,
+    *,
+    driver_path: Path | None = None,
+) -> str:
+    """Hash normalized single-C compilation flags, driver mode, and real driver binary fingerprint."""
+    srcs = {orig_src.resolve()}
+    if patched_src is not None:
+        srcs.add(patched_src.resolve())
+    norm_cmd = normalize_single_c_compiler_cmd(compiler_cmd, srcs)
+    ir_flags = extract_ir_build_flags(norm_cmd, srcs)
+    driver_kind = "cpp" if _is_cpp_compiler_cmd(compiler_cmd) else "c"
+    eff_driver = driver_path
+    d_idx = _compiler_driver_index(compiler_cmd) if compiler_cmd else 0
+    if eff_driver is None and compiler_cmd and 0 <= d_idx < len(compiler_cmd):
+        eff_driver = _resolve_driver_path(compiler_cmd[d_idx])
+    driver_fp = _clang_fingerprint_bytes(eff_driver) if eff_driver is not None else b""
+    if not driver_fp and compiler_cmd and 0 <= d_idx < len(compiler_cmd):
+        driver_fp = f"unresolved:{compiler_cmd[d_idx]}".encode("utf-8")
+    h = hashlib.sha256()
+    h.update(f"driver={driver_kind}\0".encode("utf-8"))
+    h.update(b"driver_fp\0" + driver_fp + b"\0")
+    h.update(b"flags\0" + "\0".join(ir_flags).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _driver_preprocess_hashes(
+    driver_exe: Path,
+    src_path: Path,
+    ir_flags: list[str],
+    sdk_path: str | None,
+    *,
+    timeout: int = 15,
+) -> tuple[str, str] | None:
+    """Return `(sha256(-E -P), sha256(sorted -dM -E))` for `driver_exe` on `src_path`, or None on failure."""
+    base = [str(driver_exe)]
+    if sdk_path and "-isysroot" not in ir_flags:
+        base.extend(["-isysroot", sdk_path])
+    base.extend(ir_flags)
+    base.append("-Wno-unused-command-line-argument")
+    res_ep = _run_bounded(base + ["-E", "-P", str(src_path)], timeout=timeout)
+    if res_ep.returncode != 0 or res_ep.timed_out:
+        return None
+    res_dm = _run_bounded(base + ["-dM", "-E", str(src_path)], timeout=timeout)
+    if res_dm.returncode != 0 or res_dm.timed_out:
+        return None
+    ep_sha = hashlib.sha256(res_ep.stdout.encode("utf-8")).hexdigest()
+    dm_sorted = "\n".join(sorted(res_dm.stdout.splitlines()))
+    dm_sha = hashlib.sha256(dm_sorted.encode("utf-8")).hexdigest()
+    return ep_sha, dm_sha
+
+
+def _collect_sibling_sources_and_flags(
+    compiler_cmd: list[str],
+    driver_idx: int,
+) -> tuple[list[tuple[int, Path, str | None]], list[str]]:
+    """Collect `(argv_idx, source_path, explicit_lang)` entries and shared preprocess flags."""
+    sources: list[tuple[int, Path, str | None]] = []
+    shared_flags: list[str] = []
+    current_lang: str | None = None
+    _drop_pp = frozenset({"-c", "-S", "-E", "-M", "-MM", "-MD", "-MMD", "-MP", "-fsyntax-only", "-emit-llvm"})
+    _drop_with_arg = frozenset({"-o", "-MF", "-MT", "-MQ"})
+    _skip_lang_modes = frozenset({"none", "assembler", "cpp-output", "c-cpp-output", "c++-cpp-output"})
+    _preprocess_exts = _CPP_EXTENSIONS | frozenset({".c", ".m", ".s", ".sx", ".cu", ".cl"})
+
+    i = driver_idx + 1
+    while i < len(compiler_cmd):
+        tok = compiler_cmd[i]
+        if tok == "-x" and i + 1 < len(compiler_cmd):
+            current_lang = compiler_cmd[i + 1].strip().lower()
+            i += 2
+            continue
+        if tok.startswith("-x") and len(tok) > 2:
+            current_lang = tok[2:].strip().lower()
+            i += 1
+            continue
+        if tok in _drop_pp:
+            i += 1
+            continue
+        if tok in _drop_with_arg and i + 1 < len(compiler_cmd):
+            i += 2
+            continue
+        if tok.startswith(("-o", "-MF", "-MT", "-MQ")) and len(tok) > 2:
+            i += 1
+            continue
+        if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
+            shared_flags.extend([tok, compiler_cmd[i + 1]])
+            i += 2
+            continue
+        if tok.startswith(("-l", "-L", "-Wl,")):
+            i += 1
+            continue
+        if not tok.startswith("-"):
+            p = Path(tok)
+            suf_raw = p.suffix
+            suf_low = suf_raw.lower()
+            if suf_low in _OBJECT_OR_LIB_EXTENSIONS:
+                i += 1
+                continue
+            is_explicit_src = current_lang is not None and current_lang not in _skip_lang_modes
+            is_known_src = (suf_raw in (".c", ".C", ".S")) or (suf_low in _preprocess_exts and suf_low != ".s")
+            if (is_explicit_src or is_known_src) and p.is_file():
+                sources.append((i, p.resolve(), current_lang))
+                i += 1
+                continue
+            if suf_raw in (".c", ".C", ".S") or suf_low in _CPP_EXTENSIONS or suf_low in _OTHER_SOURCE_EXTENSIONS:
+                i += 1
+                continue
+        shared_flags.append(tok)
+        i += 1
+    return sources, shared_flags
+
+
+def _sibling_tu_preprocess_hash(
+    driver_exe: Path,
+    sib_path: Path,
+    sib_lang: str | None,
+    shared_flags: list[str],
+    extra_iquotes: list[str],
+    sdk_path: str | None,
+    *,
+    timeout: int = 15,
+) -> str | None:
+    """Hash `-E` (with line markers) output for a sibling TU with/without `extra_iquotes`, or None on failure."""
+    is_cpp = (
+        (sib_lang in _CPP_LANG_MODES)
+        if sib_lang is not None and sib_lang != "none"
+        else (sib_path.suffix == ".C" or sib_path.suffix.lower() in _CPP_EXTENSIONS)
+    )
+    lang_flags: list[str] = []
+    for tok in shared_flags:
+        if tok.startswith("-std="):
+            if is_cpp and not _is_cpp_std_flag(tok):
+                continue
+            if not is_cpp and _is_cpp_std_flag(tok):
+                continue
+        lang_flags.append(tok)
+    cmd = [str(driver_exe)]
+    if sdk_path and "-isysroot" not in lang_flags:
+        cmd.extend(["-isysroot", sdk_path])
+    cmd.extend(extra_iquotes)
+    cmd.extend(lang_flags)
+    if sib_lang is not None and sib_lang != "none":
+        cmd.extend(["-x", sib_lang])
+    cmd.extend(["-Wno-unused-command-line-argument", "-E", str(sib_path)])
+    res = _run_bounded(cmd, timeout=timeout)
+    if res.returncode != 0 or res.timed_out:
+        return None
+    return hashlib.sha256(res.stdout.encode("utf-8")).hexdigest()
+
+
+def _tv_preprocessed_sha256(
+    src_path: Path,
+    normalized_cmd: list[str],
+    tc: Toolchain,
+    *,
+    orig_dir: Path | None = None,
+    source_paths: set[Path] | None = None,
+    include_orig_iquote: bool = True,
+    include_line_markers: bool = False,
+    timeout: int = 15,
+) -> str | None:
+    """Hash preprocessed TU output under the exact `extract_ir_build_flags` used by TV, or None on failure.
+
+    Never falls back to raw source bytes because TV cache verification must fail closed when
+    preprocessing under the real TV build flags fails.
+    """
+    srcs = {p.resolve() for p in (source_paths or {src_path})}
+    ir_flags = extract_ir_build_flags(normalized_cmd, srcs)
+    cmd = [str(tc.clang)]
+    if tc.sdk_path and "-isysroot" not in ir_flags:
+        cmd.extend(["-isysroot", tc.sdk_path])
+    if include_orig_iquote:
+        eff_orig_dir = orig_dir if orig_dir is not None else src_path.parent
+        cmd.append(f"-iquote{eff_orig_dir}")
+    cmd.extend(ir_flags)
+    cmd.append("-Wno-unused-command-line-argument")
+    cmd.append("-E")
+    if not include_line_markers:
+        cmd.append("-P")
+    cmd.append(str(src_path))
+    res = _run_bounded(cmd, timeout=timeout)
+    if res.returncode != 0 or res.timed_out:
+        return None
+    h = hashlib.sha256(res.stdout.encode("utf-8"))
+    h.update(b"\0flags\0" + "\0".join(ir_flags).encode("utf-8"))
+    return h.hexdigest()
+
+
+def format_build_summary(report: dict) -> str:
+    """Format a human-readable build summary including skip/rejection reasons."""
+    lines = [
+        f"pulse-opt build (cpu={report['cpu']}, evidence={report['evidence']}, "
+        f"budget={report['budget_sec']}s, cached_only={report['cached_only']}, "
+        f"rc={report['compiler_rc']}, elapsed={report['elapsed_sec']}s)"
+    ]
+    if report.get("assumption_notice"):
+        lines.append(f"  [ASSUMPTION] {report['assumption_notice']}")
+    for cpp_path in report.get("skipped_cpp_inputs") or []:
+        lines.append(f"  [skipped_cpp] {cpp_path}")
+    for d in report.get("decisions") or []:
+        reason_suffix = f" ({d['reason']})" if d.get("reason") else ""
+        lines.append(
+            f"  {d['fn_name']}: {d['status']} cand={d['candidate']} "
+            f"insns={d['insn_delta']:+d} bytes={d['bytes_delta']:+d}{reason_suffix}"
+        )
+    return "\n".join(lines)
 
 
 def parse_duration(spec: str) -> float:
@@ -358,12 +952,14 @@ def _precompile_check_tu(
     extra_iquote: str,
     probe_obj: Path,
 ) -> tuple[bool, str]:
-    """Compile `patched_src` with the user's compilation flags to ensure patching never breaks a valid build."""
-    check_cmd: list[str] = [compiler_cmd[0], extra_iquote]
-    i = 1
+    """Compile `patched_src` with the user's normalized single-C compilation flags to ensure patching never breaks a valid build."""
+    norm_cmd = normalize_single_c_compiler_cmd(compiler_cmd, {src_path.resolve(), patched_src.resolve()})
+    driver_idx = _compiler_driver_index(norm_cmd)
+    check_cmd: list[str] = list(norm_cmd[: driver_idx + 1]) + [extra_iquote]
+    i = driver_idx + 1
     skip_next = False
-    while i < len(compiler_cmd):
-        tok = compiler_cmd[i]
+    while i < len(norm_cmd):
+        tok = norm_cmd[i]
         if skip_next:
             skip_next = False
             i += 1
@@ -387,11 +983,11 @@ def _precompile_check_tu(
             continue
         if tok in _FLAGS_WITH_ARG:
             check_cmd.append(tok)
-            if i + 1 < len(compiler_cmd):
-                check_cmd.append(compiler_cmd[i + 1])
+            if i + 1 < len(norm_cmd):
+                check_cmd.append(norm_cmd[i + 1])
                 i += 2
                 continue
-        if not tok.startswith("-") and tok.endswith((".c", ".cc", ".cpp", ".cxx", ".o", ".a", ".so", ".dylib", ".s", ".S")):
+        if not tok.startswith("-") and Path(tok).suffix.lower() in _OBJECT_OR_LIB_EXTENSIONS:
             i += 1
             continue
         check_cmd.append(tok)
@@ -599,6 +1195,7 @@ def _quick_perf_gate(
     cmd = (
         tc.clang_base_flags()
         + list(extra_flags or [])
+        + _probe_gc_flags()
         + ["-D_GNU_SOURCE", *inc_flags, "-include", str(src_shadow), "-include", str(cand_h), str(drv_c), "-o", str(drv_bin)]
     )
     c_res = _run_bounded(cmd, timeout=20)
@@ -623,9 +1220,49 @@ def _quick_perf_gate(
     return True, f"{status}({stats.get('speedup_pct', 0.0):+.2f}%)"
 
 
+_CLANG_VERSION_CACHE: dict[tuple[str, int, int], bytes] = {}
+
+
+def _clang_fingerprint_bytes(clang_path: Path) -> bytes:
+    """Return `clang --version` bytes combined with binary SHA-256 digest (memoized by path/mtime/size)."""
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        st = clang_path.stat()
+        cache_key = (str(clang_path), st.st_mtime_ns, st.st_size)
+        cached = _CLANG_VERSION_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        cache_key = None
+    res = _run_bounded([str(clang_path), "--version"], timeout=5)
+    ver_bytes = (
+        res.stdout.encode("utf-8")
+        if (res.returncode == 0 and not res.timed_out and res.stdout.strip())
+        else b""
+    )
+    bin_sha256_bytes = b""
+    if clang_path.is_file():
+        try:
+            bh = hashlib.sha256()
+            with clang_path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    bh.update(chunk)
+            bin_sha256_bytes = bh.digest()
+        except OSError:
+            bin_sha256_bytes = b""
+    if ver_bytes or bin_sha256_bytes:
+        data = ver_bytes + b"\0" + bin_sha256_bytes
+    else:
+        data = b""
+    if cache_key is not None and data:
+        _CLANG_VERSION_CACHE[cache_key] = data
+    return data
+
+
 def _toolchain_fingerprint(tc: Toolchain) -> str:
     h = hashlib.sha256()
-    h.update(f"{tc.cpu}:{tc.arch}:{tc.clang}".encode("utf-8"))
+    h.update(f"{tc.cpu}:{tc.arch}:{tc.clang}\0".encode("utf-8"))
+    h.update(_clang_fingerprint_bytes(tc.clang))
     for rel in ("build/pequiv", "build/pair-checker"):
         p = tc.pulse_equiv_root / rel
         if p.is_file():
@@ -643,10 +1280,17 @@ class ProofCache:
     def __init__(self, cache_dir: Path) -> None:
         _check_no_symlinks_in_path(cache_dir)
         self.root = cache_dir
-        self.root.mkdir(parents=True, exist_ok=True)
         self.index_path = self.root / "index.json"
         self.lock_path = self.root / ".lock"
         self.bundles_dir = self.root / "bundles"
+        if self.bundles_dir.is_symlink():
+            raise ValueError(f"refusing symlink bundles dir: {self.bundles_dir}")
+        if self.lock_path.is_symlink():
+            raise ValueError(f"refusing symlink lock file: {self.lock_path}")
+
+    def _ensure_dirs(self) -> None:
+        _check_no_symlinks_in_path(self.root)
+        self.root.mkdir(parents=True, exist_ok=True)
         if self.bundles_dir.is_symlink():
             raise ValueError(f"refusing symlink bundles dir: {self.bundles_dir}")
         self.bundles_dir.mkdir(exist_ok=True)
@@ -663,9 +1307,31 @@ class ProofCache:
         evidence: str,
         tc_fp: str,
         width_bytes: int = 16,
+        lang: str = "c",
     ) -> str:
-        raw = f"{pp_sha256}|{fn_name}|{use_site}|{cpu}|{objective}|{evidence}|{tc_fp}|{width_bytes}"
+        raw = f"{lang}|{pp_sha256}|{fn_name}|{use_site}|{cpu}|{objective}|{evidence}|{tc_fp}|{width_bytes}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    @staticmethod
+    def make_tv_key(
+        orig_tu_sha256: str,
+        orig_pp_sha256: str,
+        patched_tu_sha256: str,
+        patched_pp_sha256: str,
+        compiler_flags_hash: str,
+        checker_digest: str,
+        fp_mode: str,
+        evidence: str,
+        width_bytes: int,
+        tv_targets: list[str] | tuple[str, ...],
+    ) -> str:
+        targets_norm = ",".join(sorted(set(tv_targets)))
+        raw = (
+            f"{orig_tu_sha256}|{orig_pp_sha256}|{patched_tu_sha256}|{patched_pp_sha256}|"
+            f"{compiler_flags_hash}|{checker_digest}|{fp_mode}|{evidence}|"
+            f"{width_bytes}|{targets_norm}"
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
     def bundle_path_for_key(self, key: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{24}", key):
@@ -674,12 +1340,14 @@ class ProofCache:
 
     def _read_index_unlocked(self) -> dict:
         if not self.index_path.exists():
-            return {"schema": CACHE_SCHEMA, "entries": {}}
+            return {"schema": CACHE_SCHEMA, "entries": {}, "tv_records": {}}
         fd = _open_nofollow(self.index_path, os.O_RDONLY)
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict) or data.get("schema") != CACHE_SCHEMA or not isinstance(data.get("entries"), dict):
             raise ValueError("corrupted proof cache index")
+        if "tv_records" not in data or not isinstance(data["tv_records"], dict):
+            data["tv_records"] = {}
         return data
 
     def _write_index_unlocked(self, data: dict) -> None:
@@ -693,6 +1361,8 @@ class ProofCache:
             raise
 
     def lookup(self, key: str) -> dict | None:
+        if not self.index_path.exists():
+            return None
         fd = _open_nofollow(self.lock_path, os.O_CREAT | os.O_RDWR)
         with os.fdopen(fd, "r+", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
@@ -703,7 +1373,91 @@ class ProofCache:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
+    def lookup_tv_record(self, tv_key: str) -> dict | None:
+        if not self.index_path.exists():
+            return None
+        fd = _open_nofollow(self.lock_path, os.O_CREAT | os.O_RDWR)
+        with os.fdopen(fd, "r+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+            try:
+                idx = self._read_index_unlocked()
+                rec = idx.get("tv_records", {}).get(tv_key)
+                return dict(rec) if isinstance(rec, dict) else None
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def record_tv_result(
+        self,
+        *,
+        orig_tu_sha256: str,
+        orig_pp_sha256: str,
+        patched_tu_sha256: str,
+        patched_pp_sha256: str,
+        compiler_flags_hash: str,
+        checker_digest: str,
+        fp_mode: str,
+        evidence: str,
+        width_bytes: int,
+        tv_targets: list[str] | tuple[str, ...],
+        tv_verified: bool,
+        reason: str = "",
+        cache_keys: list[str] | None = None,
+    ) -> str:
+        """Persist TU Translation Validation pass/fail record bound to full preprocessed/patch/context digests."""
+        if (
+            not orig_pp_sha256
+            or not patched_pp_sha256
+            or orig_pp_sha256.startswith("raw_fallback:")
+            or patched_pp_sha256.startswith("raw_fallback:")
+        ):
+            if tv_verified:
+                raise ValueError("refusing to persist tv_verified=True without valid TV preprocessed hashes")
+            return ""
+        self._ensure_dirs()
+        norm_targets = sorted(set(tv_targets))
+        tv_key = self.make_tv_key(
+            orig_tu_sha256,
+            orig_pp_sha256,
+            patched_tu_sha256,
+            patched_pp_sha256,
+            compiler_flags_hash,
+            checker_digest,
+            fp_mode,
+            evidence,
+            width_bytes,
+            norm_targets,
+        )
+        fd = _open_nofollow(self.lock_path, os.O_CREAT | os.O_RDWR)
+        with os.fdopen(fd, "r+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                idx = self._read_index_unlocked()
+                idx["tv_records"][tv_key] = {
+                    "orig_tu_sha256": orig_tu_sha256,
+                    "orig_pp_sha256": orig_pp_sha256,
+                    "patched_tu_sha256": patched_tu_sha256,
+                    "patched_pp_sha256": patched_pp_sha256,
+                    "compiler_flags_hash": compiler_flags_hash,
+                    "checker_digest": checker_digest,
+                    "fp_mode": fp_mode,
+                    "evidence": evidence,
+                    "width_bytes": int(width_bytes),
+                    "tv_targets": norm_targets,
+                    "tv_verified": bool(tv_verified),
+                    "reason": str(reason)[:240],
+                }
+                for ck in cache_keys or []:
+                    ent = idx["entries"].get(ck)
+                    if isinstance(ent, dict):
+                        ent["tv_verified"] = bool(tv_verified)
+                        ent["tv_reason"] = str(reason)[:240]
+                self._write_index_unlocked(idx)
+                return tv_key
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
     def store(self, key: str, entry: dict, staged_bundle: Path) -> Path:
+        self._ensure_dirs()
         target_bundle = self.bundle_path_for_key(key)
         fd = _open_nofollow(self.lock_path, os.O_CREAT | os.O_RDWR)
         with os.fdopen(fd, "r+", encoding="utf-8") as lf:
@@ -779,12 +1533,13 @@ def _replay_and_bind_bundle(
 class BuildDecision:
     fn_name: str
     use_site: str
-    status: str  # "cache_hit_applied", "synthesized_applied", "verified_not_patched", "cache_miss_skipped", "budget_exhausted", "no_winner"
+    status: str  # "cache_hit_applied", "synthesized_applied", "verified_not_patched", "cache_miss_skipped", "budget_exhausted", "no_winner", "tv_rejected", "skipped_cpp", "skipped_response_file", "skipped_wrapper_env", "skipped_non_clang_driver", "target_fn_not_found"
     candidate: str | None
     insn_delta: int
     bytes_delta: int
     bundle_dir: str | None
     source_path: str | None = None
+    reason: str = ""
 
 
 def _prove_and_stage_candidate(
@@ -836,18 +1591,62 @@ def _prove_and_stage_candidate(
     return False, out.splitlines()[-1] if out else f"exit={p_res.returncode}"
 
 
-def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]], list[Path], list[str], bool, bool, bool]:
-    """Extract C source inputs, include dirs, preprocessor flags, passthrough flag, -c flag, and -o presence."""
+@dataclass(frozen=True)
+class ParsedCompilerArgv:
+    c_indices: list[tuple[int, Path]]
+    include_dirs: list[Path]
+    pp_flags: list[str]
+    passthrough_only: bool
+    has_compile_only: bool
+    has_output_flag: bool
+    skipped_cpp_inputs: list[Path]
+    is_cpp_driver: bool
+    total_source_inputs: int = 0
+    has_response_file: bool = False
+    driver_idx: int = 0
+    all_source_dirs: frozenset[Path] = frozenset()
+    wrapper_skip_reason: str | None = None
+    non_clang_driver_reason: str | None = None
+    driver_path: Path | None = None
+
+
+def _src_parent_dir(p: Path) -> Path:
+    try:
+        return p.resolve().parent
+    except OSError:
+        return p.parent.absolute()
+
+
+def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
+    """Parse compiler argv with language-mode, wrapper, response-file, and total source-input tracking."""
     c_indices: list[tuple[int, Path]] = []
+    skipped_cpp_inputs: list[Path] = []
+    all_source_dirs: set[Path] = set()
     include_dirs: list[Path] = []
     pp_flags: list[str] = []
     passthrough_only = False
     has_compile_only = False
     has_output_flag = False
+    has_response_file = any(tok.startswith("@") and len(tok) > 1 for tok in compiler_cmd[1:])
+    total_source_inputs = 0
+    wrapper_skip_reason = _detect_unsafe_wrapper(compiler_cmd)
+    driver_idx = _compiler_driver_index(compiler_cmd) if compiler_cmd else 0
+    is_cpp_driver = _is_cpp_compiler_cmd(compiler_cmd)
+    non_clang_driver_reason: str | None = None
+    driver_path: Path | None = None
+    if wrapper_skip_reason is None and not is_cpp_driver and compiler_cmd:
+        is_clang_ok, non_clang_driver_reason, driver_path = _inspect_driver_clang(compiler_cmd, driver_idx)
+        if is_clang_ok:
+            non_clang_driver_reason = None
+    current_lang: str | None = None
 
-    i = 1
+    i = driver_idx + 1
     while i < len(compiler_cmd):
         tok = compiler_cmd[i]
+        if tok.startswith("@") and len(tok) > 1:
+            has_response_file = True
+            i += 1
+            continue
         if tok in _PASSTHROUGH_ONLY_FLAGS:
             passthrough_only = True
             i += 1
@@ -864,6 +1663,14 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
             has_output_flag = True
             i += 1
             continue
+        if tok == "-x" and i + 1 < len(compiler_cmd):
+            current_lang = compiler_cmd[i + 1].strip().lower()
+            i += 2
+            continue
+        if tok.startswith("-x") and len(tok) > 2:
+            current_lang = tok[2:].strip().lower()
+            i += 1
+            continue
         if tok in ("-I", "-iquote", "-isystem") and i + 1 < len(compiler_cmd):
             val = compiler_cmd[i + 1]
             if tok == "-I":
@@ -876,7 +1683,7 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
             include_dirs.append(Path(tok[2:]).resolve())
             i += 1
             continue
-        if tok in ("-D", "-U", "-include") and i + 1 < len(compiler_cmd):
+        if tok in ("-D", "-U", "-include", "-imacros", "-idirafter") and i + 1 < len(compiler_cmd):
             pp_flags.extend([tok, compiler_cmd[i + 1]])
             i += 2
             continue
@@ -884,20 +1691,80 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
             pp_flags.append(tok)
             i += 1
             continue
-        if tok in _SEMANTIC_FLAGS or tok.startswith("-std="):
+        if tok in _SEMANTIC_FLAGS or (tok.startswith("-std=") and not _is_cpp_std_flag(tok)):
             pp_flags.append(tok)
             i += 1
             continue
         if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
             i += 2
             continue
-        if not tok.startswith("-") and tok.endswith(".c"):
+        if not tok.startswith("-"):
             p = Path(tok)
-            if p.is_file():
-                c_indices.append((i, p.resolve()))
+            suffix_raw = p.suffix
+            suffix_low = suffix_raw.lower()
+            if suffix_raw == ".C" or suffix_low in _CPP_EXTENSIONS:
+                total_source_inputs += 1
+                all_source_dirs.add(_src_parent_dir(p))
+                if p.is_file():
+                    skipped_cpp_inputs.append(p.resolve())
+                else:
+                    skipped_cpp_inputs.append(p)
+            elif suffix_raw == ".c":
+                total_source_inputs += 1
+                all_source_dirs.add(_src_parent_dir(p))
+                if p.is_file():
+                    resolved = p.resolve()
+                    if is_cpp_driver:
+                        skipped_cpp_inputs.append(resolved)
+                    elif current_lang is not None and current_lang != "none":
+                        if current_lang in _CPP_LANG_MODES:
+                            skipped_cpp_inputs.append(resolved)
+                        elif current_lang in _C_LANG_MODES:
+                            c_indices.append((i, resolved))
+                    else:
+                        c_indices.append((i, resolved))
+            elif suffix_raw == ".S" or suffix_low in _OTHER_SOURCE_EXTENSIONS:
+                total_source_inputs += 1
+                all_source_dirs.add(_src_parent_dir(p))
+            elif (
+                current_lang is not None
+                and current_lang != "none"
+                and suffix_low not in _OBJECT_OR_LIB_EXTENSIONS
+            ):
+                total_source_inputs += 1
+                all_source_dirs.add(_src_parent_dir(p))
         i += 1
 
-    return c_indices, include_dirs, pp_flags, passthrough_only, has_compile_only, has_output_flag
+    return ParsedCompilerArgv(
+        c_indices=c_indices,
+        include_dirs=include_dirs,
+        pp_flags=pp_flags,
+        passthrough_only=passthrough_only,
+        has_compile_only=has_compile_only,
+        has_output_flag=has_output_flag,
+        skipped_cpp_inputs=skipped_cpp_inputs,
+        is_cpp_driver=is_cpp_driver,
+        total_source_inputs=total_source_inputs,
+        has_response_file=has_response_file,
+        driver_idx=driver_idx,
+        all_source_dirs=frozenset(all_source_dirs),
+        wrapper_skip_reason=wrapper_skip_reason,
+        non_clang_driver_reason=non_clang_driver_reason,
+        driver_path=driver_path,
+    )
+
+
+def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]], list[Path], list[str], bool, bool, bool]:
+    """Extract C source inputs, include dirs, preprocessor flags, passthrough flag, -c flag, and -o presence."""
+    parsed = _parse_compiler_argv_ex(compiler_cmd)
+    return (
+        parsed.c_indices,
+        parsed.include_dirs,
+        parsed.pp_flags,
+        parsed.passthrough_only,
+        parsed.has_compile_only,
+        parsed.has_output_flag,
+    )
 
 
 def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain) -> str:
@@ -911,10 +1778,15 @@ def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags
         h = hashlib.sha256(res.stdout.encode("utf-8"))
         h.update(b"\0flags\0" + "\0".join(pp_flags).encode("utf-8"))
         return h.hexdigest()
-    # Fallback to raw source + pp_flags hash
-    h = hashlib.sha256(src_path.read_bytes())
+    # Fallback to raw source + pp_flags + referenced `-include`/`-imacros` file contents hash
+    h = hashlib.sha256(b"raw_fallback\0" + src_path.read_bytes())
     h.update(b"\0flags\0" + "\0".join(pp_flags).encode("utf-8"))
-    return h.hexdigest()
+    for idx_f, ftok in enumerate(pp_flags):
+        if ftok in ("-include", "-imacros") and idx_f + 1 < len(pp_flags):
+            inc_p = Path(pp_flags[idx_f + 1])
+            if inc_p.is_file():
+                h.update(b"\0inc\0" + inc_p.read_bytes())
+    return "raw_fallback:" + h.hexdigest()
 
 
 def run_build_driver(
@@ -944,6 +1816,11 @@ def run_build_driver(
         raise ValueError("compiler command cannot be empty")
     if width_bytes not in (16, 32, 64):
         raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
+    if cached_only and not validate_tu:
+        raise ValueError(
+            "build --cached-only cannot be combined with --no-validate-tu "
+            "(refusing to apply cached patches without a persisted TV-pass record)"
+        )
     if emit_pgs_derived_cert_path is not None:
         _check_no_symlinks_in_path(emit_pgs_derived_cert_path)
     if report_path is not None:
@@ -967,7 +1844,20 @@ def run_build_driver(
         else None
     )
 
-    c_indices, include_dirs, pp_flags, passthrough_only, has_compile_only, has_output_flag = _parse_compiler_argv(compiler_cmd)
+    parsed_argv = _parse_compiler_argv_ex(compiler_cmd)
+    c_indices = parsed_argv.c_indices
+    include_dirs = parsed_argv.include_dirs
+    pp_flags = parsed_argv.pp_flags
+    passthrough_only = parsed_argv.passthrough_only
+    has_compile_only = parsed_argv.has_compile_only
+    has_output_flag = parsed_argv.has_output_flag
+    skipped_cpp_inputs = parsed_argv.skipped_cpp_inputs
+    total_source_inputs = parsed_argv.total_source_inputs
+    has_response_file = parsed_argv.has_response_file
+    driver_idx = parsed_argv.driver_idx
+    wrapper_skip_reason = parsed_argv.wrapper_skip_reason
+    non_clang_driver_reason = parsed_argv.non_clang_driver_reason
+    driver_path = parsed_argv.driver_path
 
     explicit_targets: list[tuple[str, str]] = []
     for spec in target_specs or []:
@@ -986,19 +1876,99 @@ def run_build_driver(
     verified_pal_contracts: dict[tuple[str, str], PalContract] = {}
     tv_reports: list[dict] = []
     patched_cmd = list(compiler_cmd)
+    found_explicit_targets: set[tuple[str, str]] = set()
+
+    for cpp_p in skipped_cpp_inputs:
+        decisions.append(
+            BuildDecision(
+                fn_name=cpp_p.name,
+                use_site="none",
+                status="skipped_cpp",
+                candidate=None,
+                insn_delta=0,
+                bytes_delta=0,
+                bundle_dir=None,
+                source_path=str(cpp_p),
+                reason="skipped_cpp: C++ language mode is not supported for C kernel optimization",
+            )
+        )
+    if has_response_file:
+        decisions.append(
+            BuildDecision(
+                fn_name="@response_file",
+                use_site="none",
+                status="skipped_response_file",
+                candidate=None,
+                insn_delta=0,
+                bytes_delta=0,
+                bundle_dir=None,
+                source_path=None,
+                reason="skipped_response_file: @response files are not supported (fail-closed)",
+            )
+        )
+    if wrapper_skip_reason is not None:
+        decisions.append(
+            BuildDecision(
+                fn_name=Path(compiler_cmd[0]).name if compiler_cmd else "wrapper",
+                use_site="none",
+                status="skipped_wrapper_env",
+                candidate=None,
+                insn_delta=0,
+                bytes_delta=0,
+                bundle_dir=None,
+                source_path=None,
+                reason=f"skipped_wrapper_env: {wrapper_skip_reason} (fail-closed)",
+            )
+        )
+    elif non_clang_driver_reason is not None:
+        drv_name = Path(compiler_cmd[driver_idx]).name if driver_idx < len(compiler_cmd) else "compiler"
+        decisions.append(
+            BuildDecision(
+                fn_name=drv_name,
+                use_site="none",
+                status="skipped_non_clang_driver",
+                candidate=None,
+                insn_delta=0,
+                bytes_delta=0,
+                bundle_dir=None,
+                source_path=None,
+                reason=f"skipped_non_clang_driver: {non_clang_driver_reason} (fail-closed)",
+            )
+        )
 
     with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
         tmp = Path(tmp_str)
         extra_iquotes: list[str] = []
-        # Refuse multi-directory patching or multi-TU `-c` without `-o` to preserve exact header search order & output `.o` names
-        distinct_src_dirs = {p.parent.resolve() for _, p in c_indices}
-        safe_to_patch = (not passthrough_only) and len(distinct_src_dirs) <= 1 and not (has_compile_only and not has_output_flag and len(c_indices) > 1)
+        # Refuse response files, unsafe wrappers, non-Clang drivers, multi-directory patching
+        # (across ALL source inputs), or multi-TU `-c` without `-o` to preserve exact header
+        # search order & output `.o` names.
+        distinct_src_dirs = {p.parent.resolve() for _, p in c_indices} | set(parsed_argv.all_source_dirs)
+        safe_to_patch = (
+            (not passthrough_only)
+            and (not has_response_file)
+            and (wrapper_skip_reason is None)
+            and (non_clang_driver_reason is None)
+            and len(distinct_src_dirs) <= 1
+            and not (has_compile_only and not has_output_flag and total_source_inputs > 1)
+        )
         if safe_to_patch:
             for arg_idx, src_path in c_indices:
                 src_text = src_path.read_text(encoding="utf-8")
-                pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tc)
+                pp_text = _preprocessed_source_text(src_path, include_dirs, pp_flags, tc)
+                if pp_text is not None:
+                    h_pp = hashlib.sha256(pp_text.encode("utf-8"))
+                    h_pp.update(b"\0flags\0" + "\0".join(pp_flags).encode("utf-8"))
+                    pp_sha = h_pp.hexdigest()
+                else:
+                    pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tc)
                 if explicit_targets:
-                    targets = list(explicit_targets)
+                    targets = []
+                    for fn_t, us_t in explicit_targets:
+                        if _has_c_function_definition(src_text, fn_t) or (
+                            pp_text is not None and _has_c_function_definition(pp_text, fn_t)
+                        ):
+                            found_explicit_targets.add((fn_t, us_t))
+                            targets.append((fn_t, us_t))
                 else:
                     targets = [(fn, "none") for fn in discover_ptr16_functions(src_text)]
                 targets.sort(key=lambda t: weights.get(t[0], 0.0), reverse=True)
@@ -1008,6 +1978,8 @@ def run_build_driver(
                 patched_body_fns: list[str] = []
                 patched_caller_fns: list[str] = []
                 patched_use_site_unverified_callers: list[str] = []
+                tu_cache_keys: list[str] = []
+                pending_patches: list[tuple[str, str, str, str, int, Path]] = []
                 eff_includes = [src_path.parent] + include_dirs
 
                 for fn_name, use_site in targets:
@@ -1021,8 +1993,14 @@ def run_build_driver(
                                 key_file=pgs_key_file,
                             )
                             verified_pal_contracts[(str(src_path.resolve()), fn_name)] = contract
-                        except PalContractError:
-                            decisions.append(BuildDecision(fn_name, use_site, "pal_contract_rejected", None, 0, 0, None))
+                        except PalContractError as exc:
+                            decisions.append(
+                                BuildDecision(
+                                    fn_name, use_site, "pal_contract_rejected", None, 0, 0, None,
+                                    source_path=str(src_path.resolve()),
+                                    reason=str(exc).splitlines()[0][:200],
+                                )
+                            )
                             continue
 
                     fn_tmp = tmp / f"work_{arg_idx}_{fn_name}"
@@ -1040,7 +2018,7 @@ def run_build_driver(
                         encoding="utf-8",
                     )
 
-                    cache_key = cache.make_key(pp_sha, fn_name, use_site, tc.cpu, objective, evidence, tc_fp, width_bytes)
+                    cache_key = cache.make_key(pp_sha, fn_name, use_site, tc.cpu, objective, evidence, tc_fp, width_bytes, lang="c")
                     cached = cache.lookup(cache_key)
                     if cached is not None:
                         b_dir = cache.bundle_path_for_key(cache_key)
@@ -1088,7 +2066,7 @@ def run_build_driver(
                                     if isinstance(cached.get("hit_set"), list) and cached["hit_set"]
                                     else {0x80}
                                 )
-                                p_ok, _p_note = _quick_perf_gate(
+                                p_ok, p_note = _quick_perf_gate(
                                     src_shadow,
                                     fn_name,
                                     use_site,
@@ -1111,52 +2089,47 @@ def run_build_driver(
                                             int(cached["insn_delta"]),
                                             int(cached["bytes_delta"]),
                                             str(b_dir),
+                                            source_path=str(src_path.resolve()),
+                                            reason=p_note,
                                         )
                                     )
                                     continue
-                            try:
-                                if use_site == "none":
-                                    cur_text = _replace_c_function_body(cur_text, fn_name, cached["c_code"])
-                                    patched_body_fns.append(fn_name)
-                                else:
-                                    ast_src = fn_tmp / f"ast_cur_{src_path.name}"
-                                    ast_src.write_text(cur_text, encoding="utf-8")
-                                    ast_res = patch_use_site_calls_ast(
-                                        ast_src, cur_text, fn_name, use_site, cached["c_code"], eff_includes, pp_flags, tc
-                                    )
-                                    if ast_res is not None:
-                                        cur_text, callers = ast_res
-                                        for cfn in callers:
-                                            if cfn not in patched_caller_fns:
-                                                patched_caller_fns.append(cfn)
-                                    else:
-                                        cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, cached["c_code"])
-                                        patched_use_site_unverified_callers.append(f"{fn_name}:{use_site}")
-                                modified = True
-                                status = "cache_hit_applied"
-                            except ValueError:
-                                status = "verified_not_patched"
+                            dec_idx = len(decisions)
                             decisions.append(
                                 BuildDecision(
                                     fn_name=fn_name,
                                     use_site=use_site,
-                                    status=status,
+                                    status="cache_hit_applied",
                                     candidate=cached["candidate"],
                                     insn_delta=int(cached["insn_delta"]),
                                     bytes_delta=int(cached["bytes_delta"]),
                                     bundle_dir=str(b_dir),
                                     source_path=str(src_path.resolve()),
+                                    reason="",
                                 )
                             )
+                            pending_patches.append((fn_name, use_site, str(cached["c_code"]), cache_key, dec_idx, fn_tmp))
                             continue
 
                     if cached_only:
-                        decisions.append(BuildDecision(fn_name, use_site, "cache_miss_skipped", None, 0, 0, None))
+                        decisions.append(
+                            BuildDecision(
+                                fn_name, use_site, "cache_miss_skipped", None, 0, 0, None,
+                                source_path=str(src_path.resolve()),
+                                reason="cache_miss_or_proof_invalid",
+                            )
+                        )
                         continue
 
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.5:
-                        decisions.append(BuildDecision(fn_name, use_site, "budget_exhausted", None, 0, 0, None))
+                        decisions.append(
+                            BuildDecision(
+                                fn_name, use_site, "budget_exhausted", None, 0, 0, None,
+                                source_path=str(src_path.resolve()),
+                                reason="budget_exhausted",
+                            )
+                        )
                         continue
 
                     try:
@@ -1170,7 +2143,19 @@ def run_build_driver(
                             wrapper_sym="pulse_opt_target",
                             extra_flags=pp_flags,
                         )
-                        kind, hit_set = extract_byte_truth_table(
+                    except Exception as exc:
+                        err_line = str(exc).strip().splitlines()[0][:200] if str(exc).strip() else type(exc).__name__
+                        decisions.append(
+                            BuildDecision(
+                                fn_name, use_site, "no_winner", None, 0, 0, None,
+                                source_path=str(src_path.resolve()),
+                                reason=f"lhs_compile_failed: {err_line}",
+                            )
+                        )
+                        continue
+
+                    try:
+                        kind, hit_set = _extract_truth_table_for_build(
                             src_shadow,
                             fn_name,
                             use_site,
@@ -1178,9 +2163,19 @@ def run_build_driver(
                             include_dirs=eff_includes,
                             extra_flags=pp_flags,
                             width_bytes=width_bytes,
+                            lhs_art=lhs_art,
                         )
-                    except Exception:
-                        decisions.append(BuildDecision(fn_name, use_site, "no_winner", None, 0, 0, None))
+                    except Exception as exc:
+                        err_line = str(exc).strip().splitlines()[0][:220] if str(exc).strip() else type(exc).__name__
+                        if not err_line.startswith(("probe_link_failed", "probe_run_failed")):
+                            err_line = f"probe_link_failed: {err_line}"
+                        decisions.append(
+                            BuildDecision(
+                                fn_name, use_site, "no_winner", None, 0, 0, None,
+                                source_path=str(src_path.resolve()),
+                                reason=err_line,
+                            )
+                        )
                         continue
 
                     cands = synthesize_candidates(
@@ -1220,12 +2215,13 @@ def run_build_driver(
                     shortlist.sort(key=lambda x: (x[2]["insn_delta"], x[2]["code_bytes_delta"], x[2]["vec_gpr_xfer_delta"]))
 
                     verified_rows: list[dict] = []
+                    last_verdict = ""
                     for cand, rhs_art, cmp in shortlist[:4]:
                         rem = deadline - time.monotonic()
                         if rem <= 0.5:
                             break
                         staged = fn_tmp / f"bundle_{cand.name}"
-                        ok, _verdict = _prove_and_stage_candidate(
+                        ok, verdict = _prove_and_stage_candidate(
                             lhs_art,
                             rhs_art,
                             fp_mode,
@@ -1249,9 +2245,25 @@ def run_build_driver(
                                     },
                                 }
                             )
+                        else:
+                            last_verdict = verdict
 
                     if not verified_rows:
-                        decisions.append(BuildDecision(fn_name, use_site, "no_winner", None, 0, 0, None))
+                        if not cands:
+                            nw_reason = "no_candidates_synthesized"
+                        elif not shortlist:
+                            nw_reason = "no_faster_candidate"
+                        elif last_verdict:
+                            nw_reason = f"proof_failed: {last_verdict[:180]}"
+                        else:
+                            nw_reason = "no_candidate_proved"
+                        decisions.append(
+                            BuildDecision(
+                                fn_name, use_site, "no_winner", None, 0, 0, None,
+                                source_path=str(src_path.resolve()),
+                                reason=nw_reason,
+                            )
+                        )
                         continue
 
                     if objective == "size":
@@ -1278,7 +2290,7 @@ def run_build_driver(
                     bytes_delta = int(win["comparison"]["code_bytes_delta"])
 
                     if require_perf:
-                        perf_ok, _perf_note = _quick_perf_gate(
+                        perf_ok, perf_note = _quick_perf_gate(
                             src_shadow,
                             fn_name,
                             use_site,
@@ -1293,7 +2305,11 @@ def run_build_driver(
                         )
                         if not perf_ok:
                             decisions.append(
-                                BuildDecision(fn_name, use_site, "perf_rejected", w_cand.name, insn_delta, bytes_delta, None)
+                                BuildDecision(
+                                    fn_name, use_site, "perf_rejected", w_cand.name, insn_delta, bytes_delta, None,
+                                    source_path=str(src_path.resolve()),
+                                    reason=perf_note,
+                                )
                             )
                             continue
 
@@ -1308,6 +2324,7 @@ def run_build_driver(
                             "width_bytes": width_bytes,
                             "hit_set": sorted(hit_set),
                             "perf_verified": bool(require_perf),
+                            "tv_verified": None,
                             "candidate": w_cand.name,
                             "c_code": w_cand.c_code,
                             "insn_delta": insn_delta,
@@ -1315,15 +2332,36 @@ def run_build_driver(
                         },
                         w_staged,
                     )
+                    dec_idx = len(decisions)
+                    decisions.append(
+                        BuildDecision(
+                            fn_name=fn_name,
+                            use_site=use_site,
+                            status="synthesized_applied",
+                            candidate=w_cand.name,
+                            insn_delta=insn_delta,
+                            bytes_delta=bytes_delta,
+                            bundle_dir=str(published),
+                            source_path=str(src_path.resolve()),
+                            reason="",
+                        )
+                    )
+                    pending_patches.append((fn_name, use_site, w_cand.c_code, cache_key, dec_idx, fn_tmp))
+
+                # Apply queued patches in canonical order so `patched_src` bytes (and `#line` offsets)
+                # remain deterministic regardless of `--profile` priority order.
+                for p_fn, p_us, p_code, p_ck, p_dec_idx, p_fn_tmp in sorted(
+                    pending_patches, key=lambda item: (0 if item[1] == "none" else 1, item[0], item[1])
+                ):
                     try:
-                        if use_site == "none":
-                            cur_text = _replace_c_function_body(cur_text, fn_name, w_cand.c_code)
-                            patched_body_fns.append(fn_name)
+                        if p_us == "none":
+                            cur_text = _replace_c_function_body(cur_text, p_fn, p_code)
+                            patched_body_fns.append(p_fn)
                         else:
-                            ast_src = fn_tmp / f"ast_cur_s_{src_path.name}"
+                            ast_src = p_fn_tmp / f"ast_cur_{src_path.name}"
                             ast_src.write_text(cur_text, encoding="utf-8")
                             ast_res = patch_use_site_calls_ast(
-                                ast_src, cur_text, fn_name, use_site, w_cand.c_code, eff_includes, pp_flags, tc
+                                ast_src, cur_text, p_fn, p_us, p_code, eff_includes, pp_flags, tc
                             )
                             if ast_res is not None:
                                 cur_text, callers = ast_res
@@ -1331,70 +2369,263 @@ def run_build_driver(
                                     if cfn not in patched_caller_fns:
                                         patched_caller_fns.append(cfn)
                             else:
-                                cur_text = _patch_use_site_calls(cur_text, fn_name, use_site, w_cand.c_code)
-                                patched_use_site_unverified_callers.append(f"{fn_name}:{use_site}")
+                                cur_text = _patch_use_site_calls(cur_text, p_fn, p_us, p_code)
+                                patched_use_site_unverified_callers.append(f"{p_fn}:{p_us}")
                         modified = True
-                        status = "synthesized_applied"
-                    except ValueError:
-                        status = "verified_not_patched"
-                    decisions.append(
-                        BuildDecision(
-                            fn_name=fn_name,
-                            use_site=use_site,
-                            status=status,
-                            candidate=w_cand.name,
-                            insn_delta=insn_delta,
-                            bytes_delta=bytes_delta,
-                            bundle_dir=str(published),
-                            source_path=str(src_path.resolve()),
+                        tu_cache_keys.append(p_ck)
+                    except ValueError as exc:
+                        old_d = decisions[p_dec_idx]
+                        decisions[p_dec_idx] = BuildDecision(
+                            fn_name=old_d.fn_name,
+                            use_site=old_d.use_site,
+                            status="verified_not_patched",
+                            candidate=old_d.candidate,
+                            insn_delta=old_d.insn_delta,
+                            bytes_delta=old_d.bytes_delta,
+                            bundle_dir=old_d.bundle_dir,
+                            source_path=old_d.source_path,
+                            reason=str(exc)[:200],
                         )
-                    )
 
                 if modified:
                     patched_src = tmp / f"patched_{arg_idx}_{src_path.name}"
                     # Preserve __FILE__ and relative quote-includes from original source directory
                     escaped_orig = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
                     patched_src.write_text(f'#line 1 "{escaped_orig}"\n' + cur_text, encoding="utf-8")
+                    orig_tu_sha = hashlib.sha256(src_path.read_bytes()).hexdigest()
+                    patched_tu_sha = hashlib.sha256(patched_src.read_bytes()).hexdigest()
+                    norm_c_cmd = normalize_single_c_compiler_cmd(compiler_cmd, {src_path.resolve(), patched_src.resolve()})
+                    flags_hash = _tv_compiler_flags_hash(norm_c_cmd, src_path, patched_src, driver_path=driver_path)
+                    tv_targets = list(dict.fromkeys(patched_body_fns + patched_caller_fns))
+                    norm_tv_targets = sorted(set(tv_targets))
                     tv_ok = True
-                    if validate_tu:
-                        if cached_only:
+                    tv_reason = ""
+                    tv_src_set = {src_path.resolve(), patched_src.resolve()}
+                    orig_pp_no_iq = _tv_preprocessed_sha256(
+                        src_path,
+                        norm_c_cmd,
+                        tc,
+                        orig_dir=src_path.parent,
+                        source_paths=tv_src_set,
+                        include_orig_iquote=False,
+                    )
+                    orig_pp_sha = _tv_preprocessed_sha256(
+                        src_path,
+                        norm_c_cmd,
+                        tc,
+                        orig_dir=src_path.parent,
+                        source_paths=tv_src_set,
+                        include_orig_iquote=True,
+                    )
+                    orig_pp_trace_no_iq = _tv_preprocessed_sha256(
+                        src_path,
+                        norm_c_cmd,
+                        tc,
+                        orig_dir=src_path.parent,
+                        source_paths=tv_src_set,
+                        include_orig_iquote=False,
+                        include_line_markers=True,
+                    )
+                    orig_pp_trace_iq = _tv_preprocessed_sha256(
+                        src_path,
+                        norm_c_cmd,
+                        tc,
+                        orig_dir=src_path.parent,
+                        source_paths=tv_src_set,
+                        include_orig_iquote=True,
+                        include_line_markers=True,
+                    )
+                    orig_pp_valid = (
+                        isinstance(orig_pp_no_iq, str)
+                        and isinstance(orig_pp_sha, str)
+                        and isinstance(orig_pp_trace_no_iq, str)
+                        and isinstance(orig_pp_trace_iq, str)
+                        and bool(orig_pp_no_iq)
+                        and bool(orig_pp_sha)
+                        and bool(orig_pp_trace_no_iq)
+                        and bool(orig_pp_trace_iq)
+                        and not orig_pp_no_iq.startswith("raw_fallback:")
+                        and not orig_pp_sha.startswith("raw_fallback:")
+                    )
+                    driver_tok = compiler_cmd[driver_idx] if driver_idx < len(compiler_cmd) else ""
+                    eff_driver = driver_path if driver_path is not None else _resolve_driver_path(driver_tok)
+                    driver_differs_from_tc = False
+                    try:
+                        tc_clang_resolved = tc.clang.resolve()
+                    except OSError:
+                        tc_clang_resolved = tc.clang
+                    if (
+                        driver_tok != str(tc.clang)
+                        or eff_driver is None
+                        or eff_driver != tc_clang_resolved
+                        or _clang_fingerprint_bytes(eff_driver) != _clang_fingerprint_bytes(tc.clang)
+                    ):
+                        driver_differs_from_tc = True
+                    driver_mismatch = False
+                    if driver_differs_from_tc:
+                        if eff_driver is None:
+                            driver_mismatch = True
+                        else:
+                            ir_flags_cmp = extract_ir_build_flags(norm_c_cmd, tv_src_set)
+                            real_hashes = _driver_preprocess_hashes(eff_driver, src_path, ir_flags_cmp, tc.sdk_path)
+                            tc_hashes = _driver_preprocess_hashes(tc.clang, src_path, ir_flags_cmp, tc.sdk_path)
+                            if real_hashes is None or tc_hashes is None or real_hashes != tc_hashes:
+                                driver_mismatch = True
+                    if driver_mismatch:
+                        tv_reason = "driver_preprocess_mismatch_with_tv_clang"
+                        tv_reports.append(
+                            {
+                                "schema": "popt-tv-report-v1",
+                                "verified": False,
+                                "mode": "driver_preprocess_check",
+                                "error": tv_reason,
+                            }
+                        )
+                        tv_ok = False
+                    elif not orig_pp_valid:
+                        tv_reason = "tv_preprocess_failed_cannot_verify_cache"
+                        tv_reports.append(
+                            {
+                                "schema": "popt-tv-report-v1",
+                                "verified": False,
+                                "mode": "cached_only_solver_free" if cached_only else "tv_preprocess_failed",
+                                "error": tv_reason,
+                            }
+                        )
+                        tv_ok = False
+                    elif orig_pp_no_iq != orig_pp_sha or orig_pp_trace_no_iq != orig_pp_trace_iq:
+                        tv_reason = "iquote_changed_include_resolution"
+                        tv_reports.append(
+                            {
+                                "schema": "popt-tv-report-v1",
+                                "verified": False,
+                                "mode": "iquote_include_check",
+                                "error": tv_reason,
+                            }
+                        )
+                        tv_ok = False
+                    elif validate_tu:
+                        patched_pp_sha = _tv_preprocessed_sha256(
+                            patched_src,
+                            norm_c_cmd,
+                            tc,
+                            orig_dir=src_path.parent,
+                            source_paths=tv_src_set,
+                        )
+                        pp_hashes_valid = (
+                            isinstance(patched_pp_sha, str)
+                            and bool(patched_pp_sha)
+                            and not patched_pp_sha.startswith("raw_fallback:")
+                        )
+                        if not pp_hashes_valid:
+                            tv_reason = "tv_preprocess_failed_cannot_verify_cache"
+                            tv_reports.append(
+                                {
+                                    "schema": "popt-tv-report-v1",
+                                    "verified": False,
+                                    "mode": "cached_only_solver_free" if cached_only else "tv_preprocess_failed",
+                                    "error": tv_reason,
+                                }
+                            )
+                            tv_ok = False
+                        elif cached_only:
                             # `--cached-only` must remain 100% solver-free: it cannot run `prove-pair` TV.
-                            # Require `require_proof=True` (so solver-free LRAT replay + `_validate_cached_c_code`
-                            # ran for every entry) and fail closed on lexical use-site fallback.
-                            # Never falsely report `verified: True` for unexecuted full-TU TV.
-                            if (not require_proof) or patched_use_site_unverified_callers:
+                            # Require `require_proof=True`, AST-verified callers, AND an exact persisted
+                            # TV-pass record matching full TU/PP/patch/flags/checker/context digests.
+                            if (not require_proof) or patched_use_site_unverified_callers or (not tv_targets):
+                                tv_reason = (
+                                    "cached_only_without_require_proof_refused"
+                                    if not require_proof
+                                    else "use_site_tv_missing_ast_callers_fail_closed"
+                                )
                                 tv_reports.append(
                                     {
                                         "schema": "popt-tv-report-v1",
                                         "verified": False,
                                         "mode": "cached_only_solver_free",
-                                        "error": (
-                                            "cached_only_without_require_proof_refused"
-                                            if not require_proof
-                                            else "use_site_tv_missing_ast_callers_fail_closed"
-                                        ),
+                                        "error": tv_reason,
                                         "patched_use_site_fns": list(patched_use_site_unverified_callers),
                                     }
                                 )
                                 tv_ok = False
                             else:
-                                tv_reports.append(
-                                    {
-                                        "schema": "popt-tv-report-v1",
-                                        "verified": None,
-                                        "tu_tv_skipped": True,
-                                        "mode": "cached_only_replay_only",
-                                    }
+                                assert orig_pp_sha is not None and patched_pp_sha is not None
+                                tv_key = ProofCache.make_tv_key(
+                                    orig_tu_sha,
+                                    orig_pp_sha,
+                                    patched_tu_sha,
+                                    patched_pp_sha,
+                                    flags_hash,
+                                    tc_fp,
+                                    fp_mode,
+                                    evidence,
+                                    width_bytes,
+                                    norm_tv_targets,
                                 )
+                                tv_rec = cache.lookup_tv_record(tv_key)
+                                rec_match = (
+                                    isinstance(tv_rec, dict)
+                                    and tv_rec.get("tv_verified") is True
+                                    and tv_rec.get("orig_tu_sha256") == orig_tu_sha
+                                    and tv_rec.get("orig_pp_sha256") == orig_pp_sha
+                                    and not str(tv_rec.get("orig_pp_sha256", "")).startswith("raw_fallback:")
+                                    and tv_rec.get("patched_tu_sha256") == patched_tu_sha
+                                    and tv_rec.get("patched_pp_sha256") == patched_pp_sha
+                                    and not str(tv_rec.get("patched_pp_sha256", "")).startswith("raw_fallback:")
+                                    and tv_rec.get("compiler_flags_hash") == flags_hash
+                                    and tv_rec.get("checker_digest") == tc_fp
+                                    and tv_rec.get("fp_mode") == fp_mode
+                                    and tv_rec.get("evidence") == evidence
+                                    and tv_rec.get("width_bytes") == int(width_bytes)
+                                    and tv_rec.get("tv_targets") == norm_tv_targets
+                                )
+                                if rec_match:
+                                    tv_reports.append(
+                                        {
+                                            "schema": "popt-tv-report-v1",
+                                            "verified": True,
+                                            "tu_tv_skipped": True,
+                                            "mode": "cached_only_tv_record_matched",
+                                            "tv_record_key": tv_key,
+                                            "orig_src_sha256": orig_tu_sha,
+                                            "orig_pp_sha256": orig_pp_sha,
+                                            "patched_src_sha256": patched_tu_sha,
+                                            "patched_pp_sha256": patched_pp_sha,
+                                            "compiler_flags_hash": flags_hash,
+                                            "checker_digest": tc_fp,
+                                            "fp_mode": fp_mode,
+                                            "evidence": evidence,
+                                            "width_bytes": width_bytes,
+                                            "tv_targets": norm_tv_targets,
+                                        }
+                                    )
+                                    tv_ok = True
+                                else:
+                                    prior_reason = ""
+                                    if isinstance(tv_rec, dict) and tv_rec.get("reason"):
+                                        prior_reason = f": {tv_rec['reason']}"
+                                    tv_reason = f"cached_only_missing_or_rejected_tv_record{prior_reason}"
+                                    tv_reports.append(
+                                        {
+                                            "schema": "popt-tv-report-v1",
+                                            "verified": False,
+                                            "tu_tv_skipped": True,
+                                            "mode": "cached_only_tv_record_missing_or_rejected",
+                                            "tv_record_key": tv_key,
+                                            "error": tv_reason,
+                                        }
+                                    )
+                                    tv_ok = False
                         else:
-                            tv_targets = list(dict.fromkeys(patched_body_fns + patched_caller_fns))
+                            assert orig_pp_sha is not None and patched_pp_sha is not None
                             if patched_use_site_unverified_callers or not tv_targets:
                                 # Fail closed if lexical fallback ran without AST caller discovery
+                                tv_reason = "use_site_tv_missing_ast_callers_fail_closed"
                                 tv_reports.append(
                                     {
                                         "schema": "popt-tv-report-v1",
                                         "verified": False,
-                                        "error": "use_site_tv_missing_ast_callers_fail_closed",
+                                        "error": tv_reason,
                                         "patched_use_site_fns": list(patched_use_site_unverified_callers),
                                     }
                                 )
@@ -1404,19 +2635,35 @@ def run_build_driver(
                                     orig_src=src_path,
                                     patched_src=patched_src,
                                     fn_names=tv_targets,
-                                    compiler_cmd=compiler_cmd,
+                                    compiler_cmd=norm_c_cmd,
                                     tc=tc,
                                     width_bytes=width_bytes,
                                     fp_mode=fp_mode,
                                 )
                                 tv_reports.append(tv_rep)
                                 tv_ok = bool(tv_rep.get("verified"))
+                                tv_reason = "" if tv_ok else _summarize_tv_failure(tv_rep)
+                            cache.record_tv_result(
+                                orig_tu_sha256=orig_tu_sha,
+                                orig_pp_sha256=orig_pp_sha,
+                                patched_tu_sha256=patched_tu_sha,
+                                patched_pp_sha256=patched_pp_sha,
+                                compiler_flags_hash=flags_hash,
+                                checker_digest=tc_fp,
+                                fp_mode=fp_mode,
+                                evidence=evidence,
+                                width_bytes=width_bytes,
+                                tv_targets=norm_tv_targets,
+                                tv_verified=tv_ok,
+                                reason=tv_reason,
+                                cache_keys=tu_cache_keys,
+                            )
                     if tv_ok:
                         iq = f"-iquote{src_path.parent}"
-                        pre_ok, _pre_err = _precompile_check_tu(
+                        pre_ok, pre_err = _precompile_check_tu(
                             patched_src=patched_src,
                             src_path=src_path,
-                            compiler_cmd=compiler_cmd,
+                            compiler_cmd=norm_c_cmd,
                             extra_iquote=iq,
                             probe_obj=tmp / f"precheck_{arg_idx}.o",
                         )
@@ -1424,13 +2671,14 @@ def run_build_driver(
                             patched_cmd[arg_idx] = str(patched_src)
                             if iq not in extra_iquotes:
                                 extra_iquotes.append(iq)
-                            # If `-c` without `-o`, preserve default `<stem>.o` output filename
-                            if has_compile_only and not has_output_flag and len(c_indices) == 1:
+                            # If `-c` without `-o`, preserve default `<stem>.o` output filename (single input only)
+                            if has_compile_only and not has_output_flag and total_source_inputs == 1:
                                 patched_cmd.extend(["-o", f"{src_path.stem}.o"])
                         else:
                             # Pre-compile failed (e.g. missing `-march` for target CPU intrinsics):
                             # revert to original source so a valid user build is never broken.
                             src_resolved = str(src_path.resolve())
+                            pre_reason = pre_err.splitlines()[0][:180] if pre_err else "precompile_check_failed"
                             decisions = [
                                 BuildDecision(
                                     fn_name=d.fn_name,
@@ -1441,6 +2689,7 @@ def run_build_driver(
                                     bytes_delta=d.bytes_delta,
                                     bundle_dir=d.bundle_dir,
                                     source_path=d.source_path,
+                                    reason=pre_reason,
                                 )
                                 if (d.source_path == src_resolved and d.status in ("cache_hit_applied", "synthesized_applied"))
                                 else d
@@ -1460,6 +2709,7 @@ def run_build_driver(
                                 bytes_delta=d.bytes_delta,
                                 bundle_dir=d.bundle_dir,
                                 source_path=d.source_path,
+                                reason=tv_reason,
                             )
                             if (d.source_path == src_resolved and d.status in ("cache_hit_applied", "synthesized_applied"))
                             else d
@@ -1467,7 +2717,76 @@ def run_build_driver(
                         ]
 
             if extra_iquotes:
-                patched_cmd[1:1] = extra_iquotes
+                patched_indices = {idx for idx, _ in c_indices if patched_cmd[idx] != compiler_cmd[idx]}
+                all_sources, shared_pp_flags = _collect_sibling_sources_and_flags(compiler_cmd, driver_idx)
+                unmodified_siblings = [(s_i, s_p, s_l) for s_i, s_p, s_l in all_sources if s_i not in patched_indices]
+                sibling_conflict: Path | None = None
+                if unmodified_siblings:
+                    drv_tok = compiler_cmd[driver_idx] if driver_idx < len(compiler_cmd) else ""
+                    sib_driver = driver_path if driver_path is not None else _resolve_driver_path(drv_tok)
+                    for _, s_path, s_lang in unmodified_siblings:
+                        if sib_driver is None:
+                            sibling_conflict = s_path
+                            break
+                        h_without = _sibling_tu_preprocess_hash(
+                            sib_driver, s_path, s_lang, shared_pp_flags, [], tc.sdk_path
+                        )
+                        h_with = _sibling_tu_preprocess_hash(
+                            sib_driver, s_path, s_lang, shared_pp_flags, extra_iquotes, tc.sdk_path
+                        )
+                        if h_without is None or h_with is None or h_without != h_with:
+                            sibling_conflict = s_path
+                            break
+                if sibling_conflict is not None:
+                    for idx in patched_indices:
+                        patched_cmd[idx] = compiler_cmd[idx]
+                    extra_iquotes.clear()
+                    sib_reason = "iquote_changed_sibling_tu_resolution"
+                    tv_reports.append(
+                        {
+                            "schema": "popt-tv-report-v1",
+                            "verified": False,
+                            "mode": "iquote_sibling_check",
+                            "error": sib_reason,
+                            "sibling_path": str(sibling_conflict),
+                        }
+                    )
+                    decisions = [
+                        BuildDecision(
+                            fn_name=d.fn_name,
+                            use_site=d.use_site,
+                            status="tv_rejected",
+                            candidate=d.candidate,
+                            insn_delta=d.insn_delta,
+                            bytes_delta=d.bytes_delta,
+                            bundle_dir=d.bundle_dir,
+                            source_path=d.source_path,
+                            reason=sib_reason,
+                        )
+                        if d.status in ("cache_hit_applied", "synthesized_applied")
+                        else d
+                        for d in decisions
+                    ]
+                else:
+                    ins_pos = driver_idx + 1
+                    patched_cmd[ins_pos:ins_pos] = extra_iquotes
+
+        if explicit_targets and not passthrough_only and safe_to_patch:
+            for fn_t, us_t in explicit_targets:
+                if (fn_t, us_t) not in found_explicit_targets:
+                    decisions.append(
+                        BuildDecision(
+                            fn_name=fn_t,
+                            use_site=us_t,
+                            status="target_fn_not_found",
+                            candidate=None,
+                            insn_delta=0,
+                            bytes_delta=0,
+                            bundle_dir=None,
+                            source_path=None,
+                            reason="target_fn_not_found",
+                        )
+                    )
 
         # Execute the wrapped user compiler command without arbitrary short timeout
         if passthrough_io:
@@ -1490,10 +2809,30 @@ def run_build_driver(
             if tok.startswith("-o") and len(tok) > 2:
                 output_artifact_path = Path(tok[2:])
                 break
-        if output_artifact_path is None and has_compile_only and len(c_indices) == 1:
+        if output_artifact_path is None and has_compile_only and total_source_inputs == 1 and len(c_indices) == 1:
             output_artifact_path = Path(f"{c_indices[0][1].stem}.o")
         if output_artifact_path is not None and output_artifact_path.is_file() and not output_artifact_path.is_symlink():
             output_sha256 = hashlib.sha256(output_artifact_path.read_bytes()).hexdigest()
+
+    applied_count = sum(1 for d in decisions if d.status in ("cache_hit_applied", "synthesized_applied"))
+    if evidence == "user-asserted":
+        if applied_count > 0:
+            assumption_notice: str | None = (
+                f"PROVED UNDER USER-ASSERTED ASSUMPTION (footprint_mode={fp_mode}, width={width_bytes}B): "
+                "callers must guarantee the full fixed-width byte window is readable at every call site"
+            )
+        else:
+            assumption_notice = (
+                f"NOT APPLIED (0 patches applied; user-asserted mode requested, "
+                f"footprint_mode={fp_mode}, width={width_bytes}B)"
+            )
+    else:
+        assumption_notice = None
+    if not validate_tu and applied_count > 0:
+        tv_disabled_note = "TU TV disabled (--no-validate-tu)"
+        assumption_notice = (
+            f"{assumption_notice}; {tv_disabled_note}" if assumption_notice else tv_disabled_note
+        )
 
     elapsed = round(time.monotonic() - start_t, 3)
     report = {
@@ -1514,6 +2853,7 @@ def run_build_driver(
             else all(bool(r.get("verified")) for r in tv_reports if r.get("verified") is not None)
         ),
         "tv_reports": tv_reports,
+        "skipped_cpp_inputs": [str(p) for p in skipped_cpp_inputs],
         "output_artifact": str(output_artifact_path) if output_artifact_path else None,
         "output_sha256": output_sha256,
         "elapsed_sec": elapsed,
@@ -1529,10 +2869,26 @@ def run_build_driver(
                 "insn_delta": d.insn_delta,
                 "bytes_delta": d.bytes_delta,
                 "bundle_dir": d.bundle_dir,
+                "reason": d.reason,
             }
             for d in decisions
         ],
     }
+    if passthrough_io and not passthrough_only:
+        for d in decisions:
+            if d.reason and d.status in (
+                "tv_rejected",
+                "no_winner",
+                "skipped_cpp",
+                "skipped_response_file",
+                "skipped_wrapper_env",
+                "skipped_non_clang_driver",
+                "target_fn_not_found",
+                "compile_fallback_reverted",
+                "pal_contract_rejected",
+                "perf_rejected",
+            ):
+                print(f"  [pulse-opt] {d.fn_name}: {d.status} ({d.reason})")
     if emit_pgs_derived_cert_path is not None and evidence == "pal-derived" and c_rc == 0 and require_proof:
         derived_cert = emit_pgs_derived_cert(emit_pgs_derived_cert_path, verified_pal_contracts, report["decisions"])
         report["pgs_derived_cert"] = str(emit_pgs_derived_cert_path)

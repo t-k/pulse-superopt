@@ -21,17 +21,26 @@ import tempfile
 from pathlib import Path
 
 from .build_driver import _mask_c_comments_and_strings
-from .cegis_plug import _check_no_symlinks_in_path
+from .cegis_plug import _check_no_symlinks_in_path, _run_bounded
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import (
     _generate_wrapper_c,
     compile_kernel,
     validate_c_identifier,
 )
-from .repo_scan import _find_c_func_body_open, _find_matching_brace, _find_matching_paren
+from .repo_scan import (
+    _FEATURE_TEST_MACRO_NAMES,
+    _detect_include_dirs,
+    _extract_feature_test_macros,
+    _extract_simple_typedefs,
+    _find_c_func_body_open,
+    _find_matching_brace,
+    _find_matching_paren,
+    _resolve_typedef_type,
+)
 from .span_opt import _build_scalar_byte_cond
 from .suite_gen import emit_pequiv_suite
-from .toolchain import Toolchain, load_toolchain
+from .toolchain import Toolchain, load_toolchain, prove_subprocess_env
 
 EXTRACT_SCHEMA = "popt-extract-kernel-v1"
 EMIT_KERNEL_SCHEMA = "popt-emit-kernel-v1"
@@ -44,11 +53,19 @@ _PAL_QUAL_BEFORE_TYPE_RE = re.compile(
 )
 _ANY_C_FUNC_HEAD_RE = re.compile(
     r"(?:^|\n)[ \t]*"
-    r"(?:(?:static|inline|extern|__inline__|__always_inline|const|volatile|unsigned|signed|struct|enum)\s+)*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*(?:\([^()]*(?:\([^()]*\)[^()]*)*\))?\s+){0,10}"
     r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)"
     r"([A-Za-z_][A-Za-z0-9_]*)\s*\(",
     re.MULTILINE,
 )
+_SKIP_FN_NAMES = frozenset(
+    {"if", "for", "while", "switch", "return", "sizeof", "else", "do", "case", "goto", "typedef", "alignof", "_Alignof", "decltype"}
+)
+_SKIP_LEAD_TOKENS = frozenset({"if", "for", "while", "switch", "return", "else", "do", "case", "goto", "typedef"})
+_STD_INCLUDED_HEADERS = frozenset({"<stdbool.h>", "<stddef.h>", "<stdint.h>"})
+_PAL_MACRO_NAMES = frozenset({"_requires", "_ensures", "_invariant", "_decreases", "_assert", "_assume", "_array", "_nullable", "_out"})
+_FTM_NAME_SET = frozenset(_FEATURE_TEST_MACRO_NAMES)
+_CLANG_CACHE: dict[tuple[str | None, str | None, str | None], tuple[str, str | None] | None] = {}
 
 
 def strip_pal_annotations(c_src: str) -> str:
@@ -108,16 +125,32 @@ def strip_pal_annotations(c_src: str) -> str:
 
 
 def _mask_if0_blocks(masked: str) -> str:
-    """Replace lines inside `#if 0` preprocessor blocks with spaces (preserving line offsets)."""
+    """Replace lines inside `#if 0` preprocessor blocks with spaces (preserving line offsets).
+
+    Matches only strict `#if 0` (trailing whitespace/comment only) so `#if 0 || 1` is not masked.
+    When `#elif` appears at `depth == 1`, restores the `#if 0` header line and unmasks the rest
+    of the conditional so the branch structure remains valid.
+    """
     lines = masked.splitlines(keepends=True)
     out: list[str] = []
     if0_depth = 0
+    if0_start_idx = -1
+    if0_header_line = ""
     for ln in lines:
-        s = ln.lstrip()
+        s = ln.lstrip().rstrip("\r\n")
+        if ln.endswith("\r\n"):
+            nl = "\r\n"
+        elif ln.endswith("\n"):
+            nl = "\n"
+        else:
+            nl = ""
+        blank = " " * (len(ln) - len(nl)) + nl
         if if0_depth == 0:
-            if re.match(r"^#\s*if\s+0\b", s):
+            if re.match(r"^#\s*if\s+0\s*(?://.*|/\*.*\*/\s*)?$", s):
                 if0_depth = 1
-                out.append(" " * (len(ln) - (1 if ln.endswith("\n") else 0)) + ("\n" if ln.endswith("\n") else ""))
+                if0_start_idx = len(out)
+                if0_header_line = ln
+                out.append(blank)
             else:
                 out.append(ln)
         else:
@@ -125,9 +158,19 @@ def _mask_if0_blocks(masked: str) -> str:
                 if0_depth += 1
             elif re.match(r"^#\s*endif\b", s):
                 if0_depth -= 1
+            elif if0_depth == 1 and re.match(r"^#\s*elif\b", s):
+                if if0_start_idx >= 0:
+                    out[if0_start_idx] = if0_header_line
+                if0_depth = 0
+                if0_start_idx = -1
+                if0_header_line = ""
+                out.append(ln)
+                continue
             elif if0_depth == 1 and re.match(r"^#\s*else\b", s):
                 if0_depth = 0
-            out.append(" " * (len(ln) - (1 if ln.endswith("\n") else 0)) + ("\n" if ln.endswith("\n") else ""))
+                if0_start_idx = -1
+                if0_header_line = ""
+            out.append(blank)
     return "".join(out)
 
 
@@ -136,9 +179,21 @@ def _index_c_functions(raw: str) -> tuple[dict[str, dict], set[str]]:
     masked = _mask_if0_blocks(_mask_c_comments_and_strings(raw))
     funcs: dict[str, dict] = {}
     duplicates: set[str] = set()
+    last_func_end = -1
     for m in _ANY_C_FUNC_HEAD_RE.finditer(masked):
+        start = m.start()
+        if start < len(raw) and raw[start] == "\n":
+            start += 1
+        if start < last_func_end:
+            continue
         name = m.group(1)
-        if name in ("if", "for", "while", "switch", "return", "sizeof", "else"):
+        if name in _SKIP_FN_NAMES:
+            continue
+        lead_line = masked[start : m.start(1)].lstrip()
+        if lead_line.startswith("#"):
+            continue
+        first_tok_m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", lead_line)
+        if first_tok_m and first_tok_m.group(1) in _SKIP_LEAD_TOKENS:
             continue
         open_p = m.end() - 1
         close_p = _find_matching_paren(masked, open_p, max_len=1024)
@@ -150,9 +205,7 @@ def _index_c_functions(raw: str) -> tuple[dict[str, dict], set[str]]:
         close_b = _find_matching_brace(masked, open_b)
         if close_b < 0:
             continue
-        start = m.start()
-        if start < len(raw) and raw[start] == "\n":
-            start += 1
+        last_func_end = close_b + 1
         if name in funcs:
             duplicates.add(name)
         else:
@@ -166,6 +219,530 @@ def _index_c_functions(raw: str) -> tuple[dict[str, dict], set[str]]:
                 "text": raw[start : close_b + 1],
             }
     return funcs, duplicates
+
+
+def _strip_outer_include_guard(raw: str) -> str:
+    """Strip an outer `#ifndef GUARD / #define GUARD ... #endif` wrapper if it spans to EOF.
+
+    Allows leading blank lines and optional `#pragma once` directive(s). Refuses to strip
+    when an `#else`/`#elif` exists at the guard level or when non-blank tokens follow `#endif`.
+    """
+    masked = _mask_c_comments_and_strings(raw)
+    lines = raw.splitlines(keepends=True)
+    m_lines = masked.splitlines(keepends=True)
+    n = len(lines)
+    i = 0
+    while i < n and (
+        not m_lines[i].strip() or re.match(r"^\s*#\s*pragma\s+once\b", m_lines[i])
+    ):
+        i += 1
+    if i >= n:
+        return raw
+    m_ifndef = re.match(r"^\s*#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", m_lines[i])
+    if not m_ifndef:
+        return raw
+    guard = m_ifndef.group(1)
+    j = i + 1
+    while j < n and not m_lines[j].strip():
+        j += 1
+    if j >= n or not re.match(rf"^\s*#\s*define\s+{re.escape(guard)}[ \t]*\r?\n?$", m_lines[j]):
+        return raw
+    # Confirm matching #endif is the last non-blank line in the file (and no top-level #else/#elif).
+    depth = 1
+    close_idx = -1
+    for k in range(i + 1, n):
+        s = m_lines[k].lstrip()
+        if re.match(r"^#\s*if(?:def|ndef)?\b", s):
+            depth += 1
+        elif depth == 1 and re.match(r"^#\s*(?:else|elif)\b", s):
+            return raw
+        elif re.match(r"^#\s*endif\b", s):
+            depth -= 1
+            if depth == 0:
+                close_idx = k
+                break
+    if close_idx < 0:
+        return raw
+    if any(m_lines[k].strip() for k in range(close_idx + 1, n)):
+        return raw
+    return "".join(lines[j + 1 : close_idx])
+
+
+def _rewrite_quoted_include(line: str, src_resolved: Path, out_path: Path | None) -> str | None:
+    """Drop self-includes and rebase relative quoted `#include`s when `out_path` moves directories."""
+    m = re.match(r'^(\s*#\s*include\s*")([^"]+)(".*)$', line)
+    if not m:
+        return line
+    inc = m.group(2).strip()
+    if inc == src_resolved.name:
+        return None
+    if out_path is not None and not inc.startswith("/"):
+        cand = (src_resolved.parent / inc).resolve()
+        if cand.is_file():
+            rel = os.path.relpath(cand, out_path.resolve().parent)
+            return f"{m.group(1)}{rel}{m.group(3)}"
+    return line
+
+
+def _extract_c_preamble(
+    raw: str,
+    src_resolved: Path,
+    out_path: Path | None,
+    *,
+    strip_pal: bool,
+    target_names: set[str] | None = None,
+) -> tuple[str, str]:
+    """Extract `(feature_test_macros, preamble)` carrying `#include`, `typedef`, `#define`, `#undef`, `#pragma pack`, and `#pragma push_macro`/`pop_macro` from `raw`.
+
+    Fail-closed scoping:
+    - `#include`, feature-test macros, `typedef`, `#define`, `#undef`, `#pragma pack`, and
+      `#pragma push_macro`/`pop_macro` at or after the first extracted function start are NOT
+      hoisted into the preamble.
+    - Any `#include`, `#define`, `#undef`, `#pragma pack`, or `#pragma push_macro`/`pop_macro`
+      appearing between extracted functions (`min_fn_start <= offset < max_fn_end`, outside
+      extracted function bodies) raises `ValueError`.
+    - Any `#include`, `#define`, `#undef`, or `#pragma` inside a NON-target function body
+      with `offset < max_fn_end` raises `ValueError`.
+    - Any `_Pragma(...)` outside extracted function bodies with `offset < max_fn_end` raises
+      `ValueError`.
+    - `#pragma pack(push, ...)` / `#pragma pack(pop)` depth is tracked across conditionals;
+      unbalanced `pop` or non-zero/ambiguous depth at `min_fn_start` raises `ValueError`.
+    - `#undef` and `#pragma push_macro`/`pop_macro` occurring before the first extracted
+      function are preserved in order.
+    - Outer include-guard stripping requires the matching `#endif` to reach EOF (allowing
+      leading `#pragma once`), so value-less feature flags like
+      `#ifndef FEATURE / #define FEATURE / #endif` are preserved intact.
+    """
+    body = _strip_outer_include_guard(raw)
+    funcs, _ = _index_c_functions(body)
+    fn_ranges = sorted((info["start"], info["end"]) for info in funcs.values())
+    target_spans = sorted((funcs[n]["start"], funcs[n]["end"]) for n in (target_names or ()) if n in funcs)
+    min_fn_start = target_spans[0][0] if target_spans else None
+    max_fn_end = target_spans[-1][1] if target_spans else None
+
+    for n in sorted(target_names or ()):
+        if n in funcs and re.search(r"\b_Pragma\s*\(", funcs[n]["ret_header"]):
+            raise ValueError(
+                f"_Pragma(...) appears immediately before extracted function {n!r} in {src_resolved.name}; "
+                "refusing unsafe extraction"
+            )
+
+    ftm_source = body[:min_fn_start] if min_fn_start is not None else body
+    ftm_list = _extract_feature_test_macros(ftm_source)
+    ftm_names = {name for name, _ in ftm_list}
+    ftm_block = "".join(
+        f"#ifndef {name}\n#define {name}" + (f" {val}" if val else "") + "\n#endif\n"
+        for name, val in ftm_list
+    )
+
+    def _in_ranges(offset: int, ranges: list[tuple[int, int]]) -> bool:
+        for s, e in ranges:
+            if s <= offset < e:
+                return True
+            if s > offset:
+                break
+        return False
+
+    def _in_target_fn(offset: int) -> bool:
+        return _in_ranges(offset, target_spans)
+
+    def _in_any_fn(offset: int) -> bool:
+        return _in_ranges(offset, fn_ranges)
+
+    masked = _mask_if0_blocks(_mask_c_comments_and_strings(body))
+    # Build line stream preserving offsets, filtering out extracted function bodies and `#if 0`.
+    out_items: list[tuple[str, str]] = []  # (kind, text) where kind is 'pp_open'|'pp_mid'|'pp_close'|'decl'
+    seen_top_includes: set[str] = set(_STD_INCLUDED_HEADERS)
+    cond_stack: list[bool] = []  # tracks whether we're inside a preprocessor conditional
+    pack_depth = 0
+    pack_direct = False
+    pack_ambiguous = False
+    pack_checked = False
+    cond_pack_stack: list[list] = []  # [entry_state, branch_end_states, has_else]
+    push_macro_depths: dict[str, int] = {}
+    macro_stack_ambiguous = False
+    cond_macro_stack: list[list] = []  # [entry_snapshot, branch_end_snapshots, has_else]
+
+    pos = 0
+    n = len(body)
+    while pos < n:
+        nl = body.find("\n", pos)
+        line_end = n if nl < 0 else nl + 1
+        line_start = pos
+        line = body[line_start:line_end]
+        mline = masked[line_start:line_end]
+        pos = line_end
+
+        if not pack_checked and min_fn_start is not None and line_start >= min_fn_start:
+            pack_checked = True
+            if pack_ambiguous or pack_depth != 0 or pack_direct:
+                raise ValueError(
+                    f"unbalanced or active #pragma pack before extracted function in {src_resolved.name}; "
+                    "refusing unsafe extraction"
+                )
+            if macro_stack_ambiguous or any(v > 0 for v in push_macro_depths.values()):
+                raise ValueError(
+                    f"unbalanced #pragma push_macro/pop_macro before extracted function in {src_resolved.name}; "
+                    "refusing unsafe extraction"
+                )
+
+        if _in_target_fn(line_start):
+            continue
+        stripped = mline.lstrip()
+        if not stripped:
+            continue
+
+        before_min_start = min_fn_start is None or line_start < min_fn_start
+        before_max_end = max_fn_end is None or line_start < max_fn_end
+        in_other_fn = _in_any_fn(line_start)
+
+        # Preprocessor directives
+        if stripped.startswith("#"):
+            # Handle backslash line continuation for `#define` / directives
+            full_line = line
+            full_mline = mline
+            while full_mline.rstrip("\r\n").endswith("\\") and pos < n:
+                nl2 = body.find("\n", pos)
+                le2 = n if nl2 < 0 else nl2 + 1
+                full_line += body[pos:le2]
+                full_mline += masked[pos:le2]
+                pos = le2
+
+            if before_max_end and re.search(r"\b_Pragma\s*\(", full_mline):
+                raise ValueError(
+                    f"_Pragma(...) directive appears before/between extracted functions in {src_resolved.name}; "
+                    "refusing unsafe extraction"
+                )
+
+            if re.match(r"^#\s*if(?:def|ndef)?\b", stripped):
+                cond_stack.append(True)
+                if before_min_start:
+                    cond_pack_stack.append([(pack_depth, pack_direct), [], False])
+                    cond_macro_stack.append([frozenset(push_macro_depths.items()), [], False])
+                if not in_other_fn:
+                    out_items.append(("pp_open", full_line.rstrip("\n") + "\n"))
+                continue
+            if re.match(r"^#\s*elif\b", stripped):
+                if before_min_start and cond_pack_stack:
+                    frame = cond_pack_stack[-1]
+                    frame[1].append((pack_depth, pack_direct))
+                    pack_depth, pack_direct = frame[0]
+                if before_min_start and cond_macro_stack:
+                    mframe = cond_macro_stack[-1]
+                    mframe[1].append(frozenset(push_macro_depths.items()))
+                    push_macro_depths = dict(mframe[0])
+                if not in_other_fn:
+                    out_items.append(("pp_mid", full_line.rstrip("\n") + "\n"))
+                continue
+            if re.match(r"^#\s*else\b", stripped):
+                if before_min_start and cond_pack_stack:
+                    frame = cond_pack_stack[-1]
+                    frame[1].append((pack_depth, pack_direct))
+                    frame[2] = True
+                    pack_depth, pack_direct = frame[0]
+                if before_min_start and cond_macro_stack:
+                    mframe = cond_macro_stack[-1]
+                    mframe[1].append(frozenset(push_macro_depths.items()))
+                    mframe[2] = True
+                    push_macro_depths = dict(mframe[0])
+                if not in_other_fn:
+                    out_items.append(("pp_mid", full_line.rstrip("\n") + "\n"))
+                continue
+            if re.match(r"^#\s*endif\b", stripped):
+                if cond_stack:
+                    cond_stack.pop()
+                    if before_min_start and cond_pack_stack:
+                        entry_st, ends, has_else = cond_pack_stack.pop()
+                        ends.append((pack_depth, pack_direct))
+                        if not has_else:
+                            ends.append(entry_st)
+                        if len(set(ends)) == 1:
+                            pack_depth, pack_direct = ends[0]
+                        else:
+                            pack_ambiguous = True
+                    if before_min_start and cond_macro_stack:
+                        entry_ms, m_ends, m_has_else = cond_macro_stack.pop()
+                        m_ends.append(frozenset(push_macro_depths.items()))
+                        if not m_has_else:
+                            m_ends.append(entry_ms)
+                        if len(set(m_ends)) == 1:
+                            push_macro_depths = dict(m_ends[0])
+                        else:
+                            macro_stack_ambiguous = True
+                    if not in_other_fn:
+                        out_items.append(("pp_close", full_line.rstrip("\n") + "\n"))
+                continue
+
+            if in_other_fn:
+                if before_max_end and re.match(r"^#\s*(?:define|undef|include|pragma)\b", stripped):
+                    raise ValueError(
+                        f"preprocessor directive inside non-target function body in {src_resolved.name}; "
+                        "refusing unsafe extraction"
+                    )
+                continue
+
+            if re.match(r"^#\s*include\b", stripped):
+                if not before_min_start:
+                    if before_max_end:
+                        raise ValueError(
+                            f"#include directive appears between extracted functions in {src_resolved.name}; "
+                            "refusing unsafe extraction"
+                        )
+                    continue
+                raw_stripped = full_line.lstrip()
+                inc_m = re.match(r'^#\s*include\s*([<"][^>"]+[>"])', raw_stripped)
+                if inc_m:
+                    inc_tok = inc_m.group(1)
+                    if not cond_stack and inc_tok in seen_top_includes:
+                        continue
+                    rewritten = _rewrite_quoted_include(full_line.rstrip("\n"), src_resolved, out_path)
+                    if rewritten is None:
+                        continue
+                    if not cond_stack:
+                        seen_top_includes.add(inc_tok)
+                    out_items.append(("decl", rewritten + "\n"))
+            elif re.match(r"^#\s*pragma\s+pack\b", stripped):
+                if not before_min_start:
+                    if before_max_end:
+                        raise ValueError(
+                            f"#pragma pack directive appears between extracted functions in {src_resolved.name}; "
+                            "refusing unsafe extraction"
+                        )
+                    continue
+                pm = re.match(r"^#\s*pragma\s+pack\s*\(([^)]*)\)", stripped)
+                if pm:
+                    p_args = pm.group(1).strip()
+                    if not p_args:
+                        pack_direct = False
+                    elif re.match(r"^push\b", p_args):
+                        pack_depth += 1
+                    elif re.match(r"^pop\b", p_args):
+                        if pack_depth <= 0:
+                            raise ValueError(
+                                f"unbalanced #pragma pack(pop) before extracted function in {src_resolved.name}; "
+                                "refusing unsafe extraction"
+                            )
+                        pack_depth -= 1
+                    elif re.match(r"^show\b", p_args):
+                        pass
+                    else:
+                        pack_direct = True
+                else:
+                    pack_ambiguous = True
+                out_items.append(("decl", full_line.rstrip("\n") + "\n"))
+            elif re.match(r"^#\s*pragma\s+(?:push_macro|pop_macro)\b", stripped):
+                if not before_min_start:
+                    if before_max_end:
+                        raise ValueError(
+                            f"#pragma push_macro/pop_macro directive appears between extracted functions in {src_resolved.name}; "
+                            "refusing unsafe extraction"
+                        )
+                    continue
+                raw_stripped = full_line.lstrip()
+                m_push = re.match(r'^#\s*pragma\s+push_macro\s*\(\s*"([^"]+)"\s*\)', raw_stripped)
+                m_pop = re.match(r'^#\s*pragma\s+pop_macro\s*\(\s*"([^"]+)"\s*\)', raw_stripped)
+                if m_push:
+                    mname = m_push.group(1)
+                    push_macro_depths[mname] = push_macro_depths.get(mname, 0) + 1
+                elif m_pop:
+                    mname = m_pop.group(1)
+                    cur_d = push_macro_depths.get(mname, 0)
+                    if cur_d <= 0:
+                        raise ValueError(
+                            f"unbalanced #pragma pop_macro({mname!r}) before extracted function in {src_resolved.name}; "
+                            "refusing unsafe extraction"
+                        )
+                    if cur_d == 1:
+                        push_macro_depths.pop(mname, None)
+                    else:
+                        push_macro_depths[mname] = cur_d - 1
+                else:
+                    macro_stack_ambiguous = True
+                out_items.append(("decl", full_line.rstrip("\n") + "\n"))
+            elif re.match(r"^#\s*define\b", stripped):
+                dm = re.match(r"^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
+                dname = dm.group(1) if dm else None
+                if not before_min_start:
+                    if before_max_end:
+                        raise ValueError(
+                            f"macro {dname!r} is defined/redefined between extracted functions in {src_resolved.name}; "
+                            "refusing unsafe extraction"
+                        )
+                    continue
+                if dname is not None:
+                    if dname in ftm_names and not cond_stack:
+                        continue
+                    if strip_pal and dname in _PAL_MACRO_NAMES:
+                        continue
+                out_items.append(("decl", full_line.rstrip("\n") + "\n"))
+            elif re.match(r"^#\s*undef\b", stripped):
+                um = re.match(r"^#\s*undef\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
+                uname = um.group(1) if um else None
+                if not before_min_start:
+                    if before_max_end:
+                        raise ValueError(
+                            f"macro {uname!r} is #undef'd between extracted functions in {src_resolved.name}; "
+                            "refusing unsafe extraction"
+                        )
+                    continue
+                if uname is not None and uname in _FTM_NAME_SET:
+                    raise ValueError(
+                        f"feature-test macro {uname!r} is #undef'd before extracted function in {src_resolved.name}; "
+                        "refusing unsafe extraction"
+                    )
+                if strip_pal and uname in _PAL_MACRO_NAMES:
+                    continue
+                out_items.append(("decl", full_line.rstrip("\n") + "\n"))
+            continue
+
+        if before_max_end and re.search(r"\b_Pragma\s*\(", mline):
+            raise ValueError(
+                f"_Pragma(...) appears before/between extracted functions in {src_resolved.name}; "
+                "refusing unsafe extraction"
+            )
+
+        if in_other_fn or not before_min_start:
+            continue
+
+        # Top-level (or conditional-wrapped) `typedef ...;` strictly before min_fn_start
+        if re.match(r"^typedef\b", stripped):
+            stmt_start = line_start
+            # Scan forward until matching top-level `;` (respecting `{ ... }` struct/enum typedefs).
+            brace_depth = 0
+            scan = line_start
+            semi_end = -1
+            while scan < n:
+                ch = masked[scan]
+                if ch == "{":
+                    brace_depth += 1
+                elif ch == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                elif ch == ";" and brace_depth == 0:
+                    semi_end = scan + 1
+                    break
+                scan += 1
+            if semi_end > stmt_start:
+                stmt_text = body[stmt_start:semi_end]
+                # Advance line cursor past the end of the typedef statement.
+                next_nl = body.find("\n", semi_end - 1)
+                pos = n if next_nl < 0 else next_nl + 1
+                out_items.append(("decl", stmt_text.rstrip() + "\n"))
+
+    if not pack_checked and (pack_ambiguous or pack_depth != 0 or pack_direct):
+        raise ValueError(
+            f"unbalanced or active #pragma pack before extracted function in {src_resolved.name}; "
+            "refusing unsafe extraction"
+        )
+    if not pack_checked and (macro_stack_ambiguous or any(v > 0 for v in push_macro_depths.values())):
+        raise ValueError(
+            f"unbalanced #pragma push_macro/pop_macro before extracted function in {src_resolved.name}; "
+            "refusing unsafe extraction"
+        )
+
+    # Prune empty `#if ... #else ... #endif` blocks that kept no decls.
+    kept: list[tuple[str, str]] = []
+    block_stack: list[tuple[int, bool]] = []  # (index in kept, has_decl)
+    for kind, text in out_items:
+        if kind == "pp_open":
+            block_stack.append((len(kept), False))
+            kept.append((kind, text))
+        elif kind == "pp_mid":
+            if block_stack:
+                kept.append((kind, text))
+        elif kind == "pp_close":
+            if block_stack:
+                start_i, has_decl = block_stack.pop()
+                if has_decl:
+                    kept.append((kind, text))
+                    if block_stack:
+                        ps, _ = block_stack[-1]
+                        block_stack[-1] = (ps, True)
+                else:
+                    del kept[start_i:]
+        else:
+            if block_stack:
+                ps, _ = block_stack[-1]
+                block_stack[-1] = (ps, True)
+            kept.append((kind, text))
+
+    # Drop any unmatched pp_open left over from truncated input.
+    while block_stack:
+        start_i, _ = block_stack.pop()
+        del kept[start_i:]
+
+    preamble = "".join(text for _, text in kept)
+    return ftm_block, (preamble + "\n" if preamble else "")
+
+
+def _find_clang_for_syntax_check() -> tuple[str, str | None] | None:
+    key = (
+        os.environ.get("PULSE_OPT_CLANG"),
+        os.environ.get("PULSE_OPT_SDKROOT"),
+        os.environ.get("PULSE_OPT_CPU"),
+    )
+    if key in _CLANG_CACHE:
+        return _CLANG_CACHE[key]
+    res: tuple[str, str | None] | None = None
+    try:
+        tc = load_toolchain()
+        res = (str(tc.clang), tc.sdk_path)
+    except Exception:
+        found = shutil.which("clang")
+        if found:
+            res = (found, None)
+    _CLANG_CACHE[key] = res
+    return res
+
+
+def _verify_extracted_header_syntax(
+    header_code: str,
+    src_resolved: Path,
+    fn_name: str,
+    out_path: Path | None,
+    *,
+    timeout: int = 10,
+) -> None:
+    """Validate extracted header with `clang -fsyntax-only`; raise `ValueError` on error."""
+    clang_info = _find_clang_for_syntax_check()
+    if clang_info is None:
+        raise ValueError(
+            f"clang is required to syntax-check extracted kernel header for {fn_name!r}, but no clang binary was found"
+        )
+    clang_bin, sdk_path = clang_info
+    inc_dirs: list[Path] = [src_resolved.parent]
+    if out_path is not None:
+        out_dir = out_path.resolve().parent
+        if out_dir not in inc_dirs:
+            inc_dirs.append(out_dir)
+    for rel in _detect_include_dirs(src_resolved.parent):
+        cand = (src_resolved.parent / rel).resolve()
+        if cand not in inc_dirs:
+            inc_dirs.append(cand)
+    if src_resolved.parent.parent != src_resolved.parent:
+        for rel in _detect_include_dirs(src_resolved.parent.parent):
+            cand = (src_resolved.parent.parent / rel).resolve()
+            if cand not in inc_dirs:
+                inc_dirs.append(cand)
+
+    with tempfile.TemporaryDirectory(prefix="popt-ext-chk-") as td:
+        probe_h = Path(td) / "extracted_kernel.h"
+        probe_h.write_text(header_code, encoding="utf-8")
+        cmd = [clang_bin]
+        if sdk_path:
+            cmd.extend(["-isysroot", sdk_path])
+        cmd.extend(["-x", "c", "-std=gnu11", "-Werror=macro-redefined", "-fsyntax-only", "-iquote", str(src_resolved.parent)])
+        for d in inc_dirs:
+            cmd.append(f"-I{d}")
+        cmd.append(str(probe_h))
+        res = _run_bounded(cmd, timeout=timeout)
+        if res.timed_out:
+            raise ValueError(f"extracted kernel header for {fn_name!r} timed out during clang -fsyntax-only check")
+        if res.returncode != 0:
+            err_lines = [ln.strip() for ln in (res.stderr or res.stdout).splitlines() if ln.strip()]
+            summary = "\n".join(err_lines[:10]) if err_lines else f"rc={res.returncode}"
+            raise ValueError(
+                f"extracted kernel header for {fn_name!r} failed syntax check (clang -fsyntax-only):\n{summary}"
+            )
 
 
 def _atomic_write_text(path: Path, content: str, *, force: bool = False) -> None:
@@ -191,8 +768,31 @@ def _atomic_write_text(path: Path, content: str, *, force: bool = False) -> None
 
 
 _INT_OFFSET_PARAM_RE = re.compile(
-    r"\b(?:size_t|ssize_t|ptrdiff_t|uint32_t|uint64_t|int32_t|int64_t|unsigned|int)\b"
+    r"\b(?:size_t|ssize_t|ptrdiff_t|uint32_t|uint64_t|int32_t|int64_t|unsigned|int|long)\b"
 )
+
+
+def _split_c_param_type(param: str) -> str:
+    """Extract the type portion of a C parameter declaration (stripping name and qualifiers)."""
+    p = param.strip()
+    if not p:
+        return ""
+    if "[" in p:
+        head = p.split("[", 1)[0].strip()
+        parts = head.split()
+        if len(parts) >= 2 and "*" not in parts[-1]:
+            head = " ".join(parts[:-1])
+        return head.strip()
+    if "*" in p:
+        before, after = p.rsplit("*", 1)
+        # Keep trailing pointer qualifiers if any, drop parameter name identifier.
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", after.strip()):
+            return f"{before.strip()} *"
+        return f"{before.strip()} * {after.strip()}".strip()
+    parts = p.split()
+    if len(parts) >= 2 and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", parts[-1]):
+        return " ".join(parts[:-1]).strip()
+    return p
 
 
 def extract_standalone_kernel(
@@ -255,60 +855,74 @@ def extract_standalone_kernel(
     helpers = [n for n in needed if n != fn_name]
     ordered_names = sorted(needed, key=lambda n: funcs[n]["start"])
 
+    target_name_set = set(needed)
+    ftm_block, preamble_block = _extract_c_preamble(
+        raw, src_resolved, out_path, strip_pal=strip_pal, target_names=target_name_set
+    )
+    typedef_map = _extract_simple_typedefs(raw)
+
     guard = f"POPT_EXTRACTED_{re.sub(r'[^A-Za-z0-9_]', '_', fn_name).upper()}_H"
-    chunks = [
-        f"/* Standalone kernel extracted by pulse-superopt from {src_resolved.name} (`{fn_name}`). */\n",
-        f"#ifndef {guard}\n#define {guard}\n\n",
-        "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n",
-    ]
+    fn_chunks: list[str] = []
     for name in ordered_names:
         fn_text = funcs[name]["text"]
         if strip_pal:
             fn_text = strip_pal_annotations(fn_text)
-        chunks.append(fn_text.rstrip() + "\n\n")
+        fn_chunks.append(fn_text.rstrip() + "\n\n")
 
     wrapper_fn: str | None = None
+    wrapper_chunk = ""
     if fixed_width is not None:
         target_info = funcs[fn_name]
-        param_parts = [p.strip() for p in target_info["params"].split(",") if p.strip() and p.strip() != "void"]
+        clean_params = strip_pal_annotations(target_info["params"]) if strip_pal else target_info["params"]
+        param_parts = [p.strip() for p in clean_params.split(",") if p.strip() and p.strip() != "void"]
 
         def _is_int_param(param: str) -> bool:
-            return "*" not in param and "[" not in param and bool(_INT_OFFSET_PARAM_RE.search(param))
+            if "*" in param or "[" in param:
+                return False
+            resolved = _resolve_typedef_type(_split_c_param_type(param), typedef_map)
+            return "*" not in resolved and "[" not in resolved and bool(_INT_OFFSET_PARAM_RE.search(resolved))
 
         def _is_byte_ptr_param(param: str) -> bool:
-            return ("*" in param or "[" in param) and bool(re.search(r"\b(?:uint8_t|unsigned\s+char|char)\b", param))
+            if "*" not in param and "[" not in param:
+                return False
+            raw_ty = _split_c_param_type(param)
+            if "*" not in raw_ty and "[" in param:
+                raw_ty = f"{raw_ty} *"
+            resolved = _resolve_typedef_type(raw_ty, typedef_map)
+            return bool(re.search(r"\b(?:uint8_t|int8_t|unsigned\s+char|signed\s+char|char)\b", resolved))
 
-        if len(param_parts) in (2, 3):
-            if not _is_byte_ptr_param(param_parts[0]) or not _is_int_param(param_parts[1]):
-                raise ValueError(
-                    f"--fixed-width requires `(const uint8_t *p, size_t len[, size_t start])`, "
-                    f"got ({param_parts[0]!r}, {param_parts[1]!r}, ...) in {fn_name!r}"
-                )
+        if len(param_parts) not in (2, 3):
+            raise ValueError(
+                f"--fixed-width requires a 2-parameter `(const uint8_t *p, size_t len)` or "
+                f"3-parameter `(const uint8_t *p, size_t len, size_t start)` function, "
+                f"but {fn_name!r} has {len(param_parts)} parameter(s)"
+            )
+        if not _is_byte_ptr_param(param_parts[0]) or not _is_int_param(param_parts[1]):
+            raise ValueError(
+                f"--fixed-width requires `(const uint8_t *p, size_t len[, size_t start])`, "
+                f"got ({param_parts[0]!r}, {param_parts[1]!r}, ...) in {fn_name!r}"
+            )
+        # Cast only when param0 is not already uint8_t* so plain uint8_t wrappers stay idiomatic.
+        ptr_arg = "p" if re.search(r"\buint8_t\b", param_parts[0]) else "(const void *)p"
         if len(param_parts) == 2:
             if start_arg is not None:
                 raise ValueError(f"--start-arg {start_arg} is only valid for 3-parameter `(ptr, len, start)` functions")
-            call_args = f"p, {fixed_width}U"
-        elif len(param_parts) == 3:
+            call_args = f"{ptr_arg}, {fixed_width}U"
+        else:
             p3 = param_parts[2]
             if not _is_int_param(p3):
                 raise ValueError(
                     f"--fixed-width 3-parameter form requires an integer start offset as 3rd parameter, "
                     f"got {p3!r} in {fn_name!r}"
                 )
-            call_args = f"p, {fixed_width}U, {eff_start}U"
-        else:
-            raise ValueError(
-                f"--fixed-width requires a 2-parameter `(const uint8_t *p, size_t len)` or "
-                f"3-parameter `(const uint8_t *p, size_t len, size_t start)` function, "
-                f"but {fn_name!r} has {len(param_parts)} parameter(s)"
-            )
+            call_args = f"{ptr_arg}, {fixed_width}U, {eff_start}U"
         wrapper_fn = f"{fn_name}_blk{fixed_width}"
         ret_hdr = target_info["ret_header"]
         if re.search(r"\bvoid\b", ret_hdr) and "*" not in ret_hdr:
             raise ValueError(f"--fixed-width cannot wrap void-returning function {fn_name!r}")
         is_bool = bool(re.search(r"\b(?:bool|_Bool)\b", ret_hdr))
         call_expr = f"{fn_name}({call_args}) ? 1U : 0U" if is_bool else f"(uint32_t){fn_name}({call_args})"
-        chunks.append(
+        wrapper_chunk = (
             "#if defined(__clang__) || defined(__GNUC__)\n"
             "__attribute__((always_inline, flatten))\n"
             "#endif\n"
@@ -317,8 +931,35 @@ def extract_standalone_kernel(
             "}\n\n"
         )
 
-    chunks.append(f"#endif /* {guard} */\n")
-    header_code = "".join(chunks)
+    def _assemble_header(preamble: str) -> str:
+        parts = [
+            f"/* Standalone kernel extracted by pulse-superopt from {src_resolved.name} (`{fn_name}`). */\n",
+            f"#ifndef {guard}\n#define {guard}\n\n",
+        ]
+        if ftm_block:
+            parts.append(ftm_block + "\n")
+        parts.append("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n")
+        if preamble:
+            parts.append(preamble)
+        parts.extend(fn_chunks)
+        if wrapper_chunk:
+            parts.append(wrapper_chunk)
+        parts.append(f"#endif /* {guard} */\n")
+        return "".join(parts)
+
+    header_code = _assemble_header(preamble_block)
+    # Keep relative `#include "..."` anchored to src_resolved.parent during syntax check
+    # so validation succeeds even before out_path.parent exists.
+    if out_path is not None:
+        _, verify_preamble = _extract_c_preamble(
+            raw, src_resolved, None, strip_pal=strip_pal, target_names=target_name_set
+        )
+        verify_header_code = _assemble_header(verify_preamble)
+    else:
+        verify_header_code = header_code
+
+    # Fail closed before writing if the extracted header does not compile cleanly.
+    _verify_extracted_header_syntax(verify_header_code, src_resolved, fn_name, out_path)
 
     if out_path is not None:
         _atomic_write_text(out_path, header_code, force=force)
@@ -600,7 +1241,7 @@ def _prove_best_backend_candidate(
             str(b_dir),
             "--force",
         ]
-        p_res = subprocess.run(p_cmd, capture_output=True, text=True, check=False)
+        p_res = subprocess.run(p_cmd, capture_output=True, text=True, check=False, env=prove_subprocess_env())
         combined = (p_res.stdout + "\n" + p_res.stderr).strip()
         if p_res.returncode != 0 and (
             "'poison' operands are not supported" in combined or "'undef' operands are not supported" in combined
@@ -617,7 +1258,7 @@ def _prove_best_backend_candidate(
                     extra_flags=["-fno-vectorize", "-fno-slp-vectorize"],
                 )
             p_cmd[p_cmd.index("--a") + 1] = str(lhs_novec.ll_path)
-            p_res = subprocess.run(p_cmd, capture_output=True, text=True, check=False)
+            p_res = subprocess.run(p_cmd, capture_output=True, text=True, check=False, env=prove_subprocess_env())
             combined = (p_res.stdout + "\n" + p_res.stderr).strip()
             if p_res.returncode != 0 and (
                 "'poison' operands are not supported" in combined or "'undef' operands are not supported" in combined
@@ -629,7 +1270,7 @@ def _prove_best_backend_candidate(
                     )
                 if lhs_clean_ll is not None:
                     p_cmd[p_cmd.index("--a") + 1] = str(lhs_clean_ll)
-                    p_res = subprocess.run(p_cmd, capture_output=True, text=True, check=False)
+                    p_res = subprocess.run(p_cmd, capture_output=True, text=True, check=False, env=prove_subprocess_env())
                     combined = (p_res.stdout + "\n" + p_res.stderr).strip()
         if p_res.returncode != 0 or "verdict: Equal (checked)" not in combined:
             tail = combined.splitlines()[-1] if combined.splitlines() else f"rc={p_res.returncode}"
@@ -827,7 +1468,7 @@ def emit_multibackend_kernel(
             str(sc_bdir),
             "--force",
         ]
-        sp_res = subprocess.run(sc_p_cmd, capture_output=True, text=True, check=False)
+        sp_res = subprocess.run(sc_p_cmd, capture_output=True, text=True, check=False, env=prove_subprocess_env())
         sp_combined = ((sp_res.stdout or "") + "\n" + (sp_res.stderr or "")).strip()
         if sp_res.returncode != 0 and (
             "'undef' operands are not supported" in sp_combined or "'poison' operands are not supported" in sp_combined
@@ -837,7 +1478,7 @@ def emit_multibackend_kernel(
             )
             if sc_clean_ll is not None:
                 sc_p_cmd[sc_p_cmd.index("--a") + 1] = str(sc_clean_ll)
-                sp_res = subprocess.run(sc_p_cmd, capture_output=True, text=True, check=False)
+                sp_res = subprocess.run(sc_p_cmd, capture_output=True, text=True, check=False, env=prove_subprocess_env())
                 sp_combined = ((sp_res.stdout or "") + "\n" + (sp_res.stderr or "")).strip()
         if sp_res.returncode != 0 or "verdict: Equal (checked)" not in sp_res.stdout:
             detail = sp_combined.splitlines()

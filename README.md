@@ -185,7 +185,7 @@ Environment overrides when using custom local toolchains:
 
 Depending on which subcommands you use:
 - **`clang` / `llvm-objdump`** (LLVM 22 recommended) — IR lowering and machine-code inspection
-- **[PulseEquiv](https://github.com/t-k/pulse-equiv)** (`PULSE_EQUIV_ROOT=/path/to/pulse-equiv`) + **CaDiCaL** — F\*-extracted LRAT equivalence & Span induction proofs (`suggest`, `suggest-span`, `build`, `egraph`, `cegis`)
+- **[PulseEquiv](https://github.com/t-k/pulse-equiv)** (`PULSE_EQUIV_ROOT=/path/to/pulse-equiv`) + **CaDiCaL** (3.1.0 recommended; CaDiCaL `< 2.0` such as Ubuntu 24.04 apt `1.7.3` is automatically wrapped with `--no-binary` ASCII LRAT, and `pulse-opt doctor` runs a live prove+replay self-check) — F\*-extracted LRAT equivalence & Span induction proofs (`suggest`, `suggest-span`, `build`, `egraph`, `cegis`)
 - **Z3** — R1 directional refinement miter (`refine`) and CEGIS formal counterexample extraction
 
 ---
@@ -214,8 +214,9 @@ pulse-opt suggest-span my_loops.h --fn scalar_is_pure_ascii --out build/out_span
 pulse-opt replay-span --bundle build/out_span/span_bundle_00_swar_msb__any_swar
 
 # 6. Drop-in verified build wrapper (budget, profile, persistent ProofCache, --cached-only)
+# Note: default TU Translation Validation requires `-fno-strict-aliasing` (no `!tbaa` metadata)
 pulse-opt build --budget 10s --profile perf.txt --cpu znver5 --objective size -- \
-  clang -O3 -march=znver5 app.c -o app
+  clang -O3 -fno-strict-aliasing -march=znver5 app.c -o app
 ```
 
 Specialized & experimental subcommands (`supercode`, `k2-*`, `cegis`, `egraph`, `suggest-span-index`, `suggest-span-transform`, `suggest-span-count`, `verify-crc32c-3way`, `verify-dot-sdot`, etc.) are grouped under `pulse-opt experimental <subcmd>` (run `pulse-opt experimental --help` for the full list; top-level aliases remain deprecated in v2.6.0).
@@ -291,7 +292,7 @@ PULSE_OPT_MANIFEST=build/manifest.json PULSE_OPT_STRICT=1 PULSE_OPT_ALLOW_WINDOW
 cargo pulse-opt scan --top 10
 ```
 
-> Note: `pulse-opt build` runs post-patch Translation Validation (`--validate-tu`) **by default** (pass `--no-validate-tu` only to opt out explicitly) and automatically reverts any TU to the original source if pre-compilation fails under the user's flags.
+> Note: `pulse-opt build` runs post-patch Translation Validation (`--validate-tu`) **by default** (pass `--no-validate-tu` only to opt out explicitly; `--cached-only` always requires a matching persisted TV pass record), skips C++ TUs/drivers fail-closed (`extract-kernel` / `suggest` / `build` operate on C kernels; use `experimental suggest-rust` for Rust), and automatically reverts any TU to the original source if pre-compilation fails under the user's flags.
 
 > **Trust boundary for `pulse-opt cegis --generator`**: The `--generator` executable is a **trusted local adapter** running with the caller's OS privileges. Its emitted candidate expression (`rhs_expr`) is **untrusted**: it is parsed into a pure bitvector AST under total masked-shift semantics, filtered concretely, and gated by F\*-extracted LRAT proof + solver-free replay in an isolated staging directory before publishing.
 
@@ -310,7 +311,7 @@ pulse-opt suggest my_kernels.h --fn my_scalar_scan \
 
 ```sh
 make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make test    # doctor + PICT (13 models) + TLA+ TLC + all 32 test suites
+make test    # doctor + PICT (14 models) + TLA+ TLC (positive + 4 negative cfgs) + all 36 test suites
 make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
 

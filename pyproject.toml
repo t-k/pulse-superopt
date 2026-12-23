@@ -1,14 +1,13 @@
 [build-system]
-requires = ["setuptools>=69.0"]
+requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulse-superopt"
-version = "2.6.0"
+version = "2.7.0"
 description = "Formally verified targeted superoptimizer with F* LRAT proofs, solver-free CI replay, and hardware-confirmed benchmarking"
 readme = "README.md"
-license = "Apache-2.0"
-license-files = ["LICENSE"]
+license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 authors = [
   { name = "Tatsuo Kaniwa" },

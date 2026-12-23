@@ -91,6 +91,20 @@ def maintain_cache(
     cache = ProofCache(cache_dir)
     compdb_files: set[str] | None = _load_compdb_files(compdb_path) if compdb_path is not None else None
 
+    if not cache.root.exists() or (not cache.index_path.exists() and not cache.index_path.is_symlink()):
+        return {
+            "schema": MAINTAIN_SCHEMA,
+            "cache_dir": str(cache.root),
+            "cpu": tc.cpu,
+            "arch": tc.arch,
+            "compdb_files_count": len(compdb_files) if compdb_files is not None else None,
+            "apply_reprove": apply_reprove,
+            "prune_retired": prune_retired,
+            "total_entries": 0,
+            "summary": {"KEEP": 0, "REPROVE": 0, "RETIRE": 0, "RESEARCH": 0, "INVALID": 0},
+            "entries": [],
+        }
+
     # Read snapshot under shared lock
     fd = _open_nofollow(cache.lock_path, os.O_CREAT | os.O_RDWR)
     with os.fdopen(fd, "r+", encoding="utf-8") as lf:

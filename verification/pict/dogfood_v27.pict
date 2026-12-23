@@ -1,0 +1,9 @@
+# PICT model for v2.7.0 OSS Dogfooding regression & soundness matrix
+LangMode:       c, cpp_driver, cpp_x_flag
+BuildMode:      normal, cached_only
+TVState:        verified, rejected, missing, flag_drift
+CadicalVersion: v1_7_3, v3_1_0
+ScanPattern:    posix_macro, typedef_ptr, cpp_method, rust_chars, include_only
+
+# C++ mode is always skipped before TV
+IF [LangMode] <> "c" THEN [TVState] = "missing";

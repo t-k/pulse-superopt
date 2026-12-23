@@ -32,27 +32,148 @@ _FLAGS_WITH_ARG = frozenset({
 # Flags that should NOT be forwarded when emitting LLVM IR (`-S -emit-llvm`)
 _DROP_FOR_IR = frozenset({"-c", "-S", "-E", "-M", "-MM", "-MD", "-MMD", "-MP", "-fsyntax-only", "-emit-llvm"})
 
+# Compiler launcher wrappers that precede the actual driver executable
+_COMPILER_WRAPPERS = frozenset({"ccache", "sccache", "distcc", "icecc"})
+_ENV_FLAGS_WITH_ARG = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P", "--argv0"})
+
+# Source/object extensions stripped when normalizing a command to a single C TU
+_NON_C_SOURCE_EXTS_LOW = frozenset({
+    ".cpp", ".cc", ".cxx", ".c++", ".cp", ".hpp", ".hh", ".hxx",
+    ".mm", ".m", ".i", ".ii", ".mi", ".mii", ".s", ".asm", ".sx",
+    ".f", ".f90", ".f95", ".for", ".cu", ".cl",
+})
+_OBJECT_OR_LIB_EXTS_LOW = frozenset({".o", ".obj", ".a", ".lib", ".so", ".dylib", ".dll"})
+
+
+def _detect_unsafe_wrapper(compiler_cmd: list[str]) -> str | None:
+    """Return a fail-closed skip reason when `compiler_cmd` uses `env` or a launcher wrapper with flags."""
+    if not compiler_cmd:
+        return None
+    i = 0
+    while i < len(compiler_cmd):
+        name = Path(compiler_cmd[i]).name.lower()
+        if name == "env":
+            return "env_wrapper_not_supported"
+        if name in _COMPILER_WRAPPERS:
+            if i + 1 < len(compiler_cmd) and compiler_cmd[i + 1].startswith("-"):
+                return f"wrapper_with_flags_not_supported:{name}"
+            i += 1
+            continue
+        break
+    return None
+
+
+def _compiler_driver_index(compiler_cmd: list[str]) -> int:
+    """Return index of the actual compiler driver inside `compiler_cmd`, skipping launcher wrappers."""
+    i = 0
+    while i < len(compiler_cmd):
+        name = Path(compiler_cmd[i]).name.lower()
+        if name in _COMPILER_WRAPPERS and i + 1 < len(compiler_cmd):
+            i += 1
+            continue
+        if name == "env" and i + 1 < len(compiler_cmd):
+            i += 1
+            while i < len(compiler_cmd):
+                tok = compiler_cmd[i]
+                if tok == "--":
+                    i += 1
+                    continue
+                if tok in _ENV_FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
+                    i += 2
+                    continue
+                if tok.startswith("-") or "=" in tok:
+                    i += 1
+                    continue
+                break
+            continue
+        if name == "zig" and i + 1 < len(compiler_cmd) and compiler_cmd[i + 1].lower() in ("c++", "cc"):
+            return i + 1
+        return i
+    return 0
+
+
+def _is_cpp_std_flag(tok: str) -> bool:
+    """Return True for `-std=c++*` or `-std=gnu++*` flags."""
+    return tok.startswith("-std=") and tok[5:].lower().startswith(("c++", "gnu++"))
+
+
+def _is_source_input_token(tok: str, norm_srcs: set[Path] | None = None) -> bool:
+    """Return True when a non-flag argv token is a C/C++/asm/other source input."""
+    p = Path(tok)
+    if p.suffix in (".c", ".C", ".S"):
+        return True
+    if p.suffix.lower() in _NON_C_SOURCE_EXTS_LOW:
+        return True
+    if norm_srcs and p.exists():
+        try:
+            if p.resolve() in norm_srcs:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def normalize_single_c_compiler_cmd(compiler_cmd: list[str], source_paths: set[Path] | None = None) -> list[str]:
+    """Normalize a compiler invocation for validating/precompiling a single C translation unit.
+
+    Removes language-override flags (`-x <lang>` / `-x<lang>`), C++ standard flags
+    (`-std=c++*` / `-std=gnu++*`), and source input filenames (`.c`, `.cpp`, `.cc`, `.cxx`,
+    `.C`, etc.) while preserving driver prefixes (`ccache clang`, etc.) and compilation flags.
+    """
+    if not compiler_cmd:
+        return []
+    driver_idx = _compiler_driver_index(compiler_cmd)
+    out = list(compiler_cmd[: driver_idx + 1])
+    norm_srcs = {p.resolve() for p in (source_paths or set())}
+    i = driver_idx + 1
+    while i < len(compiler_cmd):
+        tok = compiler_cmd[i]
+        if tok == "-x" and i + 1 < len(compiler_cmd):
+            i += 2
+            continue
+        if tok.startswith("-x") and len(tok) > 2:
+            i += 1
+            continue
+        if _is_cpp_std_flag(tok):
+            i += 1
+            continue
+        if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
+            out.extend([tok, compiler_cmd[i + 1]])
+            i += 2
+            continue
+        if not tok.startswith("-") and _is_source_input_token(tok, norm_srcs):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
 
 def extract_ir_build_flags(compiler_cmd: list[str], source_paths: set[Path] | None = None) -> list[str]:
     """Extract normalized compilation flags from a user compiler command for IR emission.
 
     Preserves optimization flags (`-O*`), preprocessor defines/includes (`-D`, `-U`, `-I`, `-iquote`,
-    `-isystem`, `-include`), language/semantic flags (`-std=*`, `-funsigned-char`, `-fwrapv`, etc.),
-    and target/arch flags (`-m*`, `-target`, `-isysroot`), while stripping `-c`, `-o <file>`,
-    dependency-generation flags (`-MF`/`-MT`/`-MQ`), and input source filenames.
+    `-isystem`, `-idirafter`, `-include`, `-imacros`), language/semantic flags (`-std=c*`,
+    `-funsigned-char`, `-fwrapv`, etc.), and target/arch flags (`-m*`, `-target`, `-isysroot`),
+    while stripping `-c`, `-o <file>`, `-x <lang>`, `-std=c++*`/`-std=gnu++*`,
+    dependency-generation flags (`-MF`/`-MT`/`-MQ`), and input source/object filenames.
     """
     flags: list[str] = []
     norm_srcs = {p.resolve() for p in (source_paths or set())}
-    i = 1
+    driver_idx = _compiler_driver_index(compiler_cmd) if compiler_cmd else 0
+    i = driver_idx + 1
     while i < len(compiler_cmd):
         tok = compiler_cmd[i]
         if tok in _DROP_FOR_IR:
             i += 1
             continue
-        if tok in ("-o", "-MF", "-MT", "-MQ") and i + 1 < len(compiler_cmd):
+        if tok in ("-o", "-MF", "-MT", "-MQ", "-x") and i + 1 < len(compiler_cmd):
             i += 2
             continue
-        if tok.startswith(("-o", "-MF", "-MT", "-MQ")) and len(tok) > 2:
+        if tok.startswith(("-o", "-MF", "-MT", "-MQ", "-x")) and len(tok) > 2:
+            i += 1
+            continue
+        if _is_cpp_std_flag(tok):
             i += 1
             continue
         if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
@@ -61,10 +182,7 @@ def extract_ir_build_flags(compiler_cmd: list[str], source_paths: set[Path] | No
             continue
         if not tok.startswith("-"):
             p = Path(tok)
-            if p.suffix in (".c", ".i", ".o", ".a", ".so", ".dylib"):
-                i += 1
-                continue
-            if norm_srcs and p.exists() and p.resolve() in norm_srcs:
+            if p.suffix.lower() in _OBJECT_OR_LIB_EXTS_LOW or _is_source_input_token(tok, norm_srcs):
                 i += 1
                 continue
         if tok.startswith("-l") or tok.startswith("-L") or tok.startswith("-Wl,"):
@@ -270,7 +388,8 @@ def validate_tu_patch(
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
 
-    ir_flags = extract_ir_build_flags(compiler_cmd, {orig_src, patched_src})
+    norm_cmd = normalize_single_c_compiler_cmd(compiler_cmd, {orig_src, patched_src})
+    ir_flags = extract_ir_build_flags(norm_cmd, {orig_src, patched_src})
     flags_sha = hashlib.sha256("\0".join(ir_flags).encode("utf-8")).hexdigest()
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
 

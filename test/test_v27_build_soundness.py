@@ -1,0 +1,1690 @@
+#!/usr/bin/env python3
+"""Regression tests for v2.7 build soundness & UX fixes.
+
+Covers:
+- P0-1: C++ mode detection (clang++, g++, -x c++, .cpp) skips C kernel optimization fail-closed
+  so `sizeof('a')` diffs never miscompile under normal or `--cached-only` builds.
+- P0-1: TU Translation Validation (TV) pass/fail record bound to
+  (orig_tu_sha256, patched_tu_sha256, compiler_flags_hash, checker_digest);
+  `--cached-only` rejects missing/rejected/flag-drifted TV records fail-closed.
+- P1-4: `BuildDecision.reason` surfaces `!tbaa` / `-fno-strict-aliasing` hints in JSON & stdout.
+- P1-5: Truth-table probe dead-strips unrelated extern TU references (and reports
+  `probe_link_failed` rather than silently collapsing to `no_winner` when linking fails).
+- P1-6: Suppresses `PROVED` `assumption_notice` when 0 patches are applied, reports
+  `target_fn_not_found`, and avoids creating empty `.pulse-opt-cache/` directories.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parent.parent
+BIN = REPO / "bin" / "pulse-opt"
+
+sys.path.insert(0, str(REPO))
+from pulse_opt.build_driver import (  # noqa: E402
+    ProofCache,
+    _clang_fingerprint_bytes,
+    _has_c_function_definition,
+    _is_cpp_compiler_cmd,
+    _is_cpp_compiler_driver,
+    _parse_compiler_argv_ex,
+    _toolchain_fingerprint,
+    _tv_compiler_flags_hash,
+    _tv_preprocessed_sha256,
+    discover_ptr16_functions,
+    format_build_summary,
+    run_build_driver,
+)
+from pulse_opt.maintain import maintain_cache  # noqa: E402
+from pulse_opt.toolchain import load_toolchain  # noqa: E402
+from pulse_opt.tv_validate import _compiler_driver_index, normalize_single_c_compiler_cmd  # noqa: E402
+
+DIFF_C = """\
+#include <stdint.h>
+#include <stdio.h>
+
+static uint32_t scan16(const uint8_t *p) {
+  const uint8_t target = (uint8_t)(sizeof('a') == 1 ? '<' : '>');
+  for (int i = 0; i < 16; i++) {
+    if (p[i] == target) return 1U;
+  }
+  return 0U;
+}
+
+int main(void) {
+  uint8_t lt[16] = {'<','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a'};
+  uint8_t gt[16] = {'>','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a'};
+  printf("lt=%u gt=%u\\n", scan16(lt), scan16(gt));
+  return 0;
+}
+"""
+
+PURE_ASCII_C = """\
+#include <stdint.h>
+#include <stdio.h>
+
+static uint32_t scan_ascii16(const uint8_t *p) {
+  for (int i = 0; i < 16; i++) {
+    if (p[i] >= 0x80U) return 1U;
+  }
+  return 0U;
+}
+
+int main(void) {
+  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};
+  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};
+  printf("%u %u\\n", scan_ascii16(clean), scan_ascii16(dirty));
+  return 0;
+}
+"""
+
+EXTERN_REF_TU_C = """\
+#include <stdint.h>
+#include <stdio.h>
+
+extern int other_tu_helper(int x);
+
+int call_external_tu(int x) {
+  return other_tu_helper(x);
+}
+
+static uint32_t scan_ascii_ext16(const uint8_t *p) {
+  for (int i = 0; i < 16; i++) {
+    if (p[i] >= 0x80U) return 1U;
+  }
+  return 0U;
+}
+
+int main(void) {
+  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};
+  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};
+  printf("ok=%u/%u ext=%d\\n", scan_ascii_ext16(clean), scan_ascii_ext16(dirty), call_external_tu(41));
+  return 0;
+}
+"""
+
+OTHER_TU_C = """\
+int other_tu_helper(int x) { return x + 1; }
+"""
+
+SAMPLE_CPP = """\
+#include <cstdio>
+int main() {
+  std::puts("CPP_OK");
+  return 0;
+}
+"""
+
+
+def _clangxx_for(tc) -> str:
+    cand = tc.clang.parent / "clang++"
+    if cand.is_file():
+        return str(cand)
+    return "clang++"
+
+
+def test_unit_lang_and_cache(tmp: Path) -> None:
+    assert _is_cpp_compiler_driver("clang++")
+    assert _is_cpp_compiler_driver("/usr/bin/g++-13")
+    assert _is_cpp_compiler_driver("aarch64-linux-gnu-c++")
+    assert not _is_cpp_compiler_driver("clang")
+    assert not _is_cpp_compiler_driver("/usr/bin/gcc")
+
+    c_file = tmp / "unit_a.c"
+    cpp_file = tmp / "unit_b.cpp"
+    c_file.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+    cpp_file.write_text("int g() { return 0; }\n", encoding="utf-8")
+
+    p1 = _parse_compiler_argv_ex(["clang++", "-O3", "-x", "c++", str(c_file)])
+    assert not p1.c_indices and len(p1.skipped_cpp_inputs) == 1
+
+    p2 = _parse_compiler_argv_ex(["clang++", "-O3", str(c_file)])
+    assert not p2.c_indices and len(p2.skipped_cpp_inputs) == 1
+
+    p3 = _parse_compiler_argv_ex(["clang", "-O3", "-xc++", str(c_file)])
+    assert not p3.c_indices and len(p3.skipped_cpp_inputs) == 1
+
+    # Mixed -x c followed by -x c++ must NOT leak -x c++ into pp_flags
+    p4 = _parse_compiler_argv_ex(["clang", "-O3", "-x", "c", str(c_file), "-x", "c++", str(cpp_file)])
+    assert len(p4.c_indices) == 1 and len(p4.skipped_cpp_inputs) == 1
+    assert "-x" not in p4.pp_flags and "c++" not in p4.pp_flags
+
+    # Lazy ProofCache does not create directory on lookup
+    lazy_dir = tmp / "lazy_cache_never_created"
+    cache = ProofCache(lazy_dir)
+    assert cache.lookup("0" * 24) is None
+    assert cache.lookup_tv_record("0" * 32) is None
+    assert not lazy_dir.exists()
+
+    # Wrapper-prefixed C++ drivers and --driver-mode=g++
+    assert _is_cpp_compiler_cmd(["ccache", "clang++", str(c_file)])
+    assert _is_cpp_compiler_cmd(["sccache", "/usr/bin/g++-13", str(c_file)])
+    assert _is_cpp_compiler_cmd(["clang", str(c_file), "--driver-mode=g++"])
+    assert not _is_cpp_compiler_cmd(["ccache", "clang", str(c_file)])
+
+    p_wrap = _parse_compiler_argv_ex(["ccache", "clang++", "-O3", str(c_file)])
+    assert not p_wrap.c_indices and len(p_wrap.skipped_cpp_inputs) == 1 and p_wrap.driver_idx == 1
+    p_dmode = _parse_compiler_argv_ex(["clang", str(c_file), "--driver-mode=g++", "-O3"])
+    assert not p_dmode.c_indices and len(p_dmode.skipped_cpp_inputs) == 1 and p_dmode.is_cpp_driver
+
+    # Response file (@file) detection
+    p_rsp = _parse_compiler_argv_ex(["clang", "-O3", "@compile.rsp", str(c_file)])
+    assert p_rsp.has_response_file
+
+    # -imacros forwarded in pp_flags; -std=c++20 dropped from C pp_flags
+    p_im = _parse_compiler_argv_ex([
+        "clang", "-O3", "-imacros", str(tmp / "m.h"),
+        "-x", "c", str(c_file),
+        "-x", "c++", "-std=c++20", str(cpp_file),
+    ])
+    assert "-imacros" in p_im.pp_flags and str(tmp / "m.h") in p_im.pp_flags
+    assert "-std=c++20" not in p_im.pp_flags
+    assert p_im.total_source_inputs == 2 and len(p_im.c_indices) == 1 and len(p_im.skipped_cpp_inputs) == 1
+
+    # Single-C normalizer strips -x <lang>, -std=c++*, and all source inputs
+    norm = normalize_single_c_compiler_cmd([
+        "ccache", "clang", "-O3", "-fno-strict-aliasing",
+        "-x", "c", str(c_file),
+        "-x", "c++", "-std=c++20", str(cpp_file),
+        "-o", str(tmp / "app"),
+    ])
+    assert norm[:2] == ["ccache", "clang"]
+    assert "-O3" in norm and "-fno-strict-aliasing" in norm
+    assert "-x" not in norm and "c++" not in norm and "-std=c++20" not in norm
+    assert str(c_file) not in norm and str(cpp_file) not in norm
+
+    # _has_c_function_definition rejects control-flow calls & accepts attributed definitions
+    assert not _has_c_function_definition("if (my_fn(p)) { return 1; }\n", "my_fn")
+    assert not _has_c_function_definition("while (my_fn(p)) { step(); }\n", "my_fn")
+    assert not _has_c_function_definition("for (int i = 0; my_fn(p); i++) { }\n", "my_fn")
+    assert not _has_c_function_definition("switch (my_fn(p)) { case 1: break; }\n", "my_fn")
+    assert not _has_c_function_definition("void f(const uint8_t *p) { if (my_fn(p)) { x(); } }\n", "my_fn")
+    assert _has_c_function_definition("static uint32_t my_fn(const uint8_t *p) { return p[0]; }\n", "my_fn")
+    assert _has_c_function_definition("__attribute__((noinline)) static int my_fn(const uint8_t *p) { return p[0]; }\n", "my_fn")
+    assert _has_c_function_definition("static uint32_t __attribute__((unused)) my_fn(const uint8_t *p) __attribute__((hot)) { return p[0]; }\n", "my_fn")
+    assert _has_c_function_definition("const uint8_t *my_fn(const uint8_t *p) { return p; }\n", "my_fn")
+
+    # TV cache key sensitivity across all 10 bound fields
+    def _mk_tv(**ov: Any) -> str:
+        kw: dict[str, Any] = dict(
+            orig_tu_sha256="a" * 64,
+            orig_pp_sha256="b" * 64,
+            patched_tu_sha256="c" * 64,
+            patched_pp_sha256="f" * 64,
+            compiler_flags_hash="d" * 64,
+            checker_digest="e" * 16,
+            fp_mode="window",
+            evidence="user-asserted",
+            width_bytes=16,
+            tv_targets=["scan16"],
+        )
+        kw.update(ov)
+        return ProofCache.make_tv_key(**kw)
+
+    k_base = _mk_tv()
+    assert k_base == _mk_tv(tv_targets=["scan16", "scan16"])
+    for field, alt in [
+        ("orig_tu_sha256", "1" * 64),
+        ("orig_pp_sha256", "2" * 64),
+        ("patched_tu_sha256", "3" * 64),
+        ("patched_pp_sha256", "7" * 64),
+        ("compiler_flags_hash", "4" * 64),
+        ("checker_digest", "5" * 16),
+        ("fp_mode", "lhs-implied"),
+        ("evidence", "lhs-implied"),
+        ("width_bytes", 32),
+        ("tv_targets", ["scan16", "other_fn"]),
+    ]:
+        assert _mk_tv(**{field: alt}) != k_base, f"TV key must bind {field}"
+
+    summary = format_build_summary(
+        {
+            "cpu": "apple-m5",
+            "evidence": "user-asserted",
+            "budget_sec": 5.0,
+            "cached_only": False,
+            "compiler_rc": 0,
+            "elapsed_sec": 0.1,
+            "assumption_notice": None,
+            "skipped_cpp_inputs": [str(cpp_file)],
+            "decisions": [
+                {
+                    "fn_name": "scan16",
+                    "status": "tv_rejected",
+                    "candidate": "neon",
+                    "insn_delta": -5,
+                    "bytes_delta": -20,
+                    "reason": "scan16: !tbaa metadata is not modelled (compile with -fno-strict-aliasing)",
+                }
+            ],
+        }
+    )
+    assert "PROVED" not in summary
+    assert "skipped_cpp" in summary
+    assert "!tbaa" in summary and "-fno-strict-aliasing" in summary
+    print("OK   unit/lang_cache   : C++ detection, mixed -x isolation, lazy ProofCache, summary format verified")
+
+
+def test_p0_cpp_diff_c(tc, tmp: Path) -> None:
+    clangxx = _clangxx_for(tc)
+    diff_c = tmp / "diff.c"
+    diff_c.write_text(DIFF_C, encoding="utf-8")
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    cache_d = tmp / "cache_diff_cpp"
+
+    # 1. Explicit `clang++ -O3 -x c++ diff.c` normal -> --cached-only
+    a1 = tmp / "a1"
+    r1 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "20s", "--evidence", "user-asserted",
+            "--target-fn", "scan16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            clangxx, *sdk, "-O3", "-x", "c++", str(diff_c), "-o", str(a1),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d1 = json.loads(r1.stdout)
+    assert d1["compiler_rc"] == 0 and d1["assumption_notice"].startswith("NOT APPLIED") and "PROVED" not in d1["assumption_notice"]
+    assert d1["decisions"][0]["status"] == "skipped_cpp", d1
+    assert not cache_d.exists(), f"cache dir must not be created for C++ TU: {cache_d}"
+    assert subprocess.check_output([str(a1)], text=True).strip() == "lt=1 gt=0"
+
+    a2 = tmp / "a2"
+    env_nosolver = {
+        **os.environ,
+        "PATH": "/usr/bin:/bin",
+        "PULSE_OPT_CLANG": str(tc.clang),
+        "PULSE_OPT_OBJDUMP": str(tc.objdump),
+    }
+    r2 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            clangxx, *sdk, "-O3", "-x", "c++", str(diff_c), "-o", str(a2),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d2 = json.loads(r2.stdout)
+    assert d2["compiler_rc"] == 0 and d2["assumption_notice"].startswith("NOT APPLIED") and "PROVED" not in d2["assumption_notice"]
+    assert d2["decisions"][0]["status"] == "skipped_cpp", d2
+    assert not cache_d.exists()
+    assert subprocess.check_output([str(a2)], text=True).strip() == "lt=1 gt=0"
+
+    # 2. Implicit C++ mode via `clang++ -O3 diff.c` (without -x c++)
+    a3 = tmp / "a3"
+    r3 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "20s", "--evidence", "user-asserted",
+            "--target-fn", "scan16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            clangxx, *sdk, "-O3", str(diff_c), "-o", str(a3),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d3 = json.loads(r3.stdout)
+    assert d3["compiler_rc"] == 0 and d3["decisions"][0]["status"] == "skipped_cpp", d3
+    assert not cache_d.exists()
+    assert subprocess.check_output([str(a3)], text=True).strip() == "lt=1 gt=0"
+    print("OK   p0/cpp_diff_c     : clang++ / -x c++ diff.c skipped fail-closed, output lt=1 gt=0, no cache dir")
+
+
+def test_p0_tv_record_gate_and_tbaa_reason(tc, tmp: Path) -> None:
+    pure_c = tmp / "pure_ascii.c"
+    pure_c.write_text(PURE_ASCII_C, encoding="utf-8")
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    cache_d = tmp / "cache_pure"
+    env_nosolver = {
+        **os.environ,
+        "PATH": "/usr/bin:/bin",
+        "PULSE_OPT_CLANG": str(tc.clang),
+        "PULSE_OPT_OBJDUMP": str(tc.objdump),
+    }
+
+    # 1. Pure C with `-O3` (no `-fno-strict-aliasing`): TV MUST reject with `!tbaa` reason in stdout & JSON
+    p1 = tmp / "pure_o3"
+    r1 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "20s", "--evidence", "user-asserted",
+            "--target-fn", "scan_ascii16", "--cache-dir", str(cache_d),
+            "--",
+            str(tc.clang), *sdk, "-O3", str(pure_c), "-o", str(p1),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert "PROVED" not in r1.stdout, f"PROVED must not appear when 0 applied: {r1.stdout}"
+    assert "tv_rejected" in r1.stdout, r1.stdout
+    assert "!tbaa" in r1.stdout or "-fno-strict-aliasing" in r1.stdout, r1.stdout
+    assert subprocess.check_output([str(p1)], text=True).strip() == "0 1"
+
+    # 2. Follow-up `--cached-only` with `-O3`: MUST stay tv_rejected (never cache_hit_applied!)
+    p2 = tmp / "pure_o3_cached"
+    r2 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan_ascii16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", str(pure_c), "-o", str(p2),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d2 = json.loads(r2.stdout)
+    assert d2["compiler_rc"] == 0 and d2["assumption_notice"].startswith("NOT APPLIED") and "PROVED" not in d2["assumption_notice"], d2
+    assert d2["decisions"][0]["status"] == "tv_rejected", d2
+    assert "cached_only_missing_or_rejected_tv_record" in d2["decisions"][0]["reason"], d2
+    assert subprocess.check_output([str(p2)], text=True).strip() == "0 1"
+
+    # 3. Build with `-O3 -fno-strict-aliasing`: TV passes and records tv_verified=True
+    p3 = tmp / "pure_nsa"
+    r3 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "20s", "--evidence", "user-asserted",
+            "--target-fn", "scan_ascii16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(pure_c), "-o", str(p3),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d3 = json.loads(r3.stdout)
+    assert d3["compiler_rc"] == 0 and d3["tv_verified"] is True, d3
+    assert d3["decisions"][0]["status"] in ("cache_hit_applied", "synthesized_applied"), d3
+    assert d3["assumption_notice"] is not None and "PROVED" in d3["assumption_notice"]
+    assert subprocess.check_output([str(p3)], text=True).strip() == "0 1"
+
+    # 4. Follow-up `--cached-only` with `-O3 -fno-strict-aliasing` (solver-free): cache_hit_applied!
+    p4 = tmp / "pure_nsa_cached"
+    r4 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan_ascii16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(pure_c), "-o", str(p4),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d4 = json.loads(r4.stdout)
+    assert d4["compiler_rc"] == 0 and d4["tv_verified"] is True, d4
+    assert d4["decisions"][0]["status"] == "cache_hit_applied", d4
+    assert d4["assumption_notice"] is not None and "PROVED" in d4["assumption_notice"]
+    assert subprocess.check_output([str(p4)], text=True).strip() == "0 1"
+
+    # 5. Flag drift back to `-O3` (without `-fno-strict-aliasing`) under `--cached-only`: still tv_rejected!
+    p5 = tmp / "pure_o3_drift"
+    r5 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan_ascii16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", str(pure_c), "-o", str(p5),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d5 = json.loads(r5.stdout)
+    assert d5["decisions"][0]["status"] == "tv_rejected", d5
+    assert "cached_only_missing_or_rejected_tv_record" in d5["decisions"][0]["reason"], d5
+    print("OK   p0/tv_record_gate : -O3 !tbaa rejected -> --cached-only stays tv_rejected -> -fno-strict-aliasing cache_hit_applied")
+
+
+def test_p1_extern_probe_and_ux(tc, tmp: Path) -> None:
+    # 1. Extern TU reference does NOT fail truth-table probe linking
+    ext_c = tmp / "ext_tu.c"
+    other_c = tmp / "other_tu.c"
+    ext_c.write_text(EXTERN_REF_TU_C, encoding="utf-8")
+    other_c.write_text(OTHER_TU_C, encoding="utf-8")
+    ext_exe = tmp / "ext_app"
+    ext_cache = tmp / "cache_ext"
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    r_ext = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "25s", "--evidence", "user-asserted",
+            "--target-fn", "scan_ascii_ext16", "--cache-dir", str(ext_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            str(ext_c), str(other_c), "-o", str(ext_exe),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d_ext = json.loads(r_ext.stdout)
+    assert d_ext["compiler_rc"] == 0, d_ext
+    by_fn = {x["fn_name"]: x for x in d_ext["decisions"]}
+    assert by_fn["scan_ascii_ext16"]["status"] == "synthesized_applied", d_ext["decisions"]
+    assert by_fn["scan_ascii_ext16"]["insn_delta"] < 0, d_ext["decisions"]
+    assert subprocess.check_output([str(ext_exe)], text=True).strip() == "ok=0/1 ext=42"
+
+    # 2. `.cpp` input suppresses PROVED & creates no cache dir
+    clangxx = _clangxx_for(tc)
+    cpp_src = tmp / "hello.cpp"
+    cpp_src.write_text(SAMPLE_CPP, encoding="utf-8")
+    cpp_exe = tmp / "hello_cpp"
+    cpp_cache = tmp / "cache_cpp_only"
+    r_cpp = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "10s", "--evidence", "user-asserted",
+            "--target-fn", "nonexistent_cpp_fn", "--cache-dir", str(cpp_cache),
+            "--",
+            clangxx, *sdk, "-O2", str(cpp_src), "-o", str(cpp_exe),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert "PROVED" not in r_cpp.stdout, r_cpp.stdout
+    assert "skipped_cpp" in r_cpp.stdout, r_cpp.stdout
+    assert "target_fn_not_found" in r_cpp.stdout, r_cpp.stdout
+    assert not cpp_cache.exists(), cpp_cache
+    assert subprocess.check_output([str(cpp_exe)], text=True).strip() == "CPP_OK"
+
+    # 3. Nonexistent `--target-fn` on C TU reports target_fn_not_found, suppresses PROVED, creates no cache dir
+    pure_c = tmp / "pure_missing.c"
+    pure_c.write_text(PURE_ASCII_C, encoding="utf-8")
+    miss_exe = tmp / "miss_app"
+    miss_cache = tmp / "cache_miss_fn"
+    r_miss = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "10s", "--evidence", "user-asserted",
+            "--target-fn", "does_not_exist_16", "--cache-dir", str(miss_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O2", "-fno-strict-aliasing", str(pure_c), "-o", str(miss_exe),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d_miss = json.loads(r_miss.stdout)
+    assert d_miss["compiler_rc"] == 0 and d_miss["assumption_notice"].startswith("NOT APPLIED") and "PROVED" not in d_miss["assumption_notice"], d_miss
+    assert d_miss["decisions"][0]["status"] == "target_fn_not_found", d_miss
+    assert d_miss["decisions"][0]["reason"] == "target_fn_not_found", d_miss
+    assert not miss_cache.exists(), miss_cache
+    print("OK   p1/extern_and_ux  : extern TU probe ok=0/1 ext=42, .cpp/missing-fn no PROVED & no empty cache dir")
+
+
+def test_p0_imacros_and_context_tv_binding(tc, tmp: Path) -> None:
+    """Same .c with ONLY `-imacros` changed A/B: B fails TV, A passes TV, B `--cached-only` stays tv_rejected.
+
+    Explicitly asserts that orig_tu_sha256, patched_tu_sha256, compiler_flags_hash, checker_digest,
+    fp_mode, evidence, width_bytes, and tv_targets are IDENTICAL between A and B while ONLY
+    orig_pp_sha256 differs — proving the P0 cache-key collision is closed.
+    """
+    ab_c = tmp / "ab_scan.c"
+    ab_c.write_text(
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "static uint32_t scan_ab16(const uint8_t *p) {\n"
+        "  uint32_t flag = (uint32_t)AB_EXTRA_MARKER;\n"
+        "  (void)flag;\n"
+        "  for (int i = 0; i < 16; i++) {\n"
+        "    if (p[i] >= 0x80U) return 1U;\n"
+        "  }\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+        "  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};\n"
+        '  printf("%u %u\\n", scan_ab16(clean), scan_ab16(dirty));\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    cfg_h = tmp / "ab_cfg.h"
+    cache_d = tmp / "cache_ab_imacros"
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    env_nosolver = {
+        **os.environ,
+        "PATH": "/usr/bin:/bin",
+        "PULSE_OPT_CLANG": str(tc.clang),
+        "PULSE_OPT_OBJDUMP": str(tc.objdump),
+    }
+    build_cmd = [
+        str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+        "-imacros", str(cfg_h), str(ab_c), "-o", str(tmp / "ab_b1"),
+    ]
+
+    # 1. Variant B (`AB_EXTRA_MARKER=1`): kernel proof succeeds & caches candidate, TU TV rejects
+    cfg_h.write_text("#define AB_EXTRA_MARKER 1\n", encoding="utf-8")
+    with patch(
+        "pulse_opt.build_driver.validate_tu_patch",
+        return_value={"schema": "popt-tv-report-v1", "verified": False, "error": "variant_b_tv_rejected"},
+    ):
+        rc_b1, d_b1 = run_build_driver(
+            build_cmd,
+            tc,
+            budget_sec=25.0,
+            evidence="user-asserted",
+            target_specs=["scan_ab16"],
+            cache_dir=cache_d,
+            passthrough_io=False,
+        )
+    assert rc_b1 == 0 and d_b1["tv_verified"] is False, d_b1
+    assert d_b1["decisions"][0]["status"] == "tv_rejected", d_b1
+
+    # 2. Variant A (`AB_EXTRA_MARKER=0`) with the EXACT same `.c` & `-imacros` path: real TV passes!
+    cfg_h.write_text("#define AB_EXTRA_MARKER 0\n", encoding="utf-8")
+    exe_a = tmp / "ab_a"
+    r_a = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "25s", "--evidence", "user-asserted",
+            "--target-fn", "scan_ab16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-imacros", str(cfg_h), str(ab_c), "-o", str(exe_a),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d_a = json.loads(r_a.stdout)
+    assert d_a["compiler_rc"] == 0 and d_a["tv_verified"] is True, d_a
+    assert d_a["decisions"][0]["status"] in ("synthesized_applied", "cache_hit_applied"), d_a
+
+    # Verify ONLY orig_pp_sha256 differs between recorded TV entries for A and B
+    # (AB_EXTRA_MARKER lives inside the replaced function body, so patched_pp_sha256 matches).
+    cache_ctx = ProofCache(cache_d)
+    idx_data = cache_ctx._read_index_unlocked()
+    tv_recs = list(idx_data["tv_records"].values())
+    assert len(tv_recs) == 2, tv_recs
+    r_fail = next(r for r in tv_recs if r["tv_verified"] is False)
+    r_pass = next(r for r in tv_recs if r["tv_verified"] is True)
+    for same_field in (
+        "orig_tu_sha256",
+        "patched_tu_sha256",
+        "patched_pp_sha256",
+        "compiler_flags_hash",
+        "checker_digest",
+        "fp_mode",
+        "evidence",
+        "width_bytes",
+        "tv_targets",
+    ):
+        assert r_fail[same_field] == r_pass[same_field], (same_field, r_fail, r_pass)
+    assert r_fail["orig_pp_sha256"] != r_pass["orig_pp_sha256"], (r_fail, r_pass)
+
+    # 3. Back to Variant B under real `--cached-only` CLI: MUST stay tv_rejected!
+    cfg_h.write_text("#define AB_EXTRA_MARKER 1\n", encoding="utf-8")
+    exe_b2 = tmp / "ab_b2"
+    r_b2 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan_ab16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-imacros", str(cfg_h), str(ab_c), "-o", str(exe_b2),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d_b2 = json.loads(r_b2.stdout)
+    assert d_b2["compiler_rc"] == 0 and d_b2["tv_verified"] is False, d_b2
+    assert d_b2["decisions"][0]["status"] == "tv_rejected", d_b2
+    assert "variant_b_tv_rejected" in d_b2["decisions"][0]["reason"], d_b2
+    assert subprocess.check_output([str(exe_b2)], text=True).strip() == "0 1"
+
+    # 4. Also verify evidence / width_bytes changes never reuse an existing TV record
+    tc_fp = _toolchain_fingerprint(tc)
+    assert len(tc_fp) == 16
+    assert cache_ctx.lookup_tv_record(
+        ProofCache.make_tv_key(
+            r_pass["orig_tu_sha256"],
+            r_pass["orig_pp_sha256"],
+            r_pass["patched_tu_sha256"],
+            r_pass["patched_pp_sha256"],
+            r_pass["compiler_flags_hash"],
+            tc_fp,
+            "window",
+            "user-asserted",
+            32,
+            ["scan_ab16"],
+        )
+    ) is None
+    assert cache_ctx.lookup_tv_record(
+        ProofCache.make_tv_key(
+            r_pass["orig_tu_sha256"],
+            r_pass["orig_pp_sha256"],
+            r_pass["patched_tu_sha256"],
+            r_pass["patched_pp_sha256"],
+            r_pass["compiler_flags_hash"],
+            tc_fp,
+            "lhs-implied",
+            "lhs-implied",
+            16,
+            ["scan_ab16"],
+        )
+    ) is None
+    # End-to-end: switching width_bytes 16 -> 32 under --cached-only must not apply
+    exe_w32 = tmp / "ab_w32"
+    cfg_h.write_text("#define AB_EXTRA_MARKER 0\n", encoding="utf-8")
+    r_w32 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted", "--bytes", "32",
+            "--target-fn", "scan_ab16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-imacros", str(cfg_h), str(ab_c), "-o", str(exe_w32),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d_w32 = json.loads(r_w32.stdout)
+    assert d_w32["decisions"][0]["status"] not in ("cache_hit_applied", "synthesized_applied"), d_w32
+    assert d_w32["assumption_notice"].startswith("NOT APPLIED"), d_w32
+    print("OK   p0/imacros_tv_key : -imacros A/B isolated (B rejected -> A passed -> B cached-only rejected), width/evidence bound")
+
+
+def test_p1_cached_only_no_validate_tu_and_rsp(tc, tmp: Path) -> None:
+    pure_c = tmp / "pure_nv.c"
+    pure_c.write_text(PURE_ASCII_C, encoding="utf-8")
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    cache_d = tmp / "cache_nv"
+    out_exe = tmp / "pure_nv"
+
+    # 1. API: run_build_driver rejects cached_only=True + validate_tu=False
+    try:
+        run_build_driver(
+            [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(pure_c), "-o", str(out_exe)],
+            tc,
+            cached_only=True,
+            validate_tu=False,
+            evidence="user-asserted",
+            target_specs=["scan_ascii16"],
+            cache_dir=cache_d,
+            passthrough_io=False,
+        )
+        raise AssertionError("expected ValueError for cached_only + not validate_tu")
+    except ValueError as exc:
+        assert "cached-only" in str(exc) and "no-validate-tu" in str(exc)
+
+    # 2. CLI: --cached-only --no-validate-tu fails closed with exit 4
+    r_cli = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--no-validate-tu", "--evidence", "user-asserted",
+            "--target-fn", "scan_ascii16", "--cache-dir", str(cache_d),
+            "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(pure_c), "-o", str(out_exe),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_cli.returncode == 4, (r_cli.returncode, r_cli.stderr)
+    assert "no-validate-tu" in r_cli.stderr
+
+    # 3. Normal build with --no-validate-tu records explicit assumption notice when applied
+    r_nv = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "25s", "--no-validate-tu", "--evidence", "user-asserted",
+            "--target-fn", "scan_ascii16", "--cache-dir", str(cache_d),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(pure_c), "-o", str(out_exe),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d_nv = json.loads(r_nv.stdout)
+    assert d_nv["compiler_rc"] == 0
+    assert d_nv["decisions"][0]["status"] == "synthesized_applied", d_nv
+    assert "TU TV disabled (--no-validate-tu)" in (d_nv.get("assumption_notice") or ""), d_nv
+
+    # 4. @response_file fails closed with skipped_response_file
+    rsp = tmp / "flags.rsp"
+    rsp.write_text("-O3\n", encoding="utf-8")
+    rsp_cache = tmp / "cache_rsp"
+    rc_rsp, rep_rsp = run_build_driver(
+        [str(tc.clang), *sdk, f"@{rsp}", str(pure_c), "-o", str(tmp / "pure_rsp")],
+        tc,
+        evidence="user-asserted",
+        target_specs=["scan_ascii16"],
+        cache_dir=rsp_cache,
+        passthrough_io=False,
+    )
+    assert rc_rsp == 0
+    assert any(d["status"] == "skipped_response_file" for d in rep_rsp["decisions"]), rep_rsp
+    assert not any(d["status"] in ("cache_hit_applied", "synthesized_applied") for d in rep_rsp["decisions"]), rep_rsp
+    assert not rsp_cache.exists()
+    print("OK   p1/flags_and_rsp  : --cached-only --no-validate-tu refused, --no-validate-tu notice set, @rsp skipped")
+
+
+def test_p1_mixed_language_and_maintain_empty(tc, tmp: Path) -> None:
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    mixed_dir = tmp / "mixed"
+    mixed_dir.mkdir()
+    foo_c = mixed_dir / "foo.c"
+    bar_cpp = mixed_dir / "bar.cpp"
+    foo_c.write_text(
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "extern int cpp_mul2(int x);\n"
+        "static uint32_t scan_mix16(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) {\n"
+        "    if (p[i] >= 0x80U) return 1U;\n"
+        "  }\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+        "  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};\n"
+        '  printf("%u/%u/%d\\n", scan_mix16(clean), scan_mix16(dirty), cpp_mul2(21));\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    bar_cpp.write_text(
+        'extern "C" int cpp_mul2(int x) { return sizeof(\'a\') == 1 ? x * 2 : -1; }\n',
+        encoding="utf-8",
+    )
+    mix_exe = mixed_dir / "mix_app"
+    mix_cache = tmp / "cache_mix"
+    r_mix = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "25s", "--evidence", "user-asserted",
+            "--target-fn", "scan_mix16", "--cache-dir", str(mix_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-x", "c", str(foo_c),
+            "-x", "c++", str(bar_cpp),
+            "-o", str(mix_exe),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d_mix = json.loads(r_mix.stdout)
+    assert d_mix["compiler_rc"] == 0, d_mix
+    by_fn = {d["fn_name"]: d for d in d_mix["decisions"]}
+    assert by_fn["scan_mix16"]["status"] == "synthesized_applied", d_mix["decisions"]
+    assert by_fn["bar.cpp"]["status"] == "skipped_cpp", d_mix["decisions"]
+    assert subprocess.check_output([str(mix_exe)], text=True).strip() == "0/1/42"
+
+    # `-c -x c++ first.c -x c second.c` must NOT append `-o second.o` or emit target_fn_not_found
+    multi_dir = tmp / "multi_c_cpp"
+    multi_dir.mkdir()
+    first_c = multi_dir / "first.c"
+    second_c = multi_dir / "second.c"
+    first_c.write_text("int first_fn(void) { return (int)sizeof('a'); }\n", encoding="utf-8")
+    second_c.write_text(
+        "#include <stdint.h>\n"
+        "uint32_t second_scan16(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) { if (p[i] >= 0x80U) return 1U; }\n"
+        "  return 0U;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    multi_cache = tmp / "cache_multi"
+    r_multi = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "15s", "--evidence", "user-asserted",
+            "--target-fn", "second_scan16", "--cache-dir", str(multi_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-c", "-x", "c++", str(first_c), "-x", "c", str(second_c),
+        ],
+        cwd=str(multi_dir),
+        capture_output=True, text=True, check=True,
+    )
+    d_multi = json.loads(r_multi.stdout)
+    assert d_multi["compiler_rc"] == 0, d_multi
+    assert (multi_dir / "first.o").is_file() and (multi_dir / "second.o").is_file()
+    statuses = {d["status"] for d in d_multi["decisions"]}
+    assert "skipped_cpp" in statuses and "target_fn_not_found" not in statuses, d_multi["decisions"]
+
+    # Uncreated cache dir passed to maintain_cache returns empty result without FileNotFoundError
+    missing_cache = tmp / "never_created_maintain_cache"
+    m_empty = maintain_cache(missing_cache, tc)
+    assert m_empty["total_entries"] == 0 and m_empty["entries"] == []
+    assert all(v == 0 for v in m_empty["summary"].values())
+    assert not missing_cache.exists()
+    print("OK   p1/mixed_maintain : -x c/-x c++ mixed build 0/1/42, -c multi-lang ok, missing cache maintain empty")
+
+
+def test_pict_dogfood_v27(tmp: Path) -> None:
+    pict_path = REPO / "build" / "pict" / "dogfood_v27.tsv"
+    assert pict_path.is_file(), f"missing PICT table: {pict_path}"
+    with pict_path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh, delimiter="\t"))
+    assert len(rows) > 0
+
+    c_src = tmp / "pict_sample.c"
+    c_src.write_text("static uint32_t pf(const uint8_t *p) { return p[0]; }\n", encoding="utf-8")
+    pattern_samples = {
+        "posix_macro": ("#define MY_RET uint32_t\nstatic MY_RET scan_p(const uint8_t *p) { return p[0]; }\n", True),
+        "typedef_ptr": ("typedef unsigned char u8;\nstatic int scan_p(const u8 *p) { return p[0]; }\n", True),
+        "cpp_method": ("void f(const uint8_t *p) { if (scan_p(p)) { return; } }\n", False),
+        "rust_chars": ("// pub fn scan_p(p: &[u8]) -> bool { false }\n", False),
+        "include_only": ("#include <stdint.h>\n", False),
+    }
+
+    for idx, row in enumerate(rows):
+        lang = row["LangMode"]
+        build_mode = row["BuildMode"]
+        tv_state = row["TVState"]
+        cadical_ver = row["CadicalVersion"]
+        scan_pat = row["ScanPattern"]
+        assert cadical_ver in ("v1_7_3", "v3_1_0"), row
+
+        if lang == "c":
+            argv = ["clang", "-O3", str(c_src)]
+            parsed = _parse_compiler_argv_ex(argv)
+            assert len(parsed.c_indices) == 1 and not parsed.skipped_cpp_inputs, (idx, row)
+        elif lang == "cpp_driver":
+            argv = ["clang++", "-O3", str(c_src)]
+            parsed = _parse_compiler_argv_ex(argv)
+            assert not parsed.c_indices and len(parsed.skipped_cpp_inputs) == 1, (idx, row)
+            assert tv_state == "missing", (idx, row)
+        elif lang == "cpp_x_flag":
+            argv = ["clang", "-O3", "-x", "c++", str(c_src)]
+            parsed = _parse_compiler_argv_ex(argv)
+            assert not parsed.c_indices and len(parsed.skipped_cpp_inputs) == 1, (idx, row)
+            assert tv_state == "missing", (idx, row)
+        else:
+            raise AssertionError(f"unexpected LangMode: {lang!r}")
+
+        # Exercise real ProofCache TV record gate across BuildMode x TVState
+        row_cache = ProofCache(tmp / f"pict_tv_{idx}")
+        base_args: dict[str, Any] = dict(
+            orig_tu_sha256="a" * 64,
+            orig_pp_sha256="b" * 64,
+            patched_tu_sha256="c" * 64,
+            patched_pp_sha256="f" * 64,
+            compiler_flags_hash="d" * 64,
+            checker_digest="e" * 16,
+            fp_mode="window",
+            evidence="user-asserted",
+            width_bytes=16,
+            tv_targets=["scan_p"],
+        )
+        if tv_state == "verified":
+            row_cache.record_tv_result(**base_args, tv_verified=True, reason="")
+        elif tv_state == "rejected":
+            row_cache.record_tv_result(**base_args, tv_verified=False, reason="rejected")
+        elif tv_state == "flag_drift":
+            drifted_args: dict[str, Any] = {**base_args, "compiler_flags_hash": "f" * 64}
+            row_cache.record_tv_result(**drifted_args, tv_verified=True, reason="")
+        cur_k = ProofCache.make_tv_key(**base_args)
+        rec = row_cache.lookup_tv_record(cur_k)
+        allow_cached_apply = (lang == "c") and isinstance(rec, dict) and (rec.get("tv_verified") is True)
+        expected_allow = (lang == "c") and (tv_state == "verified")
+        assert allow_cached_apply is expected_allow, (idx, row, rec)
+
+        snippet, expected_has_def = pattern_samples[scan_pat]
+        assert _has_c_function_definition(snippet, "scan_p") is expected_has_def, (idx, row, scan_pat)
+        assert isinstance(discover_ptr16_functions(snippet), list)
+
+    print(f"OK   pict/dogfood_v27  : verified {len(rows)} PICT rows across LangMode/BuildMode/TVState/ScanPattern")
+
+
+def test_r2_patched_macro_and_pthread_tv_invalidation(tc, tmp: Path) -> None:
+    """Round 2 P0 regressions: patched-only intrinsic macro, -pthread _REENTRANT, and pp-failure fail-closed."""
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    env_nosolver = {
+        **os.environ,
+        "PATH": "/usr/bin:/bin",
+        "PULSE_OPT_CLANG": str(tc.clang),
+        "PULSE_OPT_OBJDUMP": str(tc.objdump),
+    }
+
+    # 1. Patched-only intrinsic macro change (orig TU never includes the intrinsic header)
+    wrap_inc = tmp / "wrap_inc"
+    wrap_inc.mkdir()
+    for hdr in ("arm_neon.h", "emmintrin.h", "immintrin.h"):
+        (wrap_inc / hdr).write_text(
+            f"#include_next <{hdr}>\n"
+            "#ifndef POPT_PATCHED_MACRO\n"
+            "#define POPT_PATCHED_MACRO 1\n"
+            "#endif\n"
+            "enum { _popt_test_patched_macro_val = POPT_PATCHED_MACRO };\n",
+            encoding="utf-8",
+        )
+    pm_c = tmp / "patched_macro.c"
+    pm_c.write_text(
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "static uint32_t scan_lt16(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) { if (p[i] == '<') return 1U; }\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+        "  uint8_t dirty[16] = {'a','b','c','d','e','f','g','<','i','j','k','l','m','n','o','p'};\n"
+        '  printf("%u %u\\n", scan_lt16(clean), scan_lt16(dirty));\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    pm_cfg = tmp / "pm_cfg.h"
+    pm_cfg.write_text("#define POPT_PATCHED_MACRO 1\n", encoding="utf-8")
+    pm_cache = tmp / "cache_pm"
+
+    pm_exe1 = tmp / "pm1"
+    r_pm1 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "25s", "--evidence", "user-asserted",
+            "--target-fn", "scan_lt16", "--cache-dir", str(pm_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-I", str(wrap_inc), "-imacros", str(pm_cfg),
+            str(pm_c), "-o", str(pm_exe1),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d_pm1 = json.loads(r_pm1.stdout)
+    assert d_pm1["compiler_rc"] == 0 and d_pm1["tv_verified"] is True, d_pm1
+    assert d_pm1["decisions"][0]["status"] == "synthesized_applied", d_pm1
+
+    # Confirm orig_pp_sha256 is unchanged while patched_pp_sha256 changes after flipping POPT_PATCHED_MACRO
+    pm_cmd = [
+        str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+        "-I", str(wrap_inc), "-imacros", str(pm_cfg),
+        str(pm_c), "-o", str(pm_exe1),
+    ]
+    norm_pm = normalize_single_c_compiler_cmd(pm_cmd, {pm_c.resolve()})
+    orig_pp_1 = _tv_preprocessed_sha256(pm_c, norm_pm, tc, orig_dir=pm_c.parent, source_paths={pm_c.resolve()})
+    pm_cfg.write_text("#define POPT_PATCHED_MACRO 2\n", encoding="utf-8")
+    orig_pp_2 = _tv_preprocessed_sha256(pm_c, norm_pm, tc, orig_dir=pm_c.parent, source_paths={pm_c.resolve()})
+    assert orig_pp_1 is not None and orig_pp_1 == orig_pp_2
+
+    pm_exe2 = tmp / "pm2"
+    r_pm2 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan_lt16", "--cache-dir", str(pm_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-I", str(wrap_inc), "-imacros", str(pm_cfg),
+            str(pm_c), "-o", str(pm_exe2),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d_pm2 = json.loads(r_pm2.stdout)
+    assert d_pm2["compiler_rc"] == 0 and d_pm2["tv_verified"] is False, d_pm2
+    assert d_pm2["decisions"][0]["status"] == "tv_rejected", d_pm2
+    assert subprocess.check_output([str(pm_exe2)], text=True).strip() == "0 1"
+
+    # 2. -pthread + #ifdef _REENTRANT header update invalidates --cached-only TV record
+    reent_dir = tmp / "reent"
+    reent_dir.mkdir()
+    reent_h = reent_dir / "reent_cfg.h"
+    reent_c = reent_dir / "reent.c"
+    reent_h.write_text(
+        "#ifdef _REENTRANT\n#define REENT_TAG 1\n#else\n#define REENT_TAG 0\n#endif\n",
+        encoding="utf-8",
+    )
+    reent_c.write_text(
+        '#include <stdint.h>\n'
+        '#include <stdio.h>\n'
+        '#include "reent_cfg.h"\n'
+        "static uint32_t scan_reent16(const uint8_t *p) {\n"
+        "  (void)REENT_TAG;\n"
+        "  for (int i = 0; i < 16; i++) { if (p[i] >= 0x80U) return 1U; }\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+        "  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};\n"
+        '  printf("%u %u\\n", scan_reent16(clean), scan_reent16(dirty));\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    reent_cache = tmp / "cache_reent"
+    re1 = tmp / "re1"
+    r_re1 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--budget", "25s", "--evidence", "user-asserted",
+            "--target-fn", "scan_reent16", "--cache-dir", str(reent_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "-pthread",
+            str(reent_c), "-o", str(re1),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    d_re1 = json.loads(r_re1.stdout)
+    assert d_re1["compiler_rc"] == 0 and d_re1["tv_verified"] is True, d_re1
+    assert d_re1["decisions"][0]["status"] == "synthesized_applied", d_re1
+
+    re_cmd = [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "-pthread", str(reent_c), "-o", str(re1)]
+    norm_re = normalize_single_c_compiler_cmd(re_cmd, {reent_c.resolve()})
+    re_pp_1 = _tv_preprocessed_sha256(reent_c, norm_re, tc, orig_dir=reent_dir, source_paths={reent_c.resolve()})
+    reent_h.write_text(
+        "#ifdef _REENTRANT\n#define REENT_TAG 2\n#else\n#define REENT_TAG 0\n#endif\n",
+        encoding="utf-8",
+    )
+    re_pp_2 = _tv_preprocessed_sha256(reent_c, norm_re, tc, orig_dir=reent_dir, source_paths={reent_c.resolve()})
+    assert re_pp_1 is not None and re_pp_2 is not None and re_pp_1 != re_pp_2
+
+    re2 = tmp / "re2"
+    r_re2 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan_reent16", "--cache-dir", str(reent_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "-pthread",
+            str(reent_c), "-o", str(re2),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d_re2 = json.loads(r_re2.stdout)
+    assert d_re2["compiler_rc"] == 0 and d_re2["tv_verified"] is False, d_re2
+    assert d_re2["decisions"][0]["status"] == "tv_rejected", d_re2
+    assert subprocess.check_output([str(re2)], text=True).strip() == "0 1"
+
+    # 3. Preprocessing failure fails closed (no raw_fallback persistence, cached-only rejected)
+    bad_cache = ProofCache(tmp / "cache_raw_fb")
+    for bad_orig, bad_patched in [("raw_fallback:abc", "b" * 64), ("a" * 64, "raw_fallback:def"), ("", "b" * 64)]:
+        try:
+            bad_cache.record_tv_result(
+                orig_tu_sha256="a" * 64,
+                orig_pp_sha256=bad_orig,
+                patched_tu_sha256="c" * 64,
+                patched_pp_sha256=bad_patched,
+                compiler_flags_hash="d" * 64,
+                checker_digest="e" * 16,
+                fp_mode="window",
+                evidence="user-asserted",
+                width_bytes=16,
+                tv_targets=["scan_reent16"],
+                tv_verified=True,
+            )
+            raise AssertionError("expected ValueError for invalid TV pp hash")
+        except ValueError:
+            pass
+
+    reent_h.write_text(
+        "#ifdef _REENTRANT\n#define REENT_TAG 1\n#else\n#define REENT_TAG 0\n#endif\n",
+        encoding="utf-8",
+    )
+    with patch("pulse_opt.build_driver._tv_preprocessed_sha256", return_value=None):
+        rc_pp, rep_pp = run_build_driver(
+            [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "-pthread", str(reent_c), "-o", str(tmp / "re3")],
+            tc,
+            cached_only=True,
+            evidence="user-asserted",
+            target_specs=["scan_reent16"],
+            cache_dir=reent_cache,
+            passthrough_io=False,
+        )
+    assert rc_pp == 0 and rep_pp["tv_verified"] is False, rep_pp
+    assert rep_pp["decisions"][0]["status"] == "tv_rejected", rep_pp
+    assert rep_pp["decisions"][0]["reason"] == "tv_preprocess_failed_cannot_verify_cache", rep_pp
+    print("OK   r2/pp_tv_binding  : patched-only macro & -pthread _REENTRANT invalidate cache; pp fail closes")
+
+
+def test_r2_clang_fingerprint_and_rsp_and_cpp_drivers(tc, tmp: Path) -> None:
+    """Round 2 P1 regressions: binary SHA-256 fingerprint, -o @rsp, wrapper/C++ drivers & clang++ -x c."""
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+
+    # 1. Identical --version output from two distinct binaries yields distinct fingerprints
+    bin_a = tmp / "fake_clang_a"
+    bin_b = tmp / "fake_clang_b"
+    bin_a.write_text("#!/bin/sh\n# binary-variant-A\necho 'fake clang version 99.0.0'\n", encoding="utf-8")
+    bin_b.write_text("#!/bin/sh\n# binary-variant-B-extra\necho 'fake clang version 99.0.0'\n", encoding="utf-8")
+    bin_a.chmod(0o755)
+    bin_b.chmod(0o755)
+    fp_a = _clang_fingerprint_bytes(bin_a)
+    fp_b = _clang_fingerprint_bytes(bin_b)
+    assert fp_a.startswith(b"fake clang version 99.0.0\n\0")
+    assert fp_b.startswith(b"fake clang version 99.0.0\n\0")
+    assert fp_a != fp_b
+
+    # 2. -o @args.rsp fails closed with skipped_response_file
+    pure_c = tmp / "rsp_opt_arg.c"
+    pure_c.write_text(PURE_ASCII_C, encoding="utf-8")
+    p_rsp_opt = _parse_compiler_argv_ex(["clang", "-O3", str(pure_c), "-o", "@args.rsp"])
+    assert p_rsp_opt.has_response_file is True
+
+    rsp_file = tmp / "out_args.rsp"
+    out_rsp_exe = tmp / "rsp_out_exe"
+    rsp_file.write_text(f"{out_rsp_exe}\n", encoding="utf-8")
+    rsp_cache = tmp / "cache_rsp_opt"
+    rc_rsp, rep_rsp = run_build_driver(
+        [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(pure_c), "-o", f"@{rsp_file}"],
+        tc,
+        evidence="user-asserted",
+        target_specs=["scan_ascii16"],
+        cache_dir=rsp_cache,
+        passthrough_io=False,
+    )
+    assert rc_rsp == 0 or any(d["status"] == "skipped_response_file" for d in rep_rsp["decisions"]), rep_rsp
+    assert any(d["status"] == "skipped_response_file" for d in rep_rsp["decisions"]), rep_rsp
+    assert not any(d["status"] in ("cache_hit_applied", "synthesized_applied") for d in rep_rsp["decisions"]), rep_rsp
+    assert not rsp_cache.exists()
+
+    # 3. C++ drivers (em++, afl-clang-fast++, mpicxx, mpic++, zig c++, env -u X clang++, clang++ -x c)
+    assert _compiler_driver_index(["env", "-u", "FOO", "clang++", str(pure_c)]) == 3
+    assert _compiler_driver_index(["env", "FOO=1", "clang++", str(pure_c)]) == 2
+    assert _compiler_driver_index(["zig", "c++", str(pure_c)]) == 1
+    assert _compiler_driver_index(["env", "-u", "BAR", "zig", "c++", str(pure_c)]) == 4
+    for drv_cmd in [
+        ["em++", "-O3", str(pure_c)],
+        ["afl-clang-fast++", "-O3", str(pure_c)],
+        ["mpicxx", "-O3", str(pure_c)],
+        ["mpic++", "-O3", str(pure_c)],
+        ["zig", "c++", "-O3", str(pure_c)],
+        ["env", "-u", "X", "clang++", "-O3", str(pure_c)],
+        ["env", "FOO=1", "clang++", "-O3", str(pure_c)],
+        ["clang++", "-x", "c", "-O3", str(pure_c)],
+    ]:
+        assert _is_cpp_compiler_cmd(drv_cmd), drv_cmd
+        parsed = _parse_compiler_argv_ex(drv_cmd)
+        assert parsed.is_cpp_driver is True, drv_cmd
+        assert not parsed.c_indices and len(parsed.skipped_cpp_inputs) == 1, (drv_cmd, parsed)
+
+    # End-to-end: clang++ -x c diff.c must skip fail-closed
+    clangxx = _clangxx_for(tc)
+    diff_c = tmp / "diff_xc.c"
+    diff_c.write_text(DIFF_C, encoding="utf-8")
+    xc_cache = tmp / "cache_cpp_xc"
+    xc_exe = tmp / "diff_xc_app"
+    rc_xc, rep_xc = run_build_driver(
+        [clangxx, *sdk, "-O3", "-x", "c", str(diff_c), "-o", str(xc_exe)],
+        tc,
+        evidence="user-asserted",
+        target_specs=["scan16"],
+        cache_dir=xc_cache,
+        passthrough_io=False,
+    )
+    assert rc_xc == 0
+    assert rep_xc["decisions"][0]["status"] == "skipped_cpp", rep_xc
+    assert not xc_cache.exists()
+    print("OK   r2/fp_rsp_cpp     : binary sha256 fp, -o @rsp, em++/mpicxx/zig c++/env -u/clang++ -x c verified")
+
+
+def test_r2_mixed_dir_iquote_isolation(tc, tmp: Path) -> None:
+    """Round 2 P1 regression: mixed-dir C + C++ TUs must NOT leak `-iquote a` into `b/bar.cpp`."""
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    dir_a = tmp / "md_a"
+    dir_b = tmp / "md_b"
+    dir_shared = tmp / "md_shared"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    dir_shared.mkdir()
+
+    (dir_a / "config.h").write_text("#define CONFIG_VAL 999\n", encoding="utf-8")
+    (dir_shared / "config.h").write_text("#define CONFIG_VAL 42\n", encoding="utf-8")
+    foo_c = dir_a / "foo.c"
+    bar_cpp = dir_b / "bar.cpp"
+    foo_c.write_text(
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "extern int bar_cfg(void);\n"
+        "static uint32_t scan_md16(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) { if (p[i] >= 0x80U) return 1U; }\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+        "  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};\n"
+        '  printf("%u/%u/%d\\n", scan_md16(clean), scan_md16(dirty), bar_cfg());\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    bar_cpp.write_text(
+        '#include "config.h"\n'
+        'extern "C" int bar_cfg(void) { return CONFIG_VAL; }\n',
+        encoding="utf-8",
+    )
+    md_exe = tmp / "md_app"
+    md_cache = tmp / "cache_md"
+    rc_md, rep_md = run_build_driver(
+        [
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-I", str(dir_shared),
+            "-x", "c", str(foo_c),
+            "-x", "c++", str(bar_cpp),
+            "-o", str(md_exe),
+        ],
+        tc,
+        budget_sec=25.0,
+        evidence="user-asserted",
+        target_specs=["scan_md16"],
+        cache_dir=md_cache,
+        passthrough_io=False,
+    )
+    assert rc_md == 0, rep_md
+    assert not any(d["status"] in ("cache_hit_applied", "synthesized_applied") for d in rep_md["decisions"]), rep_md
+    assert not md_cache.exists()
+    assert subprocess.check_output([str(md_exe)], text=True).strip() == "0/1/42"
+    print("OK   r2/mixed_dir_iq   : a/foo.c + b/bar.cpp skipped cleanly, bar.cpp reads shared/config.h (42)")
+
+
+def test_r3_wrapper_non_clang_and_iquote_hijack(tc, tmp: Path) -> None:
+    """Round 3 regressions: env/flagged wrappers, non-Clang drivers, driver-fp TV hash, nested -iquote hijack."""
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    env_nosolver = {
+        **os.environ,
+        "PATH": "/usr/bin:/bin",
+        "PULSE_OPT_CLANG": str(tc.clang),
+        "PULSE_OPT_OBJDUMP": str(tc.objdump),
+    }
+
+    # 1. env -C other clang ... and env CPATH=... clang ... skip fail-closed (skipped_wrapper_env)
+    other_dir = tmp / "r3_env_other"
+    other_dir.mkdir()
+    rel_c = other_dir / "rel.c"
+    rel_c.write_text(PURE_ASCII_C, encoding="utf-8")
+    env_cache = tmp / "cache_r3_env"
+    env_exe1 = tmp / "r3_env_exe1"
+    rc_e1, rep_e1 = run_build_driver(
+        ["env", "-C", str(other_dir), str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "rel.c", "-o", str(env_exe1)],
+        tc,
+        evidence="user-asserted",
+        target_specs=["scan_ascii16"],
+        cache_dir=env_cache,
+        passthrough_io=False,
+    )
+    assert rc_e1 == 0, rep_e1
+    assert any(d["status"] == "skipped_wrapper_env" for d in rep_e1["decisions"]), rep_e1
+    assert not any(d["status"] in ("cache_hit_applied", "synthesized_applied") for d in rep_e1["decisions"]), rep_e1
+    assert not env_cache.exists()
+    assert subprocess.check_output([str(env_exe1)], text=True).strip() == "0 1"
+
+    inc_cpath = tmp / "r3_cpath"
+    inc_cpath.mkdir()
+    (inc_cpath / "cpath_hdr.h").write_text("#define CPATH_MARK 7\n", encoding="utf-8")
+    cpath_c = tmp / "r3_cpath.c"
+    cpath_c.write_text(
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#include <cpath_hdr.h>\n"
+        "static uint32_t scan_cp16(const uint8_t *p) {\n"
+        "  (void)CPATH_MARK;\n"
+        "  for (int i = 0; i < 16; i++) { if (p[i] >= 0x80U) return 1U; }\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+        "  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};\n"
+        '  printf("%u %u %d\\n", scan_cp16(clean), scan_cp16(dirty), CPATH_MARK);\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    env_exe2 = tmp / "r3_env_exe2"
+    rc_e2, rep_e2 = run_build_driver(
+        ["env", f"CPATH={inc_cpath}", str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(cpath_c), "-o", str(env_exe2)],
+        tc,
+        evidence="user-asserted",
+        target_specs=["scan_cp16"],
+        cache_dir=env_cache,
+        passthrough_io=False,
+    )
+    assert rc_e2 == 0, rep_e2
+    assert any(d["status"] == "skipped_wrapper_env" for d in rep_e2["decisions"]), rep_e2
+    assert not env_cache.exists()
+    assert subprocess.check_output([str(env_exe2)], text=True).strip() == "0 1 7"
+
+    # env -u FOO clang++ retains C++ detection AND sets wrapper_skip_reason
+    p_env_cpp = _parse_compiler_argv_ex(["env", "-u", "FOO", "clang++", "-O3", str(rel_c)])
+    assert p_env_cpp.is_cpp_driver is True and p_env_cpp.wrapper_skip_reason == "env_wrapper_not_supported"
+
+    # Flagged launcher wrapper (ccache -o compression=true clang++ / clang) skips fail-closed
+    shim_dir = tmp / "r3_shims"
+    shim_dir.mkdir()
+    fake_ccache = shim_dir / "ccache"
+    fake_ccache.write_text('#!/bin/sh\n# skip -o <val>\nshift 2\nexec "$@"\n', encoding="utf-8")
+    fake_ccache.chmod(0o755)
+    fake_sccache = shim_dir / "sccache"
+    fake_sccache.write_text('#!/bin/sh\n# skip --show-stats\nshift 1\nexec "$@"\n', encoding="utf-8")
+    fake_sccache.chmod(0o755)
+    clangxx = _clangxx_for(tc)
+    for idx_fw, flagged_cmd in enumerate([
+        [str(fake_ccache), "-o", "compression=true", clangxx, *sdk, "-O3", str(rel_c), "-o", str(tmp / "fw_0")],
+        [str(fake_ccache), "-o", "compression=true", str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(rel_c), "-o", str(tmp / "fw_1")],
+        [str(fake_sccache), "--show-stats", str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(rel_c), "-o", str(tmp / "fw_2")],
+    ]):
+        p_fw = _parse_compiler_argv_ex(flagged_cmd)
+        assert p_fw.wrapper_skip_reason is not None and "wrapper_with_flags" in p_fw.wrapper_skip_reason, (flagged_cmd, p_fw)
+        fw_cache = tmp / f"cache_r3_fw_{idx_fw}"
+        rc_fw, rep_fw = run_build_driver(
+            flagged_cmd,
+            tc,
+            evidence="user-asserted",
+            target_specs=["scan_ascii16"],
+            cache_dir=fw_cache,
+            passthrough_io=False,
+        )
+        assert rc_fw == 0, (flagged_cmd, rep_fw)
+        assert any(d["status"] == "skipped_wrapper_env" for d in rep_fw["decisions"]), (flagged_cmd, rep_fw)
+        assert not any(d["status"] in ("cache_hit_applied", "synthesized_applied") for d in rep_fw["decisions"]), rep_fw
+        assert not fw_cache.exists()
+        assert subprocess.check_output([str(tmp / f"fw_{idx_fw}")], text=True).strip() == "0 1"
+
+    # 2. Non-Clang drivers (simulated gcc-14 script and non-gcc-named non-clang script) skip fail-closed
+    fake_gcc = tmp / "gcc-14"
+    fake_gcc.write_text(
+        f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "gcc-14 (GCC) 14.2.0"; exit 0; fi\nexec "{tc.clang}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_gcc.chmod(0o755)
+    gcc_cache = tmp / "cache_r3_gcc"
+    gcc_exe = tmp / "r3_gcc_exe"
+    rc_g, rep_g = run_build_driver(
+        [str(fake_gcc), *sdk, "-O3", "-fno-strict-aliasing", str(rel_c), "-o", str(gcc_exe)],
+        tc,
+        evidence="user-asserted",
+        target_specs=["scan_ascii16"],
+        cache_dir=gcc_cache,
+        passthrough_io=False,
+    )
+    assert rc_g == 0, rep_g
+    assert any(d["status"] == "skipped_non_clang_driver" for d in rep_g["decisions"]), rep_g
+    assert not any(d["status"] in ("cache_hit_applied", "synthesized_applied") for d in rep_g["decisions"]), rep_g
+    assert not gcc_cache.exists()
+    assert subprocess.check_output([str(gcc_exe)], text=True).strip() == "0 1"
+
+    fake_mycc = tmp / "mycc"
+    fake_mycc.write_text(
+        f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "MyCC 1.0.0"; exit 0; fi\nexec "{tc.clang}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_mycc.chmod(0o755)
+    mycc_exe = tmp / "r3_mycc_exe"
+    rc_m, rep_m = run_build_driver(
+        [str(fake_mycc), *sdk, "-O3", "-fno-strict-aliasing", str(rel_c), "-o", str(mycc_exe)],
+        tc,
+        evidence="user-asserted",
+        target_specs=["scan_ascii16"],
+        cache_dir=gcc_cache,
+        passthrough_io=False,
+    )
+    assert rc_m == 0, rep_m
+    assert any(d["status"] == "skipped_non_clang_driver" for d in rep_m["decisions"]), rep_m
+    assert not gcc_cache.exists()
+    assert subprocess.check_output([str(mycc_exe)], text=True).strip() == "0 1"
+
+    # _tv_compiler_flags_hash binds real driver binary fingerprint (same --version, different bytes)
+    drv_a = tmp / "clang_drv_a"
+    drv_b = tmp / "clang_drv_b"
+    drv_a.write_text("#!/bin/sh\n# variant-A\necho 'clang version 99.0.0'\n", encoding="utf-8")
+    drv_b.write_text("#!/bin/sh\n# variant-B-diff\necho 'clang version 99.0.0'\n", encoding="utf-8")
+    drv_a.chmod(0o755)
+    drv_b.chmod(0o755)
+    h_a = _tv_compiler_flags_hash([str(drv_a), "-O3", "-fno-strict-aliasing", str(rel_c)], rel_c)
+    h_b = _tv_compiler_flags_hash([str(drv_b), "-O3", "-fno-strict-aliasing", str(rel_c)], rel_c)
+    assert h_a != h_b, (h_a, h_b)
+
+    # 3. Nested header -iquote hijack detection (src/main.c -> "sub/inner.h" -> "config.h")
+    iq_root = tmp / "r3_iq"
+    iq_src = iq_root / "src"
+    iq_sub = iq_src / "sub"
+    iq_shared = iq_root / "shared"
+    iq_sub.mkdir(parents=True)
+    iq_shared.mkdir(parents=True)
+    (iq_shared / "config.h").write_text("#define CFG_VAL 42\n#define CFG_UNUSED 1\n", encoding="utf-8")
+    (iq_sub / "inner.h").write_text('#include "config.h"\n', encoding="utf-8")
+    iq_main = iq_src / "main.c"
+    iq_main.write_text(
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        '#include "sub/inner.h"\n'
+        "static uint32_t scan_iq16(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) { if (p[i] >= 0x80U) return 1U; }\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+        "  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};\n"
+        '  printf("%u/%u/%d\\n", scan_iq16(clean), scan_iq16(dirty), CFG_VAL);\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    iq_cache = tmp / "cache_r3_iq"
+
+    # 3a. Without src/config.h: normal build optimizes & caches cleanly
+    iq_exe_ok = tmp / "r3_iq_ok"
+    rc_iq0, rep_iq0 = run_build_driver(
+        [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "-I", str(iq_shared), str(iq_main), "-o", str(iq_exe_ok)],
+        tc,
+        budget_sec=25.0,
+        evidence="user-asserted",
+        target_specs=["scan_iq16"],
+        cache_dir=iq_cache,
+        passthrough_io=False,
+    )
+    assert rc_iq0 == 0 and rep_iq0["tv_verified"] is True, rep_iq0
+    assert rep_iq0["decisions"][0]["status"] == "synthesized_applied", rep_iq0
+    assert subprocess.check_output([str(iq_exe_ok)], text=True).strip() == "0/1/42"
+
+    # 3b. Introduce src/config.h with different content: BOTH normal and --cached-only reject!
+    (iq_src / "config.h").write_text("#define CFG_VAL 999\n#define CFG_UNUSED 1\n", encoding="utf-8")
+    iq_exe_hijack_n = tmp / "r3_iq_hijack_normal"
+    rc_iq1, rep_iq1 = run_build_driver(
+        [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "-I", str(iq_shared), str(iq_main), "-o", str(iq_exe_hijack_n)],
+        tc,
+        budget_sec=25.0,
+        evidence="user-asserted",
+        target_specs=["scan_iq16"],
+        cache_dir=iq_cache,
+        passthrough_io=False,
+    )
+    assert rc_iq1 == 0 and rep_iq1["tv_verified"] is False, rep_iq1
+    assert rep_iq1["decisions"][0]["status"] == "tv_rejected", rep_iq1
+    assert rep_iq1["decisions"][0]["reason"] == "iquote_changed_include_resolution", rep_iq1
+    assert subprocess.check_output([str(iq_exe_hijack_n)], text=True).strip() == "0/1/42"
+
+    iq_exe_hijack_c = tmp / "r3_iq_hijack_cached"
+    r_iq2 = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan_iq16", "--cache-dir", str(iq_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-I", str(iq_shared), str(iq_main), "-o", str(iq_exe_hijack_c),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d_iq2 = json.loads(r_iq2.stdout)
+    assert d_iq2["compiler_rc"] == 0 and d_iq2["tv_verified"] is False, d_iq2
+    assert d_iq2["decisions"][0]["status"] == "tv_rejected", d_iq2
+    assert d_iq2["decisions"][0]["reason"] == "iquote_changed_include_resolution", d_iq2
+    assert subprocess.check_output([str(iq_exe_hijack_c)], text=True).strip() == "0/1/42"
+
+    # 3c. Even if src/config.h only alters an UNUSED macro, line-marker check still catches hijack!
+    (iq_src / "config.h").write_text("#define CFG_VAL 42\n#define CFG_UNUSED 999\n", encoding="utf-8")
+    iq_exe_unused = tmp / "r3_iq_hijack_unused"
+    rc_iq3, rep_iq3 = run_build_driver(
+        [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "-I", str(iq_shared), str(iq_main), "-o", str(iq_exe_unused)],
+        tc,
+        cached_only=True,
+        evidence="user-asserted",
+        target_specs=["scan_iq16"],
+        cache_dir=iq_cache,
+        passthrough_io=False,
+    )
+    assert rc_iq3 == 0 and rep_iq3["tv_verified"] is False, rep_iq3
+    assert rep_iq3["decisions"][0]["status"] == "tv_rejected", rep_iq3
+    assert rep_iq3["decisions"][0]["reason"] == "iquote_changed_include_resolution", rep_iq3
+    assert subprocess.check_output([str(iq_exe_unused)], text=True).strip() == "0/1/42"
+    print("OK   r3/wrap_gcc_iq    : env/flagged wrappers, gcc-14/mycc non-clang, driver-fp hash, nested -iquote hijack verified")
+
+
+def test_r4_driver_mismatch_and_sibling_iquote(tc, tmp: Path) -> None:
+    """Round 4 regressions: fake clang driver mismatch & same-dir sibling TU -iquote hijack."""
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    env_nosolver = {
+        **os.environ,
+        "PATH": "/usr/bin:/bin",
+        "PULSE_OPT_CLANG": str(tc.clang),
+        "PULSE_OPT_OBJDUMP": str(tc.objdump),
+    }
+
+    # (a) Fake driver that claims clang in --version but injects -DREAL_DRIVER=1
+    drv_src = tmp / "r4_drv.c"
+    drv_src.write_text(
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#ifndef REAL_DRIVER\n"
+        "#define REAL_DRIVER 0\n"
+        "#endif\n"
+        "static uint32_t scan_r4_drv(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) { if (p[i] >= 0x80U) return 1U; }\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+        "  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};\n"
+        '  printf("%u/%u/%d\\n", scan_r4_drv(clean), scan_r4_drv(dirty), REAL_DRIVER);\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    fake_clang = tmp / "clang-fake-macro"
+    fake_clang.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = "--version" ]; then exec "{tc.clang}" --version; fi\n'
+        f'exec "{tc.clang}" -DREAL_DRIVER=1 "$@"\n',
+        encoding="utf-8",
+    )
+    fake_clang.chmod(0o755)
+    drv_cache = tmp / "cache_r4_drv"
+    drv_exe_n = tmp / "r4_drv_normal"
+    rc_dn, rep_dn = run_build_driver(
+        [str(fake_clang), *sdk, "-O3", "-fno-strict-aliasing", str(drv_src), "-o", str(drv_exe_n)],
+        tc,
+        budget_sec=25.0,
+        evidence="user-asserted",
+        target_specs=["scan_r4_drv"],
+        cache_dir=drv_cache,
+        passthrough_io=False,
+    )
+    assert rc_dn == 0 and rep_dn["tv_verified"] is False, rep_dn
+    assert rep_dn["decisions"][0]["status"] == "tv_rejected", rep_dn
+    assert rep_dn["decisions"][0]["reason"] == "driver_preprocess_mismatch_with_tv_clang", rep_dn
+    assert subprocess.check_output([str(drv_exe_n)], text=True).strip() == "0/1/1"
+
+    drv_exe_c = tmp / "r4_drv_cached"
+    rc_dc, rep_dc = run_build_driver(
+        [str(fake_clang), *sdk, "-O3", "-fno-strict-aliasing", str(drv_src), "-o", str(drv_exe_c)],
+        tc,
+        cached_only=True,
+        evidence="user-asserted",
+        target_specs=["scan_r4_drv"],
+        cache_dir=drv_cache,
+        passthrough_io=False,
+    )
+    assert rc_dc == 0 and rep_dc["tv_verified"] is False, rep_dc
+    assert rep_dc["decisions"][0]["status"] == "tv_rejected", rep_dc
+    assert rep_dc["decisions"][0]["reason"] == "driver_preprocess_mismatch_with_tv_clang", rep_dc
+    assert subprocess.check_output([str(drv_exe_c)], text=True).strip() == "0/1/1"
+
+    # (b) Same-directory dir/foo.c + dir/bar.cpp (sub/inner.h -> config.h):
+    #     adding -iquote dir must NOT change bar.cpp's resolution from shared/config.h (42) to dir/config.h (999)
+    sib_dir = tmp / "r4_sib"
+    sib_sub = sib_dir / "sub"
+    sib_shared = tmp / "r4_shared"
+    sib_sub.mkdir(parents=True)
+    sib_shared.mkdir(parents=True)
+    (sib_dir / "config.h").write_text("#define CFG_VAL 999\n", encoding="utf-8")
+    (sib_shared / "config.h").write_text("#define CFG_VAL 42\n", encoding="utf-8")
+    (sib_sub / "inner.h").write_text('#include "config.h"\n', encoding="utf-8")
+    foo_c = sib_dir / "foo.c"
+    bar_cpp = sib_dir / "bar.cpp"
+    foo_c.write_text(
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "extern int bar_cfg(void);\n"
+        "static uint32_t scan_r4_sib(const uint8_t *p) {\n"
+        "  for (int i = 0; i < 16; i++) { if (p[i] >= 0x80U) return 1U; }\n"
+        "  return 0U;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+        "  uint8_t dirty[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};\n"
+        '  printf("%u/%u/%d\\n", scan_r4_sib(clean), scan_r4_sib(dirty), bar_cfg());\n'
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    bar_cpp.write_text(
+        '#include "sub/inner.h"\n'
+        'extern "C" int bar_cfg(void) { return CFG_VAL; }\n',
+        encoding="utf-8",
+    )
+    sib_cache = tmp / "cache_r4_sib"
+    sib_exe_n = tmp / "r4_sib_normal"
+    rc_sn, rep_sn = run_build_driver(
+        [
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-I", str(sib_shared),
+            "-x", "c", str(foo_c),
+            "-x", "c++", str(bar_cpp),
+            "-o", str(sib_exe_n),
+        ],
+        tc,
+        budget_sec=25.0,
+        evidence="user-asserted",
+        target_specs=["scan_r4_sib"],
+        cache_dir=sib_cache,
+        passthrough_io=False,
+    )
+    assert rc_sn == 0 and rep_sn["tv_verified"] is False, rep_sn
+    by_fn_sn = {d["fn_name"]: d for d in rep_sn["decisions"]}
+    assert by_fn_sn["scan_r4_sib"]["status"] == "tv_rejected", rep_sn["decisions"]
+    assert by_fn_sn["scan_r4_sib"]["reason"] == "iquote_changed_sibling_tu_resolution", rep_sn["decisions"]
+    assert subprocess.check_output([str(sib_exe_n)], text=True).strip() == "0/1/42"
+
+    sib_exe_c = tmp / "r4_sib_cached"
+    r_sc = subprocess.run(
+        [
+            sys.executable, str(BIN), "build",
+            "--cached-only", "--evidence", "user-asserted",
+            "--target-fn", "scan_r4_sib", "--cache-dir", str(sib_cache),
+            "--json", "--",
+            str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing",
+            "-I", str(sib_shared),
+            "-x", "c", str(foo_c),
+            "-x", "c++", str(bar_cpp),
+            "-o", str(sib_exe_c),
+        ],
+        env=env_nosolver, capture_output=True, text=True, check=True,
+    )
+    d_sc = json.loads(r_sc.stdout)
+    assert d_sc["compiler_rc"] == 0 and d_sc["tv_verified"] is False, d_sc
+    by_fn_sc = {d["fn_name"]: d for d in d_sc["decisions"]}
+    assert by_fn_sc["scan_r4_sib"]["status"] == "tv_rejected", d_sc["decisions"]
+    assert by_fn_sc["scan_r4_sib"]["reason"] == "iquote_changed_sibling_tu_resolution", d_sc["decisions"]
+    assert subprocess.check_output([str(sib_exe_c)], text=True).strip() == "0/1/42"
+    print("OK   r4/drv_and_sib    : fake driver -DREAL_DRIVER rejected & same-dir sibling bar.cpp reads shared/config.h (42)")
+
+
+def main() -> int:
+    tc = load_toolchain()
+    with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
+        tmp = Path(tmp_str)
+        test_unit_lang_and_cache(tmp)
+        test_p0_cpp_diff_c(tc, tmp)
+        test_p0_tv_record_gate_and_tbaa_reason(tc, tmp)
+        test_p0_imacros_and_context_tv_binding(tc, tmp)
+        test_p1_cached_only_no_validate_tu_and_rsp(tc, tmp)
+        test_p1_mixed_language_and_maintain_empty(tc, tmp)
+        test_p1_extern_probe_and_ux(tc, tmp)
+        test_r2_patched_macro_and_pthread_tv_invalidation(tc, tmp)
+        test_r2_clang_fingerprint_and_rsp_and_cpp_drivers(tc, tmp)
+        test_r2_mixed_dir_iquote_isolation(tc, tmp)
+        test_r3_wrapper_non_clang_and_iquote_hijack(tc, tmp)
+        test_r4_driver_mismatch_and_sibling_iquote(tc, tmp)
+        test_pict_dogfood_v27(tmp)
+    print("PASS test_v27_build_soundness: all P0-1 & P1-4/5/6 & Round-2 & Round-3 & Round-4 regressions verified")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

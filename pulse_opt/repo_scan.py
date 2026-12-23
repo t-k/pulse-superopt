@@ -44,8 +44,39 @@ DEFAULT_EXCLUDE_DIRS = frozenset(
     }
 )
 
-C_EXTENSIONS = frozenset({".c", ".h", ".cc", ".cpp", ".hpp"})
+C_EXTENSIONS = frozenset({".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh"})
+CPP_EXTENSIONS = frozenset({".cc", ".cpp", ".cxx", ".hpp", ".hh"})
 RUST_EXTENSIONS = frozenset({".rs"})
+
+_FEATURE_TEST_MACRO_NAMES = (
+    "_POSIX_C_SOURCE",
+    "_GNU_SOURCE",
+    "_XOPEN_SOURCE",
+    "_XOPEN_SOURCE_EXTENDED",
+    "_DEFAULT_SOURCE",
+    "_BSD_SOURCE",
+    "_SVID_SOURCE",
+    "_DARWIN_C_SOURCE",
+)
+_FEATURE_TEST_MACRO_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+("
+    + "|".join(_FEATURE_TEST_MACRO_NAMES)
+    + r")(?:[ \t]+([^\n]*)|[ \t]*)$"
+)
+_PP_IF_RE = re.compile(r"^[ \t]*#[ \t]*if(?:def|ndef)?\b")
+_PP_ENDIF_RE = re.compile(r"^[ \t]*#[ \t]*endif\b")
+_PP_UNDEF_FTM_RE = re.compile(
+    r"^[ \t]*#[ \t]*undef[ \t]+(" + "|".join(_FEATURE_TEST_MACRO_NAMES) + r")\b"
+)
+
+_CPP_INCLUDE_RE = re.compile(
+    r"^\s*#\s*include\s*<(?:cctype|cstdint|cstddef|cstring|cstdlib|cstdio|climits|"
+    r"string|string_view|vector|array|algorithm|memory|utility|type_traits|iostream|sstream|functional|optional|span)>",
+    re.MULTILINE,
+)
+_CPP_SYNTAX_RE = re.compile(
+    r"\b(?:namespace|class|template|nullptr)\b|\b(?:public|private|protected)\s*:|\bstd::"
+)
 
 _C_FUNC_HEAD_RE = re.compile(
     r"(?:^|\n)\s*"
@@ -58,14 +89,15 @@ _C_FUNC_HEAD_RE = re.compile(
 _C_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
 _PROJECT_MARKERS = (".git", "compile_commands.json", "CMakeLists.txt", "Makefile", "meson.build", "Cargo.toml")
 _COMMON_INC_DIR_NAMES = frozenset({"include", "runtime", "src", "generated", "base"})
-_HEADER_INDEX_EXTS = frozenset({".h", ".hpp", ".inc"})
+_HEADER_INDEX_EXTS = frozenset({".h", ".hpp", ".hh", ".inc"})
 
 _RS_FUNC_RE = re.compile(
-    r"(?:^|\n)\s*"
+    r"(?:^|\n)[ \t]*"
     r"(?:pub(?:\([^)]*\))?\s+)?"
+    r"(?:const\s+)?"
     r"(?:unsafe\s+)?"
     r"(?:extern\s+\"C\"\s+)?"
-    r"fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^;{}]{1,240})\)\s*(?:->\s*[^{;]+)?\{",
+    r"fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(<[^>{};]*>)?\s*\(((?:[^;{}()]|\[\s*[A-Za-z0-9_]+\s*;\s*\d+\s*\]){0,240})\)\s*(?:->\s*([^{;]+?))?\s*(?:where\s+[^{;]+)?\{",
     re.MULTILINE,
 )
 
@@ -217,7 +249,316 @@ def _strip_c_comments(src: str) -> str:
     return "".join(out)
 
 
-def _classify_byte_ptr_params(params: str) -> tuple[list[str], list[str]]:
+def _strip_if0_lines(src: str) -> str:
+    """Replace lines inside strict `#if 0` blocks (up to matching `#else`/`#elif`/`#endif`) with spaces."""
+    lines = src.splitlines(keepends=True)
+    out: list[str] = []
+    if0_depth = 0
+    if0_start_idx = -1
+    if0_header_line = ""
+    for ln in lines:
+        s = ln.lstrip().rstrip("\r\n")
+        if ln.endswith("\r\n"):
+            nl = "\r\n"
+        elif ln.endswith("\n"):
+            nl = "\n"
+        else:
+            nl = ""
+        blank = " " * (len(ln) - len(nl)) + nl
+        if if0_depth == 0:
+            if re.match(r"^#\s*if\s+0\s*(?://.*|/\*.*\*/\s*)?$", s):
+                if0_depth = 1
+                if0_start_idx = len(out)
+                if0_header_line = ln
+                out.append(blank)
+            else:
+                out.append(ln)
+        else:
+            if re.match(r"^#\s*if(?:def|ndef)?\b", s):
+                if0_depth += 1
+            elif re.match(r"^#\s*endif\b", s):
+                if0_depth -= 1
+            elif if0_depth == 1 and re.match(r"^#\s*elif\b", s):
+                if if0_start_idx >= 0:
+                    out[if0_start_idx] = if0_header_line
+                if0_depth = 0
+                if0_start_idx = -1
+                if0_header_line = ""
+                out.append(ln)
+                continue
+            elif if0_depth == 1 and re.match(r"^#\s*else\b", s):
+                if0_depth = 0
+                if0_start_idx = -1
+                if0_header_line = ""
+            out.append(blank)
+    return "".join(out)
+
+
+def _extract_feature_test_macros(raw_text: str) -> list[tuple[str, str]]:
+    """Extract unique unconditional top-level `(name, value)` feature-test `#define`s.
+
+    Only collects `#define`s at preprocessor conditional depth 0 (outside any
+    `#if`/`#ifdef`/`#ifndef` block) so conditional feature flags such as
+    `#ifdef ENABLE_GNU / #define _GNU_SOURCE` are never hoisted unconditionally.
+    """
+    cleaned = _strip_c_comments(raw_text).replace("\r\n", "\n").replace("\r", "\n")
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    pp_depth = 0
+    lines = cleaned.split("\n")
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        while ln.endswith("\\") and i + 1 < n:
+            i += 1
+            ln = ln[:-1] + lines[i]
+        i += 1
+        stripped = ln.lstrip(" \t")
+        if not stripped.startswith("#"):
+            continue
+        if _PP_IF_RE.match(ln):
+            pp_depth += 1
+            continue
+        if _PP_ENDIF_RE.match(ln):
+            if pp_depth > 0:
+                pp_depth -= 1
+            continue
+        if pp_depth != 0:
+            continue
+        m_undef = _PP_UNDEF_FTM_RE.match(ln)
+        if m_undef:
+            uname = m_undef.group(1)
+            if uname in seen:
+                seen.discard(uname)
+                found = [(k, v) for k, v in found if k != uname]
+            continue
+        m = _FEATURE_TEST_MACRO_RE.match(ln)
+        if m:
+            name = m.group(1)
+            val = (m.group(2) or "").strip()
+            if name not in seen:
+                seen.add(name)
+                found.append((name, val))
+    return found
+
+
+def _is_cpp_source(path: Path, raw_text: str | None = None) -> bool:
+    """Return True if `path` is a C++ source or a `.h` header containing C++ syntax/includes."""
+    ext = path.suffix.lower()
+    if ext in CPP_EXTENSIONS:
+        return True
+    if ext != ".h" or not raw_text:
+        return False
+    no_comments = _strip_if0_lines(_strip_c_comments(raw_text))
+    if _CPP_INCLUDE_RE.search(no_comments):
+        return True
+    masked = _strip_if0_lines(_mask_c_comments_and_strings(raw_text))
+    # Ignore preprocessor lines so `#define utf8_constexpr14_impl constexpr` in C headers does not misfire.
+    non_pp = "\n".join(ln for ln in masked.splitlines() if not ln.lstrip().startswith("#"))
+    return bool(_CPP_SYNTAX_RE.search(non_pp))
+
+
+def _extract_simple_typedefs(raw_text: str) -> dict[str, str]:
+    """Extract simple single-line/top-level `typedef <type> <alias>;` mappings from C/C++ source."""
+    cleaned = _strip_if0_lines(_mask_c_comments_and_strings(raw_text))
+    tmap: dict[str, str] = {}
+    for m in re.finditer(r"\btypedef\s+([^;{}\n]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", cleaned):
+        underlying = " ".join(m.group(1).split())
+        alias = m.group(2)
+        if underlying and alias and alias != underlying:
+            tmap[alias] = underlying
+    return tmap
+
+
+_TOP_OP_RE = re.compile(
+    r"<<=|>>=|<<|>>|->|<=|>=|==|!=|&&|\|\||\+\+|--|\+=|-=|\*=|/=|%=|&=|\|=|\^=|[+\-*/%&|^~!<>=,?]"
+)
+_BOOL_LIT_RE = re.compile(r"(?:0|1)[uUlL]*|true|false")
+_CMP_OPS = frozenset({"==", "!=", "<=", ">=", "<", ">"})
+_NON_BOOL_OPS = frozenset({
+    "<<=", ">>=", "<<", ">>",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+    "+", "-", "*", "/", "%",
+    "&", "|", "^", "~", "=", ",", "++", "--",
+})
+
+
+def _strip_outer_parens(expr: str) -> str:
+    cur = expr.strip()
+    while cur.startswith("(") and cur.endswith(")"):
+        if _find_matching_paren(cur, 0, max_len=len(cur) + 1) == len(cur) - 1:
+            cur = cur[1:-1].strip()
+        else:
+            break
+    return cur
+
+
+def _split_top_level_op(expr: str, op: str) -> list[str]:
+    """Split `expr` on `op` (`||` or `&&`) only at paren/bracket depth 0."""
+    parts: list[str] = []
+    depth_p = 0
+    depth_b = 0
+    start = 0
+    i = 0
+    n = len(expr)
+    op_len = len(op)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth_p += 1
+        elif ch == ")":
+            depth_p = max(0, depth_p - 1)
+        elif ch == "[":
+            depth_b += 1
+        elif ch == "]":
+            depth_b = max(0, depth_b - 1)
+        elif depth_p == 0 and depth_b == 0 and expr.startswith(op, i):
+            parts.append(expr[start:i].strip())
+            i += op_len
+            start = i
+            continue
+        i += 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def _top_level_ops(expr: str) -> list[str]:
+    """Return operators appearing at paren/bracket depth 0 in `expr`."""
+    ops: list[str] = []
+    depth_p = 0
+    depth_b = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth_p += 1
+            i += 1
+        elif ch == ")":
+            depth_p = max(0, depth_p - 1)
+            i += 1
+        elif ch == "[":
+            depth_b += 1
+            i += 1
+        elif ch == "]":
+            depth_b = max(0, depth_b - 1)
+            i += 1
+        elif depth_p == 0 and depth_b == 0:
+            m = _TOP_OP_RE.match(expr, i)
+            if m:
+                ops.append(m.group(0))
+                i = m.end()
+            else:
+                i += 1
+        else:
+            i += 1
+    return ops
+
+
+def _is_bool_01_expr(expr: str) -> bool:
+    cur = _strip_outer_parens(expr)
+    if not cur:
+        return False
+    if _BOOL_LIT_RE.fullmatch(cur):
+        return True
+
+    # Ternary at top level: only allow when both branches are strictly 0/1/true/false literals.
+    depth_p = 0
+    depth_b = 0
+    q_idx = -1
+    colon_idx = -1
+    nested_q = False
+    for i, ch in enumerate(cur):
+        if ch == "(":
+            depth_p += 1
+        elif ch == ")":
+            depth_p = max(0, depth_p - 1)
+        elif ch == "[":
+            depth_b += 1
+        elif ch == "]":
+            depth_b = max(0, depth_b - 1)
+        elif depth_p == 0 and depth_b == 0:
+            if ch == "?":
+                if q_idx < 0:
+                    q_idx = i
+                else:
+                    nested_q = True
+            elif ch == ":" and q_idx >= 0 and colon_idx < 0:
+                colon_idx = i
+    if q_idx >= 0:
+        if nested_q or colon_idx < 0:
+            return False
+        then_part = _strip_outer_parens(cur[q_idx + 1 : colon_idx])
+        else_part = _strip_outer_parens(cur[colon_idx + 1 :])
+        return bool(_BOOL_LIT_RE.fullmatch(then_part) and _BOOL_LIT_RE.fullmatch(else_part))
+
+    or_parts = _split_top_level_op(cur, "||")
+    if len(or_parts) > 1:
+        return all(_is_bool_01_expr(p) for p in or_parts)
+
+    and_parts = _split_top_level_op(cur, "&&")
+    if len(and_parts) > 1:
+        return all(_is_bool_01_expr(p) for p in and_parts)
+
+    ops = _top_level_ops(cur)
+    if not ops:
+        return False
+    if any(op in {"=", ",", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--"} for op in ops):
+        return False
+    # Leading unary `!` yields strictly 0/1 when no non-boolean top-level operators follow.
+    if cur.startswith("!") and not cur.startswith("!="):
+        rest_ops = ops[1:]
+        if not any(op in _NON_BOOL_OPS for op in rest_ops):
+            return True
+    # Pure comparison (e.g. `p[i] == 'a'`, `(p[i] & 0xC0) == 0x80`, `(unsigned char)p[i] >= 0x80U`).
+    # Reject expressions without a top-level comparison operator such as `p[0] >> 4`, `s->count`,
+    # or `n + (a < b)`.
+    has_cmp = any(op in _CMP_OPS for op in ops)
+    if not has_cmp:
+        return False
+    if any(op in _NON_BOOL_OPS for op in ops):
+        # Allow a comparison only when no arithmetic/bitwise/shift operator sits at the top level.
+        return False
+    return True
+
+
+def _is_bool_or_01_predicate(body_masked: str, ret_kind: str) -> bool:
+    """Return True if function returns `bool` or strictly 0/1/true/false predicate expressions."""
+    if ret_kind == "bool":
+        return True
+    returns = [m.group(1).strip() for m in re.finditer(r"\breturn(?:\s+|\s*(?=\())([^;]+);", body_masked)]
+    if not returns:
+        return False
+    return all(_is_bool_01_expr(expr) for expr in returns)
+
+
+def _should_skip_c_ast(raw_text: str) -> bool:
+    """Fast pre-filter: skip `clang -ast-dump=json` when no non-main function body has loops or indexing."""
+    masked = _mask_c_comments_and_strings(raw_text)
+    if "{" not in masked:
+        return True
+    has_loop = bool(re.search(r"\b(?:for|while)\s*\(", masked))
+    has_index = bool(re.search(r"\[[A-Za-z0-9_+\s]+\]", masked))
+    if not has_loop and not has_index:
+        return True
+    # If there is a `main(...) { ... }` and removing its body leaves no other `{`, AST scan would yield [].
+    m_main = re.search(r"(?:^|\n)[ \t]*(?:int|void)[ \t]+main[ \t]*\(", masked)
+    if m_main:
+        open_p = m_main.end() - 1
+        close_p = _find_matching_paren(masked, open_p)
+        if close_p >= 0:
+            open_b = _find_c_func_body_open(masked, close_p + 1)
+            if open_b >= 0:
+                close_b = _find_matching_brace(masked, open_b)
+                if close_b >= 0:
+                    outside = masked[:open_b] + masked[close_b + 1 :]
+                    if "{" not in outside:
+                        return True
+    return False
+
+
+def _classify_byte_ptr_params(params: str, typedef_map: dict[str, str] | None = None) -> tuple[list[str], list[str]]:
     """Return `(all_byte_ptr_names, writable_byte_ptr_names)` from a C parameter list.
 
     Distinguishes pointer-to-const (`const uint8_t *p`, `uint8_t const *p`,
@@ -240,25 +581,31 @@ def _classify_byte_ptr_params(params: str) -> tuple[list[str], list[str]]:
             before_star, after_star = head.split("*", 1)
             if "*" in after_star:
                 continue
-            if not re.search(r"\b(?:uint8_t|unsigned\s+char|char)\b", before_star):
+            resolved_before = _resolve_typedef_type(before_star.strip(), typedef_map)
+            if not re.search(r"\b(?:uint8_t|unsigned\s+char|signed\s+char|char)\b", resolved_before):
                 continue
-            is_const_target = bool(re.search(r"\bconst\b", before_star))
+            is_const_target = bool(re.search(r"\bconst\b", resolved_before))
             tokens = [tok for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", after_star) if tok not in qualifiers]
             name = tokens[-1] if tokens else ""
             all_ptrs.append(name)
             if not is_const_target and name:
                 writable_ptrs.append(name)
         elif has_brackets:
-            if not re.search(r"\b(?:uint8_t|unsigned\s+char|char)\b", head):
+            # Split off parameter name before checking typedef
+            parts = head.split()
+            if not parts:
                 continue
-            is_const_target = bool(re.search(r"\bconst\b", head))
-            cleaned = re.sub(r"\b(?:uint8_t|unsigned\s+char|char)\b", " ", head)
-            tokens = [tok for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", cleaned) if tok not in qualifiers]
-            name = tokens[-1] if tokens else ""
-            if name:
-                all_ptrs.append(name)
+            name = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", parts[-1])
+            param_name = name[-1] if name else ""
+            type_part = head[: head.rfind(parts[-1])].strip()
+            resolved_type = _resolve_typedef_type(type_part, typedef_map)
+            if not re.search(r"\b(?:uint8_t|unsigned\s+char|signed\s+char|char)\b", resolved_type):
+                continue
+            is_const_target = bool(re.search(r"\bconst\b", resolved_type))
+            if param_name:
+                all_ptrs.append(param_name)
                 if not is_const_target:
-                    writable_ptrs.append(name)
+                    writable_ptrs.append(param_name)
     return all_ptrs, writable_ptrs
 
 
@@ -652,6 +999,8 @@ def _analyze_c_file(
         except OSError:
             return []
     masked = _mask_c_comments_and_strings(raw)
+    typedef_map = _extract_simple_typedefs(raw)
+    is_cpp_file = _is_cpp_source(path, raw)
     findings: list[ScanFinding] = []
     for m in _C_FUNC_HEAD_RE.finditer(masked):
         fn_name = m.group(1)
@@ -665,7 +1014,7 @@ def _analyze_c_file(
         if open_idx < 0:
             continue
         params = masked[open_paren + 1 : close_paren]
-        all_byte_ptrs, writable_byte_ptrs = _classify_byte_ptr_params(params)
+        all_byte_ptrs, writable_byte_ptrs = _classify_byte_ptr_params(params, typedef_map=typedef_map)
         if not all_byte_ptrs:
             continue
         close_idx = _find_matching_brace(masked, open_idx)
@@ -684,8 +1033,9 @@ def _analyze_c_file(
         has_len_param = bool(re.search(r"\b(?:size_t|int|unsigned|uint32_t|uint64_t)\s+[A-Za-z_]", params))
         has_out_ptr = any(_writes_to_param(body_masked, name) for name in writable_byte_ptrs)
         is_bool_ret = bool(re.search(r"\b(?:bool|_Bool)\b", ret_header))
+        is_bool_pred = _is_bool_or_01_predicate(body_masked, "bool" if is_bool_ret else "int")
         is_void_ret = bool(re.search(r"\bvoid\b", ret_header)) and "*" not in ret_header
-        returns_idx = bool(re.search(r"\breturn\s+(?:i|pos)\b", body_masked))
+        returns_idx = bool(re.search(r"\breturn\s+(?:i|j|k|pos|idx|off|offset)\b", body_masked)) and not is_bool_pred
         has_fixed_w = bool(re.search(r"\b(?:16|32|64)U?\b", body_masked))
         has_byte_index = bool(re.search(r"\[[A-Za-z0-9_+\s]+\]", body_masked))
 
@@ -829,23 +1179,39 @@ def _analyze_c_file(
                 "build/popt_kernel.h",
             ]
         elif has_len_param:
-            if is_bool_ret:
-                argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
+            if is_bool_pred:
                 sig_kind = "span_bool"
+                if is_bool_ret:
+                    argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
+                else:
+                    argv = []
+                    extraction_needed = True
+                    notes.append(
+                        "non-bool 0/1 predicate requires extracting a bool-returning wrapper "
+                        "(`bool fn(const uint8_t *p, size_t len)`) before running `pulse-opt suggest-span`"
+                    )
             elif is_count and not is_memchr_multi and not returns_idx:
                 argv = ["pulse-opt", "suggest-span-count", cli_path, "--fn", fn_name, "--bytes", "16"]
                 sig_kind = "span_count"
-            elif returns_idx or is_memchr_multi:
+            elif returns_idx or (is_memchr_multi and not is_bool_pred):
                 argv = ["pulse-opt", "suggest-span-index", cli_path, "--fn", fn_name, "--bytes", "16"]
                 sig_kind = "span_index"
             else:
-                argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
                 sig_kind = "span_bool"
+                if is_bool_ret:
+                    argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
+                else:
+                    argv = []
+                    extraction_needed = True
+                    notes.append(
+                        "non-bool 0/1 predicate requires extracting a bool-returning wrapper "
+                        "(`bool fn(const uint8_t *p, size_t len)`) before running `pulse-opt suggest-span`"
+                    )
             if param_count != 2:
                 extraction_needed = True
                 notes.append(f"signature has {param_count} params (expected 2: p, len); extract to standalone kernel")
         else:
-            red = "first" if (returns_idx or is_memchr_multi) else "auto"
+            red = "first" if (not is_bool_pred and (returns_idx or is_memchr_multi)) else "auto"
             sig_kind = "fixed_scan"
             argv = [
                 "pulse-opt",
@@ -865,7 +1231,14 @@ def _analyze_c_file(
                 extraction_needed = True
                 notes.append(f"signature has {param_count} params (expected 1: p); extract to standalone kernel")
 
-        if sig_kind != "span_start_offset":
+        if is_cpp_file:
+            extraction_needed = True
+            signals.append("cpp_function")
+            notes.append("C++ function requires extraction to a standalone C kernel before running pulse-opt suggest*")
+            argv = ["pulse-opt", "extract-kernel", cli_path, "--fn", fn_name, "--out", "build/popt_kernel.h"]
+            if sig_kind == "span_start_offset":
+                argv.extend(["--fixed-width", "16", "--start-arg", "0"])
+        elif sig_kind != "span_start_offset" and argv:
             for inc in include_dirs or []:
                 argv.extend(["-I", inc])
         if path.suffix.lower() == ".c":
@@ -900,20 +1273,95 @@ def _ast_type_str(node: dict) -> str:
     return str(t.get("desugaredQualType") or t.get("qualType") or "")
 
 
-def _ast_is_byte_ptr_type(ty: str) -> tuple[bool, bool]:
-    """Return (is_byte_ptr, is_writable_byte_ptr) from a Clang desugared qualType string."""
+def _collect_typedef_map(nodes: list[dict]) -> dict[str, str]:
+    """Collect `typedef_name -> underlying_qual_type` from a Clang JSON AST."""
+    tmap: dict[str, str] = {}
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        if node.get("kind") == "TypedefDecl":
+            name = str(node.get("name") or "")
+            ty = _ast_type_str(node)
+            if name and ty and ty != name:
+                tmap[name] = ty
+        inner = node.get("inner")
+        if isinstance(inner, list):
+            stack.extend(inner)
+    return tmap
+
+
+def _resolve_typedef_type(ty: str, typedef_map: dict[str, str] | None, max_depth: int = 8) -> str:
+    """Resolve chained typedef aliases while preserving `const` on pointee vs pointer."""
     s = " ".join(ty.split())
+    if not typedef_map or not s:
+        return s
+    for _ in range(max_depth):
+        # 1. Exact typedef match (e.g. `MD_CHAR`, `MD_SIZE`, `my_cstr_t`)
+        if s in typedef_map:
+            nxt = " ".join(typedef_map[s].split())
+            if nxt == s:
+                break
+            s = nxt
+            continue
+        # 2. Qualified non-pointer typedef (e.g. `const utf8_int8_t`, `const my_cstr_t`)
+        m_q = re.match(r"^((?:(?:const|volatile|restrict|__restrict|__restrict__)\s+)+)([A-Za-z_][A-Za-z0-9_]*)(.*)$", s)
+        if m_q and m_q.group(2) in typedef_map:
+            quals, ident, rest = m_q.group(1), m_q.group(2), m_q.group(3)
+            target = " ".join(typedef_map[ident].split())
+            if target == ident:
+                break
+            if "*" in target and not rest.strip().startswith("*"):
+                # `const my_ptr_t` makes the pointer itself const, NOT the pointee.
+                s = f"{target} {quals.strip()}{rest}"
+            else:
+                s = f"{quals}{target}{rest}"
+            s = " ".join(s.split())
+            continue
+        # 3. Trailing-const pointee typedef (e.g. `utf8_int8_t const *`)
+        m_tq = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s+((?:(?:const|volatile|restrict|__restrict|__restrict__)\s+)*\*.*)$", s)
+        if m_tq and m_tq.group(1) in typedef_map:
+            ident, rest = m_tq.group(1), m_tq.group(2)
+            target = " ".join(typedef_map[ident].split())
+            if target == ident:
+                break
+            s = f"{target} {rest}"
+            s = " ".join(s.split())
+            continue
+        # 4. Unqualified pointer to typedef (e.g. `utf8_int8_t *`)
+        m_p = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(\*.*)$", s)
+        if m_p and m_p.group(1) in typedef_map:
+            ident, rest = m_p.group(1), m_p.group(2)
+            target = " ".join(typedef_map[ident].split())
+            if target == ident:
+                break
+            s = f"{target} {rest}"
+            s = " ".join(s.split())
+            continue
+        break
+    return s
+
+
+def _ast_is_byte_ptr_type(ty: str, typedef_map: dict[str, str] | None = None) -> tuple[bool, bool]:
+    """Return (is_byte_ptr, is_writable_byte_ptr) from a Clang qualType (resolving typedefs)."""
+    s = _resolve_typedef_type(ty, typedef_map)
     if "**" in s or ")(" in s:
         return False, False
-    m = re.match(r"^(const\s+)?(?:unsigned\s+char|signed\s+char|char|uint8_t)\s*(const\s+)?\*(?:\s*(?:const|restrict|__restrict|__restrict__))*$", s)
+    m = re.match(
+        r"^(const\s+|volatile\s+)*(?:unsigned\s+char|signed\s+char|char|uint8_t|int8_t)"
+        r"(?:\s+(?:const|volatile))*\s*\*(?:\s*(?:const|volatile|restrict|__restrict|__restrict__))*$",
+        s,
+    )
     if not m:
         return False, False
-    is_const_pointee = bool(m.group(1) or m.group(2))
+    before_star = s.split("*", 1)[0]
+    is_const_pointee = bool(re.search(r"\bconst\b", before_star))
     return True, (not is_const_pointee)
 
 
-def _ast_is_int_len_type(ty: str) -> bool:
-    s = " ".join(ty.split())
+def _ast_is_int_len_type(ty: str, typedef_map: dict[str, str] | None = None) -> bool:
+    s = _resolve_typedef_type(ty, typedef_map)
     if "*" in s or "[" in s:
         return False
     return s in {
@@ -933,16 +1381,44 @@ def _ast_is_int_len_type(ty: str) -> bool:
     }
 
 
-def _ast_ret_kind(fn_ty: str) -> str:
+def _ast_ret_kind(fn_ty: str, typedef_map: dict[str, str] | None = None) -> str:
     """Classify Clang FunctionProtoType return type into 'void' | 'bool' | 'int' | 'other'."""
-    head = fn_ty.split("(", 1)[0].strip()
+    head = _resolve_typedef_type(fn_ty.split("(", 1)[0].strip(), typedef_map)
     if head == "void":
         return "void"
     if head in ("bool", "_Bool"):
         return "bool"
-    if _ast_is_int_len_type(head) or head in ("unsigned char", "signed char", "char", "uint8_t", "uint16_t", "int16_t"):
+    if _ast_is_int_len_type(head, typedef_map) or head in ("unsigned char", "signed char", "char", "uint8_t", "uint16_t", "int16_t"):
         return "int"
     return "other"
+
+
+def _run_clang_ast_json(
+    src_resolved: Path,
+    tc: Toolchain,
+    *,
+    is_cpp: bool,
+    base_dir: Path,
+    include_dirs: list[str] | None,
+    timeout: int,
+) -> tuple[dict | None, str | None]:
+    cmd = [str(tc.clang)]
+    if tc.sdk_path:
+        cmd.extend(["-isysroot", tc.sdk_path])
+    cmd.extend(["-x", "c++" if is_cpp else "c", "-std=c++17" if is_cpp else "-std=gnu11"])
+    cmd.append(f"-I{src_resolved.parent}")
+    for inc in include_dirs or []:
+        inc_p = (base_dir / inc).resolve() if not Path(inc).is_absolute() else Path(inc)
+        cmd.append(f"-I{inc_p}")
+    cmd.extend(["-Xclang", "-ast-dump=json", "-fsyntax-only", str(src_resolved)])
+    res = _run_bounded(cmd, timeout=timeout)
+    if res.timed_out or res.returncode != 0 or not res.stdout.strip():
+        err = "ast_timeout" if res.timed_out else ((res.stderr or "").strip().splitlines()[:1] or ["ast_failed"])[0]
+        return None, err
+    try:
+        return json.loads(res.stdout), None
+    except ValueError as exc:
+        return None, f"ast_json_error: {exc}"
 
 
 def _analyze_c_file_ast(
@@ -954,6 +1430,7 @@ def _analyze_c_file_ast(
     include_dirs: list[str] | None = None,
     raw_text: str | None = None,
     timeout: int = 5,
+    filtered_reasons: list[dict] | None = None,
 ) -> tuple[list[ScanFinding] | None, str | None]:
     """Parse C/C++ file with Clang JSON AST to classify exact function signatures.
 
@@ -964,33 +1441,46 @@ def _analyze_c_file_ast(
     except OSError as exc:
         return None, str(exc)
 
-    src_resolved = path.resolve()
-    is_cpp = path.suffix.lower() in (".cc", ".cpp", ".hpp")
-    cmd = [str(tc.clang)]
-    if tc.sdk_path:
-        cmd.extend(["-isysroot", tc.sdk_path])
-    cmd.extend(["-x", "c++" if is_cpp else "c", "-std=c++17" if is_cpp else "-std=c11"])
-    cmd.append(f"-I{src_resolved.parent}")
-    for inc in include_dirs or []:
-        inc_p = (base_dir / inc).resolve() if not Path(inc).is_absolute() else Path(inc)
-        cmd.append(f"-I{inc_p}")
-    cmd.extend(["-Xclang", "-ast-dump=json", "-fsyntax-only", str(src_resolved)])
-    res = _run_bounded(cmd, timeout=timeout)
-    if res.timed_out or res.returncode != 0 or not res.stdout.strip():
-        err = "ast_timeout" if res.timed_out else ((res.stderr or "").strip().splitlines()[:1] or ["ast_failed"])[0]
-        return None, err
+    text_for_prefilter = raw_text if raw_text is not None else raw_bytes.decode("utf-8", errors="replace")
+    if _should_skip_c_ast(text_for_prefilter):
+        return [], None
 
-    try:
-        ast = json.loads(res.stdout)
-    except ValueError as exc:
-        return None, f"ast_json_error: {exc}"
+    src_resolved = path.resolve()
+    is_cpp = _is_cpp_source(path, text_for_prefilter)
+    ast, ast_err = _run_clang_ast_json(
+        src_resolved, tc, is_cpp=is_cpp, base_dir=base_dir, include_dirs=include_dirs, timeout=timeout
+    )
+    if ast is None and not is_cpp and path.suffix.lower() == ".h":
+        # Fallback: retry ambiguous `.h` headers as C++17.
+        ast_cpp, ast_cpp_err = _run_clang_ast_json(
+            src_resolved, tc, is_cpp=True, base_dir=base_dir, include_dirs=include_dirs, timeout=timeout
+        )
+        if ast_cpp is not None:
+            ast = ast_cpp
+            ast_err = None
+            is_cpp = True
+        elif ast_err is None:
+            ast_err = ast_cpp_err
+    if ast is None:
+        return None, ast_err
+
+    ast_inner = ast.get("inner", [])
+    typedef_map = _collect_typedef_map(ast_inner)
+    # Also supplement with simple regex typedefs from the file itself in case Clang sugar omitted them.
+    for k, v in _extract_simple_typedefs(text_for_prefilter).items():
+        typedef_map.setdefault(k, v)
 
     findings: list[ScanFinding] = []
     cur_file: str | None = None
 
-    def _collect_fn_decls(nodes: list[dict], ns_prefix: str = "") -> list[tuple[dict, str]]:
+    def _collect_fn_decls(
+        nodes: list[dict],
+        ns_prefix: str = "",
+        *,
+        in_template: bool = False,
+    ) -> list[tuple[dict, str, bool, bool, bool]]:
         nonlocal cur_file
-        out_decls: list[tuple[dict, str]] = []
+        out_decls: list[tuple[dict, str, bool, bool, bool]] = []
         for node in nodes:
             if not isinstance(node, dict):
                 continue
@@ -1005,16 +1495,27 @@ def _analyze_c_file_ast(
 
             kind = node.get("kind")
             if kind == "FunctionDecl" and cur_file == str(src_resolved):
-                out_decls.append((node, ns_prefix))
+                out_decls.append((node, ns_prefix, False, False, in_template))
+            elif kind == "CXXMethodDecl" and cur_file == str(src_resolved):
+                if node.get("isImplicit"):
+                    continue
+                is_static = str(node.get("storageClass") or "") == "static"
+                out_decls.append((node, ns_prefix, True, is_static, in_template))
+            elif kind == "FunctionTemplateDecl":
+                out_decls.extend(_collect_fn_decls(node.get("inner") or [], ns_prefix, in_template=True))
+            elif kind == "CXXRecordDecl":
+                cls_name = str(node.get("name") or "")
+                child_prefix = f"{ns_prefix}{cls_name}::" if cls_name else ns_prefix
+                out_decls.extend(_collect_fn_decls(node.get("inner") or [], child_prefix, in_template=in_template))
             elif kind == "NamespaceDecl":
                 ns_name = str(node.get("name") or "")
                 child_prefix = f"{ns_prefix}{ns_name}::" if ns_name else ns_prefix
-                out_decls.extend(_collect_fn_decls(node.get("inner") or [], child_prefix))
+                out_decls.extend(_collect_fn_decls(node.get("inner") or [], child_prefix, in_template=in_template))
             elif kind == "LinkageSpecDecl":
-                out_decls.extend(_collect_fn_decls(node.get("inner") or [], ns_prefix))
+                out_decls.extend(_collect_fn_decls(node.get("inner") or [], ns_prefix, in_template=in_template))
         return out_decls
 
-    for node, ns_prefix in _collect_fn_decls(ast.get("inner", [])):
+    for node, ns_prefix, is_method, is_static_method, is_template in _collect_fn_decls(ast_inner):
         raw_fn_name = str(node.get("name") or "")
         fn_name = f"{ns_prefix}{raw_fn_name}" if ns_prefix else raw_fn_name
         if not raw_fn_name or raw_fn_name == "main":
@@ -1029,8 +1530,8 @@ def _analyze_c_file_ast(
         for pn in params_nodes:
             pname = str(pn.get("name") or "")
             pty = _ast_type_str(pn)
-            is_bp, is_wbp = _ast_is_byte_ptr_type(pty)
-            is_int = _ast_is_int_len_type(pty)
+            is_bp, is_wbp = _ast_is_byte_ptr_type(pty, typedef_map)
+            is_int = _ast_is_int_len_type(pty, typedef_map)
             param_infos.append((pname, is_bp, is_wbp, is_int))
 
         byte_ptrs = [p for p in param_infos if p[1]]
@@ -1055,10 +1556,11 @@ def _analyze_c_file_ast(
             continue
 
         already_simd = bool(_SIMD_MARKER_RE.search(body_masked))
-        ret_kind = _ast_ret_kind(_ast_type_str(node))
+        ret_kind = _ast_ret_kind(_ast_type_str(node), typedef_map)
+        is_bool_pred = _is_bool_or_01_predicate(body_masked, ret_kind)
         writable_ptrs = [p[0] for p in param_infos if p[2] and p[0]]
         has_out_ptr = any(_writes_to_param(body_masked, name) for name in writable_ptrs)
-        returns_idx = bool(re.search(r"\breturn\s+(?:i|pos)\b", body_masked))
+        returns_idx = bool(re.search(r"\breturn\s+(?:i|j|k|pos|idx|off|offset)\b", body_masked)) and not is_bool_pred
         has_fixed_w = bool(re.search(r"\b(?:16|32|64)U?\b", body_masked))
 
         # Exact AST signature classification
@@ -1073,11 +1575,11 @@ def _analyze_c_file_ast(
         elif p_cnt == 2 and param_infos[0][1] and param_infos[1][3] and not has_out_ptr and ret_kind in ("int", "bool"):
             is_count_sig = bool(re.search(r"\+\+|--|\+=\s*1", body_masked) and ret_kind == "int")
             eq_cmps_tmp = len(re.findall(r"==\s*(?:'[^']+'|0x[0-9A-Fa-f]+|\d+)", body_no_comments))
-            if ret_kind == "bool":
+            if is_bool_pred:
                 sig_kind = "span_bool"
             elif is_count_sig and eq_cmps_tmp < 2 and not returns_idx:
                 sig_kind = "span_count"
-            elif returns_idx or eq_cmps_tmp >= 2:
+            elif returns_idx or (eq_cmps_tmp >= 2 and not is_bool_pred):
                 sig_kind = "span_index"
             else:
                 sig_kind = "span_bool"
@@ -1091,6 +1593,10 @@ def _analyze_c_file_ast(
                 or (bool(p3_name) and bool(re.search(rf"(?<![=!<>])=\s*{re.escape(p3_name)}\b", body_masked)))
             )
             if not looks_like_start:
+                if filtered_reasons is not None:
+                    filtered_reasons.append(
+                        {"path": rel_path, "fn_name": fn_name, "reason": f"3rd param {p3_name!r} is not a start offset"}
+                    )
                 continue
             sig_kind = "span_start_offset"
         elif p_cnt == 2 and param_infos[0][1] and param_infos[1][2] and has_out_ptr and ret_kind == "void":
@@ -1098,7 +1604,14 @@ def _analyze_c_file_ast(
         elif p_cnt == 3 and param_infos[0][1] and param_infos[1][2] and param_infos[2][3] and has_out_ptr and ret_kind == "void":
             sig_kind = "span_transform"
         else:
-            # Incompatible arity or non-byte-pointer/struct signature: skip noisy unactionable candidates
+            if filtered_reasons is not None:
+                filtered_reasons.append(
+                    {
+                        "path": rel_path,
+                        "fn_name": fn_name,
+                        "reason": f"incompatible signature (params={p_cnt}, ret={ret_kind})",
+                    }
+                )
             continue
 
         signals: list[str] = ["ast_typed"]
@@ -1183,15 +1696,42 @@ def _analyze_c_file_ast(
             signals.append("already_uses_simd")
 
         cli_path = _safe_cli_path(rel_path)
-        if sig_kind == "fixed_scan":
-            red = "first" if (returns_idx or is_memchr_multi) else "auto"
+        is_cpp_decl = is_cpp or is_method or is_template or bool(ns_prefix)
+        if is_cpp_decl:
+            extraction_needed = True
+            signals.append("extraction_needed")
+            if is_template:
+                signals.append("cpp_template")
+                notes.append("C++ function template requires instantiation and extraction to a standalone C kernel")
+                argv = []
+            elif is_method and not is_static_method:
+                signals.append("cpp_method")
+                notes.append("C++ non-static method requires extraction to a standalone C kernel")
+                argv = []
+            else:
+                signals.append("cpp_function")
+                notes.append("C++ function requires extraction to a standalone C kernel before running pulse-opt suggest*")
+                argv = ["pulse-opt", "extract-kernel", cli_path, "--fn", raw_fn_name, "--out", "build/popt_kernel.h"]
+                if sig_kind == "span_start_offset":
+                    argv.extend(["--fixed-width", "16", "--start-arg", "0"])
+        elif sig_kind == "fixed_scan":
+            red = "first" if (not is_bool_pred and (returns_idx or is_memchr_multi)) else "auto"
             argv = [
                 "pulse-opt", "suggest", cli_path, "--fn", fn_name,
                 "--reduction", red, "--evidence", "user-asserted",
                 "--emit-cbmc-harness", "--out", "build/popt_out",
             ]
         elif sig_kind == "span_bool":
-            argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
+            if ret_kind == "bool":
+                argv = ["pulse-opt", "suggest-span", cli_path, "--fn", fn_name, "--bytes", "16"]
+            else:
+                argv = []
+                extraction_needed = True
+                signals.append("extraction_needed")
+                notes.append(
+                    "non-bool 0/1 predicate requires extracting a bool-returning wrapper "
+                    "(`bool fn(const uint8_t *p, size_t len)`) before running `pulse-opt suggest-span`"
+                )
         elif sig_kind == "span_start_offset":
             argv = [
                 "pulse-opt", "extract-kernel", cli_path, "--fn", fn_name,
@@ -1206,7 +1746,7 @@ def _analyze_c_file_ast(
         else:
             argv = ["pulse-opt", "experimental", "suggest-span-transform", cli_path, "--fn", fn_name, "--bytes", "16"]
 
-        if sig_kind != "span_start_offset":
+        if not is_cpp_decl and sig_kind != "span_start_offset" and argv:
             for inc in include_dirs or []:
                 argv.extend(["-I", inc])
 
@@ -1243,33 +1783,71 @@ def _compile_check_c_candidate(
     if not src_path.is_file():
         return False, "missing_source"
 
+    try:
+        src_text = src_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return False, str(exc)
+
+    is_cpp = _is_cpp_source(src_path, src_text) or any(
+        s in finding.signals for s in ("cpp_function", "cpp_method", "cpp_template")
+    )
+    ftm_lines = "".join(
+        f"#ifndef {name}\n#define {name}" + (f" {val}" if val else "") + "\n#endif\n"
+        for name, val in _extract_feature_test_macros(src_text)
+    )
+
     fn = finding.fn_name
     sk = finding.signature_kind
-    if sk == "fixed_scan":
-        call_stmt = f"volatile unsigned long long r = (unsigned long long){fn}(buf); (void)r;"
-    elif sk in ("span_bool", "span_index", "span_count"):
-        call_stmt = f"volatile unsigned long long r = (unsigned long long){fn}(buf, 16U); (void)r;"
-    elif sk == "span_start_offset":
-        call_stmt = f"volatile unsigned long long r = (unsigned long long){fn}(buf, 16U, 0U); (void)r;"
-    elif sk == "fixed_transform":
-        call_stmt = f"{fn}(buf, out);"
-    elif sk == "span_transform":
-        call_stmt = f"{fn}(buf, out, 16U);"
-    else:
-        return False, f"unsupported_signature_kind:{sk}"
+    is_non_callable_cpp = is_cpp and ("cpp_method" in finding.signals or "cpp_template" in finding.signals)
+    if is_non_callable_cpp:
+        return False, "non_callable_cpp_requires_extraction"
 
-    is_cpp = src_path.suffix.lower() in (".cc", ".cpp", ".hpp")
-    harness_c = (
-        "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
-        f'#include "{src_path}"\n'
-        "int main(void) {\n"
-        "  uint8_t buf[32] = {0};\n"
-        "  uint8_t out[32] = {0};\n"
-        "  (void)out;\n"
-        f"  {call_stmt}\n"
-        "  return 0;\n"
-        "}\n"
-    )
+    def _build_harness(*, char_cast: bool) -> str:
+        if is_non_callable_cpp:
+            call_stmt = "/* non-static C++ method or template: syntax-check header only */"
+        else:
+            if is_cpp:
+                b_arg = "reinterpret_cast<const char *>(buf)" if char_cast else "buf"
+                o_arg = "reinterpret_cast<char *>(out)" if char_cast else "out"
+            else:
+                b_arg = "(void *)buf"
+                o_arg = "(void *)out"
+            if sk == "fixed_scan":
+                call_stmt = f"volatile unsigned long long r = (unsigned long long){fn}({b_arg}); (void)r;"
+            elif sk in ("span_bool", "span_index", "span_count"):
+                call_stmt = f"volatile unsigned long long r = (unsigned long long){fn}({b_arg}, 16U); (void)r;"
+            elif sk == "span_start_offset":
+                call_stmt = f"volatile unsigned long long r = (unsigned long long){fn}({b_arg}, 16U, 0U); (void)r;"
+            elif sk == "fixed_transform":
+                call_stmt = f"{fn}({b_arg}, {o_arg});"
+            elif sk == "span_transform":
+                call_stmt = f"{fn}({b_arg}, {o_arg}, 16U);"
+            else:
+                call_stmt = ""
+        return (
+            ftm_lines
+            + "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+            + f'#include "{src_path}"\n'
+            + "int main(void) {\n"
+            + "  uint8_t buf[32] = {0};\n"
+            + "  uint8_t out[32] = {0};\n"
+            + "  (void)buf;\n"
+            + "  (void)out;\n"
+            + f"  {call_stmt}\n"
+            + "  return 0;\n"
+            + "}\n"
+        )
+
+    if not is_non_callable_cpp and sk not in (
+        "fixed_scan",
+        "span_bool",
+        "span_index",
+        "span_count",
+        "span_start_offset",
+        "fixed_transform",
+        "span_transform",
+    ):
+        return False, f"unsupported_signature_kind:{sk}"
 
     inc_flags = [f"-I{src_path.parent}"]
     seen_inc = {str(src_path.parent)}
@@ -1294,38 +1872,80 @@ def _compile_check_c_candidate(
         tmp = Path(td)
         c_file = tmp / ("chk.cpp" if is_cpp else "chk.c")
         bin_file = tmp / "chk"
-        c_file.write_text(harness_c, encoding="utf-8")
-        std_flags = ["-x", "c++", "-std=c++17"] if is_cpp else ["-std=c11"]
-        cmd = tc.clang_host_flags() + [
-            *std_flags,
-            *inc_flags,
-            str(c_file),
-            "-o",
-            str(bin_file),
-        ]
-        res = _run_bounded(cmd, timeout=timeout)
-        if res.timed_out:
-            return False, "compile_timeout"
-        if res.returncode != 0:
+        std_flags = ["-x", "c++", "-std=c++17"] if is_cpp else ["-std=gnu11"]
+        attempts = [False, True] if (is_cpp and not is_non_callable_cpp) else [False]
+        last_err = ""
+        for char_cast in attempts:
+            c_file.write_text(_build_harness(char_cast=char_cast), encoding="utf-8")
+            cmd = tc.clang_host_flags() + [
+                *std_flags,
+                *inc_flags,
+                str(c_file),
+                "-o",
+                str(bin_file),
+            ]
+            res = _run_bounded(cmd, timeout=timeout)
+            if res.timed_out:
+                return False, "compile_timeout"
+            if res.returncode == 0:
+                return True, "ok"
             err_lines = [ln.strip() for ln in (res.stderr or res.stdout).splitlines() if ln.strip()]
-            first_err = err_lines[0] if err_lines else f"rc={res.returncode}"
-            return False, first_err[:160]
-    return True, "ok"
+            last_err = (err_lines[0] if err_lines else f"rc={res.returncode}")[:160]
+        return False, last_err
 
 
-def _analyze_rust_file(path: Path, rel_path: str) -> list[ScanFinding]:
+def _rust_test_mod_spans(masked: str) -> list[tuple[int, int]]:
+    """Return `(open_brace, close_brace)` spans for `#[cfg(test)] mod ... { ... }` blocks."""
+    spans: list[tuple[int, int]] = []
+    for m in re.finditer(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", masked):
+        open_b = m.end() - 1
+        close_b = _find_matching_brace(masked, open_b)
+        if close_b > open_b:
+            spans.append((open_b, close_b))
+    return spans
+
+
+def _has_rust_test_attr(masked: str, fn_start: int) -> bool:
+    """Return True if attributes immediately preceding `fn` include `#[test]` or `#[bench]`."""
+    prefix = masked[:fn_start]
+    lines = prefix.splitlines()
+    for ln in reversed(lines):
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("#["):
+            if re.search(r"\b(?:test|bench)\b", s):
+                return True
+            continue
+        break
+    return False
+
+
+def _analyze_rust_file(
+    path: Path,
+    rel_path: str,
+    filtered_reasons: list[dict] | None = None,
+) -> list[ScanFinding]:
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
     masked = _mask_rust_comments_and_strings(raw)
+    test_spans = _rust_test_mod_spans(masked)
     findings: list[ScanFinding] = []
     for m in _RS_FUNC_RE.finditer(masked):
         fn_name = m.group(1)
-        params = m.group(2)
+        generics_str = (m.group(2) or "").strip()
+        params = m.group(3) or ""
+        ret_raw = (m.group(4) or "").strip()
         if fn_name == "main":
             continue
-        if not re.search(r"&\[u8\]|\*const\s+u8|&str", params):
+        fn_pos = m.start(1)
+        has_supported_ptr = bool(
+            re.search(r"&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?\[\s*u8(?:\s*;\s*\d+)?\s*\]|\*\s*const\s+u8", params)
+        )
+        has_str_param = bool(re.search(r"&(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?str\b", params))
+        if not has_supported_ptr and not has_str_param:
             continue
         open_idx = m.end() - 1
         close_idx = _find_matching_brace(masked, open_idx)
@@ -1333,12 +1953,21 @@ def _analyze_rust_file(path: Path, rel_path: str) -> list[ScanFinding]:
             continue
         body_raw = raw[open_idx : close_idx + 1]
         body_masked = masked[open_idx : close_idx + 1]
-        line_no = raw.count("\n", 0, m.start(1)) + 1
+        line_no = raw.count("\n", 0, fn_pos) + 1
         has_loop = bool(
-            re.search(r"\b(?:for|while|loop)\b|\.(?:iter|bytes)\(\)\.(?:position|any|all|filter|fold)\b", body_masked)
+            re.search(
+                r"\b(?:for|while|loop)\b|\.(?:iter|bytes|chars)\(\)\.(?:position|any|all|filter|map|fold)\b",
+                body_masked,
+            )
         )
         if not has_loop:
             continue
+        # Exclude #[test] functions and #[cfg(test)] modules.
+        if any(s <= fn_pos <= e for s, e in test_spans) or _has_rust_test_attr(masked, m.start()):
+            if filtered_reasons is not None:
+                filtered_reasons.append({"path": rel_path, "fn_name": fn_name, "reason": "rust_test_function"})
+            continue
+
         already_simd = bool(_SIMD_MARKER_RE.search(body_masked))
         signals = ["rust_byte_loop"]
         score = 35
@@ -1347,19 +1976,58 @@ def _analyze_rust_file(path: Path, rel_path: str) -> list[ScanFinding]:
             category = "rust_ascii_scan"
             score += 25
             signals.append("ascii_check")
-        elif re.search(r"b'0'.{0,25}b'9'|is_ascii_digit", body_raw):
+        elif re.search(r"b'0'.{0,25}b'9'|'0'.{0,25}'9'|is_ascii_digit", body_raw):
             category = "rust_digit_scan"
             score += 25
             signals.append("digit_check")
-        elif len(re.findall(r"==\s*b'[^']+'|b'[^']+'\s*\|", body_raw)) >= 2:
+        elif len(re.findall(r"==\s*b?'[^']+'|b?'[^']+'\s*\|", body_raw)) >= 2:
             category = "rust_memchr_multi"
             score += 25
             signals.append("multi_byte_match")
+        if re.search(r"\.chars\(\)\.(?:all|any|position|filter|fold)\b", body_masked):
+            signals.append("chars_iter")
         if already_simd:
             score = max(10, score - 25)
             signals.append("already_uses_simd")
+
+        ret_norm = re.sub(r"\s+", "", ret_raw)
+        is_supported_ret = ret_norm in {"bool", "u32", "Option<usize>"}
+        is_method = bool(re.search(r"\bself\b", params))
+        is_type_generic = bool(
+            generics_str and re.search(r"(?<![A-Za-z0-9_'])[A-Z][A-Za-z0-9_]*|\bconst\s+", generics_str)
+        )
+        extraction_reasons: list[str] = []
+        if is_method:
+            extraction_reasons.append("method takes self receiver")
+            signals.append("rust_method")
+        if is_type_generic:
+            extraction_reasons.append(f"generic parameters {generics_str}")
+            signals.append("rust_generic")
+        if not has_supported_ptr and has_str_param:
+            extraction_reasons.append("parameter is &str (suggest-rust expects &[u8] or *const u8)")
+            signals.append("rust_str_param")
+        if not is_supported_ret:
+            disp_ret = ret_raw or "()"
+            extraction_reasons.append(
+                f"unsupported return type {disp_ret!r} (supported: bool, u32, Option<usize>)"
+            )
+            signals.append("unsupported_return_type")
+
         cli_path = _safe_cli_path(rel_path)
-        argv = ["pulse-opt", "suggest-rust", cli_path, "--fn", fn_name, "--out", "build/popt_rust"]
+        if extraction_reasons:
+            extraction_needed = True
+            signals.append("extraction_needed")
+            note = "; ".join(extraction_reasons)
+            argv: list[str] = []
+            recommended_cmd = ""
+            if filtered_reasons is not None:
+                filtered_reasons.append({"path": rel_path, "fn_name": fn_name, "reason": note})
+        else:
+            extraction_needed = False
+            note = ""
+            argv = ["pulse-opt", "experimental", "suggest-rust", cli_path, "--fn", fn_name, "--out", "build/popt_rust"]
+            recommended_cmd = shlex.join(argv)
+
         findings.append(
             ScanFinding(
                 path=rel_path,
@@ -1371,7 +2039,9 @@ def _analyze_rust_file(path: Path, rel_path: str) -> list[ScanFinding]:
                 already_simd=already_simd,
                 signals=signals,
                 recommended_argv=argv,
-                recommended_cmd=shlex.join(argv),
+                recommended_cmd=recommended_cmd,
+                extraction_needed=extraction_needed,
+                note=note,
             )
         )
     return findings
@@ -1460,6 +2130,10 @@ def scan_repository(
     file_incs_by_rel: dict[str, list[str]] = {}
     all_findings: list[ScanFinding] = []
     ast_failed_files = 0
+    ast_failed_details: list[dict] = []
+    filtered_reasons: list[dict] = []
+
+    c_tasks: list[tuple[Path, str, list[str], str]] = []
     for fp in files:
         rel = os.path.relpath(fp, base_dir)
         ext = fp.suffix.lower()
@@ -1482,20 +2156,44 @@ def scan_repository(
                 if inc not in seen_detected:
                     seen_detected.add(inc)
                     all_detected_includes.append(inc)
-            if use_ast and tc is not None:
-                ast_findings, ast_err = _analyze_c_file_ast(
-                    fp, rel, tc, base_dir=base_dir, include_dirs=file_incs, raw_text=raw_text
-                )
-                if ast_findings is not None:
-                    all_findings.extend(ast_findings)
-                else:
-                    ast_failed_files += 1
-                    if not verify_compile:
-                        all_findings.extend(_analyze_c_file(fp, rel, include_dirs=file_incs, raw_text=raw_text))
-            else:
-                all_findings.extend(_analyze_c_file(fp, rel, include_dirs=file_incs, raw_text=raw_text))
+            c_tasks.append((fp, rel, file_incs, raw_text))
         elif ext in RUST_EXTENSIONS and lang in ("auto", "rust"):
-            all_findings.extend(_analyze_rust_file(fp, rel))
+            all_findings.extend(_analyze_rust_file(fp, rel, filtered_reasons=filtered_reasons))
+
+    def _run_c_task(task: tuple[Path, str, list[str], str]) -> tuple[list[ScanFinding], dict | None, list[dict]]:
+        fp, rel, file_incs, raw_text = task
+        local_reasons: list[dict] = []
+        if use_ast and tc is not None:
+            ast_findings, ast_err = _analyze_c_file_ast(
+                fp,
+                rel,
+                tc,
+                base_dir=base_dir,
+                include_dirs=file_incs,
+                raw_text=raw_text,
+                filtered_reasons=local_reasons,
+            )
+            if ast_findings is not None:
+                return ast_findings, None, local_reasons
+            fail_entry = {"path": rel, "error": (ast_err or "ast_failed")[:200]}
+            if not verify_compile:
+                return _analyze_c_file(fp, rel, include_dirs=file_incs, raw_text=raw_text), fail_entry, local_reasons
+            return [], fail_entry, local_reasons
+        return _analyze_c_file(fp, rel, include_dirs=file_incs, raw_text=raw_text), None, local_reasons
+
+    if c_tasks:
+        if use_ast and tc is not None and len(c_tasks) > 1:
+            workers = min(4, os.cpu_count() or 2)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                task_results = list(pool.map(_run_c_task, c_tasks))
+        else:
+            task_results = [_run_c_task(t) for t in c_tasks]
+        for found, fail_entry, local_reasons in task_results:
+            all_findings.extend(found)
+            filtered_reasons.extend(local_reasons)
+            if fail_entry is not None:
+                ast_failed_files += 1
+                ast_failed_details.append(fail_entry)
 
     # Attach profile weights if provided
     enriched: list[ScanFinding] = []
@@ -1537,10 +2235,16 @@ def scan_repository(
     if verify_compile and tc is not None:
         final_findings: list[ScanFinding] = []
         # Compile-check C candidates in parallel batches until we fill `limit` (bounded cap for speed)
-        c_cands = [f for f in enriched if f.lang == "c"]
+        # Keep non-callable C++ methods/templates visible with compile_verified=False & empty command.
+        c_callable_cands = [
+            f for f in enriched if f.lang == "c" and not ("cpp_method" in f.signals or "cpp_template" in f.signals)
+        ]
+        c_non_callable_cands = [
+            f for f in enriched if f.lang == "c" and ("cpp_method" in f.signals or "cpp_template" in f.signals)
+        ]
         other_cands = [f for f in enriched if f.lang != "c"]
         max_checks = max(limit * 4, 40)
-        batch = c_cands[:max_checks]
+        batch = c_callable_cands[:max_checks]
         checked_count = len(batch)
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(
@@ -1551,7 +2255,7 @@ def scan_repository(
                     batch,
                 )
             )
-        for f, (ok, _reason) in zip(batch, results):
+        for f, (ok, reason) in zip(batch, results):
             if ok:
                 final_findings.append(
                     ScanFinding(
@@ -1574,6 +2278,8 @@ def scan_repository(
                 )
             else:
                 filtered_uncompilable += 1
+                filtered_reasons.append({"path": f.path, "fn_name": f.fn_name, "reason": reason})
+        final_findings.extend(c_non_callable_cands)
         final_findings.extend(other_cands)
         if profile_weights:
             final_findings.sort(key=lambda f: (-(f.profile_pct if f.profile_pct is not None else -1.0), -f.score, f.path, f.line, f.fn_name))
@@ -1590,15 +2296,70 @@ def scan_repository(
         "target": str(target_path),
         "cwd": str(base_dir),
         "lang": lang,
+        "min_score": min_score,
         "ast_enabled": bool(use_ast and tc is not None),
         "compile_check_enabled": bool(verify_compile and tc is not None),
         "files_scanned": len(files),
         "skipped_files": skipped_files,
         "ast_failed_files": ast_failed_files,
+        "ast_failed_details": ast_failed_details,
         "compile_checked": checked_count,
         "filtered_uncompilable": filtered_uncompilable,
+        "filtered_reasons": filtered_reasons,
         "detected_include_dirs": all_detected_includes,
         "caller_note": "SIMD can regress on short runs; confirm end-to-end speedup with `pulse-opt bench-caller --require-win`.",
         "total_matches": total_matches,
         "findings": [f.to_dict() for f in shown],
     }
+
+
+def format_scan_text(res: dict) -> str:
+    """Render a `scan_repository` result dict as concise human-readable text."""
+    lines = [
+        (
+            f"pulse-opt scan ({res['target']}): scanned {res['files_scanned']} files "
+            f"(skipped={res.get('skipped_files', 0)}, ast={res.get('ast_enabled')}, "
+            f"ast_failed={res.get('ast_failed_files', 0)}, compile_checked={res.get('compile_checked', 0)}, "
+            f"filtered_uncompilable={res.get('filtered_uncompilable', 0)}), "
+            f"found {res['total_matches']} actionable candidate(s) (showing {len(res['findings'])})"
+        ),
+        f"  cwd: {res['cwd']} (run suggested commands from this directory)",
+    ]
+    ast_details = res.get("ast_failed_details") or []
+    if ast_details:
+        lines.append(f"  AST failed ({len(ast_details)} file(s)):")
+        for item in ast_details[:5]:
+            lines.append(f"    - {item.get('path')}: {item.get('error')}")
+        if len(ast_details) > 5:
+            lines.append(f"    ... and {len(ast_details) - 5} more AST failure(s)")
+    if not res["findings"]:
+        hints: list[str] = []
+        min_score = res.get("min_score", 35)
+        if isinstance(min_score, int) and min_score > 20:
+            hints.append("--min-score 20")
+        hints.append("--include-simd")
+        hint_text = f" (try {' or '.join(hints)})" if hints else ""
+        lines.append(f"  No compilable high-potential byte-scan loops found{hint_text}.")
+        reasons = res.get("filtered_reasons") or []
+        if reasons:
+            lines.append(f"  filtered ({len(reasons)} item(s)):")
+            for item in reasons[:10]:
+                lines.append(f"    - {item.get('path')}:{item.get('fn_name')}: {item.get('reason')}")
+            if len(reasons) > 10:
+                lines.append(f"    ... and {len(reasons) - 10} more filtered item(s)")
+        return "\n".join(lines) + "\n"
+    for idx, f in enumerate(res["findings"], start=1):
+        simd_tag = " [SIMD]" if f["already_simd"] else ""
+        prof_tag = f" [prof={f['profile_pct']:.1f}%]" if f.get("profile_pct") is not None else ""
+        sigs = ", ".join(f["signals"])
+        lines.append(
+            f"  {idx:2d}. [{f['score']:3d}]{prof_tag} {f['path']}:{f['line']} `{f['fn_name']}` ({f['category']}){simd_tag}"
+        )
+        lines.append(f"      signals: {sigs}")
+        if f.get("note"):
+            lines.append(f"      note   : {f['note']}")
+        if f.get("recommended_cmd"):
+            lines.append(f"      try    : {f['recommended_cmd']}")
+        else:
+            lines.append("      try    : (extraction needed before running pulse-opt)")
+    return "\n".join(lines) + "\n"

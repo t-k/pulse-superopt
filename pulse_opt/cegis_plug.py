@@ -27,7 +27,7 @@ from pathlib import Path
 
 from .egraph import C_BV_HELPERS, Expr, _C_KEYWORDS, expr_vars, parse_expr
 from .ir_pipeline import validate_c_identifier
-from .toolchain import Toolchain
+from .toolchain import Toolchain, prove_subprocess_env
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,8 @@ def _run_bounded(
     env: dict[str, str] | None = None,
 ) -> _ProcResult:
     """Run subprocess in an isolated process group and kill the entire group on timeout/error."""
+    if env is None and ("prove-pair" in cmd or "prove-span" in cmd):
+        env = prove_subprocess_env()
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,

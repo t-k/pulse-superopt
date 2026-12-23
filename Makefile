@@ -42,6 +42,8 @@ verify-pict:
 	pict-check verification/pict/kernel_workflow.pict verification/pict/kernel_workflow.seed.tsv build/pict/kernel_workflow.tsv
 	pict verification/pict/audit_soundness.pict /e:verification/pict/audit_soundness.seed.tsv > build/pict/audit_soundness.tsv
 	pict-check verification/pict/audit_soundness.pict verification/pict/audit_soundness.seed.tsv build/pict/audit_soundness.tsv
+	pict verification/pict/dogfood_v27.pict /e:verification/pict/dogfood_v27.seed.tsv > build/pict/dogfood_v27.tsv
+	pict-check verification/pict/dogfood_v27.pict verification/pict/dogfood_v27.seed.tsv build/pict/dogfood_v27.tsv
 
 verify-tla:
 	mkdir -p build/tla
@@ -50,6 +52,10 @@ verify-tla:
 	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_stale.log
 	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_ContextDrift.cfg verification/tla/BundlePublish.tla > build/tla/neg_drift.log 2>&1
 	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_drift.log
+	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_CachedOnlyTVBypass.cfg verification/tla/BundlePublish.tla > build/tla/neg_tv_bypass.log 2>&1
+	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_tv_bypass.log
+	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_TVContextDrift.cfg verification/tla/BundlePublish.tla > build/tla/neg_tv_ctx.log 2>&1
+	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_tv_ctx.log
 
 verify-formal: verify-pict verify-tla
 
@@ -87,6 +93,10 @@ test: doctor verify-formal
 	$(PYTHON) test/test_audit_soundness.py
 	$(PYTHON) test/test_span_soundness.py
 	$(PYTHON) test/test_scan_ast.py
+	$(PYTHON) test/test_v27_build_soundness.py
+	$(PYTHON) test/test_v27_scan_extract.py
+	$(PYTHON) test/test_v27_span_rust.py
+	$(PYTHON) test/test_v27_toolchain_cli_misc.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

@@ -65,10 +65,12 @@ def main() -> int:
     real_cert = Path("/Users/tk/work/proof-guided-sanitizer/build/kernels.cert.json")
     real_src = Path("/Users/tk/work/proof-guided-sanitizer/examples/kernels.c")
     if real_cert.is_file() and real_src.is_file():
-        c = load_pal_contract(real_cert, real_src, "bounded_sum_u16", required_window_bytes=0)
-        assert any(p.kind == "range" and p.param == 1 and p.hi == 65535 for p in c.scalar_preconds), (
-            f"Expected len <= 65535 range precond, got {c.scalar_preconds}"
-        )
+        real_meta = json.loads(real_cert.read_text(encoding="utf-8"))
+        if real_meta.get("schema_version") == 3:
+            c = load_pal_contract(real_cert, real_src, "bounded_sum_u16", required_window_bytes=0)
+            assert any(p.kind == "range" and p.param == 1 and p.hi == 65535 for p in c.scalar_preconds), (
+                f"Expected len <= 65535 range precond, got {c.scalar_preconds}"
+            )
 
     with tempfile.TemporaryDirectory(prefix="popt-pal-test-") as tmp_str:
         tmp = Path(tmp_str)

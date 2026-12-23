@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 from .ir_pipeline import validate_c_identifier
 from .pal_contract import ScalarPrecond
-from .toolchain import Toolchain
+from .toolchain import Toolchain, prove_subprocess_env
 
 UINT32_MAX = 0xFFFFFFFF
 
@@ -180,6 +180,7 @@ def prove_guarded_u32_pair(
             capture_output=True,
             text=True,
             check=False,
+            env=prove_subprocess_env(),
         )
         out = (p_res.stdout + "\n" + p_res.stderr).strip()
         if p_res.returncode == 0 and "verdict: Equal (checked)" in out:

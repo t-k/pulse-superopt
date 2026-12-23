@@ -1,0 +1,7 @@
+LangMode	BuildMode	TVState	CadicalVersion	ScanPattern
+cpp_x_flag	cached_only	missing	v3_1_0	cpp_method
+cpp_driver	normal	missing	v1_7_3	cpp_method
+c	cached_only	rejected	v3_1_0	posix_macro
+c	cached_only	verified	v3_1_0	typedef_ptr
+c	cached_only	flag_drift	v1_7_3	include_only
+c	normal	verified	v1_7_3	rust_chars

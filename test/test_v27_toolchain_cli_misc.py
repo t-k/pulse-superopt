@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Regression tests for v2.7 W4: CaDiCaL LRAT compat, doctor self-check, CLI errors, ir_pipeline, outbuf_opt, asm_verify, bench-caller."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from pulse_opt import cli, ir_pipeline, outbuf_opt  # noqa: E402
+from pulse_opt.cegis_plug import _ProcResult  # noqa: E402
+from pulse_opt.asm_verify import (  # noqa: E402
+    UnsupportedAsmInsn,
+    _extract_strict_aarch64_disasm,
+    lift_aarch64_to_smt2,
+    verify_asm_against_spec,
+    verify_asm_from_source,
+)
+from pulse_opt.ir_pipeline import _extract_machine_fingerprint  # noqa: E402
+from pulse_opt.toolchain import cadical_needs_ascii_lrat, load_toolchain, prove_subprocess_env  # noqa: E402
+
+
+def _make_fake_cadical(directory: Path, version: str, body_extra: str = "") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "cadical"
+    path.write_text(
+        f"""#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "{version}"
+  exit 0
+fi
+if [ "$1" = "--help" ]; then
+  echo "cadical help"
+  exit 0
+fi
+{body_extra}
+echo "ARGS:$*"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def test_cadical_ascii_lrat_wrapper() -> None:
+    with tempfile.TemporaryDirectory(prefix="popt-t-cad-") as td:
+        tmp = Path(td)
+        old_bin = _make_fake_cadical(tmp / "old", "1.7.3")
+        new_bin = _make_fake_cadical(tmp / "new", "3.1.0")
+
+        assert cadical_needs_ascii_lrat(old_bin) is True
+        assert cadical_needs_ascii_lrat(new_bin) is False
+        assert cadical_needs_ascii_lrat(None) is False
+        assert cadical_needs_ascii_lrat(tmp / "missing") is False
+
+        env_old = prove_subprocess_env({"PATH": f"{old_bin.parent}{os.pathsep}/usr/bin:/bin"})
+        first_dir = Path(env_old["PATH"].split(os.pathsep)[0])
+        assert first_dir != old_bin.parent
+        assert (stat.S_IMODE(first_dir.stat().st_mode)) == 0o700
+        wrap = first_dir / "cadical"
+        assert wrap.is_file()
+
+        # Calling with --lrat or --lrat=... injects --no-binary; calling with --version does not.
+        r_lrat = subprocess.run([str(wrap), "-q", "--lrat", "in.cnf", "out.lrat"], capture_output=True, text=True, check=True)
+        assert r_lrat.stdout.strip() == "ARGS:--no-binary -q --lrat in.cnf out.lrat", r_lrat.stdout
+        r_lrat_eq = subprocess.run([str(wrap), "-q", "--lrat=out.lrat", "in.cnf"], capture_output=True, text=True, check=True)
+        assert r_lrat_eq.stdout.strip() == "ARGS:--no-binary -q --lrat=out.lrat in.cnf", r_lrat_eq.stdout
+        r_ver = subprocess.run([str(wrap), "--version"], capture_output=True, text=True, check=True)
+        assert r_ver.stdout.strip() == "1.7.3", r_ver.stdout
+
+        # Calling prove_subprocess_env again with the wrapped env does not double-wrap.
+        env_old_2 = prove_subprocess_env(env_old)
+        assert env_old_2["PATH"] == env_old["PATH"]
+
+        # CaDiCaL 3.1.0 passes through unchanged.
+        base_new = {"PATH": f"{new_bin.parent}{os.pathsep}/usr/bin:/bin"}
+        env_new = prove_subprocess_env(base_new)
+        assert env_new["PATH"] == base_new["PATH"]
+    print("OK   toolchain/cadical_ascii_lrat_wrapper")
+
+
+def test_doctor_detects_broken_cadical_and_reports_versions() -> None:
+    bin_p = ROOT / "bin" / "pulse-opt"
+    with tempfile.TemporaryDirectory(prefix="popt-t-doc-") as td:
+        fake_dir = Path(td) / "fakebin"
+        _make_fake_cadical(
+            fake_dir,
+            "1.7.3",
+            body_extra='eval "proof=\\${$#}"\n: > "$proof"\nexit 20\n',
+        )
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_dir}{os.pathsep}{env.get('PATH', '')}"
+        r = subprocess.run(
+            [sys.executable, str(bin_p), "doctor", "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        data = json.loads(r.stdout)
+        assert data["ready_for_prove"] is False, data
+        assert data["prove_self_check"]["ok"] is False, data
+        assert data["cadical"]["version"] == "1.7.3", data
+        assert data["cadical"]["ascii_lrat_wrapper"] is True, data
+
+        r_txt = subprocess.run(
+            [sys.executable, str(bin_p), "doctor"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert "1.7.3" in r_txt.stdout, r_txt.stdout
+        assert "prove_check : FAIL" in r_txt.stdout, r_txt.stdout
+        assert "z3" in r_txt.stdout.lower(), r_txt.stdout
+
+    # Real environment check (when cadical & pair-checker are available).
+    r_real = subprocess.run(
+        [sys.executable, str(bin_p), "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    real_data = json.loads(r_real.stdout)
+    assert "cadical" in real_data and "z3" in real_data and "rustc" in real_data
+    if real_data["ready_for_replay"] and real_data["cadical"]["version"]:
+        assert real_data["ready_for_prove"] is True, real_data
+        assert real_data["prove_self_check"]["ok"] is True, real_data
+    print("OK   cli/doctor_self_check")
+
+
+def test_inspect_and_replay_rs_clean_errors() -> None:
+    bin_p = ROOT / "bin" / "pulse-opt"
+    with tempfile.TemporaryDirectory(prefix="popt-t-cli-") as td:
+        tmp = Path(td)
+        bad_c = tmp / "bad.c"
+        bad_c.write_text("int broken(const unsigned char *p) { return UNDEFINED_SYMBOL; }\n", encoding="utf-8")
+        r_insp = subprocess.run(
+            [sys.executable, str(bin_p), "inspect", str(bad_c), "--fn", "broken"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_insp.returncode == 4, (r_insp.returncode, r_insp.stderr)
+        assert "Traceback" not in r_insp.stderr, r_insp.stderr
+        assert "error:" in r_insp.stderr, r_insp.stderr
+
+        # Minimal fake bundle to exercise replay --source foo.rs guard (check happens right after replay).
+        rs_src = tmp / "foo.rs"
+        rs_src.write_text("pub fn f(b: &[u8]) -> bool { b.iter().any(|&x| x == 0) }\n", encoding="utf-8")
+        args = argparse.Namespace(
+            bundle=str(tmp / "bundle"),
+            source=str(rs_src),
+            fn="f",
+            cpu=None,
+            include=[],
+            bind_side="rhs",
+            use_site="none",
+            prove_drift=False,
+            json=False,
+            allow_unpinned_checker=False,
+        )
+        bundle = tmp / "bundle"
+        bundle.mkdir()
+        (bundle / "manifest.json").write_text(
+            json.dumps({"fn_a": "f", "fn_b": "f", "bytes": 16, "footprint": "lhs-implied"}),
+            encoding="utf-8",
+        )
+        (bundle / "a.ll").write_text("; a\n", encoding="utf-8")
+        (bundle / "b.ll").write_text("; b\n", encoding="utf-8")
+        fake_replay = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="verdict: Equal (replayed)\n", stderr=""
+        )
+        err_buf = io.StringIO()
+        with (
+            patch.object(cli, "resolve_pulse_equiv_root", return_value=tmp),
+            patch.object(cli.subprocess, "run", return_value=fake_replay),
+            redirect_stderr(err_buf),
+        ):
+            (tmp / "tools").mkdir(exist_ok=True)
+            (tmp / "tools" / "pequiv-bundle.py").write_text("# stub\n", encoding="utf-8")
+            rc = cli.cmd_replay(args)
+        assert rc == 4, (rc, err_buf.getvalue())
+        assert "Traceback" not in err_buf.getvalue()
+        assert ".rs" in err_buf.getvalue() or "Rust" in err_buf.getvalue()
+    print("OK   cli/inspect_and_replay_rs_errors")
+
+
+def test_suggest_rust_scope_and_lrat_hint() -> None:
+    hint = cli._lrat_solver_hint(["cand0: clauses: 10; solver exit 20 | proof: 0 steps | verdict: Unknown (the proof was rejected)"])
+    assert hint is not None and "pulse-opt doctor" in hint
+
+    fake_res = {
+        "arch": "aarch64",
+        "width_bytes": 16,
+        "semantics_kind": "any_true",
+        "hit_set_size": 1,
+        "verified_candidates": [
+            {"name": "neon_any", "template": "neon_umaxv", "proof_verdict": "Equal (checked+replayed)"}
+        ],
+        "verifier_errors": [],
+    }
+    args = argparse.Namespace(
+        source="demo.rs",
+        fn="has_nul",
+        cpu=None,
+        bytes=16,
+        reduction="auto",
+        out=None,
+        force=False,
+        max_verify=4,
+        json=False,
+    )
+    out_buf = io.StringIO()
+    with (
+        patch.object(cli, "load_toolchain", return_value=load_toolchain()),
+        patch.object(cli, "suggest_rust_kernel", return_value=fake_res),
+        redirect_stdout(out_buf),
+    ):
+        rc = cli.cmd_suggest_rust(args)
+    assert rc == 0
+    txt = out_buf.getvalue()
+    assert "Proved scope: Fixed-width 16-byte kernel equivalence only" in txt, txt
+    assert "Caller checks:" in txt, txt
+    assert "slice length >= 16 bytes" in txt, txt
+    print("OK   cli/suggest_rust_scope_and_lrat_hint")
+
+
+def test_ir_pipeline_add_mnemonic_not_eaten() -> None:
+    disasm_aarch64 = "\n".join(
+        [
+            "0000000000000000 <pulse_opt_target>:",
+            "       0: 0b010000     add\tw0, w0, w1",
+            "       4: 0b020000 add w0, w0, w2",
+            "       8: 4ea11c20     \tadd\tv0.16b, v1.16b, v1.16b",
+            "       c: d65f03c0     ret",
+        ]
+    )
+    disasm_x86 = "\n".join(
+        [
+            "0000000000000000 <pulse_opt_target>:",
+            "       0: 48 89 f8\tmovq\t%rdi, %rax",
+            "       3: 01 f0\taddl\t%esi, %eax",
+            "       5: c3\tretq",
+        ]
+    )
+    with tempfile.TemporaryDirectory(prefix="popt-t-irp-") as td:
+        obj = Path(td) / "dummy.o"
+        obj.write_bytes(b"")
+
+        def _run_side(dis_text: str):
+            def _fake_run(cmd, *a, **kw):
+                if "-s" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout=dis_text, stderr="")
+            return _fake_run
+
+        with (
+            patch.object(ir_pipeline.os, "uname", return_value=type("U", (), {"sysname": "Linux"})()),
+            patch.object(ir_pipeline.subprocess, "run", side_effect=_run_side(disasm_aarch64)),
+        ):
+            norm, feats, _ = _extract_machine_fingerprint(Path("llvm-objdump"), obj, "pulse_opt_target")
+        assert feats.insn_count == 4, feats
+        assert feats.code_bytes == 16, f"expected 16 bytes for 4 AArch64 insns, got {feats.code_bytes}"
+        assert norm[0].startswith("add "), norm
+        assert norm[1].startswith("add "), norm
+        assert norm[2].startswith("add "), norm
+
+        with (
+            patch.object(ir_pipeline.os, "uname", return_value=type("U", (), {"sysname": "Linux"})()),
+            patch.object(ir_pipeline.subprocess, "run", side_effect=_run_side(disasm_x86)),
+        ):
+            norm_x, feats_x, _ = _extract_machine_fingerprint(Path("llvm-objdump"), obj, "pulse_opt_target")
+        assert feats_x.insn_count == 3, feats_x
+        assert feats_x.code_bytes == 6, feats_x
+        assert norm_x[0].startswith("movq "), norm_x
+    print("OK   ir_pipeline/add_mnemonic_code_bytes")
+
+
+def test_outbuf_opt_records_verifier_errors() -> None:
+    with tempfile.TemporaryDirectory(prefix="popt-t-ob-") as td:
+        tmp = Path(td)
+        src = tmp / "xform.h"
+        src.write_text(
+            "#include <stdint.h>\n"
+            "static inline void my_lower(const uint8_t *restrict in, uint8_t *restrict out) {\n"
+            "  for (int i = 0; i < 16; i++) out[i] = (in[i] >= 'A' && in[i] <= 'Z') ? (uint8_t)(in[i] + 32) : in[i];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        tc = load_toolchain()
+        fake_reject = _ProcResult(
+            returncode=3,
+            stdout="verdict: Refused (unsupported intrinsic: llvm.experimental.noalias.scope.decl)\n",
+            stderr="",
+            timed_out=False,
+        )
+        real_run_bounded = outbuf_opt._run_bounded
+
+        def _selective_run_bounded(cmd, *a, **kw):
+            if any("pequiv-bundle.py" in str(x) for x in cmd):
+                return fake_reject
+            return real_run_bounded(cmd, *a, **kw)
+
+        with patch.object(outbuf_opt, "_run_bounded", side_effect=_selective_run_bounded):
+            res = outbuf_opt.suggest_transform(src, "my_lower", 16, tc)
+        assert res["verified_candidates"] == []
+        assert res["verifier_errors"], res
+        assert "llvm.experimental.noalias.scope.decl" in res["verifier_errors"][0], res["verifier_errors"]
+
+        # Verify cmd_suggest_transform prints the error reason to stderr.
+        args = argparse.Namespace(
+            source=str(src), fn="my_lower", bytes=16, cpu=None, include=[], out=None, force=False, json=False
+        )
+        err_buf = io.StringIO()
+        out_buf = io.StringIO()
+        with (
+            patch.object(cli, "load_toolchain", return_value=tc),
+            patch.object(cli, "suggest_transform", return_value=res),
+            redirect_stdout(out_buf),
+            redirect_stderr(err_buf),
+        ):
+            rc = cli.cmd_suggest_transform(args)
+        assert rc == 2
+        assert "llvm.experimental.noalias.scope.decl" in err_buf.getvalue(), err_buf.getvalue()
+    print("OK   outbuf_opt/verifier_errors")
+
+
+def test_asm_verify_reloc_scope_and_cnt() -> None:
+    tc = load_toolchain()
+    # 1. Target pure leaf kernel coexisting with an unrelated function calling an external symbol.
+    if tc.arch == "aarch64":
+        with tempfile.TemporaryDirectory(prefix="popt-t-asm-") as td:
+            tmp = Path(td)
+            src = tmp / "tu.c"
+            src.write_text(
+                "#include <stdint.h>\n"
+                "#include <stdio.h>\n"
+                "void unrelated_caller(const char *p) { puts(p); }\n"
+                "uint32_t target_nul16(const uint8_t *p) {\n"
+                "  uint32_t hit = 0U;\n"
+                "  for (int i = 0; i < 16; i++) hit |= (p[i] == 0U);\n"
+                "  return hit;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r = verify_asm_from_source(
+                source_path=src,
+                fn_name="target_nul16",
+                tc=tc,
+                width_bytes=16,
+                use_site="none",
+            )
+            assert r.status == "VERIFIED_ASM", r
+
+            # Also verify directly at object level with an unresolved external call in another function.
+            tu2 = tmp / "tu2.c"
+            tu2.write_text(
+                "#include <stdint.h>\n"
+                "extern void external_helper(const uint8_t *p);\n"
+                "void unrelated_caller(const uint8_t *p) { external_helper(p); }\n"
+                "uint32_t pure_leaf(const uint8_t *p) { return p[0] == 0U; }\n",
+                encoding="utf-8",
+            )
+            obj2 = tmp / "tu2.o"
+            subprocess.run(tc.clang_base_flags() + ["-c", str(tu2), "-o", str(obj2)], check=True)
+            dis2, _, _ = _extract_strict_aarch64_disasm(tc.objdump, obj2, "pure_leaf")
+            assert dis2 and "ret" in dis2[-1]
+            # Conversely, verifying unrelated_caller itself must still fail-closed on its call relocation.
+            try:
+                _extract_strict_aarch64_disasm(tc.objdump, obj2, "unrelated_caller")
+            except UnsupportedAsmInsn as exc:
+                assert "relocation" in str(exc).lower(), exc
+            else:
+                raise AssertionError("expected unrelated_caller to be rejected for unresolved call relocation")
+
+    # 2. NEON cnt.16b semantic model check (both positive proof and negative refutation).
+    # Note: count bytes with odd parity or just count total set bits in a 16B vector using cnt + addv.
+    # For a single-byte popcount hit_set test, check width_bytes=16 with cnt.16b + umaxv.16b:
+    # A byte has popcount > 0 iff byte != 0!
+    disasm_cnt_any_nonzero = [
+        "ldr q0, [x0]",
+        "cnt.16b v0, v0",
+        "umaxv.16b b0, v0",
+        "fmov w0, s0",
+        "cmp w0, #0",
+        "cset w0, ne",
+        "ret",
+    ]
+    defs, ret_w0 = lift_aarch64_to_smt2(disasm_cnt_any_nonzero, width_bytes=16)
+    assert defs and ret_w0
+    r_ok = verify_asm_against_spec(
+        disasm=disasm_cnt_any_nonzero,
+        raw_code_sha256="test-cnt-ok",
+        symbol="cnt_any_nonzero",
+        hit_set=set(range(1, 256)),
+        width_bytes=16,
+        kind="any_true",
+        arch="aarch64",
+    )
+    assert r_ok.status == "VERIFIED_ASM", r_ok
+    r_bad = verify_asm_against_spec(
+        disasm=disasm_cnt_any_nonzero,
+        raw_code_sha256="test-cnt-bad",
+        symbol="cnt_any_nonzero",
+        hit_set=set(range(2, 256)),
+        width_bytes=16,
+        kind="any_true",
+        arch="aarch64",
+    )
+    assert r_bad.status == "REFUTED_ASM", r_bad
+
+    # Verify cnt.16b exact popcount: max popcount across 16 bytes equals 8 iff some byte is 0xFF.
+    disasm_cnt_eq8 = [
+        "ldr q0, [x0]",
+        "cnt.16b v0, v0",
+        "umaxv.16b b0, v0",
+        "fmov w0, s0",
+        "cmp w0, #8",
+        "cset w0, eq",
+        "ret",
+    ]
+    r_ff = verify_asm_against_spec(
+        disasm=disasm_cnt_eq8,
+        raw_code_sha256="test-cnt-eq8",
+        symbol="cnt_eq8",
+        hit_set={0xFF},
+        width_bytes=16,
+        kind="any_true",
+        arch="aarch64",
+    )
+    assert r_ff.status == "VERIFIED_ASM", r_ff
+    print("OK   asm_verify/reloc_scope_and_cnt")
+
+
+def test_bench_caller_verdict_status_consistency() -> None:
+    # Simulate CI strictly between (0, +min_sp) and (-min_sp, 0) using perf_counter_ns mock.
+    def _run_case(old_ns: int, new_ns: int, min_sp: float) -> dict:
+        ticks = [0]
+        call_idx = [0]
+        last_cmd = ["old"]
+
+        def _fake_run(cmd, **kw):
+            # Track whether running old or new command
+            last_cmd[0] = cmd[0]
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def _fake_ns() -> int:
+            if call_idx[0] % 2 == 0:
+                call_idx[0] += 1
+                return ticks[0]
+            call_idx[0] += 1
+            dt = old_ns if last_cmd[0] == "old" else new_ns
+            ticks[0] += dt
+            return ticks[0]
+
+        args = argparse.Namespace(
+            cmd_old="old",
+            cmd_new="new",
+            runs=6,
+            min_speedup_pct=min_sp,
+            require_win=False,
+            json=True,
+        )
+        out_buf = io.StringIO()
+        with (
+            patch.object(cli.subprocess, "run", side_effect=_fake_run),
+            patch("time.perf_counter_ns", side_effect=_fake_ns),
+            redirect_stdout(out_buf),
+        ):
+            rc = cli.cmd_bench_caller(args)
+        data = json.loads(out_buf.getvalue())
+        data["_rc"] = rc
+        return data
+
+    # +1.0% speedup with min_speedup_pct=2.0 -> must be TIE & NO_WIN (not WIN).
+    d_pos = _run_case(101_000_000, 100_000_000, 2.0)
+    assert d_pos["verdict"] == "TIE" and d_pos["status"] == "NO_WIN", d_pos
+    # -1.0% significant regression with min_speedup_pct=2.0 -> must still be LOSS / REGRESSION / rc=2.
+    d_neg = _run_case(100_000_000, 101_000_000, 2.0)
+    assert d_neg["verdict"] == "LOSS" and d_neg["status"] == "REGRESSION" and d_neg["_rc"] == 2, d_neg
+    # +5.0% speedup with min_speedup_pct=2.0 -> WIN & WIN.
+    d_win = _run_case(105_000_000, 100_000_000, 2.0)
+    assert d_win["verdict"] == "WIN" and d_win["status"] == "WIN", d_win
+    # -5.0% regression with min_speedup_pct=2.0 -> LOSS & REGRESSION.
+    d_loss = _run_case(100_000_000, 105_000_000, 2.0)
+    assert d_loss["verdict"] == "LOSS" and d_loss["status"] == "REGRESSION" and d_loss["_rc"] == 2, d_loss
+    print("OK   cli/bench_caller_verdict_status_consistency")
+
+
+def test_pyproject_license_compat() -> None:
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    try:
+        import importlib
+
+        tomllib = importlib.import_module("tomllib")
+    except ModuleNotFoundError:
+        assert 'license = { text = "Apache-2.0" }' in text, text
+        assert "license-files" not in text, text
+        assert 'requires = ["setuptools>=68.0"]' in text, text
+    else:
+        data = tomllib.loads(text)
+        assert data["project"]["license"] == {"text": "Apache-2.0"}, data["project"].get("license")
+        assert "license-files" not in data["project"], data["project"].get("license-files")
+        assert "68.0" in data["build-system"]["requires"][0], data["build-system"]["requires"]
+    print("OK   pyproject/license_compat")
+
+
+def main() -> int:
+    test_cadical_ascii_lrat_wrapper()
+    test_doctor_detects_broken_cadical_and_reports_versions()
+    test_inspect_and_replay_rs_clean_errors()
+    test_suggest_rust_scope_and_lrat_hint()
+    test_ir_pipeline_add_mnemonic_not_eaten()
+    test_outbuf_opt_records_verifier_errors()
+    test_asm_verify_reloc_scope_and_cnt()
+    test_bench_caller_verdict_status_consistency()
+    test_pyproject_license_compat()
+    print("ALL v27 toolchain/cli/misc tests passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -11,9 +12,11 @@ import tempfile
 from pathlib import Path
 
 from .assurance import make_assurance
+from .build_driver import _mask_c_comments_and_strings
 from .g1_synth import CandidateSpec, synthesize_candidates
 from .ir_pipeline import validate_c_identifier
-from .toolchain import Toolchain
+from .repo_scan import _extract_feature_test_macros, _strip_if0_lines
+from .toolchain import Toolchain, prove_subprocess_env
 
 SPAN_RESULT_SCHEMA = "popt-span-result-v1"
 
@@ -127,30 +130,68 @@ def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridg
         raise ValueError("span_bundle b.ll file digest mismatch")
 
 
+def _extract_head_ftm_block(raw_text: str, fn_name: str) -> str:
+    """Extract unconditional top-level feature-test macros appearing before `fn_name`."""
+    cleaned = _strip_if0_lines(_mask_c_comments_and_strings(raw_text))
+    m_fn = re.search(rf"\b{re.escape(fn_name)}\s*\(", cleaned)
+    head = raw_text[: m_fn.start()] if m_fn else raw_text
+    ftm_list = _extract_feature_test_macros(head)
+    return "".join(
+        f"#ifndef {name}\n#define {name}" + (f" {val}" if val else "") + "\n#endif\n"
+        for name, val in ftm_list
+    )
+
+
 def extract_span_loop_truth_table(
     source_path: Path,
     fn_name: str,
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
 ) -> tuple[int, set[int]]:
-    """Evaluate `bool (const uint8_t *p, size_t n)` on empty input and 256 1-byte inputs.
+    """Evaluate `_Bool` `(const uint8_t *p, size_t n)` predicate.
 
-    Enforces at compile time that `fn_name` actually returns `_Bool` (rejecting non-bool
-    integer return functions that would silently truncate). Uses the same compiler as IR emission.
+    Enforces at compile time via `_Generic` that `fn_name` strictly returns `_Bool`
+    (rejecting `int` / `size_t` / other integer return types), and verifies at runtime
+    across `len in {0, 1, 2, 16}` that every observed return value is in `{0, 1}`.
+    Uses `-std=gnu11` consistently with IR emission.
     """
     validate_c_identifier(fn_name, "fn_name")
+    ftm_block = _extract_head_ftm_block(source_path.resolve().read_text(encoding="utf-8"), fn_name)
     probe_c = (
-        "#include <stdbool.h>\n"
+        ftm_block
+        + "#include <stdbool.h>\n"
         "#include <stddef.h>\n"
         "#include <stdint.h>\n"
         "#include <stdio.h>\n"
         "int main(void) {\n"
         "  uint8_t b = 0;\n"
         f"  _Static_assert(_Generic({fn_name}(&b, 0), _Bool: 1, default: 0), \"span target must return bool\");\n"
-        f"  printf(\"%u\\n\", (unsigned)({fn_name}(&b, 0) ? 1U : 0U));\n"
+        f"  unsigned long long r0 = (unsigned long long)({fn_name}(&b, 0));\n"
+        "  if (r0 != 0ULL && r0 != 1ULL) return 5;\n"
+        "  printf(\"%llu\\n\", r0);\n"
+        "  int hit_b = -1, miss_b = -1;\n"
         "  for (unsigned x = 0; x < 256U; x++) {\n"
         "    b = (uint8_t)x;\n"
-        f"    printf(\"%u\\n\", (unsigned)({fn_name}(&b, 1) ? 1U : 0U));\n"
+        f"    unsigned long long r = (unsigned long long)({fn_name}(&b, 1));\n"
+        "    if (r != 0ULL && r != 1ULL) return 5;\n"
+        "    if (r != r0 && hit_b < 0) hit_b = (int)x;\n"
+        "    if (r == r0 && miss_b < 0) miss_b = (int)x;\n"
+        "    printf(\"%llu\\n\", r);\n"
+        "  }\n"
+        "  uint8_t buf[16];\n"
+        "  size_t lens[2] = {2U, 16U};\n"
+        "  for (size_t li = 0; li < 2U; li++) {\n"
+        "    size_t L = lens[li];\n"
+        "    if (miss_b >= 0) {\n"
+        "      for (size_t i = 0; i < L; i++) buf[i] = (uint8_t)miss_b;\n"
+        f"      unsigned long long rm = (unsigned long long)({fn_name}(buf, L));\n"
+        "      if (rm != 0ULL && rm != 1ULL) return 5;\n"
+        "    }\n"
+        "    if (hit_b >= 0) {\n"
+        "      for (size_t i = 0; i < L; i++) buf[i] = (uint8_t)hit_b;\n"
+        f"      unsigned long long rh = (unsigned long long)({fn_name}(buf, L));\n"
+        "      if (rh != 0ULL && rh != 1ULL) return 5;\n"
+        "    }\n"
         "  }\n"
         "  return 0;\n"
         "}\n"
@@ -164,7 +205,9 @@ def extract_span_loop_truth_table(
         for d in include_dirs or []:
             inc_flags.append(f"-I{d.resolve()}")
         cmd = tc.clang_host_flags() + [
-            "-std=c11",
+            "-std=gnu11",
+            "-Wno-parentheses-equality",
+            "-Wno-pointer-sign",
             *inc_flags,
             "-include",
             str(source_path.resolve()),
@@ -179,10 +222,20 @@ def extract_span_loop_truth_table(
                 raise ValueError(
                     f"{fn_name}: suggest-span requires a bool-returning arbitrary-length predicate "
                     f"`bool {fn_name}(const uint8_t *p, size_t len)`; "
-                    "for fixed-width or index-returning scans use `pulse-opt suggest`"
+                    "for integer 0/1 predicates extract a bool wrapper first, "
+                    "and for fixed-width or index-returning scans use `pulse-opt suggest`"
                 )
             raise ValueError(_format_probe_compile_error(err_txt, fn_name, "span truth-table probe"))
-        out = subprocess.check_output([str(bin_p)], text=True, timeout=10)
+        run_p = subprocess.run([str(bin_p)], capture_output=True, text=True, check=False, timeout=10)
+        if run_p.returncode == 5:
+            raise ValueError(
+                f"{fn_name}: suggest-span requires a bool-returning arbitrary-length predicate "
+                f"`bool {fn_name}(const uint8_t *p, size_t len)` (probe observed return value outside {{0, 1}}); "
+                "for index-returning scans use `pulse-opt experimental suggest-span-index`"
+            )
+        if run_p.returncode != 0:
+            raise ValueError(f"span truth-table probe failed for {fn_name} (rc={run_p.returncode})")
+        out = run_p.stdout
 
     vals = [int(x) for x in out.strip().splitlines()]
     if len(vals) != 257:
@@ -216,6 +269,8 @@ def _build_scalar_byte_cond(hit_set: set[int]) -> str:
             parts.append(f"(b >= {a}U)")
         else:
             parts.append(f"(b >= {a}U && b <= {b}U)")
+    if len(parts) == 1 and parts[0].startswith("(") and parts[0].endswith(")"):
+        return parts[0][1:-1]
     return " || ".join(parts)
 
 
@@ -224,7 +279,12 @@ def _build_scalar_1loop_ref_c(
     hit_set: set[int],
     fn_name: str = "pulse_opt_scalar_ref1",
 ) -> str:
-    """Emit canonical 1-loop scalar reference for bridging 1-loop user LHS to 2-cut Span candidates."""
+    """Emit canonical 1-loop scalar reference for bridging 1-loop user LHS to 2-cut Span candidates.
+
+    Uses an explicit `if (pos < len) { do ... while (pos < len); }` guard so modern LLVM
+    (including LLVM 22 on Linux/AArch64) enters the loop header only when `pos < len`,
+    matching the inductive invariant expected by `span-synth.py`.
+    """
     validate_c_identifier(fn_name, "fn_name")
     tail_cond = _build_scalar_byte_cond(hit_set)
     ret_hit = "false" if empty_ret == 1 else "true"
@@ -235,12 +295,14 @@ def _build_scalar_1loop_ref_c(
         "#include <stdint.h>\n"
         f"static inline bool {fn_name}(const uint8_t *p, size_t len) {{\n"
         "  size_t pos = 0U;\n"
-        "  while (pos < len) {\n"
-        "    uint8_t b = p[pos];\n"
-        f"    if ({tail_cond}) {{\n"
-        f"      return {ret_hit};\n"
-        "    }\n"
-        "    pos++;\n"
+        "  if (pos < len) {\n"
+        "    do {\n"
+        "      uint8_t b = p[pos];\n"
+        f"      if ({tail_cond}) {{\n"
+        f"        return {ret_hit};\n"
+        "      }\n"
+        "      pos++;\n"
+        "    } while (pos < len);\n"
         "  }\n"
         f"  return {ret_done};\n"
         "}\n"
@@ -275,12 +337,14 @@ def _build_scalar_2loop_ref_c(
         "    }\n"
         f"    pos += {width_bytes}U;\n"
         "  }\n"
-        "  while (pos < len) {\n"
-        "    uint8_t b = p[pos];\n"
-        f"    if ({tail_cond}) {{\n"
-        f"      return {ret_hit};\n"
-        "    }\n"
-        "    pos++;\n"
+        "  if (pos < len) {\n"
+        "    do {\n"
+        "      uint8_t b = p[pos];\n"
+        f"      if ({tail_cond}) {{\n"
+        f"        return {ret_hit};\n"
+        "      }\n"
+        "      pos++;\n"
+        "    } while (pos < len);\n"
         "  }\n"
         f"  return {ret_done};\n"
         "}\n"
@@ -314,12 +378,14 @@ def build_span_candidate_c(
         "    }\n"
         f"    pos += {width_bytes}U;\n"
         "  }\n"
-        "  while (pos < len) {\n"
-        "    uint8_t b = p[pos];\n"
-        f"    if ({tail_cond}) {{\n"
-        f"      return {ret_hit};\n"
-        "    }\n"
-        "    pos++;\n"
+        "  if (pos < len) {\n"
+        "    do {\n"
+        "      uint8_t b = p[pos];\n"
+        f"      if ({tail_cond}) {{\n"
+        f"        return {ret_hit};\n"
+        "      }\n"
+        "      pos++;\n"
+        "    } while (pos < len);\n"
         "  }\n"
         f"  return {ret_done};\n"
         "}\n"
@@ -355,19 +421,25 @@ def _emit_span_ll(
     for d in include_dirs or []:
         inc_flags.append(f"-I{d.resolve()}")
 
+    src_text = source_path.resolve().read_text(encoding="utf-8")
     wrapper_src = (
-        source_path.resolve().read_text(encoding="utf-8")
-        + f"\n__attribute__((flatten)) bool pequiv_entry(const uint8_t *p, size_t n) {{ return {fn_name}(p, n); }}\n"
+        src_text
+        + "\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+        + f"__attribute__((flatten)) _Bool pequiv_entry(const uint8_t *p, size_t n) {{ "
+        f"_Static_assert(_Generic({fn_name}(p, n), _Bool: 1, default: 0), \"span target must return bool\"); "
+        f"return {fn_name}(p, n); }}\n"
     )
     cmd = [
         cc,
         "-x",
         "c",
-        "-std=c11",
+        "-std=gnu11",
         "-target",
         triple,
         *arch_flags,
         "-O2",
+        "-Wno-parentheses-equality",
+        "-Wno-pointer-sign",
         "-fno-strict-aliasing",
         "-fno-vectorize",
         "-fno-slp-vectorize",
@@ -378,7 +450,20 @@ def _emit_span_ll(
         str(out_ll),
         "-",
     ]
-    subprocess.run(cmd, input=wrapper_src, text=True, check=True, timeout=30)
+    try:
+        proc = subprocess.run(cmd, input=wrapper_src, capture_output=True, text=True, check=False, timeout=30)
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise ValueError(f"failed to emit LLVM IR for {fn_name} (target={triple}, cpu={tc.cpu}): {exc}") from exc
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        summary = " | ".join(ln.strip() for ln in err.splitlines() if ln.strip())[:600]
+        if "file not found" in err.lower() and ("bits/" in err or "libc" in err.lower() or "stddef.h" in err or "stdint.h" in err):
+            raise ValueError(
+                f"cross-target headers missing for {triple} (cpu={tc.cpu}) while emitting IR for {fn_name}: {summary}"
+            )
+        raise ValueError(
+            f"failed to emit LLVM IR for {fn_name} (target={triple}, cpu={tc.cpu}): {summary or f'exit code {proc.returncode}'}"
+        )
 
 
 def suggest_span_loop(
@@ -450,7 +535,7 @@ def suggest_span_loop(
             s1_h.write_text(_build_scalar_1loop_ref_c(empty_ret, hit_set), encoding="utf-8")
             try:
                 _emit_span_ll(s1_h, "pulse_opt_scalar_ref1", s1_ll, tc, include_dirs)
-            except (subprocess.SubprocessError, OSError) as exc:
+            except (subprocess.SubprocessError, OSError, ValueError) as exc:
                 bridge_err = f"bridge emit_ll failed: {exc}"
                 return False
             bridge_dir = stage_dir / bridge_b_rel
@@ -474,6 +559,7 @@ def suggest_span_loop(
                 capture_output=True,
                 text=True,
                 check=False,
+                env=prove_subprocess_env(),
             )
             if bp_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in bp_res.stdout:
                 bridge_err = f"1-loop LHS bridge proof failed: {_err_summary(bp_res)}"
@@ -504,7 +590,7 @@ def suggest_span_loop(
             )
             try:
                 _emit_span_ll(s2_h, "pulse_opt_scalar_ref2", scalar2_ll, tc, include_dirs)
-            except (subprocess.SubprocessError, OSError) as exc:
+            except (subprocess.SubprocessError, OSError, ValueError) as exc:
                 bridge_err = f"bridge scalar2 emit_ll failed: {exc}"
                 shutil.rmtree(bridge_dir, ignore_errors=True)
                 return False
@@ -524,7 +610,7 @@ def suggest_span_loop(
             rhs_ll = tmp / f"rhs_{idx}.ll"
             try:
                 _emit_span_ll(c_hdr, "pulse_opt_span_cand", rhs_ll, tc, include_dirs)
-            except (subprocess.SubprocessError, OSError) as exc:
+            except (subprocess.SubprocessError, OSError, ValueError) as exc:
                 verifier_errors.append({"candidate": cand.name, "stage": "emit_ll", "detail": str(exc)})
                 continue
 
@@ -556,6 +642,7 @@ def suggest_span_loop(
                 capture_output=True,
                 text=True,
                 check=False,
+                env=prove_subprocess_env(),
             )
             if p_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in p_res.stdout:
                 err_detail = _err_summary(p_res)
@@ -583,6 +670,7 @@ def suggest_span_loop(
                             capture_output=True,
                             text=True,
                             check=False,
+                            env=prove_subprocess_env(),
                         )
                         if p_res.returncode != 0 or "verdict: Equal (checked, len < 2^63)" not in p_res.stdout:
                             verifier_errors.append(
@@ -756,7 +844,7 @@ def suggest_span_index(
         tmp = Path(tmp_str)
         (tmp / "probe.c").write_text(probe_c, encoding="utf-8")
         r_cc = _run_bounded(
-            tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(tmp / "probe.c"), "-o", str(tmp / "probe")],
+            tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(tmp / "probe.c"), "-o", str(tmp / "probe")],
             timeout=20,
         )
         if r_cc.timed_out or r_cc.returncode != 0:
@@ -795,7 +883,7 @@ def suggest_span_index(
         if hit_set and len(hit_set) < 256:
             (tmp / "cons.c").write_text(cons_c, encoding="utf-8")
             rc_c = _run_bounded(
-                tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(tmp / "cons.c"), "-o", str(tmp / "cons")],
+                tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(tmp / "cons.c"), "-o", str(tmp / "cons")],
                 timeout=20,
             )
             if rc_c.timed_out or rc_c.returncode != 0:
@@ -1022,7 +1110,7 @@ def suggest_span_transform(
         tmp = Path(tmp_str)
         (tmp / "probe.c").write_text(probe_c, encoding="utf-8")
         r_cc = _run_bounded(
-            tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(tmp / "probe.c"), "-o", str(tmp / "probe")],
+            tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(tmp / "probe.c"), "-o", str(tmp / "probe")],
             timeout=20,
         )
         if r_cc.timed_out or r_cc.returncode != 0:
@@ -1065,7 +1153,7 @@ def suggest_span_transform(
         )
         (tmp / "cons_xf.c").write_text(cons_xf, encoding="utf-8")
         r_xc = _run_bounded(
-            tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(tmp / "cons_xf.c"), "-o", str(tmp / "cons_xf")],
+            tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(tmp / "cons_xf.c"), "-o", str(tmp / "cons_xf")],
             timeout=20,
         )
         if r_xc.timed_out or r_xc.returncode != 0:
@@ -1085,6 +1173,7 @@ def suggest_span_transform(
             encoding="utf-8",
         )
         stage = tmp / "stage"
+        stage.mkdir(parents=True, exist_ok=True)
         blk_out = stage / "block_proof"
         blk_res = suggest_transform(blk_h, "_popt_blk_xform", width_bytes, tc, include_dirs=include_dirs, out_dir=blk_out, force=True)
 
@@ -1314,7 +1403,7 @@ def suggest_span_count(
         p_bin = tmp / "probe"
         p_c.write_text(probe_c, encoding="utf-8")
         c_res = _run_bounded(
-            tc.clang_host_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(p_c), "-o", str(p_bin)],
+            tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(p_c), "-o", str(p_bin)],
             timeout=20,
         )
         if c_res.returncode != 0:
@@ -1471,7 +1560,7 @@ def suggest_span_count(
                     encoding="utf-8",
                 )
                 cc_chk = _run_bounded(
-                    tc.clang_base_flags() + ["-std=c11", *inc_flags, "-include", str(src_resolved), str(chk_c), "-o", str(chk_bin)],
+                    tc.clang_base_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(chk_c), "-o", str(chk_bin)],
                     timeout=20,
                 )
                 if cc_chk.returncode != 0 or _run_bounded([str(chk_bin)], timeout=10).returncode != 0:

@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     # Direct delegation BEFORE argparse so leading option flags (e.g. `replay --bundle ...`
     # or `suggest --help`) are forwarded verbatim without argparse interference.
     if raw and raw[0] == "suggest":
-        return pulse_opt_main(["suggest-rust", *raw[1:]])
+        return pulse_opt_main(["experimental", "suggest-rust", *raw[1:]])
     if raw and raw[0] == "replay":
         return pulse_opt_main(["replay", *raw[1:]])
 
@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     p_scan.add_argument("--include-simd", action="store_true")
     p_scan.add_argument("--json", action="store_true")
 
-    sub.add_parser("suggest", help="Synthesize & F* LRAT prove a Rust kernel (delegates to suggest-rust)")
+    sub.add_parser("suggest", help="Synthesize & F* LRAT prove a Rust kernel (delegates to experimental suggest-rust)")
     sub.add_parser("replay", help="Solver-free F* LRAT replay of a proof bundle")
 
     args = parser.parse_args(raw)
@@ -68,9 +68,22 @@ def main(argv: list[str] | None = None) -> int:
         else:
             cands = res.get("findings", [])
             print(f"cargo pulse-opt scan: {root} ({res.get('files_scanned', 0)} Rust files, {len(cands)} candidates)")
+            if not cands:
+                reasons = res.get("filtered_reasons") or []
+                for item in reasons[:5]:
+                    print(f"  filtered: {item.get('path')}:{item.get('fn_name')} ({item.get('reason')})")
+                if len(reasons) > 5:
+                    print(f"  ... and {len(reasons) - 5} more filtered item(s)")
             for c in cands:
-                print(f"  [{c.get('score', 0):3d}] {c.get('file')}:{c.get('line')} {c.get('fn')} ({c.get('kind')})")
-                print(f"        -> {c.get('recommended_cmd')}")
+                c_path = c.get("path") or c.get("file") or "<unknown>"
+                c_fn = c.get("fn_name") or c.get("fn") or "<unknown>"
+                c_cat = c.get("category") or c.get("kind") or "rust_byte_scan"
+                print(f"  [{c.get('score', 0):3d}] {c_path}:{c.get('line')} {c_fn} ({c_cat})")
+                rec = c.get("recommended_cmd") or ""
+                if rec:
+                    print(f"        -> {rec}")
+                elif c.get("note"):
+                    print(f"        -> (extraction needed: {c.get('note')})")
         return 0
     return 2
 

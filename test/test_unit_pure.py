@@ -997,13 +997,20 @@ def test_v223_scan_and_diagnostics() -> None:
             res = scan_repository(sub, min_score=10)
             assert len(res["findings"]) == 1, f"PICT row {idx} {case} expected 1 finding, got {res['findings']}"
             f0 = res["findings"][0]
-            assert f0["recommended_argv"][1] == cmd_map[case["ExpectedCmd"]], (
-                f"PICT row {idx} {case}: got {f0['recommended_argv']}, signals={f0['signals']}"
-            )
+            if case["ExpectedCmd"] == "extract_bool_wrapper":
+                assert f0["signature_kind"] == "span_bool", f"PICT row {idx} {case}: {f0}"
+                assert f0["extraction_needed"] is True and f0["recommended_argv"] == [], (
+                    f"PICT row {idx} {case}: expected bool-wrapper extraction required, got {f0}"
+                )
+                assert "bool" in f0["note"], f"PICT row {idx} {case}: missing bool wrapper note: {f0}"
+            else:
+                assert f0["recommended_argv"][1] == cmd_map[case["ExpectedCmd"]], (
+                    f"PICT row {idx} {case}: got {f0['recommended_argv']}, signals={f0['signals']}"
+                )
             if ptr_kind in ("one_const", "two_const_cmp", "writable_no_write"):
                 assert "output_buffer" not in f0["signals"], f"false output_buffer on {case}: {f0}"
                 assert f0["category"] != "byte_transform", f"false byte_transform on {case}: {f0}"
-            if expected_inc is not None:
+            if expected_inc is not None and case["ExpectedCmd"] != "extract_bool_wrapper":
                 assert "-I" in f0["recommended_argv"] and expected_inc in f0["recommended_argv"], (
                     f"PICT row {idx} missing -I {expected_inc}: {f0['recommended_argv']}"
                 )

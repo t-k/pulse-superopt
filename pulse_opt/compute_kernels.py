@@ -25,7 +25,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .toolchain import Toolchain
+from .toolchain import Toolchain, prove_subprocess_env
 
 
 @dataclass(frozen=True)
@@ -853,7 +853,14 @@ def verify_compute_kernel(
             prove_cmd.extend(["--out-param", str(spec.out_param)])
 
         try:
-            pr = subprocess.run(prove_cmd, capture_output=True, text=True, timeout=60, start_new_session=True)
+            pr = subprocess.run(
+                prove_cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                start_new_session=True,
+                env=prove_subprocess_env(),
+            )
         except subprocess.TimeoutExpired:
             return ComputeProofReport(
                 name=spec.name,
