@@ -943,7 +943,10 @@ def test_r2_patched_macro_and_pthread_tv_invalidation(tc, tmp: Path) -> None:
             "#ifndef POPT_PATCHED_MACRO\n"
             "#define POPT_PATCHED_MACRO 1\n"
             "#endif\n"
-            "enum { _popt_test_patched_macro_val = POPT_PATCHED_MACRO };\n",
+            "#ifndef _POPT_TEST_PATCHED_MACRO_VAL_DEFINED\n"
+            "#define _POPT_TEST_PATCHED_MACRO_VAL_DEFINED 1\n"
+            "enum { _popt_test_patched_macro_val = POPT_PATCHED_MACRO };\n"
+            "#endif\n",
             encoding="utf-8",
         )
     pm_c = tmp / "patched_macro.c"

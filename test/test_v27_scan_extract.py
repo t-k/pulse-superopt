@@ -85,7 +85,7 @@ def test_typedef_byte_ptr_and_bool_reduction() -> None:
             "}\n"
             "static inline bool is_delim_span_bool(const MD_CHAR *p, size_t len) {\n"
             "  for (size_t i = 0; i < len; i++) {\n"
-            "    if (p[i] == '\\r' || p[i] == '\\n' || p[i] == ':') return true;\n"
+            "    if ((uint8_t)p[i] >= 0x80U) return true;\n"
             "  }\n"
             "  return false;\n"
             "}\n",
