@@ -65,6 +65,10 @@ def main() -> int:
         src, ll = Path(td) / "level.h", Path(td) / "level.ll"
         src.write_text('#if __INCLUDE_LEVEL__ != 1\n#error wrong level\n#endif\n' + SCALAR_LOOPS_H)
         _emit_span_ll(src, "scalar_is_pure_ascii", ll, tc)
+        first = ll.read_bytes()
+        _emit_span_ll(src, "scalar_is_pure_ascii", ll, tc)
+        assert first == ll.read_bytes()
+        assert b"popt-span-ir-" not in first
         src.write_text(SCALAR_LOOPS_H + "\n#define bad scalar_is_pure_ascii\n")
         for check in (lambda: extract_span_loop_truth_table(src, "bad", tc), lambda: _emit_span_ll(src, "bad", ll, tc)):
             try:

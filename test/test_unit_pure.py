@@ -748,7 +748,23 @@ def test_r4_bundle_binding() -> None:
             assert calls.call_count == 2 and not checked
 
 
+def test_direct_target_timeout() -> None:
+    import subprocess
+    from unittest.mock import patch
+    from pulse_opt.ir_pipeline import check_direct_target
+
+    with patch("pulse_opt.ir_pipeline.subprocess.run", side_effect=subprocess.TimeoutExpired("clang", 30)):
+        try:
+            check_direct_target(["clang"], "probe.c", "main", "span_fn", probe=True)
+        except ValueError as exc:
+            assert "cannot verify target symbol span_fn" in str(exc)
+            assert isinstance(exc.__cause__, subprocess.TimeoutExpired)
+        else:
+            raise AssertionError("target check ignored timeout")
+
+
 def main() -> int:
+    test_direct_target_timeout()
     test_r4_bundle_binding()
     test_cli_verdicts()
     test_adapter_deadline()

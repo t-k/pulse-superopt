@@ -1663,7 +1663,7 @@ def cmd_suggest_span_index(args: argparse.Namespace) -> int:
             include_dirs=inc_dirs,
             force=args.force,
         )
-    except (ValueError, OSError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     cands = res.get("block_verified_candidates") or []
@@ -1694,7 +1694,7 @@ def cmd_suggest_span_transform(args: argparse.Namespace) -> int:
             include_dirs=inc_dirs,
             force=args.force,
         )
-    except (ValueError, OSError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     cands = res.get("block_verified_candidates") or []

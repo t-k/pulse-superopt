@@ -280,7 +280,7 @@ def test_span_opt_fixes() -> None:
             _emit_span_ll(src_h, "missing_fn", tmp / "bad.ll", tc)
             raise AssertionError("_emit_span_ll must raise ValueError on compile error")
         except ValueError as exc:
-            assert "failed to emit LLVM IR" in str(exc) or "headers missing" in str(exc), exc
+            assert "cannot verify target symbol missing_fn" in str(exc) and "missing_nonexistent_header_xyz.h" in str(exc), exc
 
         # Simulated missing cross-target libc header error message
         fake_proc = subprocess.CompletedProcess(
@@ -392,6 +392,16 @@ def test_span_opt_fixes() -> None:
                 f"expected rc=4 bool-only rejection for {bad_fn}, got rc={r_nb.returncode}: {r_nb.stderr}"
             )
 
+        for command in (popt_cli.cmd_suggest_span_index, popt_cli.cmd_suggest_span_transform, popt_cli.cmd_suggest_span_count):
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(popt_cli, "load_toolchain", return_value=tc),
+                mock.patch("pulse_opt.ir_pipeline.subprocess.run", side_effect=subprocess.TimeoutExpired("clang", 30)),
+                redirect_stderr(err_buf),
+            ):
+                assert command(fake_args) == 4
+            assert "cannot verify target symbol ok_fn" in err_buf.getvalue() and "Traceback" not in err_buf.getvalue()
+
         # 8. _emit_span_ll prepends head feature-test macros before standard headers and rejects non-bool
         posix_h = tmp / "posix_span.h"
         posix_h.write_text(
@@ -409,16 +419,20 @@ def test_span_opt_fixes() -> None:
         real_run = subprocess.run
 
         def _spy_run(cmd, *args, **kwargs):
-            if isinstance(kwargs.get("input"), str) and "pequiv_entry" in kwargs["input"]:
-                captured_srcs.append(kwargs["input"])
+            assert kwargs.get("input") is None
+            wrapper = next(Path(arg) for arg in cmd if Path(arg).name == "probe.c")
+            assert [cmd[i+1] for i, arg in enumerate(cmd) if arg == "-include"] == [str(posix_h.resolve())]
+            assert cmd.index("-include") < cmd.index(str(wrapper))
+            assert "-emit-llvm" in cmd
+            captured_srcs.append(wrapper.read_text())
             return real_run(cmd, *args, **kwargs)
 
         with mock.patch("pulse_opt.span_opt.subprocess.run", side_effect=_spy_run):
             _emit_span_ll(posix_h, "posix_non_ascii", tmp / "posix.ll", tc)
-        assert len(captured_srcs) == 1
+        assert len(captured_srcs) == 2 and captured_srcs[0] == captured_srcs[1]
         emitted_src = captured_srcs[0]
-        assert emitted_src.index("#define _POSIX_C_SOURCE 200809L") < emitted_src.index("#include <stdbool.h>"), emitted_src
-        assert emitted_src.count("_GNU_SOURCE") == 1, "trailing _GNU_SOURCE after target fn must not be hoisted"
+        assert "#include <stdbool.h>" in emitted_src and "posix_non_ascii(p, n)" in emitted_src
+        assert "_POSIX_C_SOURCE" not in emitted_src and "_GNU_SOURCE" not in emitted_src
         assert "!= 0" not in emitted_src.split("pequiv_entry", 1)[1], emitted_src
 
         # 9. Conditional feature-test macro (#ifdef ENABLE_GNU / #define _GNU_SOURCE 1 / #endif)

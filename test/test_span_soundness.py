@@ -41,7 +41,10 @@ static inline size_t index_len40_bug(const uint8_t *p, size_t len) {
 }
 """
 
-LEN40_TRANSFORM_H = """#include <stddef.h>
+LEN40_TRANSFORM_H = """#if __INCLUDE_LEVEL__ != 1
+#error wrong transform include level
+#endif
+#include <stddef.h>
 #include <stdint.h>
 static inline void xform_len40_bug(const uint8_t *in, uint8_t *out, size_t len) {
   for (size_t i = 0; i < len; i++) {
@@ -179,6 +182,12 @@ def main() -> int:
         assert d2["full_length_verified"] is False, d2
         assert d2["verified_candidates"] == [], d2
         assert len(d2["block_verified_candidates"]) >= 1, d2
+        import hashlib
+        for candidate in d2["block_verified_candidates"]:
+            binding = candidate["lhs_binding"]
+            assert binding["fn"] == "xform_len40_bug"
+            assert binding["source_path"] == str(f_xf40.resolve())
+            assert binding["source_sha256"] == hashlib.sha256(f_xf40.read_bytes()).hexdigest()
         print("OK   span-transform/len40  : BLOCK-ONLY (rc=3), verified_candidates=[], no false VERIFIED")
 
         # 3. Byte-pair divergence at len==16 MUST be rejected by original-LHS proof in suggest-span-index

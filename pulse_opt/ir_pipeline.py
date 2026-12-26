@@ -416,17 +416,38 @@ def _extract_machine_fingerprint(
     )
 
 
+def normalize_ir_source(ll_path: Path, logical_src: str) -> str:
+    """Keep temporary wrapper paths out of proof hashes."""
+    ll_txt = ll_path.read_text(encoding="utf-8")
+    ll_txt = re.sub(r"^; ModuleID = '.*'$", f"; ModuleID = '{logical_src}'", ll_txt, count=1, flags=re.MULTILINE)
+    ll_txt = re.sub(r'^source_filename = ".*"$', f'source_filename = "{logical_src}"', ll_txt, count=1, flags=re.MULTILINE)
+    ll_path.write_text(ll_txt, encoding="utf-8")
+    return ll_txt
+
+
+def missing_target_headers(error: str) -> bool:
+    error = error.lower()
+    return ("file not found" in error or "no such file or directory" in error) and any(
+        name in error for name in ("bits/", "libc", "stddef.h", "stdint.h")
+    )
+
+
 def check_direct_target(
     base: list[str], wrapper_c: str, wrapper_sym: str, fn_name: str,
     source: str | None = None, *, probe: bool = False, adapter_target: str | None = None,
 ) -> None:
     # Inspect the call before inlining erases the symbol used by the PassPlugin.
-    raw = subprocess.run(
-        base + ["-Xclang", "-disable-llvm-passes", "-S", "-emit-llvm", wrapper_c, "-o", "-"],
-        input=source, capture_output=True, text=True, timeout=30,
-    )
+    try:
+        raw = subprocess.run(
+            base + ["-Xclang", "-disable-llvm-passes", "-S", "-emit-llvm", wrapper_c, "-o", "-"],
+            input=source, capture_output=True, text=True, timeout=30,
+        )
+    except subprocess.SubprocessError as exc:
+        raise ValueError(f"cannot verify target symbol {fn_name} during direct-call check: {exc}") from exc
     if raw.returncode:
-        raise ValueError(f"cannot verify target symbol {fn_name}: {raw.stderr.strip()}")
+        err = (raw.stderr or raw.stdout or "").strip()
+        hint = "cross-target headers missing: " if "-target" in base and missing_target_headers(err) else ""
+        raise ValueError(f"cannot verify target symbol {fn_name}: {hint}{err}")
     _check_call(raw.stdout, wrapper_sym, fn_name, probe)
     if adapter_target is not None:
         _check_call(raw.stdout, fn_name, adapter_target, False)
@@ -480,12 +501,7 @@ def compile_kernel(
     if require_direct_target:
         check_direct_target(base, str(wrapper_c), wrapper_sym, fn_name, adapter_target=adapter_target)
     subprocess.run(base + ["-S", "-emit-llvm", str(wrapper_c), "-o", str(ll_path)], check=True)
-    # Normalize ModuleID and source_filename so proof bundles never leak temporary/host paths.
-    logical_src = f"{wrapper_sym}.c"
-    ll_txt = ll_path.read_text(encoding="utf-8")
-    ll_txt = re.sub(r"^; ModuleID = '.*'$", f"; ModuleID = '{logical_src}'", ll_txt, count=1, flags=re.MULTILINE)
-    ll_txt = re.sub(r'^source_filename = ".*"$', f'source_filename = "{logical_src}"', ll_txt, count=1, flags=re.MULTILINE)
-    ll_path.write_text(ll_txt, encoding="utf-8")
+    ll_txt = normalize_ir_source(ll_path, f"{wrapper_sym}.c")
     remaining_calls = _find_wrapper_non_intrinsic_calls(ll_txt, wrapper_sym)
     if remaining_calls:
         callee_sym, call_insn = remaining_calls[0]

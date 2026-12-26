@@ -33,6 +33,7 @@ def probe_byte_transform_table(
     width_bytes: int,
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
+    *, original_source: Path | None = None,
 ) -> list[int]:
     """Concretely evaluate a trusted local `void fn(const uint8_t *in, uint8_t *out)` on all 256 bytes."""
     if width_bytes not in (16, 32, 64):
@@ -64,6 +65,8 @@ def probe_byte_transform_table(
         exe = tmp / "probe"
         src_c.write_text(probe_c, encoding="utf-8")
         inc_flags = [f"-I{source_path.resolve().parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+        if original_source is not None:
+            inc_flags.extend(["-include", str(original_source.resolve())])
         base = tc.clang_host_flags() + inc_flags + ["-include", str(source_path.resolve())]
         res_c = _run_bounded(base + [str(src_c), "-o", str(exe)], timeout=20)
         if res_c.timed_out or res_c.returncode != 0:
@@ -495,9 +498,12 @@ def suggest_transform(
     out_dir: Path | None = None,
     force: bool = False,
     adapter_target: str | None = None,
+    original_source: Path | None = None,
 ) -> dict:
     """Synthesize and formally prove SIMD output-buffer transformations via F* LRAT (`--out-bytes`)."""
-    table = probe_byte_transform_table(source_path, fn_name, width_bytes, tc, include_dirs=include_dirs)
+    table = probe_byte_transform_table(
+        source_path, fn_name, width_bytes, tc, include_dirs=include_dirs, original_source=original_source
+    )
     spec = classify_byte_transform(table)
     if spec is None:
         return {
@@ -521,6 +527,7 @@ def suggest_transform(
         lhs_art = compile_kernel(
             source_path=source_path,
             adapter_target=adapter_target,
+            extra_flags=["-include", str(original_source.resolve())] if original_source else None,
             fn_name=fn_name,
             use_site="none",
             out_dir=tmp / "lhs",
@@ -590,8 +597,10 @@ def suggest_transform(
 
             assert lhs_art.ll_path is not None
             lhs_binding = verify_original_lhs_binding(
-                staged, Path(lhs_art.ll_path), role="a", fn_name=fn_name, source_path=source_path
+                staged, Path(lhs_art.ll_path), role="a", fn_name=adapter_target or fn_name, source_path=original_source or source_path
             )
+            if original_source is not None:
+                lhs_binding["source_path"] = str(original_source.resolve())
 
             pub_path = None
             if out_dir is not None:

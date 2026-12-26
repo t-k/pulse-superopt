@@ -14,7 +14,7 @@ from pathlib import Path
 from .assurance import make_assurance
 from .build_driver import _mask_c_comments_and_strings
 from .g1_synth import CandidateSpec, synthesize_candidates
-from .ir_pipeline import check_direct_target, target_call_guard, validate_c_identifier
+from .ir_pipeline import check_direct_target, missing_target_headers, normalize_ir_source, target_call_guard, validate_c_identifier
 from .repo_scan import _extract_feature_test_macros, _strip_if0_lines
 from .toolchain import Toolchain, prove_subprocess_env
 
@@ -517,13 +517,14 @@ def _emit_span_ll(
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         summary = " | ".join(ln.strip() for ln in err.splitlines() if ln.strip())[:600]
-        if "file not found" in err.lower() and ("bits/" in err or "libc" in err.lower() or "stddef.h" in err or "stdint.h" in err):
+        if missing_target_headers(err):
             raise ValueError(
                 f"cross-target headers missing for {triple} (cpu={tc.cpu}) while emitting IR for {fn_name}: {summary}"
             )
         raise ValueError(
             f"failed to emit LLVM IR for {fn_name} (target={triple}, cpu={tc.cpu}): {summary or f'exit code {proc.returncode}'}"
         )
+    normalize_ir_source(out_ll, "pequiv_entry.c")
 
 
 def suggest_span_loop(
@@ -1258,15 +1259,17 @@ def suggest_span_transform(
 
         blk_h = tmp / "blk_wrap.h"
         blk_h.write_text(
-            f'#include "{src_resolved}"\n'
-            + _transform_guard(fn_name)
+            _transform_guard(fn_name)
             + f"static inline void _popt_blk_xform(const uint8_t *in, uint8_t *out) {{ {fn_name}(in, out, {width_bytes}U); }}\n",
             encoding="utf-8",
         )
         stage = tmp / "stage"
         stage.mkdir(parents=True, exist_ok=True)
         blk_out = stage / "block_proof"
-        blk_res = suggest_transform(blk_h, "_popt_blk_xform", width_bytes, tc, adapter_target=fn_name, include_dirs=include_dirs, out_dir=blk_out, force=True)
+        blk_res = suggest_transform(
+            blk_h, "_popt_blk_xform", width_bytes, tc, adapter_target=fn_name,
+            original_source=src_resolved, include_dirs=include_dirs, out_dir=blk_out, force=True,
+        )
 
         block_verified: list[dict] = []
         for idx, cand in enumerate(blk_res.get("verified_candidates", [])):
