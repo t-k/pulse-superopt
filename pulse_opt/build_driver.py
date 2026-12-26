@@ -1002,9 +1002,11 @@ def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) ->
     if end_idx < 0:
         raise ValueError(f"unbalanced braces in definition of {fn_name!r}")
 
-    if re.search(r"^\s*#", masked[open_brace:end_idx], re.M):
+    if re.search(r"^\s*#|%:|\?\?=", masked[open_brace:end_idx], re.M):
         raise ValueError("function body contains preprocessor directives")
     cand_inner = _extract_cand_function_body(new_body_fn_c)
+    if re.search(r"^\s*#|%:|\?\?=", _mask_c_comments_and_strings(cand_inner), re.M):
+        raise ValueError("function body contains preprocessor directives")
 
     prefix = ""
     for hdr in ("<arm_neon.h>", "<emmintrin.h>", "<immintrin.h>", "<string.h>"):
@@ -1145,7 +1147,11 @@ def _quick_perf_gate(
     host_arch = "x86_64" if os.uname().machine.lower() in ("x86_64", "amd64") else "aarch64"
     if tc.arch != host_arch:
         return False, "perf_cross_arch_unavailable"
-    safe_byte = next((b for b in range(0x41, 0x7F) if b not in hit_set), 0x41)
+    safe_byte = next((b for b in range(0x41, 0x7F) if b not in hit_set), None)
+    if safe_byte is None:
+        safe_byte = next((b for b in range(256) if b not in hit_set), None)
+    if safe_byte is None or not hit_set:
+        return False, "perf_constant_predicate"
     hit_byte = next(iter(sorted(hit_set)), 0x80)
     if kind == "all_false" or use_site in ("eq16", "eq0"):
         # For negated predicates (`== 16` / `== 0`), non-hit bytes return truthy and hit bytes return 0;
@@ -2733,20 +2739,31 @@ def run_build_driver(
                 overlay_flags = ["-ivfsoverlay", str(overlay), *extra_iquotes]
                 patched_indices = set(overlays)
                 all_sources, shared_pp_flags = _collect_sibling_sources_and_flags(compiler_cmd, driver_idx)
-                unmodified_siblings = [(s_i, s_p, s_l) for s_i, s_p, s_l in all_sources if s_i not in patched_indices]
+                # Preserve sibling diagnostics before checking the patched inputs.
+                all_sources.sort(key=lambda item: item[0] in patched_indices)
                 conflict = None
                 mode = "iquote_sibling_check"
                 reason = "iquote_changed_sibling_tu_resolution"
-                for idx, s_path, s_lang in unmodified_siblings:
+                for idx, s_path, s_lang in all_sources:
                     if driver_path is None:
                         conflict = s_path
                         break
                     args = (driver_path, compiler_cmd[idx], s_lang, shared_pp_flags)
-                    before = _sibling_tu_preprocess_hash(*args, [], tc.sdk_path)
+                    baseline = []
+                    if idx in patched_indices:
+                        single = tmp / f"single_{idx}.yaml"
+                        single.write_text(json.dumps({
+                            "version": 0, "use-external-names": False, "roots": [overlays[idx]],
+                        }))
+                        baseline = ["-ivfsoverlay", str(single), f"-iquote{s_path.parent}"]
+                    before = _sibling_tu_preprocess_hash(*args, baseline, tc.sdk_path)
                     after = _sibling_tu_preprocess_hash(*args, overlay_flags, tc.sdk_path)
                     if before is None or before != after:
                         conflict = s_path
-                        if before is not None and before == _sibling_tu_preprocess_hash(*args, extra_iquotes, tc.sdk_path):
+                        if idx in patched_indices:
+                            mode = "overlay_patched_check"
+                            reason = "overlay_changed_patched_tu_resolution"
+                        elif before is not None and before == _sibling_tu_preprocess_hash(*args, extra_iquotes, tc.sdk_path):
                             mode = "overlay_sibling_check"
                             reason = "overlay_changed_sibling_tu_resolution"
                         break

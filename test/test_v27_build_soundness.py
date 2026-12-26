@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Regression tests for v2.7 build soundness & UX fixes.
 
+R2 coverage ledger
+## 対象ファイル
+pulse_opt/build_driver.py, pulse_opt/tv_validate.py
+## PICT
+not_applicable: independent single-factor extensions to R1 (directive spelling,
+counter expansion, symbol name, patched sibling, byte domain).
+## TLA+
+not_applicable: deterministic comparisons of compiler outputs and byte sets.
+
 Batch A coverage ledger
 ## 対象ファイル
 pulse_opt/{tv_validate,build_driver,cli}.py, verification/tla/BundlePublish*, Makefile
@@ -1864,10 +1873,65 @@ def test_r1_build(tc, tmp: Path) -> None:
         os.chdir(cwd)
 
 
+def test_r2_tv_boundaries(tc, tmp: Path) -> None:
+    from pulse_opt.tv_validate import validate_tu_patch, _emit_tu_ir
+    src, alt = tmp / "counter.c", tmp / "replacement.c"
+    cmd = [str(tc.clang), "-O3", "-c", str(src)]
+    for prefix, macro in (("", "__COUNTER__"), ("#define NEXT __COUNTER__\n", "NEXT")):
+        src.write_text(prefix + "int f(int x) { (void)" + macro + "; return x; } int g(void) { return __COUNTER__; }")
+        alt.write_text(src.read_text().replace("(void)" + macro + "; ", ""))
+        rep = validate_tu_patch(src, alt, ["f"], cmd, tc)
+        assert not rep["verified"], rep
+    for marker in ("%:", "??="):
+        src.write_text("int f(int x) {\n" + marker + "define VALUE 1\nreturn x; }")
+        try:
+            _replace_c_function_body(src.read_text(), "f", "int pulse_opt_cand(int x) {return x;}")
+        except ValueError as exc:
+            assert "preprocessor directives" in str(exc)
+        else:
+            raise AssertionError(marker)
+        ok, note = _emit_tu_ir(src, tmp, ["-trigraphs"], tc, tmp / "directive.ll", stub_fns=["f"])
+        assert not ok and "preprocessor directives" in note, note
+    for sym in ("_popt_fused_existing", "__popt_tv_entry_existing"):
+        src.write_text(f"int f(int x) {{return x;}} int {sym}(void) {{return 1;}}")
+        alt.write_text(src.read_text().replace("return 1", "return 2"))
+        assert not validate_tu_patch(src, alt, ["f"], cmd, tc)["verified"]
+
+
+def test_r2_perf_bytes(tc, tmp: Path) -> None:
+    from pulse_opt.build_driver import _quick_perf_gate
+    with patch("pulse_opt.build_driver.render_driver_c", return_value="") as render, patch("pulse_opt.build_driver._run_bounded"):
+        for limit in (0x40, 0):
+            result = _quick_perf_gate(tmp / "a.c", "f", "none", "", set(range(limit, 256)), 16, [], tc, tmp, kind="any_true")
+            if limit:
+                assert render.call_args.kwargs["safe_byte"] < limit
+            else:
+                assert not result[0] and render.call_count == 1
+
+
+def test_r2_patched_siblings(tc, tmp: Path) -> None:
+    root = tmp / "patched-siblings"
+    root.mkdir()
+    a, b, app = root / "a.c", root / "b.c", root / "app"
+    a.write_text(PURE_ASCII_C.replace("scan_ascii16", "scan_a").replace("main(", "other_main("))
+    b.write_text('#include "a.c"\n' + PURE_ASCII_C.replace("scan_ascii16", "scan_b"))
+    a.write_text(a.read_text().replace("int other_main", "static int other_main"))
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    rc, rep = run_build_driver([str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(a), str(b), "-o", str(app)],
+                               tc, budget_sec=50, evidence="user-asserted", target_specs=["scan_a", "scan_b"],
+                               cache_dir=root / "cache", passthrough_io=False)
+    assert rc == 0 and subprocess.check_output([str(app)]).strip() == b"0 1"
+    assert {d["fn_name"] for d in rep["decisions"] if d["status"] == "tv_rejected"
+            and d["reason"] == "overlay_changed_patched_tu_resolution"} == {"scan_a", "scan_b"}, rep["decisions"]
+
+
 def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
         tmp = Path(tmp_str)
+        test_r2_tv_boundaries(tc, tmp)
+        test_r2_perf_bytes(tc, tmp)
+        test_r2_patched_siblings(tc, tmp)
         test_r1_tv(tc, tmp)
         test_r1_build(tc, tmp)
         test_batch_a(tc, tmp)

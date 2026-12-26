@@ -311,7 +311,7 @@ def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
         if not name < brace < end or data[brace:brace+1] != b"{":
             raise ValueError("unsupported stub body")
         masked = _mask_c_comments_and_strings(data[brace:end].decode())
-        if re.search(r"^\s*#", masked, re.M):
+        if re.search(r"^\s*#|%:|\?\?=", masked, re.M):
             raise ValueError("function body contains preprocessor directives")
         decl = b"extern " + ret.encode() + b" " + data[name:brace] + b";"
         data = data[:start] + decl + b"\n" * (data[start:end].count(b"\n") - decl.count(b"\n")) + data[end:]
@@ -354,6 +354,8 @@ def _emit_tu_ir(
             definitions = []
             for fn in (stub_fns or force_keep_fns or []):
                 validate_c_identifier(fn, "tv_fn")
+                if not stub_fns and any(n.get("name") == f"__popt_tv_entry_{fn}" for n in nodes):
+                    return False, f"existing_tv_entry: {fn}"
                 matches = [n for n in nodes if n["kind"] == "FunctionDecl" and n.get("name") == fn
                            and any(c["kind"] == "CompoundStmt" for c in n.get("inner", []))]
                 if len(matches) != 1 or matches[0].get("variadic"):
@@ -393,6 +395,50 @@ def _emit_tu_ir(
     if res.returncode != 0:
         return False, f"ir_emit_failed: {res.stderr.strip()[:300]}"
     return True, "ok"
+
+
+def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, timeout):
+    """Compare raw preprocessor bytes outside unambiguous target definitions."""
+    cmd = [str(tc.clang)]
+    if tc.sdk_path and "-isysroot" not in flags:
+        cmd.extend(["-isysroot", tc.sdk_path])
+    cmd.extend([f"-iquote{orig_dir}", *flags])
+    pp = tmp_src.with_suffix(".i")
+    try:
+        tmp_src.write_bytes(f'#line 1 {json.dumps(source_name, ensure_ascii=False)}\n'.encode() + src.read_bytes())
+        res = _run_bounded([*cmd, "-E", "-P", str(tmp_src), "-o", str(pp)], timeout=timeout)
+        if res.timed_out or res.returncode:
+            return None
+        ast = _run_bounded([*cmd, "-x", "cpp-output", "-fsyntax-only", "-Xclang", "-ast-dump=json", str(pp)], timeout=timeout)
+        if ast.timed_out or ast.returncode:
+            return None
+        data = pp.read_bytes()
+        ranges = {}
+        for node in json.loads(ast.stdout)["inner"]:
+            name = node.get("name")
+            if node["kind"] != "FunctionDecl" or name not in targets:
+                continue
+            if not any(c["kind"] == "CompoundStmt" for c in node.get("inner", [])):
+                continue
+            start = node["range"]["begin"]["offset"]
+            end = node["range"]["end"]["offset"] + 1
+            pos = node["loc"]["offset"]
+            if (name in ranges or not 0 <= start <= pos < end <= len(data)
+                    or not data.startswith(name.encode(), pos) or data[end-1:end] != b"}"):
+                return None
+            ranges[name] = (start, end)
+        if set(ranges) != set(targets):
+            return None
+        parts = []
+        cursor = 0
+        for start, end in sorted(ranges.values()):
+            if start < cursor:
+                return None
+            parts.append(data[cursor:start])
+            cursor = end
+        return (*parts, data[cursor:])
+    except (OSError, KeyError, ValueError, TypeError, RecursionError):
+        return None
 
 
 def validate_tu_patch(
@@ -504,7 +550,7 @@ def validate_tu_patch(
         non_target_fn_diffs: list[str] = []
         raw_global_diffs: list[str] = []
         for sym, (o_hash, o_body) in orig_defs.items():
-            if sym in allowed_changed or sym.startswith("_popt_fused_") or sym.startswith("__popt_tv_entry_"):
+            if sym in allowed_changed:
                 continue
             p_entry = patched_defs.get(sym)
             if p_entry is None or p_entry[0] != o_hash:
@@ -515,7 +561,7 @@ def validate_tu_patch(
                 if orig_attrs.get(ref) != patched_attrs.get(ref):
                     non_target_fn_diffs.append(f"attr:{sym}:{ref}")
         for sym in patched_defs:
-            if sym in orig_defs or sym in allowed_changed or sym.startswith("_popt_fused_") or sym.startswith("__popt_tv_entry_"):
+            if sym in orig_defs or sym in allowed_changed:
                 continue
             unchanged_preserved = False
             unexpected_diffs.append(f"added_fn:{sym}")
@@ -533,54 +579,62 @@ def validate_tu_patch(
         # function and every non-target global is byte-identical under abstraction, the drift is
         # proved to come solely from the verified target functions.
         if non_target_fn_diffs or raw_global_diffs:
-            orig_st_ll = tmp / "orig_stub.ll"
-            patched_st_ll = tmp / "patched_stub.ll"
-            ok_ost, _ = _emit_tu_ir(
-                orig_src, orig_src.parent, ir_flags, tc, orig_st_ll,
-                force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
-            )
-            ok_pst, _ = _emit_tu_ir(
-                patched_src, orig_src.parent, ir_flags, tc, patched_st_ll,
-                force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
-            )
-            if ok_ost and ok_pst:
-                ost_text = orig_st_ll.read_text(encoding="utf-8")
-                pst_text = patched_st_ll.read_text(encoding="utf-8")
-                ost_defs = _extract_defined_ir_functions(ost_text)
-                pst_defs = _extract_defined_ir_functions(pst_text)
-                if any(len(re.findall(r"^define\b", ir, re.M)) != len(defs)
-                       for ir, defs in ((ost_text, ost_defs), (pst_text, pst_defs))):
-                    unchanged_preserved = False
-                    unexpected_diffs.append("unparsed_stub_define")
-                ost_attrs = _extract_attr_groups(ost_text)
-                pst_attrs = _extract_attr_groups(pst_text)
-                ost_globals = _extract_module_globals(ost_text)
-                pst_globals = _extract_module_globals(pst_text)
-                for diff_item in non_target_fn_diffs:
-                    sym = diff_item.split(":", 2)[1] if diff_item.startswith("attr:") else diff_item
-                    o_st = ost_defs.get(sym)
-                    p_st = pst_defs.get(sym)
-                    if o_st is None or p_st is None or o_st[0] != p_st[0]:
-                        unchanged_preserved = False
-                        unexpected_diffs.append(diff_item)
-                        continue
-                    # Also verify every `#N` attribute group referenced by `sym` matches in the stubbed IR
-                    for ref in set(re.findall(r"#\d+", o_st[1])):
-                        if ost_attrs.get(ref) != pst_attrs.get(ref):
-                            unchanged_preserved = False
-                            unexpected_diffs.append(f"attr:{sym}:{ref}")
-                for sym, o_ghash in ost_globals.items():
-                    if pst_globals.get(sym) != o_ghash:
-                        unchanged_preserved = False
-                        unexpected_diffs.append(f"global:{sym}")
-                for sym in pst_globals:
-                    if sym not in ost_globals:
-                        unchanged_preserved = False
-                        unexpected_diffs.append(f"added_global:{sym}")
-            else:
+            def outside_targets(src, ll):
+                return _non_target_pp(src, source_name, orig_src.parent, ir_flags, tc, ll.with_suffix(".c"), fn_names, timeout)
+
+            before = outside_targets(orig_src, orig_ll)
+            if before is None or before != outside_targets(patched_src, patched_ll):
                 unchanged_preserved = False
-                unexpected_diffs.extend(non_target_fn_diffs)
-                unexpected_diffs.extend(raw_global_diffs)
+                unexpected_diffs.extend([*non_target_fn_diffs, *raw_global_diffs, "non_target_preprocessing"])
+            else:
+                orig_st_ll = tmp / "orig_stub.ll"
+                patched_st_ll = tmp / "patched_stub.ll"
+                ok_ost, _ = _emit_tu_ir(
+                    orig_src, orig_src.parent, ir_flags, tc, orig_st_ll,
+                    force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
+                )
+                ok_pst, _ = _emit_tu_ir(
+                    patched_src, orig_src.parent, ir_flags, tc, patched_st_ll,
+                    force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
+                )
+                if ok_ost and ok_pst:
+                    ost_text = orig_st_ll.read_text(encoding="utf-8")
+                    pst_text = patched_st_ll.read_text(encoding="utf-8")
+                    ost_defs = _extract_defined_ir_functions(ost_text)
+                    pst_defs = _extract_defined_ir_functions(pst_text)
+                    if any(len(re.findall(r"^define\b", ir, re.M)) != len(defs)
+                           for ir, defs in ((ost_text, ost_defs), (pst_text, pst_defs))):
+                        unchanged_preserved = False
+                        unexpected_diffs.append("unparsed_stub_define")
+                    ost_attrs = _extract_attr_groups(ost_text)
+                    pst_attrs = _extract_attr_groups(pst_text)
+                    ost_globals = _extract_module_globals(ost_text)
+                    pst_globals = _extract_module_globals(pst_text)
+                    for diff_item in non_target_fn_diffs:
+                        sym = diff_item.split(":", 2)[1] if diff_item.startswith("attr:") else diff_item
+                        o_st = ost_defs.get(sym)
+                        p_st = pst_defs.get(sym)
+                        if o_st is None or p_st is None or o_st[0] != p_st[0]:
+                            unchanged_preserved = False
+                            unexpected_diffs.append(diff_item)
+                            continue
+                        # Also verify every `#N` attribute group referenced by `sym` matches in the stubbed IR
+                        for ref in set(re.findall(r"#\d+", o_st[1])):
+                            if ost_attrs.get(ref) != pst_attrs.get(ref):
+                                unchanged_preserved = False
+                                unexpected_diffs.append(f"attr:{sym}:{ref}")
+                    for sym, o_ghash in ost_globals.items():
+                        if pst_globals.get(sym) != o_ghash:
+                            unchanged_preserved = False
+                            unexpected_diffs.append(f"global:{sym}")
+                    for sym in pst_globals:
+                        if sym not in ost_globals:
+                            unchanged_preserved = False
+                            unexpected_diffs.append(f"added_global:{sym}")
+                else:
+                    unchanged_preserved = False
+                    unexpected_diffs.extend(non_target_fn_diffs)
+                    unexpected_diffs.extend(raw_global_diffs)
 
         env_nosolver = dict(os.environ)
         env_nosolver["PATH"] = "/usr/bin:/bin"
