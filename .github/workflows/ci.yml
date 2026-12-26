@@ -58,7 +58,7 @@ jobs:
           mkdir -p /tmp/tla
           curl -fsSL -o /tmp/tla/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  /tmp/tla/tla2tools.jar" | sha256sum -c -
+          echo "cb415ca1d408c5201e7c039921969700e7829451ebc53605b3e500b866e7b04d  /tmp/tla/tla2tools.jar" | sha256sum -c -
 
       - name: Run TLA+ TLC model checks (positive + 5 negative configs)
         run: |
