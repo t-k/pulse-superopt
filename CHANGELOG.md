@@ -5,6 +5,42 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-27
+
+### Security & Soundness
+- **Deepened TU Translation Validation (`tv-validate`) and `pulse-opt build` soundness** (`pulse_opt/tv_validate.py`, `pulse_opt/build_driver.py`, `pulse_opt/assurance.py`, `verification/tla/BundlePublish.tla`):
+  - Replaced regex-based return-type extraction in `_emit_tu_ir` / `_stub_functions_in_c` with Clang AST inspection, added quoted IR symbol (`@"..."`), definition-count, `module asm`, and target-symbol linkage/visibility/ABI comparisons, and rejected non-C language flags (`-x c++`, `-std=c++*`) fail-closed.
+  - Hardened modular stubbing against preprocessor side effects (`#define`, `%:define`, `??=`, `__COUNTER__`, `#line` / `__builtin_LINE()`, and same-line `__builtin_COLUMN()` shifts) by requiring byte-identical non-target `-E` output (with line markers preserved) before stubbing and refusing stubbing on same-line trailing tokens.
+  - Bound `ProofCache` and TV records to `pulse-opt` version, `pequiv-bundle.py`, resolved checker binaries, and `-E` (line-marker-preserving) preprocessing hashes; regenerated and exact-matched cached candidate C code against `synthesize_candidates` on all cache hits; verified `schema`, `fn_a`, `fn_b`, and `bytes` on bundle replay; and extended `BundlePublish.tla` with `BundlePublish_Broken_StaleTVVersion.cfg`.
+  - Applied patches via Clang `-ivfsoverlay` (preserving original source names in `-MMD` `.d` files, `-S` outputs, and relative `__FILE__`), checked both unmodified siblings and patched TUs for VFS overlay interference, rejected self/mutual `#include` of patched `.c` files, compared post-patch preprocessing between the real driver and TV Clang, and re-verified preprocessing hashes immediately before final compilation.
+  - Distinguished LRAT-verified TV results (`certificate_checked`) from IR-identity fast paths (`ir_identical` / `mixed`) instead of labeling unproved IR identity as `certificate_checked`.
+- **Hardened LLVM PassPlugin, manifest generation, and bundle replay against TOCTOU and macro shadowing** (`llvm_plugin/PulseSuperoptPass.cpp`, `pulse_opt/llvm_manifest.py`, `pulse_opt/ir_pipeline.py`, `pulse_opt/cli.py`, `pulse_opt/span_opt.py`, `pulse_opt/stateful_opt.py`, `pulse_opt/outbuf_opt.py`):
+  - Included referenced named `StructType` definitions recursively in the PassPlugin LHS function hash.
+  - Snapshotted proof bundles before replay/binding across `llvm_manifest`, `replay`, `replay-span`, and `ProofCache`, and unified direct IR emission with `PULSE_OPT_DUMP_LHS_FILE` capture in a single Clang invocation.
+  - Rejected macro-shadowed target/wrapper symbols and keyword/type macro interference across `suggest`, `suggest-span*`, `suggest-stateful`, `suggest-transform`, and `tv-validate`; enforced direct-target verification by default; rejected `>32`-bit integer returns in `suggest`/`suggest-stateful` and non-`void` returns in `suggest-transform`/`suggest-span-transform`; unified `-include` depth across Span probes and proofs; and fixed LHS `--prove-drift` proof direction (`A' -> A`).
+- **Hardened R1, SDOT, and x86-64/AArch64 verifiers** (`pulse_opt/r1_refine.py`, `pulse_opt/dot_verify.py`, `pulse_opt/asm_verify_x86.py`, `pulse_opt/asm_verify.py`):
+  - `r1_refine`: rejected `returned` parameter attributes, required matching `signext`/`zeroext` across LHS/RHS, fixed LLVM unnamed argument numbering, stripped comments with string-literal awareness, ignored fake `@fn` inside string attributes and COMDAT names, and accepted only standalone LLVM labels.
+  - `dot_verify`: guarded `mul i16` against 16-bit overflow, rejected unproven `nuw`/`nsw`/`!range`/return attributes/out-of-bounds `inbounds` GEP intermediates/non-positive `n_elems`/out-of-range GEP indices, fixed pointer-name boundary matching (`%a.`), header-line instruction parsing, and unnamed/quoted parameter parsing.
+  - `asm_verify_x86` / `asm_verify`: rejected unaligned legacy (non-VEX) SSE memory operands, modeled 32-bit `lea` effective-address width before destination extension, rejected custom non-`.text` sections and fixed `]`-containing relocation section headers, and fixed AArch64 `mvn.8b`/`not.8b` 64-bit extraction.
+
+### Changed
+- **Aligned CLI exit codes with the documented contract (`README.md`)** (`pulse_opt/cli.py`, `pulse_opt/repo_scan.py`, `pulse_opt/llvm_manifest.py`):
+  - Unified unproved / 0-verified-candidate / counterexample exits to `2` (`suggest`, `suggest-span`, `suggest-stateful`, `suggest-rust`, `ternlog`, `refine`, `verify-asm`, `verify-dot-sdot`, `emit-llvm-manifest` drift failure) and invalid-input / toolchain / unsupported-IR errors to `4` (`EXIT_ERROR`).
+  - Preserved `--fail-on-improvement` exit code `10` over `2` in batch `suggest` runs (`4 > 10 > 2 > 0`).
+  - Existing proof caches and LLVM manifests for named-struct functions must be regenerated due to strengthened fingerprints and struct-definition hashing.
+
+### Added
+- **Two-step `replay-span` verification & `scan --all-candidates`** (`pulse_opt/cli.py`, `pulse_opt/span_opt.py`, `pulse_opt/repo_scan.py`):
+  - Extended `replay-span` to auto-detect and replay both bundles plus `verify_span_bridge_binding` for `two_step_span_bridge` results and clearly report partial scope on standalone span-bundle replay; displayed `SPAN_BRIDGE_ASSUMPTION` in text output as well as JSON.
+  - Added `--all-candidates` to `pulse-opt scan` and reported `scan_truncated` / `unchecked_candidates` in both JSON and text output.
+  - Preserved `lhs_ir_mode.json` across `suggest`, `reprove`, and `replay --bind-side lhs`.
+
+### Fixed
+- **Build fallback, performance gate, CBMC harness, footprint reporting, LLM timeout, and GitHub Actions** (`pulse_opt/build_driver.py`, `pulse_opt/caller_harness.py`, `pulse_opt/stateful_opt.py`, `pulse_opt/compute_kernels.py`, `pulse_opt/supercoder.py`, `action.yml`, `.github/actions/replay-bundles/action.yml`, `.github/workflows/ci.yml`):
+  - Fell back cleanly to the original compiler invocation when `pulse-opt build` encounters non-UTF-8 sources, corrupted cache indexes, or unwritable cache directories.
+  - Keyed performance cache entries by `--perf-policy`, propagated the extracted kernel `kind` to `_quick_perf_gate`, searched all 256 byte values for `safe_byte`, and preserved empty `hit_set` on cache re-measurement.
+  - Fixed inverted `all_false` logic in generated CBMC caller harnesses, surfaced required read-footprint assumptions in `stateful_opt` and `compute-verify --json`, fixed blocking stdout/stderr timeout in `supercoder.py`, fixed `action.yml` scan summary keys/`total_matches`/`--all-candidates`, failed on unknown manifest schemas or `find` errors in `replay-bundles/action.yml`, resolved all `ty check` type errors, and expanded CI coverage (`BundlePublish_Broken_StaleTVVersion`, `test_footprint.py`, `test_g1_suggest.py`, `test_span_phase2.py`, `test_v07_reductions_and_transforms.py`, `test_v10_pillars.py`).
+
 ## [2.7.0] - 2026-12-23
 
 ### Security & Soundness

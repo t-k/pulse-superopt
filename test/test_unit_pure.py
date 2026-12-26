@@ -646,7 +646,9 @@ def test_action_scripts() -> None:
     scan = subprocess.run([sys.executable, str(REPO / "bin/pulse-opt"), "scan", str(REPO / "benchmarks/spike"),
                            "--json"], capture_output=True, text=True, check=True)
     finding = json.loads(scan.stdout)["findings"][0]
-    assert 'default: "2.7.0"' in action
+    import pulse_opt
+
+    assert f'default: "{pulse_opt.__version__}"' in action
     replay = (REPO / ".github/actions/replay-bundles/action.yml").read_text()
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
