@@ -999,6 +999,8 @@ def main() -> int:
         src.write_text("".join(f"uint32_t scan{i}(const uint8_t *p) {{\n  for (int j=0;j<16;j++) if (p[j]>=128) return 1;\n  return 0;\n}}\n" for i in range(42)))
         tc = load_toolchain()
         limited = scan_repository(src, top=1, min_score=0, verify_compile=True, tc=tc)
+        text = format_scan_text(limited)
+        assert "--all-candidates" in text and "unchecked_candidates=2" in text and "compile_checked=40" in text
         assert limited["scan_truncated"] and limited["unchecked_candidates"] == 2
         full = scan_repository(src, top=1, min_score=0, verify_compile=True, tc=tc, all_candidates=True)
         assert not full["scan_truncated"] and full["total_matches"] == 42 and len(full["findings"]) == 1

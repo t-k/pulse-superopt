@@ -17,7 +17,7 @@ from typing import Any
 
 from .cegis_plug import _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec
-from .ir_pipeline import compare_artifacts, compile_kernel, outbuf_call_guard, validate_c_identifier
+from .ir_pipeline import check_direct_target, compare_artifacts, compile_kernel, outbuf_call_guard, validate_c_identifier
 from .toolchain import Toolchain, prove_subprocess_env
 
 
@@ -64,10 +64,11 @@ def probe_byte_transform_table(
         exe = tmp / "probe"
         src_c.write_text(probe_c, encoding="utf-8")
         inc_flags = [f"-I{source_path.resolve().parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
-        cmd = tc.clang_host_flags() + inc_flags + ["-include", str(source_path.resolve()), str(src_c), "-o", str(exe)]
-        res_c = _run_bounded(cmd, timeout=20)
+        base = tc.clang_host_flags() + inc_flags + ["-include", str(source_path.resolve())]
+        res_c = _run_bounded(base + [str(src_c), "-o", str(exe)], timeout=20)
         if res_c.timed_out or res_c.returncode != 0:
             raise RuntimeError(f"transform probe compile failed: {res_c.stderr.strip()[:600]}")
+        check_direct_target(base, str(src_c), "main", fn_name, probe=True)
         res_r = _run_bounded([str(exe)], timeout=10)
         if res_r.timed_out or res_r.returncode != 0:
             raise RuntimeError(f"transform probe failed: {res_r.stderr.strip()[:200]}")
@@ -493,6 +494,7 @@ def suggest_transform(
     include_dirs: list[Path] | None = None,
     out_dir: Path | None = None,
     force: bool = False,
+    adapter_target: str | None = None,
 ) -> dict:
     """Synthesize and formally prove SIMD output-buffer transformations via F* LRAT (`--out-bytes`)."""
     table = probe_byte_transform_table(source_path, fn_name, width_bytes, tc, include_dirs=include_dirs)
@@ -518,6 +520,7 @@ def suggest_transform(
         tmp = Path(tmp_str)
         lhs_art = compile_kernel(
             source_path=source_path,
+            adapter_target=adapter_target,
             fn_name=fn_name,
             use_site="none",
             out_dir=tmp / "lhs",

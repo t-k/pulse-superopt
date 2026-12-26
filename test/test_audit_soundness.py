@@ -179,17 +179,38 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
     # 1d. With allow_window=True, manifest records footprint='window'; PassPlugin MUST reject
     #     when PULSE_OPT_ALLOW_WINDOW is unset, and accept when PULSE_OPT_ALLOW_WINDOW=1
     man_ok = td / "m_ok.json"
-    doc = emit_llvm_manifest(
-        bundle_dir=bdir_128,
-        source_path=app_c,
-        fn_name="lim_scan",
-        plugin_path=plugin,
-        out_manifest=man_ok,
-        tc=tc,
-        include_dirs=[td],
-        extra_cflags=cpu_flags,
-        allow_window=True,
-    )
+    from unittest.mock import patch
+    import hashlib
+    run = subprocess.run
+    rhs = bdir_128 / "b.ll"
+    saved = rhs.read_bytes()
+    dumps = []
+
+    def change_after_replay(cmd, **kwargs):
+        result = run(cmd, **kwargs)
+        if "replay-pair" in cmd and not dumps:
+            assert Path(cmd[-1]) != bdir_128
+            rhs.write_bytes(b"changed")
+        if "PULSE_OPT_DUMP_LHS_FILE" in kwargs.get("env", {}):
+            assert "-emit-llvm" in cmd and Path(cmd[-1]).name == "direct.ll"
+            dumps.append(cmd)
+        return result
+
+    with patch.object(subprocess, "run", change_after_replay):
+        doc = emit_llvm_manifest(
+            bundle_dir=bdir_128,
+            source_path=app_c,
+            fn_name="lim_scan",
+            plugin_path=plugin,
+            out_manifest=man_ok,
+            tc=tc,
+            include_dirs=[td],
+            extra_cflags=cpu_flags,
+            allow_window=True,
+        )
+    rhs.write_bytes(saved)
+    assert len(dumps) == 1
+    assert doc["entries"][0]["rhs_ir_sha256"] == hashlib.sha256(saved).hexdigest()
     assert doc["entries"][0]["footprint"] == "window"
     assert doc["entries"][0]["window_bytes"] == 16
 

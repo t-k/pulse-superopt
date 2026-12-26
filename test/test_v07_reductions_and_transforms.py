@@ -88,7 +88,13 @@ def main() -> int:
         hdr.write_text(V07_KERNELS_H, encoding="utf-8")
 
         bad = tmp / "bad.c"
-        for body, reason in [("int bad(const uint8_t *p, uint8_t *out) { return 1; }", "pulse-opt: expected"), ("#define bad scalar_hex_nibble16", "defined as a macro")]:
+        for body, reason in [
+            ("void bad(const uint8_t *p, uint8_t *out) { scalar_hex_nibble16(p, out); }\n"
+             "void pulse_opt_target(const uint8_t *p, uint8_t *out) {}\n#define pulse_opt_target other",
+             "wrapper symbol"),
+            ("int bad(const uint8_t *p, uint8_t *out) { return 1; }", "pulse-opt: expected"),
+            ("#define bad scalar_hex_nibble16", "defined as a macro"),
+        ]:
             bad.write_text(f'#include "{hdr.name}"\n{body}\n')
             result = subprocess.run([sys.executable, str(BIN), "suggest-transform", str(bad), "--fn", "bad"],
                                     capture_output=True, text=True)

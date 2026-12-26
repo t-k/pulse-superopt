@@ -148,6 +148,11 @@ def reprove_bundle(
                 raise RuntimeError(f"span reprove solver-free replay failed: {(r_res.stdout + r_res.stderr).strip()[:400]}")
 
         new_manifest = json.loads((stage_dir / "manifest.json").read_text(encoding="utf-8"))
+        mode_file = b_resolved / "lhs_ir_mode.json"
+        if mode_file.is_symlink():
+            raise ValueError(f"refusing symlink mode file: {mode_file}")
+        if mode_file.is_file():
+            (stage_dir / mode_file.name).write_bytes(mode_file.read_bytes())
         publish_bundle_dir(stage_dir, out_resolved, force=force)
 
     return {

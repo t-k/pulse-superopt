@@ -34,7 +34,7 @@ from .ir_pipeline import (
     compile_kernel,
     validate_c_identifier,
 )
-from .llvm_manifest import emit_llvm_manifest
+from .llvm_manifest import DirectLHSUnproved, emit_llvm_manifest, snapshot_pair
 from .k2_store import (
     _prove_conditional_expr_pair,
     classify_hit_set,
@@ -1954,8 +1954,6 @@ def cmd_replay(args: argparse.Namespace) -> int:
     import hashlib
     import re as _re
 
-    from .build_driver import _open_nofollow
-
     # Pure bundle replay does NOT need Clang or llvm-objdump; resolve PulseEquiv root directly.
     pe_root = resolve_pulse_equiv_root()
     tool = pe_root / "tools" / "pequiv-bundle.py"
@@ -1968,37 +1966,33 @@ def cmd_replay(args: argparse.Namespace) -> int:
         print(f"error: invalid bundle directory: {bundle_dir}", file=sys.stderr)
         return 2
 
-    def _read_nofollow_bytes(p: Path) -> bytes:
-        fd = _open_nofollow(p, os.O_RDONLY)
-        with os.fdopen(fd, "rb") as fh:
-            return fh.read()
+    with tempfile.TemporaryDirectory(prefix="popt-replay-pair-") as directory:
+        snap = Path(directory)
+        try:
+            snapshot_pair(bundle_dir, snap)
+            orig_manifest = json.loads((snap / "manifest.json").read_bytes())
+            a_ll_raw = (snap / "a.ll").read_bytes()
+            b_ll_raw = (snap / "b.ll").read_bytes()
+            lrat = snap / "proof.lrat"
+            lrat_raw = lrat.read_bytes() if lrat.exists() else None
+            mode_file = snap / "lhs_ir_mode.json"
+            mode_raw = mode_file.read_bytes() if mode_file.exists() else None
+        except (ValueError, OSError) as exc:
+            print(f"error: failed to read regular bundle files in {bundle_dir}: {exc}", file=sys.stderr)
+            return 2
 
-    # Snapshot ONLY required regular files with O_NOFOLLOW (never follow symlinks or copy unrelated files)
-    try:
-        manifest_raw = _read_nofollow_bytes(bundle_dir / "manifest.json")
-        a_ll_raw = _read_nofollow_bytes(bundle_dir / "a.ll")
-        b_ll_raw = _read_nofollow_bytes(bundle_dir / "b.ll")
-        lrat_p = bundle_dir / "proof.lrat"
-        lrat_raw = _read_nofollow_bytes(lrat_p) if lrat_p.exists() else None
-        orig_manifest = json.loads(manifest_raw.decode("utf-8"))
-    except Exception as exc:
-        print(f"error: failed to read regular bundle files in {bundle_dir}: {exc}", file=sys.stderr)
-        return 2
+        env_ns = dict(os.environ)
+        env_ns["PATH"] = "/usr/bin:/bin"
+        res = subprocess.run(
+            [sys.executable, str(tool), "--root", str(pe_root), "replay-pair", "--bundle", str(snap)],
+            capture_output=True, text=True, env=env_ns, check=False,
+        )
 
     target_triple = "unknown"
     tm = _re.search(r'^target\s+triple\s*=\s*"([^"]+)"', a_ll_raw.decode("utf-8", errors="replace"), _re.MULTILINE)
     if tm:
         target_triple = tm.group(1)
 
-    env_ns = dict(os.environ)
-    env_ns["PATH"] = "/usr/bin:/bin"
-    res = subprocess.run(
-        [sys.executable, str(tool), "--root", str(pe_root), "replay-pair", "--bundle", str(bundle_dir)],
-        capture_output=True,
-        text=True,
-        env=env_ns,
-        check=False,
-    )
     out_all = (res.stdout + "\n" + res.stderr).strip()
     checker_differs = False
 
@@ -2031,6 +2025,8 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 (tmp_b / "b.ll").write_bytes(b_ll_raw)
                 if lrat_raw is not None:
                     (tmp_b / "proof.lrat").write_bytes(lrat_raw)
+                if mode_raw is not None:
+                    (tmp_b / "lhs_ir_mode.json").write_bytes(mode_raw)
                 patched_m = dict(orig_manifest)
                 patched_m["checker_id"] = {
                     "pequiv_sha256": chk_info["pequiv_sha256"],
@@ -2099,10 +2095,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
             try:
                 mode = "o3"
                 if side == "lhs":
-                    try:
-                        metadata = json.loads(_read_nofollow_bytes(bundle_dir / "lhs_ir_mode.json"))
-                    except FileNotFoundError:
-                        metadata = {"lhs_ir_mode": "o3"}
+                    metadata = json.loads(mode_raw) if mode_raw is not None else {"lhs_ir_mode": "o3"}
                     if not isinstance(metadata, dict) or metadata.get("lhs_ir_mode") not in (
                         "o3", "scalar_no_vectorize", "scalar_undef_free"
                     ):
@@ -2739,9 +2732,12 @@ def cmd_emit_llvm_manifest(args: argparse.Namespace) -> int:
             use_site=args.use_site,
             allow_window=args.allow_window,
         )
-    except (ValueError, OSError, RuntimeError) as exc:
+    except DirectLHSUnproved as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 3
+        return EXIT_UNPROVED
+    except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     if args.json:
         print(json.dumps(doc, indent=2))
     else:
@@ -2765,7 +2761,7 @@ def cmd_verify_crc32c_3way(args: argparse.Namespace) -> int:
             c_out = str(p)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 3
+        return EXIT_ERROR
     d = {
         "schema": "popt-gf2-verify-v1",
         "status": res.status,

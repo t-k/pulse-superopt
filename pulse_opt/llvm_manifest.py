@@ -16,6 +16,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -51,6 +53,47 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     return hashlib.sha256("\n".join(fn_lines).encode("utf-8")).hexdigest()
 
 
+class DirectLHSUnproved(ValueError):
+    """Direct compilation succeeded but the additional equality proof did not."""
+
+
+def snapshot_pair(source: Path, dest: Path) -> None:
+    """Reject concurrent replacement or in-place changes while copying a pair."""
+    names = ("manifest.json", "a.ll", "b.ll", "proof.lrat", "lhs_ir_mode.json")
+
+    def version(st: os.stat_result):
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    directory = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        def versions():
+            result = {}
+            for name in names:
+                try:
+                    result[name] = version(os.stat(name, dir_fd=directory, follow_symlinks=False))
+                except FileNotFoundError:
+                    if name not in ("proof.lrat", "lhs_ir_mode.json"):
+                        raise
+            return result
+
+        start = version(os.fstat(directory))
+        before = versions()
+        for name, expected in before.items():
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as reader:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or version(st) != expected:
+                    raise ValueError(f"changed or irregular bundle file: {name}")
+                copy = dest / name
+                with copy.open("xb") as writer:
+                    shutil.copyfileobj(reader, writer)
+                copy.chmod(0o400)
+        if before != versions() or version(os.fstat(directory)) != start:
+            raise ValueError("bundle changed during snapshot")
+    finally:
+        os.close(directory)
+
+
 def emit_llvm_manifest(
     *,
     bundle_dir: Path,
@@ -79,16 +122,24 @@ def emit_llvm_manifest(
     if not plug_p.is_file():
         raise FileNotFoundError(f"LLVM PassPlugin not found: {plug_p}")
 
-    manifest_p = bdir / "manifest.json"
-    a_ll = bdir / "a.ll"
-    b_ll = bdir / "b.ll"
-    if not (manifest_p.is_file() and a_ll.is_file() and b_ll.is_file()):
-        raise FileNotFoundError(f"incomplete proof bundle (missing manifest.json/a.ll/b.ll): {bdir}")
+    with tempfile.TemporaryDirectory(prefix="popt-manifest-pair-") as directory:
+        snap = Path(directory)
+        snapshot_pair(bdir, snap)
+        return _emit_snapshot(snap, bdir, src_p, fn_name, plug_p, out_manifest, tc,
+                              include_dirs, extra_cflags, allow_window)
+
+
+def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Path,
+                   out_manifest: Path, tc: Toolchain, include_dirs: list[Path] | None,
+                   extra_cflags: list[str] | None, allow_window: bool) -> dict:
+    manifest_p = snap / "manifest.json"
+    a_ll = snap / "a.ll"
+    b_ll = snap / "b.ll"
 
     # 1. Solver-free F* LRAT replay of the bundle
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
     rep = subprocess.run(
-        [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(bdir)],
+        [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root), "replay-pair", "--bundle", str(snap)],
         capture_output=True,
         text=True,
         env={"PATH": "/usr/bin:/bin"},
@@ -170,8 +221,14 @@ def emit_llvm_manifest(
         # Preprocessed tokens omit presumed locations used by __builtin_LINE().
         direct = tmp / "direct.ll"
         host = tc.clang_host_flags() + ["-O3", *inc_flags, *(extra_cflags or [])]
+        dump_json = tmp / "lhs_meta.json"
+        dump_env = dict(os.environ)
+        dump_env.pop("PULSE_OPT_MANIFEST", None)
+        dump_env.update(PULSE_OPT_DUMP_LHS_FILE=str(dump_json), PULSE_OPT_DUMP_LHS_HASH=fn_name)
         compiled = subprocess.run(
-            host + ["-S", "-emit-llvm", str(src_p), "-o", str(direct)], capture_output=True, text=True
+            host + [f"-fpass-plugin={plug_p}", "-S", "-emit-llvm", str(src_p), "-o", str(direct)],
+            env=dump_env,
+            capture_output=True, text=True,
         )
         if compiled.returncode:
             raise ValueError(f"direct LHS compilation failed: {compiled.stderr.strip()[:240]}")
@@ -185,29 +242,14 @@ def emit_llvm_manifest(
                 capture_output=True, text=True, env=prove_subprocess_env(),
             )
             if proof.returncode or "verdict: Equal (checked)" not in proof.stdout:
-                raise ValueError(f"direct LHS equivalence unproved: {(proof.stderr or proof.stdout).strip()[:240]}")
+                raise DirectLHSUnproved(f"direct LHS equivalence unproved: {(proof.stderr or proof.stdout).strip()[:240]}")
             replay = subprocess.run(
                 tool + ["replay-pair", "--bundle", str(bridge)],
                 capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"},
             )
             if replay.returncode or "verdict: Equal (replayed)" not in replay.stdout:
-                raise ValueError(f"direct LHS replay failed: {(replay.stderr or replay.stdout).strip()[:240]}")
+                raise DirectLHSUnproved(f"direct LHS replay failed: {(replay.stderr or replay.stdout).strip()[:240]}")
 
-        # 3. Capture early-pipeline LHS metadata via dedicated PULSE_OPT_DUMP_LHS_FILE
-        dump_json = tmp / "lhs_meta.json"
-        cmd = (
-            tc.clang_host_flags()
-            + ["-O3", f"-fpass-plugin={plug_p}", *inc_flags, *(extra_cflags or []), "-c", str(src_p), "-o", str(tmp / "probe.o")]
-        )
-        r_dump = subprocess.run(
-            cmd,
-            env={**os.environ, "PULSE_OPT_DUMP_LHS_FILE": str(dump_json), "PULSE_OPT_DUMP_LHS_HASH": fn_name},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if r_dump.returncode != 0 or not dump_json.is_file():
-            raise RuntimeError(f"failed to dump early-pipeline LHS metadata: {r_dump.stderr.strip()[:240]}")
         dumped = json.loads(dump_json.read_text(encoding="utf-8"))
         matched = [m for m in dumped if m.get("fn_name") == fn_name]
         if not matched:
@@ -221,7 +263,7 @@ def emit_llvm_manifest(
     entry = {
         "fn_name": fn_name,
         "lhs_ir_sha256": lhs_meta["lhs_ir_sha256"],
-        "rhs_ll_path": str(b_ll),
+        "rhs_ll_path": str(bdir / "b.ll"),
         "rhs_fn_name": fn_b,
         "rhs_ir_sha256": rhs_sha,
         "target_triple": lhs_meta["target_triple"],

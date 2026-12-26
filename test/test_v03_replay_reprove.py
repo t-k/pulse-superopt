@@ -73,15 +73,24 @@ def main() -> int:
         print("OK   golden/tamper_rej : 1-byte tampered bundle rejected solver-free")
 
         # 3. `pulse-opt reprove` re-proves directly from a.ll/b.ll without searching
+        original = tmp / "with-mode"
+        shutil.copytree(GOLDEN_PAIR, original)
+        mode = b'{"lhs_ir_mode":"scalar_no_vectorize"}\n'
+        (original / "lhs_ir_mode.json").write_bytes(mode)
+        from unittest.mock import patch
+        from pulse_opt import cli
+        run = subprocess.run
+
         reproved_dir = tmp / "reproved_pair"
         r_rp = subprocess.run(
-            [sys.executable, str(BIN), "reprove", "--bundle", str(GOLDEN_PAIR), "--out", str(reproved_dir), "--json"],
+            [sys.executable, str(BIN), "reprove", "--bundle", str(original), "--out", str(reproved_dir), "--json"],
             capture_output=True,
             text=True,
             check=True,
         )
         rp_data = json.loads(r_rp.stdout)
         assert rp_data["replayed"] is True and rp_data["bundle_schema"] == "pequiv-bundle-v1"
+        assert (reproved_dir / "lhs_ir_mode.json").read_bytes() == mode
         assert (reproved_dir / "manifest.json").is_file()
         r_rp_rep = subprocess.run(
             [sys.executable, str(BIN), "replay", "--bundle", str(reproved_dir)],
@@ -181,6 +190,27 @@ def main() -> int:
                 ll_txt = (sug_out / dw["bundle_dir"] / ll_name).read_text(encoding="utf-8")
                 assert 'source_filename = "pulse_opt_target.c"' in ll_txt
                 assert "/var/folders/" not in ll_txt and "/Users/" not in ll_txt
+
+        changing = tmp / "changing"
+        shutil.copytree(bnd_dir, changing)
+        sidecar = changing / "lhs_ir_mode.json"
+        if not sidecar.exists():
+            sidecar.write_text('{"lhs_ir_mode":"o3"}')
+        saved_mode = sidecar.read_bytes()
+
+        def replay_snapshot(cmd, **kwargs):
+            if "replay-pair" in cmd:
+                snap = Path(cmd[cmd.index("--bundle") + 1])
+                assert snap.resolve() != changing.resolve()
+                assert (snap / sidecar.name).read_bytes() == saved_mode
+                sidecar.write_bytes(b"invalid")
+                (changing / "a.ll").write_bytes(b"changed")
+            return run(cmd, **kwargs)
+
+        with patch.object(subprocess, "run", replay_snapshot):
+            assert cli.main(["replay", "--bundle", str(changing), "--source", str(src_hdr),
+                             "--fn", "any_hi16", "--bind-side", "lhs"]) == 0
+        assert sidecar.read_bytes() == b"invalid"
 
         # 6. replay --source --prove-drift: semantically equivalent refactor passes, broken refactor still fails
         equiv_hdr = tmp / "equiv_refactor.h"

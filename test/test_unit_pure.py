@@ -951,6 +951,7 @@ def test_ir_pipeline_wrapper_and_unlined_call_detection() -> None:
     assert "#pragma clang diagnostic pop" in w_ptr
     assert "clang::always_inline" in w_ptr
 
+    assert "#ifdef pulse_opt_target\n#error \"pulse-opt: wrapper symbol is defined as a macro\"" in w_ptr
     w_ne16 = _generate_wrapper_c("my_fn", "ne16", "pulse_opt_target", "ptr16")
     assert "(my_fn(p) != 16U ? 1U : 0U)" in w_ne16
 

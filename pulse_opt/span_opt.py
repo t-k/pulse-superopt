@@ -205,6 +205,7 @@ def extract_span_loop_truth_table(
     fn_name: str,
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
+    *, main_file: Path | None = None,
 ) -> tuple[int, set[int]]:
     """Evaluate `_Bool` `(const uint8_t *p, size_t n)` predicate.
 
@@ -257,7 +258,7 @@ def extract_span_loop_truth_table(
     )
     with tempfile.TemporaryDirectory(prefix="popt-span-probe-") as tmp_str:
         tmp = Path(tmp_str)
-        src_c = tmp / "probe.c"
+        src_c = main_file or tmp / "probe.c"
         bin_p = tmp / "probe"
         src_c.write_text(probe_c, encoding="utf-8")
         inc_flags = [f"-I{source_path.resolve().parent}"]
@@ -455,6 +456,7 @@ def _emit_span_ll(
     out_ll: Path,
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
+    *, main_file: Path | None = None,
 ) -> None:
     """Emit Span-compatible LLVM IR for AArch64 or x86-64 (16B/32B)."""
     validate_c_identifier(fn_name, "fn_name")
@@ -504,9 +506,12 @@ def _emit_span_ll(
         str(source_path.resolve()),
     ]
     try:
-        check_direct_target(cmd, "-", "pequiv_entry", fn_name, wrapper_src)
-        cmd.extend(["-S", "-emit-llvm", "-o", str(out_ll), "-"])
-        proc = subprocess.run(cmd, input=wrapper_src, capture_output=True, text=True, check=False, timeout=30)
+        with tempfile.TemporaryDirectory(prefix="popt-span-ir-") as directory:
+            wrapper = main_file or Path(directory) / "probe.c"
+            wrapper.write_text(wrapper_src, encoding="utf-8")
+            check_direct_target(cmd, str(wrapper), "pequiv_entry", fn_name)
+            cmd.extend(["-S", "-emit-llvm", "-o", str(out_ll), str(wrapper)])
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
     except (subprocess.SubprocessError, OSError) as exc:
         raise ValueError(f"failed to emit LLVM IR for {fn_name} (target={triple}, cpu={tc.cpu}): {exc}") from exc
     if proc.returncode != 0:
@@ -546,20 +551,21 @@ def suggest_span_loop(
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
-    empty_ret, hit_set = extract_span_loop_truth_table(src_resolved, fn_name, tc, include_dirs)
-    raw_cands = synthesize_candidates(
-        "any_true",
-        hit_set,
-        fn_name="pulse_opt_cand",
-        arch=tc.arch,
-        cpu=tc.cpu,
-        width_bytes=width_bytes,
-    )
-
     with tempfile.TemporaryDirectory(prefix="popt-span-suggest-") as tmp_str:
         tmp = Path(tmp_str)
+        main_file = tmp / "probe.c"
+        empty_ret, hit_set = extract_span_loop_truth_table(src_resolved, fn_name, tc, include_dirs, main_file=main_file)
+        raw_cands = synthesize_candidates(
+            "any_true",
+            hit_set,
+            fn_name="pulse_opt_cand",
+            arch=tc.arch,
+            cpu=tc.cpu,
+            width_bytes=width_bytes,
+        )
+
         lhs_ll = tmp / "lhs.ll"
-        _emit_span_ll(src_resolved, fn_name, lhs_ll, tc, include_dirs)
+        _emit_span_ll(src_resolved, fn_name, lhs_ll, tc, include_dirs, main_file=main_file)
 
         stage_dir = tmp / "stage"
         stage_dir.mkdir(parents=True, exist_ok=True)
@@ -862,6 +868,13 @@ def suggest_span_loop(
     return result
 
 
+def _transform_guard(fn_name: str) -> str:
+    return target_call_guard(fn_name, check_return=False) + (
+        f"_Static_assert(__builtin_types_compatible_p(__typeof__({fn_name}((const uint8_t *)0, "
+        "(uint8_t *)0, 0)), void), \"pulse-opt: expected void return type\");\n"
+    )
+
+
 def suggest_span_index(
     source_path: Path,
     fn_name: str,
@@ -893,7 +906,8 @@ def suggest_span_index(
 
     probe_c = (
         "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-        "int main(void) {\n"
+        + target_call_guard(fn_name, check_return=False)
+        + "int main(void) {\n"
         "  uint8_t b = 0;\n"
         f"  if ({fn_name}(&b, 0) != 0U) return 2;\n"
         "  for (unsigned x = 0; x < 256U; x++) {\n"
@@ -909,8 +923,10 @@ def suggest_span_index(
     with tempfile.TemporaryDirectory(prefix="popt-span-idx-") as tmp_str:
         tmp = Path(tmp_str)
         (tmp / "probe.c").write_text(probe_c, encoding="utf-8")
+        probe_flags = tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved)]
+        check_direct_target(probe_flags, str(tmp / "probe.c"), "main", fn_name, probe=True)
         r_cc = _run_bounded(
-            tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(tmp / "probe.c"), "-o", str(tmp / "probe")],
+            probe_flags + [str(tmp / "probe.c"), "-o", str(tmp / "probe")],
             timeout=20,
         )
         if r_cc.timed_out or r_cc.returncode != 0:
@@ -930,7 +946,8 @@ def suggest_span_index(
         hit_b = next(iter(sorted(hit_set)), safe_b)
         cons_c = (
             "#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n"
-            "int main(void) {\n"
+            + target_call_guard(fn_name, check_return=False)
+            + "int main(void) {\n"
             f"  size_t lens[] = {{0, 1, 2, 3, {width_bytes - 1}, {width_bytes}, {width_bytes + 1}, {2 * width_bytes + 1}}};\n"
             f"  uint8_t buf[{2 * width_bytes + 16}];\n"
             "  for (size_t li = 0; li < sizeof(lens)/sizeof(lens[0]); li++) {\n"
@@ -948,8 +965,9 @@ def suggest_span_index(
         )
         if hit_set and len(hit_set) < 256:
             (tmp / "cons.c").write_text(cons_c, encoding="utf-8")
+            check_direct_target(probe_flags, str(tmp / "cons.c"), "main", fn_name, probe=True)
             rc_c = _run_bounded(
-                tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(tmp / "cons.c"), "-o", str(tmp / "cons")],
+                probe_flags + [str(tmp / "cons.c"), "-o", str(tmp / "cons")],
                 timeout=20,
             )
             if rc_c.timed_out or rc_c.returncode != 0:
@@ -967,8 +985,8 @@ def suggest_span_index(
         orig_blk_h = tmp / "orig_blk.h"
         orig_blk_h.write_text(
             "#include <stddef.h>\n#include <stdint.h>\n"
-            f'#include "{src_resolved}"\n'
-            f"__attribute__((always_inline, flatten)) static inline size_t _popt_orig_span_idx_blk(const uint8_t *p) {{\n"
+            + target_call_guard(fn_name, check_return=False)
+            + f"__attribute__((always_inline, flatten)) static inline size_t _popt_orig_span_idx_blk(const uint8_t *p) {{\n"
             f"  return (size_t){fn_name}(p, {width_bytes}U);\n"
             f"}}\n",
             encoding="utf-8",
@@ -982,7 +1000,8 @@ def suggest_span_index(
             wrapper_sym="pulse_opt_target",
             sig="ptr_size",
             include_dirs=[src_resolved.parent, *(include_dirs or [])],
-            extra_flags=["-fno-vectorize", "-fno-slp-vectorize"],
+            adapter_target=fn_name,
+            extra_flags=["-include", str(src_resolved), "-fno-vectorize", "-fno-slp-vectorize"],
         )
 
         raw_cands = synthesize_candidates("first_pos", hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu, width_bytes=width_bytes)
@@ -1162,7 +1181,8 @@ def suggest_span_transform(
 
     probe_c = (
         "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-        "int main(void) {\n"
+        + _transform_guard(fn_name)
+        + "int main(void) {\n"
         "  for (unsigned x = 0; x < 256U; x++) {\n"
         "    uint8_t inb = (uint8_t)x, outb = 0;\n"
         f"    {fn_name}(&inb, &outb, 1U);\n"
@@ -1175,8 +1195,10 @@ def suggest_span_transform(
     with tempfile.TemporaryDirectory(prefix="popt-span-xf-") as tmp_str:
         tmp = Path(tmp_str)
         (tmp / "probe.c").write_text(probe_c, encoding="utf-8")
+        probe_flags = tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved)]
+        check_direct_target(probe_flags, str(tmp / "probe.c"), "main", fn_name, probe=True)
         r_cc = _run_bounded(
-            tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(tmp / "probe.c"), "-o", str(tmp / "probe")],
+            probe_flags + [str(tmp / "probe.c"), "-o", str(tmp / "probe")],
             timeout=20,
         )
         if r_cc.timed_out or r_cc.returncode != 0:
@@ -1205,7 +1227,8 @@ def suggest_span_transform(
         cons_xf = (
             "#include <stddef.h>\n#include <stdint.h>\n"
             f"static const uint8_t REF_T[256] = {{{tbl_lit}}};\n"
-            "int main(void) {\n"
+            + _transform_guard(fn_name)
+            + "int main(void) {\n"
             f"  size_t lens[] = {{1, 2, 17, {width_bytes}, {width_bytes + 1}, {2 * width_bytes + 1}}};\n"
             f"  uint8_t inb[{2 * width_bytes + 16}], outb[{2 * width_bytes + 16}];\n"
             "  for (size_t li = 0; li < sizeof(lens)/sizeof(lens[0]); li++) {\n"
@@ -1218,8 +1241,9 @@ def suggest_span_transform(
             "}\n"
         )
         (tmp / "cons_xf.c").write_text(cons_xf, encoding="utf-8")
+        check_direct_target(probe_flags, str(tmp / "cons_xf.c"), "main", fn_name, probe=True)
         r_xc = _run_bounded(
-            tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(tmp / "cons_xf.c"), "-o", str(tmp / "cons_xf")],
+            probe_flags + [str(tmp / "cons_xf.c"), "-o", str(tmp / "cons_xf")],
             timeout=20,
         )
         if r_xc.timed_out or r_xc.returncode != 0:
@@ -1235,20 +1259,22 @@ def suggest_span_transform(
         blk_h = tmp / "blk_wrap.h"
         blk_h.write_text(
             f'#include "{src_resolved}"\n'
-            f"static inline void _popt_blk_xform(const uint8_t *in, uint8_t *out) {{ {fn_name}(in, out, {width_bytes}U); }}\n",
+            + _transform_guard(fn_name)
+            + f"static inline void _popt_blk_xform(const uint8_t *in, uint8_t *out) {{ {fn_name}(in, out, {width_bytes}U); }}\n",
             encoding="utf-8",
         )
         stage = tmp / "stage"
         stage.mkdir(parents=True, exist_ok=True)
         blk_out = stage / "block_proof"
-        blk_res = suggest_transform(blk_h, "_popt_blk_xform", width_bytes, tc, include_dirs=include_dirs, out_dir=blk_out, force=True)
+        blk_res = suggest_transform(blk_h, "_popt_blk_xform", width_bytes, tc, adapter_target=fn_name, include_dirs=include_dirs, out_dir=blk_out, force=True)
 
         block_verified: list[dict] = []
         for idx, cand in enumerate(blk_res.get("verified_candidates", [])):
             cand_code = str(cand["c_code"])
             span_c = (
                 "#include <stddef.h>\n#include <stdint.h>\n"
-                f"{cand_code}\n"
+                + _transform_guard(fn_name)
+                + f"{cand_code}\n"
                 f"/* Contract: disjoint restrict in/out buffers of `len` bytes; out must be 16-byte aligned */\n"
                 f"static inline void pulse_opt_span_transform(const uint8_t *restrict in, uint8_t *restrict out, size_t len) {{\n"
                 "  size_t pos = 0U;\n"
@@ -1272,7 +1298,8 @@ def suggest_span_transform(
                 rhs_2w_ll = tmp / f"rhs_2w_{idx}.ll"
                 lhs_2w_c.write_text(
                     f'#include "{src_resolved}"\n'
-                    f"void pulse_opt_sep(const uint8_t *restrict in, uint8_t *restrict out) {{ {fn_name}(in, out, {two_w}U); }}\n",
+                    + _transform_guard(fn_name)
+                    + f"void pulse_opt_sep(const uint8_t *restrict in, uint8_t *restrict out) {{ {fn_name}(in, out, {two_w}U); }}\n",
                     encoding="utf-8",
                 )
                 rhs_2w_c.write_text(
@@ -1284,6 +1311,7 @@ def suggest_span_transform(
                     encoding="utf-8",
                 )
                 cc_flags = tc.clang_base_flags() + ["-fno-vectorize", "-fno-slp-vectorize", *inc_flags, "-S", "-emit-llvm"]
+                check_direct_target(cc_flags, str(lhs_2w_c), "pulse_opt_sep", fn_name)
                 c_a = _run_bounded(cc_flags + [str(lhs_2w_c), "-o", str(lhs_2w_ll)], timeout=20)
                 c_b = _run_bounded(cc_flags + [str(rhs_2w_c), "-o", str(rhs_2w_ll)], timeout=20)
                 if c_a.returncode == 0 and c_b.returncode == 0:
@@ -1455,7 +1483,8 @@ def suggest_span_count(
         # 1. Probe len=0 and all 256 1-byte inputs to extract hit_set
         probe_c = (
             "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-            "int main(void) {\n"
+            + target_call_guard(fn_name, check_return=False)
+            + "int main(void) {\n"
             "  uint8_t b = 0;\n"
             f"  printf(\"%zu\\n\", (size_t){fn_name}(&b, 0U));\n"
             "  for (unsigned x = 0; x < 256U; x++) {\n"
@@ -1468,8 +1497,10 @@ def suggest_span_count(
         p_c = tmp / "probe.c"
         p_bin = tmp / "probe"
         p_c.write_text(probe_c, encoding="utf-8")
+        probe_flags = tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved)]
+        check_direct_target(probe_flags, str(p_c), "main", fn_name, probe=True)
         c_res = _run_bounded(
-            tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(p_c), "-o", str(p_bin)],
+            probe_flags + [str(p_c), "-o", str(p_bin)],
             timeout=20,
         )
         if c_res.returncode != 0:
@@ -1503,14 +1534,18 @@ def suggest_span_count(
         lhs_w_ll = tmp / "lhs_w.ll"
         lhs_2w_ll = tmp / "lhs_2w.ll"
         lhs_w_c.write_text(
-            f"size_t pulse_opt_cnt(const uint8_t *p) {{ return {fn_name}(p, {width_bytes}U); }}\n",
+            target_call_guard(fn_name, check_return=False)
+            + f"size_t pulse_opt_cnt(const uint8_t *p) {{ return {fn_name}(p, {width_bytes}U); }}\n",
             encoding="utf-8",
         )
         lhs_2w_c.write_text(
-            f"size_t pulse_opt_cnt2(const uint8_t *p) {{ return {fn_name}(p, {two_w}U); }}\n",
+            target_call_guard(fn_name, check_return=False)
+            + f"size_t pulse_opt_cnt2(const uint8_t *p) {{ return {fn_name}(p, {two_w}U); }}\n",
             encoding="utf-8",
         )
         lhs_cc = tc.clang_base_flags() + ["-fno-vectorize", "-fno-slp-vectorize", *inc_flags, "-include", str(src_resolved), "-S", "-emit-llvm"]
+        check_direct_target(lhs_cc, str(lhs_w_c), "pulse_opt_cnt", fn_name)
+        check_direct_target(lhs_cc, str(lhs_2w_c), "pulse_opt_cnt2", fn_name)
         if _run_bounded(lhs_cc + [str(lhs_w_c), "-o", str(lhs_w_ll)], timeout=20).returncode != 0:
             raise ValueError(f"failed to emit {width_bytes}B LLVM IR for {fn_name}")
         if _run_bounded(lhs_cc + [str(lhs_2w_c), "-o", str(lhs_2w_ll)], timeout=20).returncode != 0:
@@ -1593,7 +1628,8 @@ def suggest_span_count(
 
             span_c = (
                 "#include <stddef.h>\n#include <stdint.h>\n"
-                f"{cand.c_code}\n"
+                + target_call_guard(fn_name, check_return=False)
+                + f"{cand.c_code}\n"
                 f"/* Arbitrary-length SIMD count loop ({width_bytes}B blocks + scalar tail) */\n"
                 f"static inline size_t pulse_opt_span_count(const uint8_t *p, size_t len) {{\n"
                 "  size_t pos = 0U;\n"
@@ -1625,8 +1661,10 @@ def suggest_span_count(
                     "}\n",
                     encoding="utf-8",
                 )
+                check_flags = tc.clang_base_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved)]
+                check_direct_target(check_flags, str(chk_c), "main", fn_name, probe=True)
                 cc_chk = _run_bounded(
-                    tc.clang_base_flags() + ["-std=gnu11", *inc_flags, "-include", str(src_resolved), str(chk_c), "-o", str(chk_bin)],
+                    check_flags + [str(chk_c), "-o", str(chk_bin)],
                     timeout=20,
                 )
                 if cc_chk.returncode != 0 or _run_bounded([str(chk_bin)], timeout=10).returncode != 0:

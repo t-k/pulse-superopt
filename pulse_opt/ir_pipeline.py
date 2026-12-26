@@ -144,6 +144,7 @@ def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str)
         + "#endif\n"
         + "#endif\n"
         + "#endif\n"
+        + f'#ifdef {wrapper_sym}\n#error "pulse-opt: wrapper symbol is defined as a macro"\n#endif\n'
         + (outbuf_call_guard(fn_name) if sig == "outbuf" else target_call_guard(fn_name, check_return=sig == "ptr16" and use_site == "none"))
         + body
         + "#if defined(__clang__)\n"
@@ -405,7 +406,7 @@ def _extract_machine_fingerprint(
 
 def check_direct_target(
     base: list[str], wrapper_c: str, wrapper_sym: str, fn_name: str,
-    source: str | None = None, *, probe: bool = False,
+    source: str | None = None, *, probe: bool = False, adapter_target: str | None = None,
 ) -> None:
     # Inspect the call before inlining erases the symbol used by the PassPlugin.
     raw = subprocess.run(
@@ -414,12 +415,18 @@ def check_direct_target(
     )
     if raw.returncode:
         raise ValueError(f"cannot verify target symbol {fn_name}: {raw.stderr.strip()}")
-    calls = _find_wrapper_non_intrinsic_calls(raw.stdout, wrapper_sym)
+    _check_call(raw.stdout, wrapper_sym, fn_name, probe)
+    if adapter_target is not None:
+        _check_call(raw.stdout, fn_name, adapter_target, False)
+
+
+def _check_call(ir: str, wrapper_sym: str, fn_name: str, probe: bool) -> None:
+    calls = _find_wrapper_non_intrinsic_calls(ir, wrapper_sym)
     callees = [callee for callee, _ in calls]
     # Probe main also calls printf and evaluates the target at several lengths.
     direct = f"@{fn_name}" in callees if probe else callees == [f"@{fn_name}"]
     if not direct or not any(
-        _extract_define_symbol(line) == fn_name for line in raw.stdout.splitlines()
+        _extract_define_symbol(line) == fn_name for line in ir.splitlines()
     ):
         raise ValueError(f"wrapper must directly call the definition of @{fn_name}")
 
@@ -434,7 +441,8 @@ def compile_kernel(
     sig: str = "ptr16",
     wrapper_sym: str = "pulse_opt_target",
     extra_flags: list[str] | None = None,
-    require_direct_target: bool = False,
+    require_direct_target: bool = True,
+    adapter_target: str | None = None,
 ) -> KernelArtifact:
     # Validate identifiers before creating any files.
     validate_c_identifier(fn_name, "fn_name")
@@ -458,7 +466,7 @@ def compile_kernel(
     # Pass target source via compiler argv (`-include`) instead of interpolating into C `#include`.
     base = toolchain.clang_base_flags() + inc_flags + (extra_flags or []) + ["-include", str(src_resolved)]
     if require_direct_target:
-        check_direct_target(base, str(wrapper_c), wrapper_sym, fn_name)
+        check_direct_target(base, str(wrapper_c), wrapper_sym, fn_name, adapter_target=adapter_target)
     subprocess.run(base + ["-S", "-emit-llvm", str(wrapper_c), "-o", str(ll_path)], check=True)
     # Normalize ModuleID and source_filename so proof bundles never leak temporary/host paths.
     logical_src = f"{wrapper_sym}.c"

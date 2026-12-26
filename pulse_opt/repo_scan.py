@@ -2330,6 +2330,11 @@ def format_scan_text(res: dict) -> str:
         ),
         f"  cwd: {res['cwd']} (run suggested commands from this directory)",
     ]
+    if res.get("scan_truncated"):
+        lines.append(
+            f"  Scan truncated (compile_checked={res['compile_checked']}, "
+            f"unchecked_candidates={res['unchecked_candidates']}). Rerun with --all-candidates."
+        )
     ast_details = res.get("ast_failed_details") or []
     if ast_details:
         lines.append(f"  AST failed ({len(ast_details)} file(s)):")

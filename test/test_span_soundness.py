@@ -215,7 +215,20 @@ def main() -> int:
 
         # 6. Clean span-count also returns BLOCK-ONLY (rc=3) and verified_candidates=[]
         f_clean = tmp / "clean.h"
-        f_clean.write_text(CLEAN_SPAN_H, encoding="utf-8")
+        bad = tmp / "redirect.h"
+        for kind in ("index", "transform", "count"):
+            bad.write_text(CLEAN_SPAN_H + "\n#define bad clean_find_quote\n")
+            result = _run_cli(["suggest-span-" + kind, str(bad), "--fn", "bad", "--bytes", "16"])
+            assert result.returncode == 4 and "defined as a macro" in result.stderr, result
+            signature = "void bad(const uint8_t *p, uint8_t *q, size_t n)" if kind == "transform" else "size_t bad(const uint8_t *p, size_t n)"
+            body = "{}" if kind == "transform" else "{ return n; }"
+            bad.write_text(CLEAN_SPAN_H + f'\n{signature} __asm__("other");\n{signature} {body}\n')
+            result = _run_cli(["suggest-span-" + kind, str(bad), "--fn", "bad", "--bytes", "16"])
+            assert result.returncode == 4 and "directly call" in result.stderr, result
+        bad.write_text(CLEAN_SPAN_H + "\nint bad(const uint8_t *p, uint8_t *q, size_t n) { return 1; }\n")
+        result = _run_cli(["suggest-span-transform", str(bad), "--fn", "bad", "--bytes", "16"])
+        assert result.returncode == 4 and "void return" in result.stderr, result
+        f_clean.write_text("#if __INCLUDE_LEVEL__ != 1\n#error wrong level\n#endif\n" + CLEAN_SPAN_H, encoding="utf-8")
         r6 = _run_cli(["suggest-span-count", str(f_clean), "--fn", "clean_count_hi", "--bytes", "16", "--json"])
         assert r6.returncode == EXIT_BLOCK_ONLY, f"expected rc={EXIT_BLOCK_ONLY}, got {r6.returncode}: {r6.stdout}{r6.stderr}"
         d6 = json.loads(r6.stdout)

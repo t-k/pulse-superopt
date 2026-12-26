@@ -561,6 +561,13 @@ def test_pyproject_license_compat() -> None:
 def main() -> int:
     from unittest.mock import patch
     from pulse_opt import cli
+    with redirect_stderr(io.StringIO()):
+        assert cli.main(["verify-crc32c-3way", "--stripe", "0"]) == 4
+        args = ["emit-llvm-manifest", "--bundle", "missing", "--source", "s.c", "--fn", "f",
+                "--plugin", "pass.so", "--out", "out.json"]
+        assert cli.main(args) == 4
+        with patch.object(cli, "emit_llvm_manifest", side_effect=cli.DirectLHSUnproved("unproved")):
+            assert cli.main(args) == 2
     with patch("pulse_opt.repo_scan.load_toolchain", side_effect=cli.ToolchainError("missing clang")):
         with tempfile.TemporaryDirectory() as td, redirect_stderr(io.StringIO()) as errors:
             src = Path(td) / "test.c"
