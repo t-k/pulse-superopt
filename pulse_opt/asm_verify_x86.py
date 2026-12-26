@@ -126,6 +126,10 @@ def _extract_evex_mask(dst_op: str) -> tuple[str, str | None, bool]:
     return m.group(1), m.group(2).lower(), bool(m.group(3))
 
 
+def _is_code_section(section: str) -> bool:
+    return section in (".text", "__text", "__TEXT,__text") or section.startswith(".text.")
+
+
 def extract_strict_x86_64_disasm(objdump: Path, obj_path: Path, sym_name: str) -> tuple[list[str], str]:
     """Proof-grade strict x86-64 disassembly extractor for a single symbol.
 
@@ -144,7 +148,7 @@ def extract_strict_x86_64_disasm(objdump: Path, obj_path: Path, sym_name: str) -
         m_sec = re.match(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:", rs)
         if m_sec:
             sec = m_sec.group(1)
-            in_code_sec = sec in ("__text", ".text") or sec.startswith(".text.")
+            in_code_sec = _is_code_section(sec)
             continue
         if in_code_sec and re.match(r"^[0-9a-fA-F]+\s+[A-Z0-9_]+\s+", rs):
             raise UnsupportedAsmInsn(f"unresolved x86-64 code relocation in {obj_path.name}: {rs}")
@@ -177,9 +181,17 @@ def extract_strict_x86_64_disasm(objdump: Path, obj_path: Path, sym_name: str) -
     disasm: list[str] = []
     raw_bytes = bytearray()
 
+    section = ""
     for line in res.stdout.splitlines():
+        if line.startswith("Disassembly of section "):
+            if in_sym:
+                break
+            section = line.removeprefix("Disassembly of section ").removesuffix(":")
+            continue
         m_hdr = sym_hdr_pat.match(line)
         if m_hdr:
+            if not _is_code_section(section):
+                raise UnsupportedAsmInsn(f"Unsupported section {section!r} for {target_sym!r}")
             if in_sym:
                 raise UnsupportedAsmInsn(f"duplicate symbol header for {target_sym!r}")
             in_sym = True

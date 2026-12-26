@@ -46,6 +46,20 @@ class DotVerifyTest(unittest.TestCase):
   ret i32 %r
 }"""
         self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 1).status, "VERIFIED_RING")
+        round_trip = ir.replace("  %x = load i8, ptr %a", """  %out = getelementptr inbounds i8, ptr %a, i64 2
+  %back = getelementptr inbounds i8, ptr %out, i64 -2
+  %x = load i8, ptr %back""")
+        for case, bad in {
+            "comment": ir.replace("@dot", "@other(ptr %a, ptr %b) { ; @dot"),
+            "quoted": ir.replace("%b", "%0").replace("ptr %0)", 'ptr %")", ptr %0)'),
+            "range": ir.replace("define", "define range(i32 0, 1)"),
+            "noreturn": ir.replace(") {", ") noreturn {"),
+            "group": ir.replace(") {", ") #0 {") + "\nattributes #0 = { noreturn }",
+            "intermediate": round_trip,
+        }.items():
+            with self.subTest(case=case):
+                self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
+        self.assertTrue(verify_sdot_llvm_ir(round_trip.replace("i64 2", "i64 1").replace("-2", "-1"), "dot", 1).verified)
         alias = ir.replace("  %x =", "  %a. = getelementptr i8, ptr %b, i64 0\n  %x =").replace("ptr %a\n", "ptr %a.\n")
         self.assertEqual(verify_sdot_llvm_ir(alias, "dot", 1).status, "REFUTED_RING")
         with tempfile.TemporaryDirectory() as td:

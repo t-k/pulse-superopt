@@ -73,6 +73,17 @@ def main() -> int:
     current, snapshot = Path("current.ll"), Path("snapshot.ll")
     assert _drift_proof_inputs("lhs", current, snapshot) == (current, snapshot)
     assert _drift_proof_inputs("rhs", current, snapshot) == (snapshot, current)
+    if not SPIKE_LL.is_file():
+        from pulse_opt.toolchain import load_toolchain
+
+        tc = load_toolchain()
+        subprocess.run(
+            [sys.executable, str(REPO / "scripts" / "spike_prove.py"),
+             "--clang", str(tc.clang), "--cpu", tc.cpu, "--pulse-equiv", str(PULSE_EQUIV)],
+            check=True,
+        )
+    assert SPIKE_LL.is_file(), SPIKE_LL
+
     # 1. capabilities --json
     cap_res = subprocess.run([str(PEQUIV), "capabilities", "--json"], capture_output=True, text=True, check=True)
     caps = json.loads(cap_res.stdout)

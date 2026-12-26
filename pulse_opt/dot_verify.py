@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .ir_pipeline import validate_c_identifier
+from .ir_pipeline import _strip_llvm_comment, validate_c_identifier
 
 MASK32 = 0xFFFFFFFF
 
@@ -278,10 +278,29 @@ def verify_q8_0_sdot_equivalence(
     )
 
 
+def _check_sdot_attrs(trailing: str, lines: list[str]) -> None:
+    # Clang emits these function attributes in a numbered group at -O3.
+    allowed = (
+        r'mustprogress|nofree|norecurse|nosync|nounwind|ssp|willreturn|uwtable(?:\(sync\))?'
+        r'|memory\(argmem:\s*read\)|"(?:frame-pointer|no-trapping-math|stack-protector-buffer-size'
+        r'|target-cpu|target-features|tune-cpu)"="[^"]*"'
+    )
+    group_body = re.compile(rf"\s*(?:(?:{allowed})(?:\s+|$))*")
+    for token in trailing.split():
+        if token == "local_unnamed_addr":
+            continue
+        if not re.fullmatch(r"#\d+", token):
+            raise ValueError(f"Unsupported function attribute: {token}")
+        group = re.compile(rf"\s*attributes\s+{token}\s*=\s*\{{([^{{}}]*)\}}\s*")
+        matches = [m.group(1) for line in lines if (m := group.fullmatch(line))]
+        if len(matches) != 1 or not group_body.fullmatch(matches[0]):
+            raise ValueError(f"Unsupported or missing attribute group: {token}")
+
+
 def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, str]], list[str]] | None:
     """Extract (typed_params, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
-    header_re = re.compile(rf"^\s*define\b.*@{re.escape(fn_name)}\s*\(")
-    lines = ir_text.splitlines()
+    header_re = re.compile(rf"^\s*define\s+(?:dso_local\s+)?(?:noundef\s+)?i32\s+@{re.escape(fn_name)}\s*\(")
+    lines = [_strip_llvm_comment(line) for line in ir_text.splitlines()]
     start = None
     params_raw = ""
     for idx, line in enumerate(lines):
@@ -292,6 +311,8 @@ def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, st
             close_pos = None
             for pos in range(open_pos, len(line)):
                 ch = line[pos]
+                if ch == '"':
+                    raise ValueError("Quoted parameters are unsupported")
                 if ch == "(":
                     depth += 1
                 elif ch == ")":
@@ -302,9 +323,10 @@ def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, st
             if close_pos is None:
                 continue
             params_raw = line[open_pos + 1 : close_pos]
-            _, brace, first = line[close_pos + 1:].partition("{")
+            trailing, brace, first = line[close_pos + 1:].partition("{")
             if not brace:
                 raise ValueError("Missing function body opening brace")
+            _check_sdot_attrs(trailing, lines)
             lines[idx] = first
             start = idx
             break
@@ -331,7 +353,7 @@ def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, st
     body: list[str] = []
     seen_label = False
     for line in lines[start:]:
-        s = line.partition(";")[0].strip()
+        s = line.strip()
         if s == "}":
             break
         if not s:
@@ -432,14 +454,21 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
 
             # getelementptr [inbounds] [nuw] i8, ptr %base, i64 <offset>
             m_gep = re.match(
-                r"^getelementptr\b.*?\bi8,\s*ptr\s+(%[A-Za-z0-9_.$]+),\s*i(?:32|64)\s+(-?\d+)\s*$",
+                r"^getelementptr\s+(?:(inbounds)\s+(?:(nuw)\s+)?)?i8,\s*ptr\s+(%[A-Za-z0-9_.$]+),\s*i(?:32|64)\s+(-?\d+)\s*$",
                 rhs,
             )
             if m_gep:
-                base_val = env.get(m_gep.group(1))
+                base_val = env.get(m_gep.group(3))
                 if not (isinstance(base_val, tuple) and len(base_val) == 3 and base_val[0] == "ptr"):
                     raise ValueError(f"GEP on non-pointer: {stmt}")
-                env[dst] = ("ptr", base_val[1], int(base_val[2]) + int(m_gep.group(2)))
+                delta = int(m_gep.group(4))
+                base_offset = int(base_val[2])
+                offset = base_offset + delta
+                if m_gep.group(1) and not (0 <= base_offset <= n_elems and 0 <= offset <= n_elems):
+                    raise ValueError(f"Out-of-bounds intermediate GEP: {stmt}")
+                if m_gep.group(2) and delta < 0:
+                    raise ValueError(f"Unsupported negative nuw GEP: {stmt}")
+                env[dst] = ("ptr", base_val[1], offset)
                 continue
 
             # load <16 x i8>, ptr %p  OR  load <8 x i8>, ptr %p  OR  load i8, ptr %p

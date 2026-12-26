@@ -24,6 +24,31 @@ from pulse_opt.domain_kernels import DOMAIN_BENCH_HEADER, render_swar_parse_8dig
 
 
 def main() -> int:
+    from pulse_opt.asm_verify import UnsupportedAsmInsn
+    from pulse_opt.asm_verify_x86 import extract_strict_x86_64_disasm
+    from pulse_opt.toolchain import load_toolchain
+
+    tc = load_toolchain()
+    with tempfile.TemporaryDirectory() as td:
+        obj = Path(td) / "custom.o"
+        subprocess.run(
+            [str(tc.clang), "-target", "x86_64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
+            input='.section kernels,"ax"\n.globl kernel\nkernel:\n mov $external, %eax\n ret\n',
+            text=True, check=True,
+        )
+        try:
+            extract_strict_x86_64_disasm(tc.objdump, obj, "kernel")
+        except UnsupportedAsmInsn as exc:
+            assert "kernels" in str(exc), exc
+        else:
+            raise AssertionError("accepted unresolved relocation in kernels")
+
+        subprocess.run(
+            [str(tc.clang), "-target", "x86_64-apple-darwin", "-x", "assembler", "-c", "-", "-o", str(obj)],
+            input=".text\n.globl _kernel\n_kernel:\n ret\n", text=True, check=True,
+        )
+        assert extract_strict_x86_64_disasm(tc.objdump, obj, "kernel")[0] == ["ret"]
+
     lea = verify_asm_against_spec(
         disasm=["movzx ecx, byte ptr [rdi]", "lea rax, [ecx - 1]", "shr rax, 63", "ret"],
         raw_code_sha256="synthetic", symbol="lea32", arch="x86_64", width_bytes=1,

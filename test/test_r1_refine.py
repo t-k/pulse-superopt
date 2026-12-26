@@ -224,6 +224,11 @@ def main() -> int:
             assert rr.returncode == 4 and rd["verdict"].startswith("Refused"), f"{label} was not Refused: {rd}"
         print("OK   r1/regressions    : noundef R06, sdiv INT_MIN/-1 UB, undef/post-ret/bad-flag/multi-cfg Refused")
 
+        from pulse_opt.r1_refine import parse_llvm_scalar_fn
+
+        quoted = 'define i32 @f() #0 {\n ret i32 0 ; result:\n}\nattributes #0 = { "key"=";}" noreturn }'
+        assert parse_llvm_scalar_fn(quoted, "f").ret_noreturn
+
         # 6. Regression: LLVM `noreturn` attribute on RHS triggers immediate UB on return -> Refuted (sat)
         ll_norm = tmp / "norm.ll"
         ll_nr_inline = tmp / "nr_inline.ll"

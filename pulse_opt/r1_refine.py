@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .cegis_plug import _run_bounded, publish_bundle_dir
-from .ir_pipeline import validate_c_identifier
+from .ir_pipeline import _strip_llvm_comment, validate_c_identifier
 from .toolchain import Toolchain
 
 R1_CERT_SCHEMA = "popt-r1-cert-v1"
@@ -95,11 +95,11 @@ def _parse_int_width(ty: str) -> int:
     return w
 
 
-def _parse_attr_groups(ll_text: str) -> dict[str, str]:
+def _parse_attr_groups(lines: list[str]) -> dict[str, str]:
     """Parse module-level `attributes #N = { ... }` definitions."""
     groups: dict[str, str] = {}
-    attr_re = re.compile(r"^attributes\s+(#\d+)\s*=\s*\{(.*)\}\s*$")
-    for line in ll_text.splitlines():
+    attr_re = re.compile(r'^attributes\s+(#\d+)\s*=\s*\{((?:[^{}"]|"[^"]*")*)\}\s*$')
+    for line in lines:
         m = attr_re.match(line.strip())
         if m:
             groups[m.group(1)] = m.group(2)
@@ -146,11 +146,11 @@ def _abi_extension(tokens: list[str]) -> str | None:
 def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
     """Extract a single straight-line scalar function from LLVM IR text (fail-closed)."""
     validate_c_identifier(fn_name, "fn_name")
-    attr_groups = _parse_attr_groups(ll_text)
+    lines = [_strip_llvm_comment(line) for line in ll_text.splitlines()]
+    attr_groups = _parse_attr_groups(lines)
     header_re = re.compile(
         rf"^define\s+.*?@(?:\"{re.escape(fn_name)}\"|{re.escape(fn_name)})\s*\(([^)]*)\)([^{{]*)\{{\s*$"
     )
-    lines = ll_text.splitlines()
     start_idx = -1
     ret_width = 0
     ret_noundef = False

@@ -200,6 +200,10 @@ def test_r1_parser_fail_closed() -> None:
     from pulse_opt.r1_refine import _encode_fn_smt2
 
     # Valid bitwidth boundaries: i1 and i64 accepted; i0 and i65 rejected
+    commented = parse_llvm_scalar_fn(
+        'define i32 @f() #0 {\n  ret i32 0 ; result:\n}\nattributes #0 = { nounwind } ; noreturn }', "f"
+    )
+    assert commented.body_lines == ["ret i32 0"] and not commented.ret_noreturn
     fn1 = parse_llvm_scalar_fn("define i1 @f1(i1 %x) {\n  ret i1 %x\n}\n", "f1")
     assert fn1.ret_width == 1 and fn1.ret_noundef is False
     fn64 = parse_llvm_scalar_fn("define noundef i64 @f64(i64 %x) {\n  ret i64 %x\n}\n", "f64")
