@@ -58,6 +58,9 @@ runs:
             echo "Replaying span bundle: $bdir"
             PATH=/usr/bin:/bin "$POPT_BIN" replay-span --bundle "$bdir"
             count=$((count + 1))
+          else
+            echo "::error::Unknown bundle schema '$schema' in $manifest" >&2
+            exit 1
           fi
         done < <(find "$BUNDLES_DIR" -name manifest.json -print0 | sort -z)
         if [ "$count" -eq 0 ]; then

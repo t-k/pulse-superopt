@@ -229,6 +229,17 @@ def main() -> int:
                 f"1-loop bridge replay failed ({bpath.name}): {rep3.stdout} {rep3.stderr}"
             )
 
+            if bpath == b3:
+                assert rep3.stdout.count("Equal (replayed") == 2 and "binding verified" in rep3.stdout
+            else:
+                assert "original one-loop" in rep3.stdout and "not verified" in rep3.stdout
+
+        d3["verified_candidates"][0]["bridge_binding"]["span_bundle_digest"] = "wrong"
+        (out3 / "result.json").write_text(json.dumps(d3), encoding="utf-8")
+        bad = subprocess.run([sys.executable, str(BIN), "replay-span", "--bundle", str(b3)],
+                             capture_output=True, text=True, env=env)
+        assert bad.returncode != 0 and "digest mismatch" in bad.stderr
+
         # Soundness negative test: position-dependent 1-loop function MUST be rejected by bridge proof
         r_bug = subprocess.run(
             [

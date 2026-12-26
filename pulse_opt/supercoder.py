@@ -19,6 +19,7 @@ import json
 import math
 import os
 import random
+import selectors
 import shutil
 import signal
 import subprocess
@@ -476,37 +477,61 @@ def _query_llm_adapter(
     argv = shlex.split(llm_cmd)
     if not argv:
         return [], "empty_llm_cmd"
-    proc: subprocess.Popen[bytes] | None = None
     try:
-        proc = subprocess.Popen(
+        pending = memoryview(json.dumps(payload).encode("utf-8"))
+        deadline = time.monotonic() + timeout
+        with subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
-        )
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-        proc.stdin.write(json.dumps(payload).encode("utf-8"))
-        proc.stdin.close()
-        out_b = proc.stdout.read(_MAX_LLM_OUTPUT_BYTES + 1)
-        err_b = proc.stderr.read(_MAX_LLM_OUTPUT_BYTES + 1)
-        if len(out_b) > _MAX_LLM_OUTPUT_BYTES or len(err_b) > _MAX_LLM_OUTPUT_BYTES:
+        ) as proc:
+            assert proc.stdin and proc.stdout and proc.stderr
+            buffers = {"stdout": bytearray(), "stderr": bytearray()}
+            completed = False
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait(timeout=5)
-            return [], ("llm_stdout_limit_exceeded" if len(out_b) > _MAX_LLM_OUTPUT_BYTES else "llm_stderr_limit_exceeded")
-        proc.wait(timeout=timeout)
-        out = out_b.decode("utf-8", errors="replace")
-        err = err_b.decode("utf-8", errors="replace")
+                with selectors.DefaultSelector() as sel:
+                    for stream, name in ((proc.stdin, "stdin"), (proc.stdout, "stdout"), (proc.stderr, "stderr")):
+                        os.set_blocking(stream.fileno(), False)
+                        sel.register(stream, selectors.EVENT_WRITE if name == "stdin" else selectors.EVENT_READ, name)
+                    while sel.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return [], "llm_timeout"
+                        for key, _ in sel.select(remaining):
+                            try:
+                                if key.data == "stdin":
+                                    try:
+                                        pending = pending[os.write(key.fd, pending):]
+                                    except BrokenPipeError:
+                                        pending = pending[:0]
+                                    if pending:
+                                        continue
+                                else:
+                                    buf = buffers[key.data]
+                                    chunk = os.read(key.fd, _MAX_LLM_OUTPUT_BYTES + 1 - len(buf))
+                                    if chunk:
+                                        buf.extend(chunk)
+                                        if len(buf) > _MAX_LLM_OUTPUT_BYTES:
+                                            return [], f"llm_{key.data}_limit_exceeded"
+                                        continue
+                            except BlockingIOError:
+                                continue
+                            sel.unregister(key.fd)
+                            key.fileobj.close()
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+                completed = True
+            finally:
+                if not completed:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+        out = buffers["stdout"].decode("utf-8", errors="replace")
+        err = buffers["stderr"].decode("utf-8", errors="replace")
     except subprocess.TimeoutExpired:
-        if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
         return [], "llm_timeout"
     except Exception as exc:
         return [], f"llm_exec_error:{exc}"

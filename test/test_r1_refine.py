@@ -128,7 +128,7 @@ def main() -> int:
                 z3_chk = subprocess.run(["z3", "-smt2", str(cert_dir / "miter.smt2")], capture_output=True, text=True, check=False)
                 assert z3_chk.returncode == 0 and z3_chk.stdout.strip() == "unsat", f"z3 cert replay failed: {z3_chk.stdout} {z3_chk.stderr}"
             else:
-                assert res.returncode == 1 and data["counterexample"] is not None and not cert_dir.exists()
+                assert res.returncode == 2 and data["counterexample"] is not None and not cert_dir.exists()
                 if lhs_k == "concrete" and rhs_k == "poison_nsw":
                     assert data["counterexample"]["violation"] == "R02_concrete_to_poison"
                     assert data["counterexample"]["args"] == [(1 << (w - 1)) - 1]
@@ -167,7 +167,7 @@ def main() -> int:
             capture_output=True, text=True, check=False,
         )
         rev_d = json.loads(r_rev.stdout)
-        assert r_rev.returncode == 1 and rev_d["refined"] is False
+        assert r_rev.returncode == 2 and rev_d["refined"] is False
         assert rev_d["counterexample"]["violation"] in ("R02_concrete_to_poison", "concrete_to_ub")
         print(f"OK   r1/real_c_nsw     : signed_add2 <= wrap_add2 Refined; reverse Refuted ({rev_d['counterexample']['violation']} at x={rev_d['counterexample']['args'][0]})")
 
@@ -183,7 +183,7 @@ def main() -> int:
             capture_output=True, text=True, check=False,
         )
         nu_d = json.loads(r_nu.stdout)
-        assert r_nu.returncode == 1 and nu_d["counterexample"]["violation"] == "R06_poison_to_ub", f"expected R06: {nu_d}"
+        assert r_nu.returncode == 2 and nu_d["counterexample"]["violation"] == "R06_poison_to_ub", f"expected R06: {nu_d}"
 
         # 4. Regression: sdiv INT_MIN / -1 immediate UB
         sdiv_ll = tmp / "sdiv_ovf.ll"
@@ -197,7 +197,7 @@ def main() -> int:
             capture_output=True, text=True, check=False,
         )
         sd_d = json.loads(r_sd.stdout)
-        assert r_sd.returncode == 1 and sd_d["counterexample"]["violation"] == "concrete_to_ub" and sd_d["counterexample"]["args"] == [128]
+        assert r_sd.returncode == 2 and sd_d["counterexample"]["violation"] == "concrete_to_ub" and sd_d["counterexample"]["args"] == [128]
 
         # 5. Fail-closed regressions: undef, post-ret block, illegal flag `and nsw`, multi-block CFG
         for label, ll_body in [
@@ -213,7 +213,7 @@ def main() -> int:
                 capture_output=True, text=True, check=False,
             )
             rd = json.loads(rr.stdout)
-            assert rr.returncode == 3 and rd["verdict"].startswith("Refused"), f"{label} was not Refused: {rd}"
+            assert rr.returncode == 4 and rd["verdict"].startswith("Refused"), f"{label} was not Refused: {rd}"
         print("OK   r1/regressions    : noundef R06, sdiv INT_MIN/-1 UB, undef/post-ret/bad-flag/multi-cfg Refused")
 
         # 6. Regression: LLVM `noreturn` attribute on RHS triggers immediate UB on return -> Refuted (sat)
@@ -232,7 +232,7 @@ def main() -> int:
                 capture_output=True, text=True, check=False,
             )
             nr_d = json.loads(r_nr.stdout)
-            assert r_nr.returncode == 1 and nr_d["refined"] is False and nr_d["verdict"] == "Refuted (sat)", (
+            assert r_nr.returncode == 2 and nr_d["refined"] is False and nr_d["verdict"] == "Refuted (sat)", (
                 f"{label} must be Refuted (sat): {nr_d}"
             )
         r_nr_ok = subprocess.run(

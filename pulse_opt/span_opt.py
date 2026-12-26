@@ -91,6 +91,33 @@ def _format_probe_compile_error(err_txt: str, fn_name: str, label: str) -> str:
     return msg
 
 
+def find_span_bridge(span_bundle: Path) -> tuple[Path, dict] | None:
+    """Resolve sibling bundles by basename so a published result remains relocatable."""
+    result_path = span_bundle.parent / "result.json"
+    if not result_path.is_file():
+        return None
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    if not isinstance(result, dict) or result.get("schema") != SPAN_RESULT_SCHEMA:
+        return None
+    candidates = result.get("verified_candidates")
+    if not isinstance(candidates, list) or not all(isinstance(c, dict) for c in candidates):
+        raise ValueError("invalid verified_candidates in span result")
+    matches = [c for c in candidates if c.get("bundle_dir") and Path(c["bundle_dir"]).name == span_bundle.name]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("ambiguous span bundle in result.json")
+    candidate = matches[0]
+    if candidate.get("proof_mode") == "direct_span" and "bridge_binding" not in candidate:
+        return None
+    if candidate.get("proof_mode") != "two_step_span_bridge":
+        raise ValueError("invalid span proof mode")
+    bridge_name = Path(candidate.get("lhs_bridge_bundle_dir") or "").name
+    if not bridge_name or bridge_name in ("..", span_bundle.name):
+        raise ValueError("invalid lhs_bridge_bundle_dir")
+    return span_bundle.parent / bridge_name, candidate.get("bridge_binding")
+
+
 def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridge_binding: dict) -> None:
     """Verify that a 1-loop bridge bundle and 2-loop span bundle are cryptographically bound to the same predicate."""
     if not isinstance(bridge_binding, dict):
@@ -114,6 +141,8 @@ def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridg
         raise ValueError("missing manifest.json in span bridge bundles")
     m1 = json.loads(m1_path.read_text(encoding="utf-8"))
     m2 = json.loads(m2_path.read_text(encoding="utf-8"))
+    if not isinstance(m1, dict) or not isinstance(m2, dict):
+        raise ValueError("invalid span bundle manifest")
     if m1.get("bundle_digest") != bridge_binding["lhs_bridge_bundle_digest"]:
         raise ValueError("lhs_bridge_bundle digest mismatch (swapped or tampered bridge bundle)")
     if m2.get("bundle_digest") != bridge_binding["span_bundle_digest"]:

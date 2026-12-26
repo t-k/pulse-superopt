@@ -16,7 +16,7 @@ inputs:
   version:
     description: "Pinned pulse-superopt PyPI version to install"
     required: false
-    default: "2.5.0"
+    default: "2.7.0"
   top:
     description: "Maximum number of scan candidates to report"
     required: false
@@ -95,10 +95,10 @@ runs:
               for c in cands:
                   score = c.get("score")
                   lang = c.get("lang")
-                  fpath = c.get("file")
+                  fpath = c.get("path")
                   line = c.get("line")
-                  fn = c.get("fn")
-                  kind = c.get("kind")
+                  fn = c.get("fn_name")
+                  kind = c.get("category")
                   print(f"| {score} | {lang} | `{fpath}:{line}` | `{fn}` | {kind} |")
           ' >> "${GITHUB_STEP_SUMMARY}"
           if [ "${POPT_FAIL}" = "true" ] && [ "${COUNT}" -gt 0 ]; then

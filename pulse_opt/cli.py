@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__
@@ -53,6 +54,7 @@ from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .repo_scan import format_scan_text, scan_repository
 from .reprove import reprove_bundle
 from .rust_frontend import suggest_rust_kernel
+from .span_opt import find_span_bridge, verify_span_bridge_binding
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
 from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
@@ -332,7 +334,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     if args.evidence == "pal-derived":
         if not args.pgs_cert:
             print("error: --evidence pal-derived requires --pgs-cert <path>", file=sys.stderr)
-            return 3
+            return 4
         try:
             pal_contract = load_pal_contract(
                 cert_path=Path(args.pgs_cert),
@@ -386,7 +388,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             )
         except WrapperInlineError as exc:
             print(f"error: {exc}", file=sys.stderr)
-            return 2
+            return 4
         except subprocess.CalledProcessError as exc:
             err_txt = (exc.stderr or exc.stdout or str(exc)).strip()
             head = "\n".join(err_txt.splitlines()[:6])
@@ -400,7 +402,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 )
             elif "file not found" in err_txt:
                 print("hint: add include directories with `-I <dir>` so clang can resolve project headers.", file=sys.stderr)
-            return 2
+            return 4
         ms_lhs = round((_time.perf_counter() - t_lhs0) * 1000.0, 2)
 
         t_probe0 = _time.perf_counter()
@@ -496,6 +498,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         stage_dir.mkdir(parents=True, exist_ok=True)
         verified_winners: list[dict] = []
         verifier_errors: list[str] = []
+        counterexamples: list[dict[str, str]] = []
 
         lhs_novec = None
         for rank_idx, (_, cand, art, cmp) in enumerate(ranked[: args.max_verify]):
@@ -580,6 +583,10 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                         p_res = _run_prove(lhs_ll_used)
             if p_res.returncode != 0 or "verdict: Equal (checked)" not in p_res.stdout:
                 err_txt = (p_res.stderr or p_res.stdout).strip()
+                detail = (p_res.stdout + "\n" + p_res.stderr).strip()
+                if "verdict: NotEqual" in detail:
+                    counterexamples.append({"candidate": cand.name, "detail": detail})
+                    continue
                 if "binary not found" in err_txt or "No such file or directory" in err_txt or p_res.returncode not in (0, 1):
                     lines = [ln.strip() for ln in err_txt.splitlines() if ln.strip()]
                     if any("proof: 0 steps" in ln or "solver exit 20" in ln for ln in lines):
@@ -750,6 +757,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             "generated_candidates": len(raw_cands),
             "skipped_backend_undo": skipped_backend_undo,
             "verifier_errors": verifier_errors,
+            "counterexamples": counterexamples,
             "verifier_hints": verifier_hints,
             "verified_candidates": verified_winners,
             "caller_guidance": (
@@ -815,7 +823,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     if hasattr(args, "_capture_result") and isinstance(args._capture_result, list):
         args._capture_result.append(result)
         if args.json:
-            return 2 if (not verified_winners and verifier_errors) else 0
+            return 0 if verified_winners else 2
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -829,6 +837,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             f"LHS: insns={lf['insn_count']} vec_gpr_xfers={lf['vec_gpr_xfers']} code_bytes={lf['code_bytes']} "
             f"(generated={len(raw_cands)}, backend_undo_skipped={skipped_backend_undo})"
         )
+        for example in counterexamples:
+            print(f"Counterexample for {example['candidate']}: {example['detail']}")
         if not verified_winners:
             if verifier_errors:
                 print(
@@ -863,7 +873,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 if cbmc_harness_rel and out_dir is not None:
                     print(f"  CBMC harness : {out_dir / cbmc_harness_rel}")
                     print(f"  CBMC verify  : {caller_checklist['cbmc_cmd']}")
-    if not verified_winners and verifier_errors:
+    if not verified_winners:
         return 2
     if getattr(args, "fail_on_improvement", False) and verified_winners:
         return 10
@@ -1077,7 +1087,7 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
             force=args.force,
             width_bytes=args.bytes,
         )
-    except (ValueError, FileNotFoundError, FileExistsError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     result["width_bytes"] = args.bytes
@@ -1088,7 +1098,7 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
     v_errs = result.get("verifier_errors") or []
     if args.json:
         print(json.dumps(result, indent=2))
-        return 2 if (not result["verified_candidates"] and v_errs) else 0
+        return 0 if result["verified_candidates"] else 2
     print(f"Span Target: {args.fn} (cpu={tc.cpu}, width={args.bytes}B, |S|={result['hit_set_size']})")
     if not result["verified_candidates"]:
         if v_errs:
@@ -1096,6 +1106,7 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
             print(f"Result: 0 verified candidates due to verifier error(s): {summary}")
             return 2
         print("Result: no verified arbitrary-length SIMD candidates found.")
+        return 2
     else:
         for w in result["verified_candidates"]:
             print(f"  VERIFIED {w['name']}: [{w['proof_verdict']}]")
@@ -1110,12 +1121,30 @@ def cmd_replay_span(args: argparse.Namespace) -> int:
         return 4
     env_ns = dict(os.environ)
     env_ns["PATH"] = "/usr/bin:/bin"
-    res = subprocess.run(
-        [sys.executable, str(tool), "--root", str(pe_root), "replay-span", "--bundle", args.bundle],
-        env=env_ns,
-        check=False,
-    )
-    return res.returncode
+    span = Path(args.bundle)
+    try:
+        bundles = [span]
+        bridge = find_span_bridge(span)
+        if bridge:
+            lhs, binding = bridge
+            verify_span_bridge_binding(lhs, span, binding)
+            bundles.insert(0, lhs)
+        else:
+            print("Scope: standalone span bundle only. Link to the original one-loop function not verified.", flush=True)
+        for bundle in bundles:
+            res = subprocess.run(
+                [sys.executable, str(tool), "--root", str(pe_root), "replay-span", "--bundle", str(bundle)],
+                env=env_ns,
+                check=False,
+            )
+            if res.returncode:
+                return res.returncode
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"error: span replay failed: {exc}", file=sys.stderr)
+        return 4
+    if bridge:
+        print("Both span bundles replayed and bridge binding verified.")
+    return 0
 
 
 def _precheck_bundle_out(out_arg: str | None, force: bool) -> Path | None:
@@ -1377,25 +1406,29 @@ def cmd_refine(args: argparse.Namespace) -> int:
 
     with tempfile.TemporaryDirectory(prefix="popt-r1-") as tmp_str:
         tmp = Path(tmp_str)
-        if a_path.suffix == ".c":
-            a_ll = tmp / "a.ll"
-            compile_c_to_ll_for_r1(a_path, a_ll, tc)
-        else:
-            a_ll = a_path
-        if b_path.suffix == ".c":
-            b_ll = tmp / "b.ll"
-            compile_c_to_ll_for_r1(b_path, b_ll, tc)
-        else:
-            b_ll = b_path
+        try:
+            if a_path.suffix == ".c":
+                a_ll = tmp / "a.ll"
+                compile_c_to_ll_for_r1(a_path, a_ll, tc)
+            else:
+                a_ll = a_path
+            if b_path.suffix == ".c":
+                b_ll = tmp / "b.ll"
+                compile_c_to_ll_for_r1(b_path, b_ll, tc)
+            else:
+                b_ll = b_path
 
-        res = prove_r1_refinement(
-            a_ll,
-            a_fn,
-            b_ll,
-            b_fn,
-            out_dir=out_raw,
-            force=args.force,
-        )
+            res = prove_r1_refinement(
+                a_ll,
+                a_fn,
+                b_ll,
+                b_fn,
+                out_dir=out_raw,
+                force=args.force,
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 4
 
     payload = {
         "schema": "popt-r1-result-v1",
@@ -1415,7 +1448,7 @@ def cmd_refine(args: argparse.Namespace) -> int:
             print(f"  Counterexample ({res.counterexample['violation']}): args={res.counterexample['args']}")
     if res.refined:
         return 0
-    return 3 if res.verdict.startswith("Refused") else 1
+    return 4 if res.verdict.startswith("Refused") else 2
 
 
 def cmd_suggest_transform(args: argparse.Namespace) -> int:
@@ -1665,7 +1698,7 @@ def cmd_ternlog(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2))
     else:
         print(f"pulse-opt ternlog: imm8={res['imm8_hex']} neon={res['neon_template']} proved={res['neon_proved']}")
-    return 0
+    return 0 if res["neon_proved"] else 2
 
 
 def cmd_narrow_div(args: argparse.Namespace) -> int:
@@ -1863,7 +1896,7 @@ def cmd_suggest_stateful(args: argparse.Namespace) -> int:
     v_errs = res.get("verifier_errors") or []
     if args.json:
         print(json.dumps(res, indent=2))
-        return 2 if (not res["verified_candidates"] and v_errs) else 0
+        return 0 if res["verified_candidates"] else 2
     print(f"Stateful Target: {args.fn} (kind={res['state_kind']}, cpu={tc.cpu}, |S|={res['hit_set_size']})")
     if not res["verified_candidates"]:
         if v_errs:
@@ -1871,6 +1904,7 @@ def cmd_suggest_stateful(args: argparse.Namespace) -> int:
             print(f"Result: 0 verified candidates due to verifier error(s): {summary}")
             return 2
         print("Result: no verified stateful candidates found.")
+        return 2
     else:
         for w in res["verified_candidates"]:
             print(
@@ -2503,7 +2537,7 @@ def cmd_suggest_rust(args: argparse.Namespace) -> int:
         return 4
     if args.json:
         print(json.dumps(res, indent=2))
-        return 0 if res["verified_candidates"] or not res["verifier_errors"] else 2
+        return 0 if res["verified_candidates"] else 2
     print(
         f"Rust Target: {args.fn} (arch={res['arch']}, width={res['width_bytes']}B, "
         f"kind={res['semantics_kind']}, |S|={res['hit_set_size']})"
@@ -2516,7 +2550,7 @@ def cmd_suggest_rust(args: argparse.Namespace) -> int:
                 print(f"hint: {lrat_hint}", file=sys.stderr)
             return 2
         print("Result: no verified Rust candidates found.")
-        return 0
+        return 2
     for w in res["verified_candidates"]:
         print(f"  VERIFIED {w['name']} ({w['template']}): [{w['proof_verdict']}]")
     print(f"  Proved scope: Fixed-width {res['width_bytes']}-byte kernel equivalence only ({args.fn})")
@@ -2558,8 +2592,8 @@ def cmd_verify_asm(args: argparse.Namespace) -> int:
     if res.status == "VERIFIED_ASM":
         return 0
     if res.status == "REFUTED_ASM":
-        return 1
-    return 3
+        return 2
+    return 4
 
 
 def cmd_supercode(args: argparse.Namespace) -> int:
@@ -2643,19 +2677,12 @@ def cmd_compute_verify(args: argparse.Namespace) -> int:
     for spec in specs:
         rep = verify_compute_kernel(spec, tc, target_arch=args.arch, out_dir=out_dir)
         all_ok = all_ok and rep.verified
-        reports.append(
-            {
-                "name": rep.name,
-                "domain": rep.domain,
-                "arch": rep.arch,
-                "verified": rep.verified,
-                "replayed": rep.replayed,
-                "lhs_insns": rep.lhs_insns,
-                "rhs_insns": rep.rhs_insns,
-                "verdict": rep.verdict,
-                "bundle_dir": rep.bundle_dir,
-            }
-        )
+        row = asdict(rep)
+        # Older reports carry the footprint only in the verdict suffix.
+        if "footprint_mode" not in row:
+            _, marker, mode = rep.verdict.rpartition("footprint=")
+            row["footprint_mode"] = mode.rstrip(")") if marker else None
+        reports.append(row)
         if not args.json:
             print(f"{rep.name:22s} [{rep.domain:7s}] {rep.verdict:25s} insns={rep.lhs_insns}->{rep.rhs_insns}")
     if args.json:
@@ -2929,7 +2956,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sspan.add_argument("--json", action="store_true")
 
     p_rspan = _add_cmd("replay-span", help="Replay a pequiv-span-bundle-v1 without any SAT solver")
-    p_rspan.add_argument("--bundle", required=True)
+    p_rspan.add_argument("--bundle", required=True, help="Span bundle directory (reads sibling result.json for two-step replay)")
 
     p_k2 = _add_cmd("k2-learn", help="Extract generalized K2 rules from verified suggest output")
     p_k2.add_argument("dir", help="suggest output directory or result.json")

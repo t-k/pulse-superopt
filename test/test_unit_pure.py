@@ -569,7 +569,88 @@ def test_v10_p0_p1_negative_guards() -> None:
         assert sc_huge["files_scanned"] == 0 and sc_huge["skipped_files"] == 1
 
 
+def test_cli_verdicts() -> None:
+    import io
+    import json
+    from contextlib import redirect_stderr, redirect_stdout
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from pulse_opt import cli
+
+    empty = dict(verified_candidates=[], verifier_errors=[], hit_set_size=1, state_kind="toggle",
+                 arch="aarch64", width_bytes=16, semantics_kind="any_true")
+    with patch.object(cli, "load_toolchain", return_value=SimpleNamespace(cpu="test", arch="aarch64")):
+        for cmd, fn in (("suggest-span", "suggest_span_loop"), ("suggest-stateful", "suggest_stateful_scan"),
+                        ("suggest-rust", "suggest_rust_kernel")):
+            prefix = [] if cmd == "suggest-span" else ["experimental"]
+            with patch.object(cli, fn, side_effect=ValueError("unsupported signature")), redirect_stderr(io.StringIO()):
+                assert cli.main([*prefix, cmd, "src", "--fn", "f"]) == 4, cmd
+            with patch.object(cli, fn, return_value=empty), redirect_stdout(io.StringIO()):
+                for flags in ([], ["--json"]):
+                    assert cli.main([*prefix, cmd, "src", "--fn", "f", *flags]) == 2, cmd
+        with patch.object(cli, "synthesize_ternlog", return_value={"neon_proved": False}), redirect_stdout(io.StringIO()):
+            assert cli.main(["experimental", "ternlog", "--expr", "a", "--params", "a,b,c", "--json"]) == 2
+        for status, code in (("REFUTED_ASM", 2), ("UNSUPPORTED_ASM", 4)):
+            result = SimpleNamespace(status=status, to_dict=lambda: {})
+            with patch.object(cli, "verify_asm_from_source", return_value=result), redirect_stdout(io.StringIO()):
+                assert cli.main(["experimental", "verify-asm", "src", "--fn", "f", "--json"]) == code
+
+        from pulse_opt.compute_kernels import ComputeProofReport
+        report = ComputeProofReport("varint_decode_u32", "test", "aarch64", True, True, 1, 1,
+                                    "Equal (required_readable_bytes=5, footprint=window)", "", None, 5, ("read five",))
+        buf = io.StringIO()
+        with patch.object(cli, "verify_compute_kernel", return_value=report), redirect_stdout(buf):
+            assert cli.main(["experimental", "compute-verify", "--kernel", report.name, "--json"]) == 0
+        row = json.loads(buf.getvalue())["results"][0]
+        assert row["required_readable_bytes"] == 5 and row["assumptions"] == ["read five"]
+        assert row["footprint_mode"] == "window"
+
+
+def test_adapter_deadline() -> None:
+    import time
+    from pulse_opt.supercoder import _query_llm_adapter
+
+    start = time.monotonic()
+    result = _query_llm_adapter("sh -c 'sleep 4 & wait'", {}, timeout=1)
+    assert result == ([], "llm_timeout") and 0.8 <= time.monotonic() - start < 3
+    for stream, fd in (("stdout", 1), ("stderr", 2)):
+        cmd = f"""{sys.executable} -c 'import os; os.write({fd}, b"x"*65537)'"""
+        assert _query_llm_adapter(cmd, {}, timeout=2) == ([], f"llm_{stream}_limit_exceeded")
+
+
+def test_action_scripts() -> None:
+    import json
+    import os
+    import subprocess
+    import tempfile
+    import textwrap
+
+    action = (REPO / "action.yml").read_text()
+    script = action.split("import json, sys\n          d = ", 1)[1].split("' >>", 1)[0]
+    scan = subprocess.run([sys.executable, str(REPO / "bin/pulse-opt"), "scan", str(REPO / "benchmarks/spike"),
+                           "--json"], capture_output=True, text=True, check=True)
+    finding = json.loads(scan.stdout)["findings"][0]
+    summary = subprocess.run([sys.executable, "-c", textwrap.dedent("          import json, sys\n          d = " + script)],
+                             input=scan.stdout, capture_output=True, text=True, check=True).stdout
+    assert "None" not in summary and all(finding[k] in summary for k in ("path", "fn_name", "category"))
+    assert 'default: "2.7.0"' in action
+    replay = (REPO / ".github/actions/replay-bundles/action.yml").read_text()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "pulse-superopt").symlink_to("/usr/bin/true")
+        for schema in ("pequiv-bundle-v1", "unknown-v2"):
+            (root / schema).mkdir()
+            (root / schema / "manifest.json").write_text(json.dumps({"schema": schema}))
+        proc = subprocess.run(["bash", "-e", "-c", textwrap.dedent(replay.rsplit("run: |", 1)[1])],
+                              env=dict(os.environ, PATH=td + ":" + os.environ["PATH"], BUNDLES_DIR=td, IN_PE_ROOT=""),
+                              capture_output=True, text=True)
+        assert proc.returncode != 0 and "unknown-v2" in proc.stdout + proc.stderr
+
+
 def main() -> int:
+    test_cli_verdicts()
+    test_adapter_deadline()
+    test_action_scripts()
     test_egraph_identities_32_and_64()
     test_egraph_parser_and_to_c_guards()
     test_build_driver_pure_helpers()

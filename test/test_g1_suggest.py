@@ -19,13 +19,14 @@ from pulse_opt.g1_synth import solve_nibble_cmeq_lut, solve_single_cmp, synthesi
 from pulse_opt.ir_pipeline import validate_c_identifier
 
 
-def run_suggest(args: list[str]) -> dict:
+def run_suggest(args: list[str], expected_rc: int = 0) -> dict:
     res = subprocess.run(
         [sys.executable, str(BIN), "suggest", *args, "--json"],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    assert res.returncode == expected_rc, (res.stdout, res.stderr)
     return json.loads(res.stdout)
 
 
@@ -100,6 +101,28 @@ def main() -> int:
         assert r_s1["verified_candidates"][0]["name"] == "swar_msb__any_swar"
         assert r_s1["verified_candidates"][0]["features"]["insn_count"] == 5
 
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from pulse_opt import cli
+
+        real_run = subprocess.run
+
+        def refute(cmd, **kwargs):
+            if "prove-pair" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "verdict: NotEqual (replayed)\nwitness: 0xff", "")
+            return real_run(cmd, **kwargs)
+
+        for flags in ([], ["--json"]):
+            buf = StringIO()
+            with patch.object(subprocess, "run", refute), redirect_stdout(buf):
+                assert cli.main(["suggest", str(SPIKE_H), "--fn", "baseline_first_non_ascii16",
+                                 "--use-site", "ne16", "--max-verify", "1", *flags]) == 2
+            if flags:
+                assert json.loads(buf.getvalue())["counterexamples"][0]["candidate"] == top_u1["name"]
+            else:
+                assert "Counterexample" in buf.getvalue() and "0xff" in buf.getvalue()
+
         # 5. Class K negative control: standalone baseline_first_non_ascii16 (no use-site) has no better candidate
         r_k = run_suggest(
             [
@@ -107,7 +130,7 @@ def main() -> int:
                 "--fn", "baseline_first_non_ascii16",
                 "--use-site", "none",
                 "--evidence", "lhs-implied",
-            ]
+            ], expected_rc=2,
         )
         assert len(r_k["verified_candidates"]) == 0, f"Class K unexpectedly found winner: {r_k['verified_candidates']}"
 
@@ -207,7 +230,7 @@ def main() -> int:
             text=True,
             check=False,
         )
-        assert r_ext.returncode == 2 and "failed to inline" in r_ext.stderr and "@missing_body16" in r_ext.stderr, (
+        assert r_ext.returncode == 4 and "failed to inline" in r_ext.stderr and "@missing_body16" in r_ext.stderr, (
             f"extern-only fn did not fail with expected inline diagnostic: rc={r_ext.returncode} stderr={r_ext.stderr}"
         )
 
