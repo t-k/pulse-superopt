@@ -246,6 +246,54 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _mask_c_comments_and_strings(src: str) -> str:
+    """Replace C comments and string/char literal bodies with spaces (preserving exact indices)."""
+    out = list(src)
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n and src[i] != "\n":
+                out[i] = " "
+                i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] != "\n":
+                    out[i] = " "
+                i += 1
+            if i + 1 < n:
+                out[i] = " "
+                out[i + 1] = " "
+                i += 2
+            else:
+                break
+        elif ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                elif src[i] == quote:
+                    i += 1
+                    break
+                else:
+                    if src[i] != "\n":
+                        out[i] = " "
+                    i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
 def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
     """Replace only active main-file definitions using Clang byte offsets."""
     data = src_text.encode()
@@ -262,6 +310,9 @@ def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
         brace = body["range"]["begin"]["offset"]
         if not name < brace < end or data[brace:brace+1] != b"{":
             raise ValueError("unsupported stub body")
+        masked = _mask_c_comments_and_strings(data[brace:end].decode())
+        if re.search(r"^\s*#", masked, re.M):
+            raise ValueError("function body contains preprocessor directives")
         decl = b"extern " + ret.encode() + b" " + data[name:brace] + b";"
         data = data[:start] + decl + b"\n" * (data[start:end].count(b"\n") - decl.count(b"\n")) + data[end:]
     return data.decode()
@@ -277,6 +328,7 @@ def _emit_tu_ir(
     force_keep_fns: list[str] | None = None,
     timeout: int = 20,
     stub_fns: list[str] | None = None,
+    source_name: str | None = None,
 ) -> tuple[bool, str]:
     """Compile a translation unit to LLVM IR using exact normalized flags.
 
@@ -329,7 +381,7 @@ def _emit_tu_ir(
         except (KeyError, ValueError, TypeError, RecursionError) as exc:
             return False, f"unsupported_ast: {exc}"
 
-    escaped_orig = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
+    escaped_orig = (source_name or str(src_path)).replace("\\", "\\\\").replace('"', '\\"')
     full_c = f'#line 1 "{escaped_orig}"\n' + src_text + "\n" + "".join(wrappers)
     tmp_src.write_text(full_c, encoding="utf-8")
 
@@ -350,6 +402,7 @@ def validate_tu_patch(
     compiler_cmd: list[str],
     tc: Toolchain,
     *,
+    source_name: str | None = None,
     width_bytes: int = 16,
     fp_mode: str = "lhs-implied",
     out_dir: Path | None = None,
@@ -366,6 +419,7 @@ def validate_tu_patch(
     4. Records cryptographic hashes of `orig_src`, `patched_src`, normalized build flags,
        proof bundle manifests, and (if provided) the final compiled object/binary.
     """
+    source_name = source_name or str(orig_src)
     orig_src = orig_src.resolve()
     patched_src = patched_src.resolve()
     if not orig_src.is_file():
@@ -395,7 +449,7 @@ def validate_tu_patch(
         orig_ll = tmp / "orig.ll"
         patched_ll = tmp / "patched.ll"
 
-        ok_o, note_o = _emit_tu_ir(orig_src, orig_src.parent, ir_flags, tc, orig_ll, force_keep_fns=fn_names, timeout=timeout)
+        ok_o, note_o = _emit_tu_ir(orig_src, orig_src.parent, ir_flags, tc, orig_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
         if not ok_o:
             return {
                 "schema": TV_REPORT_SCHEMA,
@@ -406,7 +460,7 @@ def validate_tu_patch(
                 "functions": [],
             }
 
-        ok_p, note_p = _emit_tu_ir(patched_src, orig_src.parent, ir_flags, tc, patched_ll, force_keep_fns=fn_names, timeout=timeout)
+        ok_p, note_p = _emit_tu_ir(patched_src, orig_src.parent, ir_flags, tc, patched_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
         if not ok_p:
             return {
                 "schema": TV_REPORT_SCHEMA,
@@ -435,6 +489,18 @@ def validate_tu_patch(
 
         # Check non-target functions (modified, removed, or unexpectedly added) and module globals for drift
         allowed_changed = set(fn_names) | {f"__popt_tv_entry_{fn}" for fn in fn_names}
+        # Clang emits the linkage, visibility, calling convention and types on
+        # the define line. Ignore trailing function attribute group numbers.
+        def target_signature(defs, fn):
+            if fn not in defs:
+                return None
+            header = defs[fn][1].split("\n", 1)[0]
+            return re.split(r"\s+#\d+\b", header, 1)[0].removesuffix(" {")
+
+        for fn in fn_names:
+            if target_signature(orig_defs, fn) != target_signature(patched_defs, fn):
+                unchanged_preserved = False
+                unexpected_diffs.append(f"target_abi:{fn}")
         non_target_fn_diffs: list[str] = []
         raw_global_diffs: list[str] = []
         for sym, (o_hash, o_body) in orig_defs.items():
@@ -471,11 +537,11 @@ def validate_tu_patch(
             patched_st_ll = tmp / "patched_stub.ll"
             ok_ost, _ = _emit_tu_ir(
                 orig_src, orig_src.parent, ir_flags, tc, orig_st_ll,
-                force_keep_fns=[], timeout=timeout, stub_fns=fn_names,
+                force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
             )
             ok_pst, _ = _emit_tu_ir(
                 patched_src, orig_src.parent, ir_flags, tc, patched_st_ll,
-                force_keep_fns=[], timeout=timeout, stub_fns=fn_names,
+                force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
             )
             if ok_ost and ok_pst:
                 ost_text = orig_st_ll.read_text(encoding="utf-8")
@@ -632,6 +698,16 @@ def validate_tu_patch(
                 published = publish_bundle_dir(staged, out_dir / f"tv_bundle_{fn}", force=force)
                 results[res_idx]["bundle_dir"] = str(published)
 
+    identical = [r["fn_name"] for r in results if r["verified"] and not r["bundle_manifest_sha256"]]
+    level, verifier = "certificate_checked", "PulseEquiv F* LRAT"
+    assumptions = [f"footprint_mode={fp_mode}", "exact_normalized_ir_flags"]
+    if identical:
+        level, verifier = "ir_identical", "LLVM IR sha256 identity"
+        if len(identical) != len(results):
+            level = "mixed"
+            verifier += " + PulseEquiv F* LRAT"
+            assumptions.append("ir_identical=" + ",".join(identical))
+
     artifact_sha: str | None = None
     if output_artifact is not None and output_artifact.is_file():
         artifact_sha = _sha256_file(output_artifact)
@@ -656,9 +732,9 @@ def validate_tu_patch(
         "verified": all_ok and unchanged_preserved,
         "assurance": (
             make_assurance(
-                "certificate_checked",
+                level,
                 f"translation_unit_ir_equivalence({width_bytes}B)",
-                [f"footprint_mode={fp_mode}", "exact_normalized_ir_flags"],
+                assumptions, verifier=verifier,
             )
             if (all_ok and unchanged_preserved)
             else None

@@ -50,6 +50,7 @@ from .tv_validate import (
     _compiler_driver_index,
     _detect_unsafe_wrapper,
     _is_cpp_std_flag,
+    _mask_c_comments_and_strings,
     extract_ir_build_flags,
     normalize_single_c_compiler_cmd,
     validate_tu_patch,
@@ -289,13 +290,13 @@ def _has_c_function_definition(src_text: str, fn_name: str) -> bool:
 
 
 def _preprocessed_source_text(
-    src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain
+    src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None
 ) -> str | None:
     """Run `clang -E -P` on `src_path` and return preprocessed text, or None on failure."""
     cmd = [str(tc.clang)]
     if tc.sdk_path:
         cmd.extend(["-isysroot", tc.sdk_path])
-    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", str(src_path)])
+    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
         return res.stdout
@@ -481,7 +482,7 @@ def _tv_compiler_flags_hash(
 
 def _driver_preprocess_hashes(
     driver_exe: Path,
-    src_path: Path,
+    src_path: Path | str,
     ir_flags: list[str],
     sdk_path: str | None,
     *,
@@ -568,19 +569,19 @@ def _collect_sibling_sources_and_flags(
 
 def _sibling_tu_preprocess_hash(
     driver_exe: Path,
-    sib_path: Path,
+    sib_path: str,
     sib_lang: str | None,
     shared_flags: list[str],
-    extra_iquotes: list[str],
+    extra_flags: list[str],
     sdk_path: str | None,
     *,
     timeout: int = 15,
 ) -> str | None:
-    """Hash `-E` (with line markers) output for a sibling TU with/without `extra_iquotes`, or None on failure."""
+    """Hash both `-E` and `-E -P` output for a sibling TU with/without `extra_flags`, or None on failure."""
     is_cpp = (
         (sib_lang in _CPP_LANG_MODES)
         if sib_lang is not None and sib_lang != "none"
-        else (sib_path.suffix == ".C" or sib_path.suffix.lower() in _CPP_EXTENSIONS)
+        else (Path(sib_path).suffix == ".C" or Path(sib_path).suffix.lower() in _CPP_EXTENSIONS)
     )
     lang_flags: list[str] = []
     for tok in shared_flags:
@@ -593,15 +594,17 @@ def _sibling_tu_preprocess_hash(
     cmd = [str(driver_exe)]
     if sdk_path and "-isysroot" not in lang_flags:
         cmd.extend(["-isysroot", sdk_path])
-    cmd.extend(extra_iquotes)
+    cmd.extend(extra_flags)
     cmd.extend(lang_flags)
     if sib_lang is not None and sib_lang != "none":
         cmd.extend(["-x", sib_lang])
-    cmd.extend(["-Wno-unused-command-line-argument", "-E", str(sib_path)])
-    res = _run_bounded(cmd, timeout=timeout)
-    if res.returncode != 0 or res.timed_out:
-        return None
-    return hashlib.sha256(res.stdout.encode("utf-8")).hexdigest()
+    digests = hashlib.sha256()
+    for flags in (["-E"], ["-E", "-P"]):
+        res = _run_bounded([*cmd, "-Wno-unused-command-line-argument", *flags, sib_path], timeout=timeout)
+        if res.returncode != 0 or res.timed_out:
+            return None
+        digests.update(hashlib.sha256(res.stdout.encode("utf-8")).digest())
+    return digests.hexdigest()
 
 
 def _tv_preprocessed_sha256(
@@ -613,6 +616,7 @@ def _tv_preprocessed_sha256(
     source_paths: set[Path] | None = None,
     include_orig_iquote: bool = True,
     include_line_markers: bool = False,
+    source_name: str | None = None,
     timeout: int = 15,
 ) -> str | None:
     """Hash preprocessed TU output under the exact `extract_ir_build_flags` used by TV, or None on failure.
@@ -633,7 +637,7 @@ def _tv_preprocessed_sha256(
     cmd.append("-E")
     if not include_line_markers:
         cmd.append("-P")
-    cmd.append(str(src_path))
+    cmd.append(source_name or str(src_path))
     res = _run_bounded(cmd, timeout=timeout)
     if res.returncode != 0 or res.timed_out:
         return None
@@ -702,54 +706,6 @@ def parse_profile(path: Path) -> dict[str, float]:
             fn = m.group(2)
             out[fn] = max(out.get(fn, 0.0), pct)
     return out
-
-
-def _mask_c_comments_and_strings(src: str) -> str:
-    """Replace C comments and string/char literal bodies with spaces (preserving exact indices)."""
-    out = list(src)
-    n = len(src)
-    i = 0
-    while i < n:
-        ch = src[i]
-        if ch == "/" and i + 1 < n and src[i + 1] == "/":
-            out[i] = " "
-            out[i + 1] = " "
-            i += 2
-            while i < n and src[i] != "\n":
-                out[i] = " "
-                i += 1
-        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
-            out[i] = " "
-            out[i + 1] = " "
-            i += 2
-            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
-                if src[i] != "\n":
-                    out[i] = " "
-                i += 1
-            if i + 1 < n:
-                out[i] = " "
-                out[i + 1] = " "
-                i += 2
-            else:
-                break
-        elif ch in ('"', "'"):
-            quote = ch
-            i += 1
-            while i < n:
-                if src[i] == "\\" and i + 1 < n:
-                    out[i] = " "
-                    out[i + 1] = " "
-                    i += 2
-                elif src[i] == quote:
-                    i += 1
-                    break
-                else:
-                    if src[i] != "\n":
-                        out[i] = " "
-                    i += 1
-        else:
-            i += 1
-    return "".join(out)
 
 
 def discover_ptr16_functions(src_text: str) -> list[str]:
@@ -1046,6 +1002,8 @@ def _replace_c_function_body(src_text: str, fn_name: str, new_body_fn_c: str) ->
     if end_idx < 0:
         raise ValueError(f"unbalanced braces in definition of {fn_name!r}")
 
+    if re.search(r"^\s*#", masked[open_brace:end_idx], re.M):
+        raise ValueError("function body contains preprocessor directives")
     cand_inner = _extract_cand_function_body(new_body_fn_c)
 
     prefix = ""
@@ -1180,6 +1138,8 @@ def _quick_perf_gate(
     work_dir: Path,
     extra_flags: list[str] | None = None,
     perf_policy: str = "reject-regression",
+    *,
+    kind: str,
 ) -> tuple[bool, str]:
     """Run an ABBA/BAAB hardware confirmation gate; fail closed on cross-arch, regression, or INCONCLUSIVE."""
     host_arch = "x86_64" if os.uname().machine.lower() in ("x86_64", "amd64") else "aarch64"
@@ -1187,7 +1147,7 @@ def _quick_perf_gate(
         return False, "perf_cross_arch_unavailable"
     safe_byte = next((b for b in range(0x41, 0x7F) if b not in hit_set), 0x41)
     hit_byte = next(iter(sorted(hit_set)), 0x80)
-    if use_site in ("eq16", "eq0"):
+    if kind == "all_false" or use_site in ("eq16", "eq0"):
         # For negated predicates (`== 16` / `== 0`), non-hit bytes return truthy and hit bytes return 0;
         # swap so the scan loop exercises full-buffer traversal instead of exiting on block 0.
         safe_byte, hit_byte = hit_byte, safe_byte
@@ -1201,8 +1161,8 @@ def _quick_perf_gate(
             safe_byte=safe_byte,
             hit_byte=hit_byte,
             step_bytes=width_bytes,
-            kind="any_true",
-            fill_hit_block=0,
+            kind=kind,
+            fill_hit_block=int(kind == "all_false"),
         ),
         encoding="utf-8",
     )
@@ -1358,7 +1318,7 @@ class ProofCache:
         raw = (
             f"{orig_tu_sha256}|{orig_pp_sha256}|{patched_tu_sha256}|{patched_pp_sha256}|"
             f"{compiler_flags_hash}|{checker_digest}|{fp_mode}|{evidence}|"
-            f"{width_bytes}|{targets_norm}"
+            f"{width_bytes}|{targets_norm}|target-abi-v1"
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
@@ -1796,12 +1756,12 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
     )
 
 
-def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain) -> str:
+def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None) -> str:
     """Hash the preprocessed translation unit + semantic flags (binds headers, `-D`/`-U`, `-funsigned-char`, `-std=...`)."""
     cmd = [str(tc.clang)]
     if tc.sdk_path:
         cmd.extend(["-isysroot", tc.sdk_path])
-    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", str(src_path)])
+    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
         h = hashlib.sha256(res.stdout.encode("utf-8"))
@@ -1969,6 +1929,7 @@ def run_build_driver(
         nonlocal decisions
         tc_fp = _toolchain_fingerprint(tc)
         overlays: dict[int, dict[str, str]] = {}
+        overlay_checks: dict[int, tuple[Path, list[str]]] = {}
         extra_iquotes: list[str] = []
         # Refuse response files, unsafe wrappers, non-Clang drivers, multi-directory patching
         # (across ALL source inputs), or multi-TU `-c` without `-o` to preserve exact header
@@ -1984,14 +1945,15 @@ def run_build_driver(
         )
         if safe_to_patch:
             for arg_idx, src_path in c_indices:
+                source_name = compiler_cmd[arg_idx]
                 src_text = src_path.read_text(encoding="utf-8")
-                pp_text = _preprocessed_source_text(src_path, include_dirs, pp_flags, tc)
+                pp_text = _preprocessed_source_text(src_path, include_dirs, pp_flags, tc, source_name=source_name)
                 if pp_text is not None:
                     h_pp = hashlib.sha256(pp_text.encode("utf-8"))
                     h_pp.update(b"\0flags\0" + "\0".join(pp_flags).encode("utf-8"))
                     pp_sha = h_pp.hexdigest()
                 else:
-                    pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tc)
+                    pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tc, source_name=source_name)
                 if explicit_targets:
                     targets = []
                     for fn_t, us_t in explicit_targets:
@@ -2043,7 +2005,7 @@ def run_build_driver(
                         count=1,
                     )
                     src_shadow = fn_tmp / f"shadow_{src_path.name}"
-                    escaped_orig_s = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
+                    escaped_orig_s = source_name.replace("\\", "\\\\").replace('"', '\\"')
                     src_shadow.write_text(
                         f'#define main _popt_shadowed_main\n#line 1 "{escaped_orig_s}"\n' + shadow_src + "\n#undef main\n",
                         encoding="utf-8",
@@ -2093,7 +2055,7 @@ def run_build_driver(
                             except Exception:
                                 proof_ok = False
                         if proof_ok:
-                            if require_perf and not cached.get("perf_verified"):
+                            if require_perf and not (cached.get("perf_verified") and cached.get("perf_policy") == perf_policy):
                                 cached_hit_set = (
                                     set(int(b) for b in cached["hit_set"])
                                     if isinstance(cached.get("hit_set"), list) and cached["hit_set"]
@@ -2111,6 +2073,7 @@ def run_build_driver(
                                     fn_tmp,
                                     extra_flags=pp_flags,
                                     perf_policy=perf_policy,
+                                    kind=cached["kind"],
                                 )
                                 if not p_ok:
                                     decisions.append(
@@ -2335,6 +2298,7 @@ def run_build_driver(
                             fn_tmp,
                             extra_flags=pp_flags,
                             perf_policy=perf_policy,
+                            kind=kind,
                         )
                         if not perf_ok:
                             decisions.append(
@@ -2358,6 +2322,7 @@ def run_build_driver(
                             "kind": kind,
                             "hit_set": sorted(hit_set),
                             "perf_verified": bool(require_perf),
+                            "perf_policy": perf_policy,
                             "tv_verified": None,
                             "candidate": w_cand.name,
                             "c_code": w_cand.c_code,
@@ -2424,7 +2389,7 @@ def run_build_driver(
                 if modified:
                     patched_src = tmp / f"patched_{arg_idx}_{src_path.name}"
                     # Preserve __FILE__ and relative quote-includes from original source directory
-                    escaped_orig = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
+                    escaped_orig = source_name.replace("\\", "\\\\").replace('"', '\\"')
                     patched_src.write_text(f'#line 1 "{escaped_orig}"\n' + cur_text, encoding="utf-8")
                     orig_tu_sha = hashlib.sha256(src_path.read_bytes()).hexdigest()
                     patched_tu_sha = hashlib.sha256(patched_src.read_bytes()).hexdigest()
@@ -2441,6 +2406,7 @@ def run_build_driver(
                         tc,
                         orig_dir=src_path.parent,
                         source_paths=tv_src_set,
+                        source_name=source_name,
                         include_orig_iquote=False,
                     )
                     orig_pp_sha = _tv_preprocessed_sha256(
@@ -2449,6 +2415,7 @@ def run_build_driver(
                         tc,
                         orig_dir=src_path.parent,
                         source_paths=tv_src_set,
+                        source_name=source_name,
                         include_orig_iquote=True,
                     )
                     orig_pp_trace_no_iq = _tv_preprocessed_sha256(
@@ -2457,6 +2424,7 @@ def run_build_driver(
                         tc,
                         orig_dir=src_path.parent,
                         source_paths=tv_src_set,
+                        source_name=source_name,
                         include_orig_iquote=False,
                         include_line_markers=True,
                     )
@@ -2466,6 +2434,7 @@ def run_build_driver(
                         tc,
                         orig_dir=src_path.parent,
                         source_paths=tv_src_set,
+                        source_name=source_name,
                         include_orig_iquote=True,
                         include_line_markers=True,
                     )
@@ -2501,10 +2470,13 @@ def run_build_driver(
                             driver_mismatch = True
                         else:
                             ir_flags_cmp = extract_ir_build_flags(norm_c_cmd, tv_src_set)
-                            real_hashes = _driver_preprocess_hashes(eff_driver, src_path, ir_flags_cmp, tc.sdk_path)
-                            tc_hashes = _driver_preprocess_hashes(tc.clang, src_path, ir_flags_cmp, tc.sdk_path)
-                            if real_hashes is None or tc_hashes is None or real_hashes != tc_hashes:
-                                driver_mismatch = True
+                            for path, flags in ((source_name, ir_flags_cmp),
+                                                (patched_src, [f"-iquote{src_path.parent}", *ir_flags_cmp])):
+                                real_hashes = _driver_preprocess_hashes(eff_driver, path, flags, tc.sdk_path)
+                                tc_hashes = _driver_preprocess_hashes(tc.clang, path, flags, tc.sdk_path)
+                                if real_hashes is None or real_hashes != tc_hashes:
+                                    driver_mismatch = True
+                                    break
                     if driver_mismatch:
                         tv_reason = "driver_preprocess_mismatch_with_tv_clang"
                         tv_reports.append(
@@ -2667,6 +2639,7 @@ def run_build_driver(
                             else:
                                 tv_rep = validate_tu_patch(
                                     orig_src=src_path,
+                                    source_name=source_name,
                                     patched_src=patched_src,
                                     fn_names=tv_targets,
                                     compiler_cmd=norm_c_cmd,
@@ -2702,6 +2675,8 @@ def run_build_driver(
                             probe_obj=tmp / f"precheck_{arg_idx}.o",
                         )
                         if pre_ok:
+                            if driver_differs_from_tc:
+                                overlay_checks[arg_idx] = (eff_driver, ir_flags_cmp)
                             overlays[arg_idx] = {
                                 "type": "file", "name": os.path.abspath(compiler_cmd[arg_idx]),
                                 "external-contents": str(patched_src),
@@ -2751,37 +2726,47 @@ def run_build_driver(
                         ]
 
             if extra_iquotes:
+                overlay = tmp / "sources.yaml"
+                overlay.write_text(json.dumps({
+                    "version": 0, "use-external-names": False, "roots": list(overlays.values()),
+                }), encoding="utf-8")
+                overlay_flags = ["-ivfsoverlay", str(overlay), *extra_iquotes]
                 patched_indices = set(overlays)
                 all_sources, shared_pp_flags = _collect_sibling_sources_and_flags(compiler_cmd, driver_idx)
                 unmodified_siblings = [(s_i, s_p, s_l) for s_i, s_p, s_l in all_sources if s_i not in patched_indices]
-                sibling_conflict: Path | None = None
-                if unmodified_siblings:
-                    drv_tok = compiler_cmd[driver_idx] if driver_idx < len(compiler_cmd) else ""
-                    sib_driver = driver_path if driver_path is not None else _resolve_driver_path(drv_tok)
-                    for _, s_path, s_lang in unmodified_siblings:
-                        if sib_driver is None:
-                            sibling_conflict = s_path
+                conflict = None
+                mode = "iquote_sibling_check"
+                reason = "iquote_changed_sibling_tu_resolution"
+                for idx, s_path, s_lang in unmodified_siblings:
+                    if driver_path is None:
+                        conflict = s_path
+                        break
+                    args = (driver_path, compiler_cmd[idx], s_lang, shared_pp_flags)
+                    before = _sibling_tu_preprocess_hash(*args, [], tc.sdk_path)
+                    after = _sibling_tu_preprocess_hash(*args, overlay_flags, tc.sdk_path)
+                    if before is None or before != after:
+                        conflict = s_path
+                        if before is not None and before == _sibling_tu_preprocess_hash(*args, extra_iquotes, tc.sdk_path):
+                            mode = "overlay_sibling_check"
+                            reason = "overlay_changed_sibling_tu_resolution"
+                        break
+                if conflict is None:
+                    for idx, (driver, ir_flags) in overlay_checks.items():
+                        flags = [*overlay_flags, *ir_flags]
+                        real = _driver_preprocess_hashes(driver, compiler_cmd[idx], flags, tc.sdk_path)
+                        if real is None or real != _driver_preprocess_hashes(tc.clang, compiler_cmd[idx], flags, tc.sdk_path):
+                            conflict = Path(compiler_cmd[idx])
+                            mode = "driver_preprocess_check"
+                            reason = "driver_preprocess_mismatch_with_tv_clang"
                             break
-                        h_without = _sibling_tu_preprocess_hash(
-                            sib_driver, s_path, s_lang, shared_pp_flags, [], tc.sdk_path
-                        )
-                        h_with = _sibling_tu_preprocess_hash(
-                            sib_driver, s_path, s_lang, shared_pp_flags, extra_iquotes, tc.sdk_path
-                        )
-                        if h_without is None or h_with is None or h_without != h_with:
-                            sibling_conflict = s_path
-                            break
-                if sibling_conflict is not None:
-                    sib_reason = "iquote_changed_sibling_tu_resolution"
-                    tv_reports.append(
-                        {
-                            "schema": "popt-tv-report-v1",
-                            "verified": False,
-                            "mode": "iquote_sibling_check",
-                            "error": sib_reason,
-                            "sibling_path": str(sibling_conflict),
-                        }
-                    )
+                if conflict is not None:
+                    tv_reports.append({
+                        "schema": "popt-tv-report-v1",
+                        "verified": False,
+                        "mode": mode,
+                        "error": reason,
+                        "source_path" if mode == "driver_preprocess_check" else "sibling_path": str(conflict),
+                    })
                     decisions = [
                         BuildDecision(
                             fn_name=d.fn_name,
@@ -2792,7 +2777,7 @@ def run_build_driver(
                             bytes_delta=d.bytes_delta,
                             bundle_dir=d.bundle_dir,
                             source_path=d.source_path,
-                            reason=sib_reason,
+                            reason=reason,
                         )
                         if d.status in ("cache_hit_applied", "synthesized_applied")
                         else d
@@ -2800,11 +2785,7 @@ def run_build_driver(
                     ]
                 else:
                     ins_pos = driver_idx + 1
-                    overlay = tmp / "sources.yaml"
-                    overlay.write_text(json.dumps({
-                        "version": 0, "use-external-names": False, "roots": list(overlays.values()),
-                    }), encoding="utf-8")
-                    patched_cmd[ins_pos:ins_pos] = ["-ivfsoverlay", str(overlay), *extra_iquotes]
+                    patched_cmd[ins_pos:ins_pos] = overlay_flags
 
         if explicit_targets and not passthrough_only and safe_to_patch:
             for fn_t, us_t in explicit_targets:

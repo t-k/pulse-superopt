@@ -1,6 +1,8 @@
 """Unified assurance-level schema (SF-3) shared across all pulse-superopt commands.
 
-Standardizes machine-readable proof/verification guarantees into four explicit tiers:
+Standardizes machine-readable proof/verification guarantees into explicit levels:
+- `ir_identical`        : Self-contained LLVM IR identity.
+- `mixed`               : IR identity and checked certificates for distinct functions.
 - `sampled`             : Finite concrete input testing only.
 - `solver_checked`      : SMT/SAT solver verdict (e.g., Z3 QF_BV miter) without an independent proof checker.
 - `certificate_checked` : Independent F*-extracted proof checker (LRAT) verified the fixed-width/bounded scope.
@@ -19,6 +21,8 @@ EXIT_BLOCK_ONLY = 3
 EXIT_ERROR = 4
 
 ASSURANCE_LEVELS = frozenset({
+    "ir_identical",
+    "mixed",
     "sampled",
     "solver_checked",
     "certificate_checked",

@@ -1799,10 +1799,77 @@ def test_batch_a(tc, tmp: Path) -> None:
             cache.chmod(0o755)
 
 
+def test_r1_tv(tc, tmp: Path) -> None:
+    from pulse_opt.tv_validate import validate_tu_patch, _emit_tu_ir
+    src, alt = tmp / "direct.c", tmp / "changed.c"
+    cmd = [str(tc.clang), "-O3", "-c", str(src)]
+    src.write_text("typedef unsigned char uint8_t;\nint f(const uint8_t *p) {\n#define MODE 1\nreturn 0; }\n"
+                   "#ifndef MODE\n#define MODE 0\n#endif\nint g(void) {return MODE;}\n")
+    alt.write_text(src.read_text().replace("#define MODE 1", ""))
+    try:
+        _replace_c_function_body(src.read_text(), "f", "int pulse_opt_cand(const uint8_t *p) {return 0;}")
+    except ValueError as exc:
+        assert str(exc) == "function body contains preprocessor directives"
+    else:
+        raise AssertionError("removed macro")
+    assert not _emit_tu_ir(src, tmp, ["-O3"], tc, tmp / "stub.ll", stub_fns=["f"])[0]
+    assert not validate_tu_patch(src, alt, ["f"], cmd, tc)["verified"]
+    src.write_text("int f(int x) {return x;}\n")
+    for prefix in ("static ", '__attribute__((visibility("hidden"))) ', ""):
+        alt.write_text(prefix + src.read_text())
+        rep = validate_tu_patch(src, alt, ["f"], cmd, tc)
+        if prefix:
+            assert not rep["verified"] and "target_abi:f" in rep["unexpected_symbol_diffs"], rep
+        else:
+            assert rep["verified"] and rep["assurance"]["level"] == "ir_identical", rep
+
+
+def test_r1_build(tc, tmp: Path) -> None:
+    from pulse_opt.build_driver import _quick_perf_gate
+    with patch("pulse_opt.build_driver.render_driver_c", return_value="") as render, patch("pulse_opt.build_driver._run_bounded"):
+        _quick_perf_gate(tmp / "a.c", "f", "none", "", {128}, 16, [], tc, tmp, kind="first_pos")
+        assert render.call_args.kwargs["kind"] == "first_pos"
+
+    root = tmp / "relative"
+    (root / "src").mkdir(parents=True)
+    source = PURE_ASCII_C.replace("0x80U", "LIMIT").replace("return 0;", "return __FILE__[0] == '/';")
+    (root / "src/a.c").write_text("#ifndef LIMIT\n#define LIMIT 0x80U\n#endif\n" + source)
+    (root / "src/other.c").write_text('#define LIMIT 1U\n#define scan_ascii16 other_scan\n#undef main\n#define main other_main\n#include "a.c"\n')
+    wrapper = root / "clang-header"
+    wrapper.write_text('#!/bin/sh\ncase " $* " in *" -ivfsoverlay "*) set -- -include stdlib.h "$@";; esac\n'
+                       f'exec "{tc.clang}" "$@"\n')
+    wrapper.chmod(0o755)
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    def build(driver, *extra, **kwargs):
+        rc, rep = run_build_driver([str(driver), *sdk, "-O3", "-fno-strict-aliasing", "src/a.c", *extra, "-o", "app"],
+                                   tc, budget_sec=25, evidence="user-asserted", target_specs=["scan_ascii16"],
+                                   cache_dir=root / "cache", passthrough_io=False, **kwargs)
+        assert rc == 0 and subprocess.check_output(["./app"]).strip() == b"0 1", rep
+        return rep["decisions"][0]
+
+    cwd = Path.cwd()
+    try:
+        os.chdir(root)
+        with patch("pulse_opt.build_driver._quick_perf_gate", return_value=(True, "")) as gate:
+            first = build(tc.clang, require_perf=True)
+            assert first["status"] == "synthesized_applied" and gate.call_args.kwargs["kind"] == "any_true", first
+            gate.return_value = (False, "stricter")
+            assert build(tc.clang, require_perf=True, perf_policy="win")["status"] == "perf_rejected"
+            assert gate.call_count == 2
+        sibling = build(tc.clang, "src/other.c")
+        assert sibling["status"] == "tv_rejected" and "sibling" in sibling["reason"], sibling
+        driver = build(wrapper)
+        assert driver["reason"] == "driver_preprocess_mismatch_with_tv_clang", driver
+    finally:
+        os.chdir(cwd)
+
+
 def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
         tmp = Path(tmp_str)
+        test_r1_tv(tc, tmp)
+        test_r1_build(tc, tmp)
         test_batch_a(tc, tmp)
         test_unit_lang_and_cache(tmp)
         test_p0_cpp_diff_c(tc, tmp)
