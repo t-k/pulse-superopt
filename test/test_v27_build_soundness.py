@@ -1967,6 +1967,17 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     header.write_text("#line 128\nint g(void) { return __builtin_LINE(); }\n")
     assert build() == "synthesized_applied"
     assert build(cached_only=True) == "cache_hit_applied"
+    from pulse_opt import build_driver
+    precheck = build_driver._precompile_check_tu
+
+    def change_header(**kwargs):
+        result = precheck(**kwargs)
+        header.write_text(header.read_text().replace("128", "64"))
+        return result
+
+    with patch.object(build_driver, "_precompile_check_tu", side_effect=change_header):
+        assert build(cached_only=True) == "tv_rejected"
+    header.write_text(header.read_text().replace("64", "128"))
     norm = normalize_single_c_compiler_cmd(cmd, {src})
     before = _tv_preprocessed_sha256(src, norm, tc)
     header.write_text(header.read_text().replace("128", "64"))
@@ -1989,10 +2000,35 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     assert build() == "tv_rejected"
 
 
+def test_r4_tv(tc, tmp: Path) -> None:
+    from pulse_opt.tv_validate import validate_tu_patch
+    src, alt = tmp / "column.c", tmp / "other.c"
+    src.write_text("int f(int x){return x;} /* gap */ int g(void){return __builtin_COLUMN();}\n")
+    alt.write_text(src.read_text().replace("return x", "return    x"))
+    assert not validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3"], tc)["verified"]
+    src.write_text("int f(int x){return x;}\n#define return return 0;\n")
+    report = validate_tu_patch(src, src, ["f"], [str(tc.clang)], tc)
+    assert not report["verified"] and "keyword/type macro" in report["error"], report
+
+    shared = tmp / "shared"
+    shared.mkdir()
+    (shared / "inner.h").write_text('#include "config.h"\n')
+    (tmp / "config.h").write_text("#error wrong quote path\n")
+    inc = tmp / "inc-r4"
+    inc.mkdir()
+    (inc / "config.h").write_text("#ifdef __OBJC__\n#error wrong language\n#endif\n")
+    src = tmp / "forced.m"
+    src.write_text('#include "shared/inner.h"\nint f(int x){return x;}\n')
+    for lang in (["-xc"], ["-x", "c"]):
+        report = validate_tu_patch(src, src, ["f"], [str(tc.clang), *lang, "-I", str(inc), "-O3"], tc)
+        assert report["verified"] and "-x" in report["ir_flags"], report
+
+
 def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
         tmp = Path(tmp_str)
+        test_r4_tv(tc, tmp)
         test_r3_line_and_language(tc, tmp)
         test_r3_cache_and_self_include(tc, tmp)
         test_r2_tv_boundaries(tc, tmp)

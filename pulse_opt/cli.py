@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1117,6 +1118,26 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
     return 0
 
 
+def _copy_span_file(source: Path, dest: Path) -> None:
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as reader:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"irregular span file: {source}")
+        with dest.open("xb") as writer:
+            shutil.copyfileobj(reader, writer)
+
+
+def _snapshot_span(source: Path, dest: Path) -> None:
+    if source.is_symlink():
+        raise ValueError(f"symlink span bundle: {source}")
+    dest.mkdir()
+    for entry in source.iterdir():
+        if entry.name in {"manifest.json", "a.ll", "b.ll", "cert.fst"} or (
+            entry.name.startswith("obl") and entry.name.endswith(".lrat")
+        ):
+            _copy_span_file(entry, dest / entry.name)
+
+
 def cmd_replay_span(args: argparse.Namespace) -> int:
     pe_root = resolve_pulse_equiv_root()
     tool = pe_root / "tools" / "pequiv-bundle.py"
@@ -1125,24 +1146,31 @@ def cmd_replay_span(args: argparse.Namespace) -> int:
         return 4
     env_ns = dict(os.environ)
     env_ns["PATH"] = "/usr/bin:/bin"
-    span = Path(args.bundle)
+    source = Path(args.bundle).absolute()
     try:
-        bundles = [span]
-        bridge = find_span_bridge(span)
-        if bridge:
-            lhs, binding = bridge
-            verify_span_bridge_binding(lhs, span, binding)
-            bundles.insert(0, lhs)
-        else:
-            print("Scope: standalone span bundle only. Link to the original one-loop function not verified.", flush=True)
-        for bundle in bundles:
-            res = subprocess.run(
-                [sys.executable, str(tool), "--root", str(pe_root), "replay-span", "--bundle", str(bundle)],
-                env=env_ns,
-                check=False,
-            )
-            if res.returncode:
-                return res.returncode
+        with tempfile.TemporaryDirectory(prefix="popt-span-") as td:
+            span = Path(td) / source.name
+            _snapshot_span(source, span)
+            result = source.parent / "result.json"
+            if result.exists() or result.is_symlink():
+                _copy_span_file(result, span.parent / "result.json")
+            bundles = [span]
+            bridge = find_span_bridge(span)
+            if bridge:
+                lhs, binding = bridge
+                _snapshot_span(source.parent / lhs.name, lhs)
+                verify_span_bridge_binding(lhs, span, binding)
+                bundles.insert(0, lhs)
+            else:
+                print("Scope: standalone span bundle only. Link to the original one-loop function not verified.", flush=True)
+            for bundle in bundles:
+                res = subprocess.run(
+                    [sys.executable, str(tool), "--root", str(pe_root), "replay-span", "--bundle", str(bundle)],
+                    env=env_ns,
+                    check=False,
+                )
+                if res.returncode:
+                    return res.returncode
     except (OSError, ValueError, TypeError) as exc:
         print(f"error: span replay failed: {exc}", file=sys.stderr)
         return 4

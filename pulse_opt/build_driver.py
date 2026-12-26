@@ -1498,11 +1498,27 @@ def _replay_and_bind_bundle(
     rhs_ll_path: Path,
     expected_fp_mode: str,
     tc: Toolchain,
+    *,
+    width_bytes: int,
+    fn_a: str = "pulse_opt_target",
+    fn_b: str = "pulse_opt_target",
     timeout: int = 15,
 ) -> bool:
-    """Replay bundle solver-free AND cryptographically bind (lhs.ll, rhs.ll, footprint) to bundle."""
-    if not bundle_dir.is_dir() or bundle_dir.is_symlink():
+    """Bind and replay the same private copy even if the cache is replaced."""
+    from .llvm_manifest import snapshot_pair
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="popt-pair-") as td:
+            snap = Path(td)
+            snapshot_pair(bundle_dir, snap)
+            return _replay_bound_snapshot(snap, lhs_ll_path, rhs_ll_path, expected_fp_mode, tc,
+                                          width_bytes, fn_a, fn_b, timeout)
+    except (OSError, ValueError):
         return False
+
+
+def _replay_bound_snapshot(bundle_dir, lhs_ll_path, rhs_ll_path, expected_fp_mode, tc,
+                           width_bytes, fn_a, fn_b, timeout) -> bool:
     manifest_p = bundle_dir / "manifest.json"
     a_ll_p = bundle_dir / "a.ll"
     b_ll_p = bundle_dir / "b.ll"
@@ -1520,7 +1536,10 @@ def _replay_and_bind_bundle(
     # 2. Verify manifest footprint mode matches requested evidence mode
     try:
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
-        if manifest.get("footprint") != expected_fp_mode:
+        if (not isinstance(manifest, dict) or manifest.get("schema") != "pequiv-bundle-v1"
+                or manifest.get("fn_a") != fn_a or manifest.get("fn_b") != fn_b
+                or type(manifest.get("bytes")) is not int or manifest["bytes"] != width_bytes
+                or manifest.get("footprint") != expected_fp_mode):
             return False
     except Exception:
         return False
@@ -1592,7 +1611,8 @@ def _prove_and_stage_candidate(
         if (
             lhs_art.ll_path is not None
             and rhs_art.ll_path is not None
-            and _replay_and_bind_bundle(staged_bundle, Path(lhs_art.ll_path), Path(rhs_art.ll_path), fp_mode, tc)
+            and _replay_and_bind_bundle(staged_bundle, Path(lhs_art.ll_path), Path(rhs_art.ll_path), fp_mode, tc,
+                                        width_bytes=width_bytes, fn_a=lhs_art.wrapper_symbol, fn_b=rhs_art.wrapper_symbol)
         ):
             return True, "Equal (checked+replayed)"
         return False, "replay failed"
@@ -1940,6 +1960,7 @@ def run_build_driver(
         nonlocal decisions
         tc_fp = _toolchain_fingerprint(tc)
         overlays: dict[int, dict[str, str]] = {}
+        approved_pp: dict[int, tuple[Path, Path, list[str], str, str]] = {}
         overlay_checks: dict[int, tuple[Path, list[str]]] = {}
         extra_iquotes: list[str] = []
         # Refuse response files, unsafe wrappers, non-Clang drivers, multi-directory patching
@@ -2060,6 +2081,7 @@ def run_build_driver(
                                         Path(rhs_art.ll_path),
                                         fp_mode,
                                         tc,
+                                        width_bytes=width_bytes,
                                     )
                                 )
                             except Exception:
@@ -2407,6 +2429,7 @@ def run_build_driver(
                     flags_hash = _tv_compiler_flags_hash(norm_c_cmd, src_path, patched_src, driver_path=driver_path)
                     tv_targets = list(dict.fromkeys(patched_body_fns + patched_caller_fns))
                     norm_tv_targets = sorted(set(tv_targets))
+                    patched_pp_sha = None
                     tv_ok = True
                     tv_reason = ""
                     tv_src_set = {src_path.resolve(), patched_src.resolve()}
@@ -2666,6 +2689,9 @@ def run_build_driver(
                             if driver_differs_from_tc:
                                 assert eff_driver is not None
                                 overlay_checks[arg_idx] = (eff_driver, ir_flags_cmp)
+                            if validate_tu:
+                                assert orig_pp_sha and patched_pp_sha
+                                approved_pp[arg_idx] = (src_path, patched_src, norm_c_cmd, orig_pp_sha, patched_pp_sha)
                             overlays[arg_idx] = {
                                 "type": "file", "name": os.path.abspath(compiler_cmd[arg_idx]),
                                 "external-contents": str(patched_src),
@@ -2763,13 +2789,28 @@ def run_build_driver(
                             mode = "driver_preprocess_check"
                             reason = "driver_preprocess_mismatch_with_tv_clang"
                             break
+                if conflict is None:
+                    for idx, (src, patched, cmd, original_hash, patched_hash) in approved_pp.items():
+                        sources = {src, patched}
+                        original = _tv_preprocessed_sha256(
+                            src, cmd, tc, source_paths=sources, source_name=compiler_cmd[idx], include_orig_iquote=False,
+                        )
+                        final = _tv_preprocessed_sha256(
+                            patched, cmd, tc, source_paths=sources, source_name=compiler_cmd[idx],
+                            include_orig_iquote=False, overlay=overlay_flags,
+                        )
+                        if original != original_hash or final != patched_hash:
+                            conflict = src
+                            mode = "final_preprocess_check"
+                            reason = "preprocessing_changed_after_tv"
+                            break
                 if conflict is not None:
                     tv_reports.append({
                         "schema": "popt-tv-report-v1",
                         "verified": False,
                         "mode": mode,
                         "error": reason,
-                        "source_path" if mode == "driver_preprocess_check" else "sibling_path": str(conflict),
+                        "source_path" if mode in ("driver_preprocess_check", "final_preprocess_check") else "sibling_path": str(conflict),
                     })
                     decisions = [
                         BuildDecision(

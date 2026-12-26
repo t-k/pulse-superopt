@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
-from .ir_pipeline import validate_c_identifier
+from .ir_pipeline import validate_c_identifier, wrapper_macro_guard
 from .toolchain import Toolchain
 
 TV_REPORT_SCHEMA = "popt-tv-report-v1"
@@ -306,6 +306,11 @@ def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
                 or not data.startswith(node["name"].encode(), name)
                 or not re.fullmatch(r"[\w\s*]+", ret)):
             raise ValueError("unsupported stub source range")
+        # A shorter declaration would move column-sensitive expressions on this line.
+        newline = data.find(b"\n", end)
+        tail = data[end:newline if newline >= 0 else len(data)]
+        if not re.fullmatch(rb"(?:[ \t\r\v\f]|/\*(?:[^*]|\*(?!/))*\*/)*(?://.*)?", tail):
+            raise ValueError("tokens after function on the same line")
         body = next(c for c in node["inner"] if c["kind"] == "CompoundStmt")
         brace = body["range"]["begin"]["offset"]
         if not name < brace < end or data[brace:brace+1] != b"{":
@@ -351,8 +356,7 @@ def _emit_tu_ir(
     cmd = [str(tc.clang)]
     if tc.sdk_path and "-isysroot" not in ir_flags:
         cmd.extend(["-isysroot", tc.sdk_path])
-    # Preserve original quote-include directory and exact user flags (never silently alter aliasing semantics)
-    cmd.append(f"-iquote{orig_dir}")
+    # The overlay preserves the source path and Clang’s quote search order.
     cmd.extend(ir_flags)
     source_name = source_name or str(src_path)
     wrappers: list[str] = []
@@ -385,7 +389,8 @@ def _emit_tu_ir(
                 keyword = "" if ret == "void" else "return "
                 # Clang checks the reconstructed definition against the actual function type.
                 wrappers.append(
-                    f"#ifdef {fn}\n#error ambiguous TV target macro\n#endif\n"
+                    wrapper_macro_guard(*re.findall(r"[A-Za-z_]\w*", f"{ret} {decl}"), f"__popt_tv_entry_{fn}")
+                    + f"#ifdef {fn}\n#error ambiguous TV target macro\n#endif\n"
                     f"__typeof__({fn}) __popt_tv_entry_{fn};\n"
                     f"__attribute__((noinline, used)) {ret} __popt_tv_entry_{fn}({decl}) "
                     f"{{ {keyword}{fn}({', '.join(names)}); }}\n"
@@ -414,7 +419,7 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
     cmd = [str(tc.clang)]
     if tc.sdk_path and "-isysroot" not in flags:
         cmd.extend(["-isysroot", tc.sdk_path])
-    cmd.extend([f"-iquote{orig_dir}", *flags])
+    cmd.extend(flags)
     pp = tmp_src.with_suffix(".i")
     try:
         overlay = _source_overlay(tmp_src.with_suffix(".pp.yaml"), source_name, src)
@@ -492,10 +497,12 @@ def validate_tu_patch(
         _check_no_symlinks_in_path(out_dir)
 
     # Mixed-language builds select the C invocation before entering standalone TV.
+    force_c = False
     i = _compiler_driver_index(compiler_cmd) + 1
     while i < len(compiler_cmd):
         tok = compiler_cmd[i]
         if tok.startswith("-x"):
+            force_c = True
             lang = tok[2:]
             if tok == "-x" and i + 1 < len(compiler_cmd):
                 lang = compiler_cmd[i + 1]
@@ -507,6 +514,8 @@ def validate_tu_patch(
 
     norm_cmd = normalize_single_c_compiler_cmd(compiler_cmd, {orig_src, patched_src})
     ir_flags = extract_ir_build_flags(norm_cmd, {orig_src, patched_src})
+    if force_c:
+        ir_flags.extend(["-x", "c"])
     flags_sha = hashlib.sha256("\0".join(ir_flags).encode("utf-8")).hexdigest()
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
 

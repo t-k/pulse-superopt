@@ -88,8 +88,20 @@ def validate_c_identifier(name: str, label: str) -> str:
     return name
 
 
+def wrapper_macro_guard(*extra: str) -> str:
+    tokens = (
+        "return void uint32_t uint64_t uint8_t size_t const static inline if for sizeof "
+        "int unsigned signed char short long float double _Bool _Static_assert __typeof__ "
+        "__attribute__ noinline used __builtin_classify_type __builtin_types_compatible_p"
+    ).split()
+    return "".join(
+        f'#ifdef {token}\n#error "pulse-opt: keyword/type macro interferes with wrapper"\n#endif\n'
+        for token in dict.fromkeys([*tokens, *extra])
+    )
+
+
 def target_call_guard(fn_name: str, *, check_return: bool) -> str:
-    guard = (
+    guard = wrapper_macro_guard() + (
         f"#ifdef {fn_name}\n"
         '#error "pulse-opt: target function name is defined as a macro"\n'
         "#endif\n"

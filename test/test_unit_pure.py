@@ -683,7 +683,73 @@ def test_action_scripts() -> None:
         assert proc.returncode != 0 and "Replaying" not in proc.stdout
 
 
+def test_r4_bundle_binding() -> None:
+    import json
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from pulse_opt import build_driver as driver, cli
+    from pulse_opt.ir_pipeline import target_call_guard
+
+    guard = target_call_guard("scan", check_return=True)
+    for token in "return void uint32_t uint64_t uint8_t size_t const static inline if for sizeof".split():
+        assert f"#ifdef {token}\n" in guard
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        bundle = root / "span"
+        bundle.mkdir()
+        a, b = bundle / "a.ll", bundle / "b.ll"
+        a.write_text("original")
+        b.write_text("candidate")
+        manifest = dict(schema="pequiv-bundle-v1", fn_a="pulse_opt_target", fn_b="pulse_opt_target",
+                        bytes=16, footprint="exact")
+        meta = bundle / "manifest.json"
+        from argparse import Namespace
+        from pulse_opt.toolchain import Toolchain
+        tc = Toolchain(root, root, root, "", "", None, root)
+
+        def replay(cmd, **kwargs):
+            a.write_text("changed")
+            assert (Path(cmd[-1]) / "a.ll").read_text() == "original"
+            return SimpleNamespace(returncode=0, timed_out=False, stdout="verdict: Equal (replayed)")
+
+        with patch.object(driver, "_run_bounded", side_effect=replay) as run:
+            for key, value in (("schema", "bad"), ("fn_a", "other"), ("fn_b", "other"), ("bytes", 32), ("bytes", 16.0)):
+                meta.write_text(json.dumps({**manifest, key: value}))
+                assert not driver._replay_and_bind_bundle(bundle, a, b, "exact", tc, width_bytes=16)
+            run.assert_not_called()
+            meta.write_text(json.dumps(manifest))
+            assert driver._replay_and_bind_bundle(bundle, a, b, "exact", tc, width_bytes=16)
+
+        (root / "tools").mkdir()
+        (root / "tools/pequiv-bundle.py").touch()
+        lhs = root / "bridge"
+        lhs.mkdir()
+        (lhs / "a.ll").write_text("bridge")
+        (root / "result.json").write_text(json.dumps(dict(schema="popt-span-result-v1", verified_candidates=[
+            dict(bundle_dir="span", lhs_bridge_bundle_dir="bridge", proof_mode="two_step_span_bridge", bridge_binding={})])))
+        checked = []
+
+        def bind(left, right, binding):
+            checked.extend([left, right])
+            assert (right.parent / "result.json").is_file()
+            (lhs / "a.ll").write_text("replaced")
+            a.write_text("replaced")
+
+        def replay_span(cmd, **kwargs):
+            snap = Path(cmd[-1])
+            assert snap == checked.pop(0)
+            assert (snap / "a.ll").read_text() != "replaced"
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(cli, "resolve_pulse_equiv_root", return_value=root), patch.object(
+                cli, "verify_span_bridge_binding", side_effect=bind), patch.object(cli.subprocess, "run", side_effect=replay_span) as calls:
+            assert cli.cmd_replay_span(Namespace(bundle=bundle)) == 0
+            assert calls.call_count == 2 and not checked
+
+
 def main() -> int:
+    test_r4_bundle_binding()
     test_cli_verdicts()
     test_adapter_deadline()
     test_action_scripts()
