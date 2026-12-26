@@ -33,7 +33,7 @@ class DotVerifyTest(unittest.TestCase):
             for n in (-1, 0):
                 with self.assertRaises(ValueError):
                     verify_sdot_llvm_ir(ir, "dot", n)
-                self.assertEqual(cli_main(["verify-dot-sdot", "--ir", str(path), "--fn", "dot", "--elems", str(n)]), 3)
+                self.assertEqual(cli_main(["verify-dot-sdot", "--ir", str(path), "--fn", "dot", "--elems", str(n)]), 4)
 
     def test_i16_product_provenance(self) -> None:
         ir = """define i32 @dot(ptr %a, ptr %b) {
@@ -48,6 +48,10 @@ class DotVerifyTest(unittest.TestCase):
         self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 1).status, "VERIFIED_RING")
         alias = ir.replace("  %x =", "  %a. = getelementptr i8, ptr %b, i64 0\n  %x =").replace("ptr %a\n", "ptr %a.\n")
         self.assertEqual(verify_sdot_llvm_ir(alias, "dot", 1).status, "REFUTED_RING")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "alias.ll"
+            path.write_text(alias)
+            self.assertEqual(cli_main(["verify-dot-sdot", "--ir", str(path), "--fn", "dot", "--elems", "1"]), 2)
         for op in ("mul nuw i16", "mul nuw nsw i16"):
             self.assertEqual(verify_sdot_llvm_ir(ir.replace("mul nsw i16", op), "dot", 1).status, "UNSUPPORTED_IR")
         for flag in ("nsw", "nuw"):

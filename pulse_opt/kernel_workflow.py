@@ -1086,6 +1086,9 @@ def _build_pal_caller_snippet(out_fn_name: str, kind: str, width_bytes: int) -> 
     )
 
 
+SCALAR_LHS_FLAGS = ("-fno-vectorize", "-fno-slp-vectorize")
+
+
 def _emit_undef_free_lhs_ll(
     source_path: Path,
     fn_name: str,
@@ -1093,6 +1096,7 @@ def _emit_undef_free_lhs_ll(
     out_dir: Path,
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
+    wrapper_sym: str = "pulse_opt_target",
 ) -> Path | None:
     """Emit an `undef`-free LHS LLVM IR preserving exact `-O3` preprocessing & target flags.
 
@@ -1109,8 +1113,8 @@ def _emit_undef_free_lhs_ll(
             return None
         opt_bin = Path(found)
     out_dir.mkdir(parents=True, exist_ok=True)
-    wrapper_c = out_dir / "pulse_opt_target.c"
-    wrapper_c.write_text(_generate_wrapper_c(fn_name, use_site, sig="ptr16", wrapper_sym="pulse_opt_target"), encoding="utf-8")
+    wrapper_c = out_dir / f"{wrapper_sym}.c"
+    wrapper_c.write_text(_generate_wrapper_c(fn_name, use_site, sig="ptr16", wrapper_sym=wrapper_sym), encoding="utf-8")
     pp_path = out_dir / "lhs_pp.i"
     ll0 = out_dir / "lhs_o0.ll"
     ll1 = out_dir / "lhs_clean.ll"

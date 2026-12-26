@@ -101,6 +101,20 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         else:
             raise AssertionError("accepted a redirected proof")
 
+    redirected.write_text(kern_h.read_text().replace(
+        "p[i] >= LIM",
+        "\n#if __INCLUDE_LEVEL__\n#define TEST_LINE 100\n#else\n#define TEST_LINE 200\n#endif\n#line TEST_LINE\n"
+        "__builtin_LINE() < 150 && p[i] >= LIM",
+    ))
+    try:
+        emit_llvm_manifest(bundle_dir=bdir_128, source_path=redirected, fn_name="lim_scan",
+                           plugin_path=plugin, out_manifest=td / "line.json", tc=tc,
+                           extra_cflags=cpu_flags, allow_window=True)
+    except ValueError as exc:
+        assert "direct LHS equivalence" in str(exc), exc
+    else:
+        raise AssertionError("accepted #line drift")
+
     # 1a. `window` assumption bundle MUST be rejected without allow_window=True
     try:
         emit_llvm_manifest(

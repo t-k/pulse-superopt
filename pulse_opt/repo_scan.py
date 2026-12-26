@@ -19,7 +19,7 @@ import tempfile
 
 from .build_driver import _mask_c_comments_and_strings, parse_profile
 from .cegis_plug import _run_bounded
-from .toolchain import Toolchain, load_toolchain
+from .toolchain import Toolchain, ToolchainError, load_toolchain
 
 SCAN_SCHEMA = "popt-scan-v2"
 MAX_SCAN_FILE_BYTES = 1024 * 1024  # 1 MiB safety limit for static scanning
@@ -2053,6 +2053,7 @@ def scan_repository(
     lang: str = "auto",
     min_score: int = 35,
     top: int = 25,
+    all_candidates: bool = False,
     include_simd: bool = False,
     use_ast: bool = False,
     verify_compile: bool = False,
@@ -2120,8 +2121,8 @@ def scan_repository(
     if (use_ast or verify_compile) and has_c_files and tc is None:
         try:
             tc = load_toolchain()
-        except Exception as exc:
-            raise RuntimeError(
+        except ToolchainError as exc:
+            raise ToolchainError(
                 f"Clang toolchain unavailable for AST/compile-checked scan (pass --no-ast --no-compile-check to fall back): {exc}"
             ) from exc
 
@@ -2230,6 +2231,7 @@ def scan_repository(
         enriched.sort(key=lambda f: (-f.score, f.path, f.line, f.fn_name))
 
     limit = max(1, top)
+    unchecked = 0
     checked_count = 0
     filtered_uncompilable = 0
     if verify_compile and tc is not None:
@@ -2244,7 +2246,8 @@ def scan_repository(
         ]
         other_cands = [f for f in enriched if f.lang != "c"]
         max_checks = max(limit * 4, 40)
-        batch = c_callable_cands[:max_checks]
+        batch = c_callable_cands if all_candidates else c_callable_cands[:max_checks]
+        unchecked = len(c_callable_cands) - len(batch)
         checked_count = len(batch)
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(
@@ -2304,6 +2307,8 @@ def scan_repository(
         "ast_failed_files": ast_failed_files,
         "ast_failed_details": ast_failed_details,
         "compile_checked": checked_count,
+        "scan_truncated": unchecked > 0,
+        "unchecked_candidates": unchecked,
         "filtered_uncompilable": filtered_uncompilable,
         "filtered_reasons": filtered_reasons,
         "detected_include_dirs": all_detected_includes,

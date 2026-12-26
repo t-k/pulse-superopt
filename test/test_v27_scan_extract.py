@@ -992,6 +992,16 @@ def test_extract_kernel_macro_scope_and_includes() -> None:
 
 
 def main() -> int:
+    from unittest.mock import patch
+    from pulse_opt.toolchain import load_toolchain
+    with tempfile.TemporaryDirectory() as td, patch("pulse_opt.repo_scan._compile_check_c_candidate", return_value=(True, "")):
+        src = Path(td) / "many.c"
+        src.write_text("".join(f"uint32_t scan{i}(const uint8_t *p) {{\n  for (int j=0;j<16;j++) if (p[j]>=128) return 1;\n  return 0;\n}}\n" for i in range(42)))
+        tc = load_toolchain()
+        limited = scan_repository(src, top=1, min_score=0, verify_compile=True, tc=tc)
+        assert limited["scan_truncated"] and limited["unchecked_candidates"] == 2
+        full = scan_repository(src, top=1, min_score=0, verify_compile=True, tc=tc, all_candidates=True)
+        assert not full["scan_truncated"] and full["total_matches"] == 42 and len(full["findings"]) == 1
     test_posix_c_source_strnlen()
     test_typedef_byte_ptr_and_bool_reduction()
     test_cpp_extensions_header_and_extraction_flag()

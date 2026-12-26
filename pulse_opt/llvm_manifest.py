@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 from .ir_pipeline import compile_kernel, validate_c_identifier
-from .toolchain import Toolchain
+from .toolchain import Toolchain, prove_subprocess_env
 
 
 def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
@@ -36,7 +36,8 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
             if pat.match(ln):
                 in_fn = True
                 # Strip trailing `#N` attribute group IDs which vary with module-global numbering
-                fn_lines.append(re.sub(r"\s+#\d+\s*\{$", " {", ln.strip()))
+                header = ln.strip().replace(f"@{fn_sym}(", "@target(", 1)
+                fn_lines.append(re.sub(r"\s+#\d+\s*\{$", " {", header))
         else:
             stripped = ln.strip()
             # Strip module-global metadata IDs (!dbg !N, !tbaa !N) while keeping all opcodes/types/operands
@@ -165,6 +166,32 @@ def emit_llvm_manifest(
                 f"LHS preprocessing drift between proof context ({tc.cpu}) and target build flags for {src_p.name}; "
                 "pass matching -march/-mcpu via --flag and avoid __INCLUDE_LEVEL__-dependent code"
             )
+
+        # Preprocessed tokens omit presumed locations used by __builtin_LINE().
+        direct = tmp / "direct.ll"
+        host = tc.clang_host_flags() + ["-O3", *inc_flags, *(extra_cflags or [])]
+        compiled = subprocess.run(
+            host + ["-S", "-emit-llvm", str(src_p), "-o", str(direct)], capture_output=True, text=True
+        )
+        if compiled.returncode:
+            raise ValueError(f"direct LHS compilation failed: {compiled.stderr.strip()[:240]}")
+        if _extract_fn_ir_sha256(direct, fn_name) != expected_a_sha:
+            bridge = tmp / "direct-proof"
+            tool = [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root)]
+            proof = subprocess.run(
+                tool + ["prove-pair", "--a", str(direct), fn_name, "--b", str(a_ll), fn_a,
+                        "--bytes", str(window_bytes), "--fuel", str(max(256, window_bytes * 8)),
+                        "--footprint", footprint, "--emit-bundle", str(bridge)],
+                capture_output=True, text=True, env=prove_subprocess_env(),
+            )
+            if proof.returncode or "verdict: Equal (checked)" not in proof.stdout:
+                raise ValueError(f"direct LHS equivalence unproved: {(proof.stderr or proof.stdout).strip()[:240]}")
+            replay = subprocess.run(
+                tool + ["replay-pair", "--bundle", str(bridge)],
+                capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"},
+            )
+            if replay.returncode or "verdict: Equal (replayed)" not in replay.stdout:
+                raise ValueError(f"direct LHS replay failed: {(replay.stderr or replay.stdout).strip()[:240]}")
 
         # 3. Capture early-pipeline LHS metadata via dedicated PULSE_OPT_DUMP_LHS_FILE
         dump_json = tmp / "lhs_meta.json"

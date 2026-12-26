@@ -85,6 +85,13 @@ def main() -> int:
         hdr = tmp / "v08_kernels.h"
         hdr.write_text(V08_KERNELS_H, encoding="utf-8")
 
+        bad = tmp / "bad.c"
+        for body, reason in [("uint64_t bad(const uint8_t *p, uint32_t c) { return 1ULL << 40; }", "pulse-opt: expected"), ("#define bad json_in_string_block16", "defined as a macro")]:
+            bad.write_text(f'#include "{hdr.name}"\n{body}\n')
+            result = subprocess.run([sys.executable, str(BIN), "suggest-stateful", str(bad), "--fn", "bad"],
+                                    capture_output=True, text=True)
+            assert result.returncode == 4 and reason in result.stderr, result.stderr
+
         # 1. suggest-span-count (16B block + 32B 2-block additivity F* LRAT -> BLOCK-ONLY rc=3)
         r_sc = subprocess.run(
             [

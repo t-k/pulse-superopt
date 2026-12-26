@@ -58,7 +58,7 @@ from .span_opt import SPAN_BRIDGE_ASSUMPTION, find_span_bridge, verify_span_brid
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
 from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
-from .kernel_workflow import _emit_undef_free_lhs_ll, emit_multibackend_kernel, extract_standalone_kernel
+from .kernel_workflow import SCALAR_LHS_FLAGS, _emit_undef_free_lhs_ll, emit_multibackend_kernel, extract_standalone_kernel
 from .supercoder import run_supercode
 from .ternlog_opt import synthesize_and_prove_narrow_div, synthesize_ternlog
 from .toolchain import (
@@ -560,7 +560,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                         include_dirs=inc_dirs,
                         sig="ptr16",
                         wrapper_sym="pulse_opt_target",
-                        extra_flags=["-fno-vectorize", "-fno-slp-vectorize"],
+                        extra_flags=list(SCALAR_LHS_FLAGS),
                     )
                 lhs_ll_used = lhs_novec.ll_path
                 lhs_ir_mode = "scalar_no_vectorize"
@@ -625,6 +625,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 b_dir, Path(lhs_ll_used), role="a", fn_name=args.fn, source_path=Path(args.source)
             )
 
+            if lhs_ir_mode != "o3":
+                (b_dir / "lhs_ir_mode.json").write_text(json.dumps({"lhs_ir_mode": lhs_ir_mode}) + "\n", encoding="utf-8")
             patch_rel = f"candidate_{rank_idx:02d}_{cand.name}.h"
             (stage_dir / patch_rel).write_text(cand.c_code, encoding="utf-8")
 
@@ -1110,6 +1112,8 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
     else:
         for w in result["verified_candidates"]:
             print(f"  VERIFIED {w['name']}: [{w['proof_verdict']}]")
+        if any(w.get("proof_mode") == "two_step_span_bridge" for w in result["verified_candidates"]):
+            print(SPAN_BRIDGE_ASSUMPTION)
     return 0
 
 
@@ -2093,6 +2097,17 @@ def cmd_replay(args: argparse.Namespace) -> int:
         with tempfile.TemporaryDirectory(prefix="popt-replay-src-") as tmp_str:
             tmp_p = Path(tmp_str)
             try:
+                mode = "o3"
+                if side == "lhs":
+                    try:
+                        metadata = json.loads(_read_nofollow_bytes(bundle_dir / "lhs_ir_mode.json"))
+                    except FileNotFoundError:
+                        metadata = {"lhs_ir_mode": "o3"}
+                    if not isinstance(metadata, dict) or metadata.get("lhs_ir_mode") not in (
+                        "o3", "scalar_no_vectorize", "scalar_undef_free"
+                    ):
+                        raise ValueError("invalid lhs_ir_mode.json")
+                    mode = metadata["lhs_ir_mode"]
                 cur_art = compile_kernel(
                     source_path=Path(args.source).resolve(),
                     fn_name=args.fn,
@@ -2101,7 +2116,18 @@ def cmd_replay(args: argparse.Namespace) -> int:
                     toolchain=tc,
                     include_dirs=inc_dirs,
                     wrapper_sym=target_sym,
+                    extra_flags=list(SCALAR_LHS_FLAGS) if mode == "scalar_no_vectorize" else [],
                 )
+                assert cur_art.ll_path is not None
+                current_ll = Path(cur_art.ll_path)
+                if mode == "scalar_undef_free":
+                    clean = _emit_undef_free_lhs_ll(
+                        Path(args.source).resolve(), args.fn, args.use_site, tmp_p / "lhs_undef_free",
+                        tc, include_dirs=inc_dirs, wrapper_sym=target_sym,
+                    )
+                    if clean is None:
+                        raise ValueError("cannot regenerate scalar_undef_free LHS IR (requires LLVM opt)")
+                    current_ll = clean
             except (ToolchainError, WrapperInlineError):
                 raise
             except (subprocess.CalledProcessError, ValueError, RuntimeError, OSError) as exc:
@@ -2109,8 +2135,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 return 4
             snap_ll_p = tmp_p / target_name
             snap_ll_p.write_bytes(snap_ll_bytes)
-            assert cur_art.ll_path is not None
-            cur_sha = _canonical_ir_sha256(Path(cur_art.ll_path))
+            cur_sha = _canonical_ir_sha256(current_ll)
             bnd_sha = _canonical_ir_sha256(snap_ll_p)
             if cur_sha == bnd_sha:
                 source_bound = True
@@ -2119,7 +2144,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 drift_bytes = int(orig_manifest.get("bytes") or 16)
                 drift_fp = str(orig_manifest.get("footprint") or "implied")
                 drift_bnd = tmp_p / "drift_bundle"
-                drift_a, drift_b = _drift_proof_inputs(side, cur_art.ll_path, snap_ll_p)
+                drift_a, drift_b = _drift_proof_inputs(side, current_ll, snap_ll_p)
                 p_drift = subprocess.run(
                     [
                         sys.executable,
@@ -2511,6 +2536,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             lang=args.lang,
             min_score=args.min_score,
             top=args.top,
+            all_candidates=args.all_candidates,
             include_simd=args.include_simd,
             use_ast=not getattr(args, "no_ast", False),
             verify_compile=not getattr(args, "no_compile_check", False),
@@ -2780,7 +2806,7 @@ def cmd_verify_dot_sdot(args: argparse.Namespace) -> int:
             c_out = str(out_p)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 3
+        return EXIT_ERROR
     d = {
         "schema": "popt-dot-verify-v1",
         "status": res.status,
@@ -2798,7 +2824,7 @@ def cmd_verify_dot_sdot(args: argparse.Namespace) -> int:
         print(json.dumps(d, indent=2))
     else:
         print(f"verify-dot-sdot ({res.n_elems} elems, ways={res.ways}): {res.status} — {res.detail}")
-    return 0 if res.verified else 1
+    return 0 if res.verified else (EXIT_UNPROVED if res.status == "REFUTED_RING" else EXIT_ERROR)
 
 
 CORE_COMMANDS = frozenset(
@@ -3338,6 +3364,7 @@ def main(argv: list[str] | None = None) -> int:
     p_scan.add_argument("target", help="File or directory to scan")
     p_scan.add_argument("--lang", default="auto", choices=["auto", "c", "rust"])
     p_scan.add_argument("--min-score", type=int, default=35)
+    p_scan.add_argument("--all-candidates", action="store_true", help="Compile-check every candidate before limiting displayed results")
     p_scan.add_argument("--top", type=int, default=25)
     p_scan.add_argument("--include-simd", action="store_true", help="Include functions that already use SIMD intrinsics")
     p_scan.add_argument("--profile", default=None, help="Optional profile file (JSON or perf report --stdio) to rank by execution share")

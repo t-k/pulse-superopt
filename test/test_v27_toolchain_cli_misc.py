@@ -559,6 +559,14 @@ def test_pyproject_license_compat() -> None:
 
 
 def main() -> int:
+    from unittest.mock import patch
+    from pulse_opt import cli
+    with patch("pulse_opt.repo_scan.load_toolchain", side_effect=cli.ToolchainError("missing clang")):
+        with tempfile.TemporaryDirectory() as td, redirect_stderr(io.StringIO()) as errors:
+            src = Path(td) / "test.c"
+            src.write_text("int f(void) { return 0; }")
+            assert cli.main(["scan", str(src)]) == 4
+            assert "missing clang" in errors.getvalue()
     test_cadical_ascii_lrat_wrapper()
     test_doctor_detects_broken_cadical_and_reports_versions()
     test_inspect_and_replay_rs_clean_errors()

@@ -27,7 +27,7 @@ from .assurance import make_assurance
 from .cegis_plug import _run_bounded, publish_bundle_dir
 from .fuse_scans import _neon_fullmask_pred_on_vec, _sse2_pred_on_vec
 from .g1_synth import CandidateSpec, _neon_shrn_mask16_lines
-from .ir_pipeline import _extract_machine_fingerprint, validate_c_identifier
+from .ir_pipeline import _extract_machine_fingerprint, target_call_guard, validate_c_identifier
 from .toolchain import Toolchain
 
 STATEFUL_SCHEMA = "popt-stateful-v1"
@@ -65,6 +65,15 @@ def classify_stateful_probe(
     )
 
 
+def _stateful_guard(fn_name: str) -> str:
+    call = f"{fn_name}((const uint8_t *)0, 0U)"
+    return target_call_guard(fn_name, check_return=False) + (
+        f"_Static_assert(sizeof({call}) <= sizeof(uint32_t) && "
+        f"__builtin_classify_type(+{call}) == __builtin_classify_type(0), "
+        '"pulse-opt: expected a 32-bit or narrower integer return type");\n'
+    )
+
+
 def probe_stateful_block16(
     source_path: Path,
     fn_name: str,
@@ -76,7 +85,8 @@ def probe_stateful_block16(
     src_resolved = source_path.resolve()
     probe_c = (
         "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
-        "int main(void) {\n"
+        + _stateful_guard(fn_name)
+        + "int main(void) {\n"
         "  _Alignas(64) uint8_t buf[16];\n"
         "  uint32_t c0[256], c1[256];\n"
         "  for (unsigned b = 0; b < 256U; b++) {\n"
@@ -110,7 +120,7 @@ def probe_stateful_block16(
             timeout=20,
         )
         if c_res.returncode != 0:
-            raise ValueError(f"failed to compile stateful probe for {fn_name}: {(c_res.stderr or c_res.stdout).strip()[:200]}")
+            raise ValueError(f"failed to compile stateful probe for {fn_name}: {(c_res.stderr or c_res.stdout).strip()[:600]}")
         r_res = _run_bounded([str(p_bin)], timeout=10)
         if r_res.returncode != 0:
             raise ValueError(f"stateful probe failed for {fn_name}: {r_res.stderr.strip()[:200]}")
@@ -233,7 +243,8 @@ def suggest_stateful_scan(
         # Compile LHS (-O3 for machine metrics, -fno-vectorize for clean scalar IR)
         lhs_wrap = tmp / "lhs_wrap.c"
         lhs_wrap.write_text(
-            f"uint32_t pulse_opt_stateful(const uint8_t *p, uint32_t carry_in) {{ return {fn_name}(p, carry_in); }}\n",
+            _stateful_guard(fn_name)
+            + f"uint32_t pulse_opt_stateful(const uint8_t *p, uint32_t carry_in) {{ return {fn_name}(p, carry_in); }}\n",
             encoding="utf-8",
         )
         lhs_obj = tmp / "lhs_wrap.o"
@@ -253,7 +264,8 @@ def suggest_stateful_scan(
             lhs_2blk_c = tmp / "lhs_2blk.c"
             lhs_2blk_ll = tmp / "lhs_2blk.ll"
             lhs_2blk_c.write_text(
-                f"uint64_t pulse_opt_stateful_2blk(const uint8_t *p, uint32_t carry_in) {{\n"
+                _stateful_guard(fn_name)
+                + f"uint64_t pulse_opt_stateful_2blk(const uint8_t *p, uint32_t carry_in) {{\n"
                 f"  uint32_t r0 = {fn_name}(p, carry_in);\n"
                 f"  uint32_t r1 = {fn_name}(p + 16U, r0 >> 16);\n"
                 f"  return ((uint64_t)(r1 >> 16) << 32) | ((uint64_t)(r1 & 0xFFFFU) << 16) | (uint64_t)(r0 & 0xFFFFU);\n"

@@ -105,6 +105,14 @@ def target_call_guard(fn_name: str, *, check_return: bool) -> str:
     return guard
 
 
+def outbuf_call_guard(fn_name: str) -> str:
+    call = f"{fn_name}((const uint8_t *)0, (uint8_t *)0)"
+    return target_call_guard(fn_name, check_return=False) + (
+        f"_Static_assert(__builtin_types_compatible_p(__typeof__({call}), void), "
+        '"pulse-opt: expected void return type");\n'
+    )
+
+
 def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str) -> str:
     validate_c_identifier(fn_name, "fn_name")
     validate_c_identifier(wrapper_sym, "wrapper_sym")
@@ -136,7 +144,7 @@ def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str)
         + "#endif\n"
         + "#endif\n"
         + "#endif\n"
-        + target_call_guard(fn_name, check_return=sig == "ptr16" and use_site == "none")
+        + (outbuf_call_guard(fn_name) if sig == "outbuf" else target_call_guard(fn_name, check_return=sig == "ptr16" and use_site == "none"))
         + body
         + "#if defined(__clang__)\n"
         + "#pragma clang diagnostic pop\n"
@@ -395,6 +403,27 @@ def _extract_machine_fingerprint(
     )
 
 
+def check_direct_target(
+    base: list[str], wrapper_c: str, wrapper_sym: str, fn_name: str,
+    source: str | None = None, *, probe: bool = False,
+) -> None:
+    # Inspect the call before inlining erases the symbol used by the PassPlugin.
+    raw = subprocess.run(
+        base + ["-Xclang", "-disable-llvm-passes", "-S", "-emit-llvm", wrapper_c, "-o", "-"],
+        input=source, capture_output=True, text=True, timeout=30,
+    )
+    if raw.returncode:
+        raise ValueError(f"cannot verify target symbol {fn_name}: {raw.stderr.strip()}")
+    calls = _find_wrapper_non_intrinsic_calls(raw.stdout, wrapper_sym)
+    callees = [callee for callee, _ in calls]
+    # Probe main also calls printf and evaluates the target at several lengths.
+    direct = f"@{fn_name}" in callees if probe else callees == [f"@{fn_name}"]
+    if not direct or not any(
+        _extract_define_symbol(line) == fn_name for line in raw.stdout.splitlines()
+    ):
+        raise ValueError(f"wrapper must directly call the definition of @{fn_name}")
+
+
 def compile_kernel(
     source_path: Path,
     fn_name: str,
@@ -429,18 +458,7 @@ def compile_kernel(
     # Pass target source via compiler argv (`-include`) instead of interpolating into C `#include`.
     base = toolchain.clang_base_flags() + inc_flags + (extra_flags or []) + ["-include", str(src_resolved)]
     if require_direct_target:
-        # Inspect the call before inlining erases the symbol used by the PassPlugin.
-        raw = subprocess.run(
-            base + ["-Xclang", "-disable-llvm-passes", "-S", "-emit-llvm", str(wrapper_c), "-o", "-"],
-            capture_output=True, text=True,
-        )
-        if raw.returncode:
-            raise ValueError(f"cannot verify target symbol {fn_name}: {raw.stderr.strip()}")
-        calls = _find_wrapper_non_intrinsic_calls(raw.stdout, wrapper_sym)
-        if [callee for callee, _ in calls] != [f"@{fn_name}"] or not any(
-            _extract_define_symbol(line) == fn_name for line in raw.stdout.splitlines()
-        ):
-            raise ValueError(f"wrapper must directly call the definition of @{fn_name}")
+        check_direct_target(base, str(wrapper_c), wrapper_sym, fn_name)
     subprocess.run(base + ["-S", "-emit-llvm", str(wrapper_c), "-o", str(ll_path)], check=True)
     # Normalize ModuleID and source_filename so proof bundles never leak temporary/host paths.
     logical_src = f"{wrapper_sym}.c"

@@ -17,7 +17,7 @@ from typing import Any
 
 from .cegis_plug import _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec
-from .ir_pipeline import compare_artifacts, compile_kernel, validate_c_identifier
+from .ir_pipeline import compare_artifacts, compile_kernel, outbuf_call_guard, validate_c_identifier
 from .toolchain import Toolchain, prove_subprocess_env
 
 
@@ -42,7 +42,8 @@ def probe_byte_transform_table(
         "#include <stdint.h>\n"
         "#include <stdio.h>\n"
         "#include <string.h>\n"
-        "int main(void) {\n"
+        + outbuf_call_guard(fn_name)
+        + "int main(void) {\n"
         f"  _Alignas(64) uint8_t inb[{width_bytes}];\n"
         f"  _Alignas(64) uint8_t outb[{width_bytes}];\n"
         "  for (unsigned b = 0; b < 256U; b++) {\n"
@@ -66,7 +67,7 @@ def probe_byte_transform_table(
         cmd = tc.clang_host_flags() + inc_flags + ["-include", str(source_path.resolve()), str(src_c), "-o", str(exe)]
         res_c = _run_bounded(cmd, timeout=20)
         if res_c.timed_out or res_c.returncode != 0:
-            raise RuntimeError(f"transform probe compile failed: {res_c.stderr.strip()[:200]}")
+            raise RuntimeError(f"transform probe compile failed: {res_c.stderr.strip()[:600]}")
         res_r = _run_bounded([str(exe)], timeout=10)
         if res_r.timed_out or res_r.returncode != 0:
             raise RuntimeError(f"transform probe failed: {res_r.stderr.strip()[:200]}")

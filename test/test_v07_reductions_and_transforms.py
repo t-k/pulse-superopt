@@ -87,6 +87,13 @@ def main() -> int:
         hdr = tmp / "v07_kernels.h"
         hdr.write_text(V07_KERNELS_H, encoding="utf-8")
 
+        bad = tmp / "bad.c"
+        for body, reason in [("int bad(const uint8_t *p, uint8_t *out) { return 1; }", "pulse-opt: expected"), ("#define bad scalar_hex_nibble16", "defined as a macro")]:
+            bad.write_text(f'#include "{hdr.name}"\n{body}\n')
+            result = subprocess.run([sys.executable, str(BIN), "suggest-transform", str(bad), "--fn", "bad"],
+                                    capture_output=True, text=True)
+            assert result.returncode == 4 and reason in result.stderr, result.stderr
+
         # 1. first_pos 16B + exact-byte sweep bench
         out_first = tmp / "out_first"
         d_first = _run_json([
@@ -116,6 +123,32 @@ def main() -> int:
         ])
         assert len(b_cnt16["candidates"][0]["sweep_results"]) == 1
         print(f"OK   count16     : verified={[c['name'] for c in d_cnt16['verified_candidates']]}")
+
+        # Clang versions differ in whether they introduce poison. Force only the initial refusal.
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT))
+        from pulse_opt import cli
+
+        real_run = subprocess.run
+        refused = False
+
+        def refuse_first(cmd, **kwargs):
+            nonlocal refused
+            if not refused and "prove-pair" in cmd:
+                refused = True
+                return subprocess.CompletedProcess(cmd, 1, "", "a.ll: 'poison' operands are not supported")
+            return real_run(cmd, **kwargs)
+
+        with patch.object(subprocess, "run", refuse_first), redirect_stdout(StringIO()) as result:
+            assert cli.main(["suggest", str(hdr), "--fn", "scalar_count_utf8_noncont16", "--max-verify", "1",
+                             "--evidence", "user-asserted", "--out", str(tmp / "scalar"), "--json"]) == 0
+        winner = json.loads(result.getvalue())["verified_candidates"][0]
+        assert winner["lhs_ir_mode"] == "scalar_no_vectorize"
+        assert json.loads((Path(winner["bundle_dir"]) / "lhs_ir_mode.json").read_text())["lhs_ir_mode"] == winner["lhs_ir_mode"]
+        subprocess.run([sys.executable, str(BIN), "replay", "--bundle", winner["bundle_dir"],
+                        "--source", str(hdr), "--fn", "scalar_count_utf8_noncont16", "--bind-side", "lhs"], check=True)
 
         # 3. count_match 32B (explicit --reduction count)
         d_cnt32 = _run_json([

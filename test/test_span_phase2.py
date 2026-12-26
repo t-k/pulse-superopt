@@ -57,6 +57,33 @@ static inline bool scalar_no_ctrl(const uint8_t *p, size_t len) {
 
 
 def main() -> int:
+    from pulse_opt.span_opt import _emit_span_ll, extract_span_loop_truth_table
+    from pulse_opt.toolchain import load_toolchain
+
+    tc = load_toolchain()
+    with tempfile.TemporaryDirectory() as td:
+        src, ll = Path(td) / "level.h", Path(td) / "level.ll"
+        src.write_text('#if __INCLUDE_LEVEL__ != 1\n#error wrong level\n#endif\n' + SCALAR_LOOPS_H)
+        _emit_span_ll(src, "scalar_is_pure_ascii", ll, tc)
+        src.write_text(SCALAR_LOOPS_H + "\n#define bad scalar_is_pure_ascii\n")
+        for check in (lambda: extract_span_loop_truth_table(src, "bad", tc), lambda: _emit_span_ll(src, "bad", ll, tc)):
+            try:
+                check()
+            except ValueError as exc:
+                assert "macro" in str(exc), exc
+            else:
+                raise AssertionError("accepted a macro")
+        src.write_text('#include <stddef.h>\n#include <stdint.h>\n'
+                       '_Bool bad(const uint8_t *, size_t) __asm__("other");\n'
+                       '_Bool bad(const uint8_t *p, size_t n) { return n != 0; }\n')
+        for check in (lambda: extract_span_loop_truth_table(src, "bad", tc), lambda: _emit_span_ll(src, "bad", ll, tc)):
+            try:
+                check()
+            except ValueError as exc:
+                assert "directly call" in str(exc), exc
+            else:
+                raise AssertionError("accepted a renamed function")
+
     # 1. G3 constant mutation synthesizer tests
     c10 = synth_narrow_udiv_mul_shift(10, 65535)
     assert c10 is not None and c10.multiplier == 52429 and c10.shift == 19, f"unexpected div10: {c10}"

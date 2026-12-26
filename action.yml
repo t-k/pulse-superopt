@@ -77,14 +77,19 @@ runs:
             echo "- **Verdict**: \`${VERDICT}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
         elif [ "${POPT_MODE}" = "scan" ]; then
-          OUT="$(pulse-superopt scan "${POPT_PATH}" --top "${POPT_TOP}" --json)"
+          # Older pinned releases tie the compile budget to --top.
+          if pulse-superopt scan --help | grep -q -- "--all-candidates"; then
+            OUT="$(pulse-superopt scan "${POPT_PATH}" --all-candidates --top "${POPT_TOP}" --json)"
+          else
+            OUT="$(pulse-superopt scan "${POPT_PATH}" --top 2147483647 --json)"
+          fi
           COUNT="$(printf '%s' "${OUT}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("total_matches", len(d.get("findings", []))))')"
           echo "findings_count=${COUNT}" >> "${GITHUB_OUTPUT}"
           echo "verdict=scan_complete" >> "${GITHUB_OUTPUT}"
           printf '%s' "${OUT}" | python3 -c '
         import json, sys
         d = json.load(sys.stdin)
-        cands = d.get("findings", [])
+        cands = d.get("findings", [])[:max(1, int(sys.argv[1]))]
         print("### pulse-superopt Profile-Free Scan")
         print("")
         total = d.get("total_matches", len(cands))
@@ -103,7 +108,7 @@ runs:
                 fn = c.get("fn_name")
                 kind = c.get("category")
                 print(f"| {score} | {lang} | `{fpath}:{line}` | `{fn}` | {kind} |")
-          ' >> "${GITHUB_STEP_SUMMARY}"
+          ' "${POPT_TOP}" >> "${GITHUB_STEP_SUMMARY}"
           if [ "${POPT_FAIL}" = "true" ] && [ "${COUNT}" -gt 0 ]; then
             echo "::error::pulse-superopt scan found ${COUNT} optimization candidate(s)"
             exit 10

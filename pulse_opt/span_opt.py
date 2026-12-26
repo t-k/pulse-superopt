@@ -14,7 +14,7 @@ from pathlib import Path
 from .assurance import make_assurance
 from .build_driver import _mask_c_comments_and_strings
 from .g1_synth import CandidateSpec, synthesize_candidates
-from .ir_pipeline import validate_c_identifier
+from .ir_pipeline import check_direct_target, target_call_guard, validate_c_identifier
 from .repo_scan import _extract_feature_test_macros, _strip_if0_lines
 from .toolchain import Toolchain, prove_subprocess_env
 
@@ -221,7 +221,8 @@ def extract_span_loop_truth_table(
         "#include <stddef.h>\n"
         "#include <stdint.h>\n"
         "#include <stdio.h>\n"
-        "int main(void) {\n"
+        + target_call_guard(fn_name, check_return=False)
+        + "int main(void) {\n"
         "  uint8_t b = 0;\n"
         f"  _Static_assert(_Generic({fn_name}(&b, 0), _Bool: 1, default: 0), \"span target must return bool\");\n"
         f"  unsigned long long r0 = (unsigned long long)({fn_name}(&b, 0));\n"
@@ -269,11 +270,8 @@ def extract_span_loop_truth_table(
             *inc_flags,
             "-include",
             str(source_path.resolve()),
-            str(src_c),
-            "-o",
-            str(bin_p),
         ]
-        comp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
+        comp = subprocess.run(cmd + [str(src_c), "-o", str(bin_p)], capture_output=True, text=True, check=False, timeout=30)
         if comp.returncode != 0:
             err_txt = (comp.stderr or comp.stdout or "").strip()
             if "span target must return bool" in err_txt:
@@ -284,6 +282,7 @@ def extract_span_loop_truth_table(
                     "and for fixed-width or index-returning scans use `pulse-opt suggest`"
                 )
             raise ValueError(_format_probe_compile_error(err_txt, fn_name, "span truth-table probe"))
+        check_direct_target(cmd, str(src_c), "main", fn_name, probe=True)
         run_p = subprocess.run([str(bin_p)], capture_output=True, text=True, check=False, timeout=10)
         if run_p.returncode == 5:
             raise ValueError(
@@ -479,10 +478,9 @@ def _emit_span_ll(
     for d in include_dirs or []:
         inc_flags.append(f"-I{d.resolve()}")
 
-    src_text = source_path.resolve().read_text(encoding="utf-8")
     wrapper_src = (
-        src_text
-        + "\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+        "\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+        + target_call_guard(fn_name, check_return=False)
         + f"__attribute__((flatten)) _Bool pequiv_entry(const uint8_t *p, size_t n) {{ "
         f"_Static_assert(_Generic({fn_name}(p, n), _Bool: 1, default: 0), \"span target must return bool\"); "
         f"return {fn_name}(p, n); }}\n"
@@ -502,13 +500,12 @@ def _emit_span_ll(
         "-fno-vectorize",
         "-fno-slp-vectorize",
         *inc_flags,
-        "-S",
-        "-emit-llvm",
-        "-o",
-        str(out_ll),
-        "-",
+        "-include",
+        str(source_path.resolve()),
     ]
     try:
+        check_direct_target(cmd, "-", "pequiv_entry", fn_name, wrapper_src)
+        cmd.extend(["-S", "-emit-llvm", "-o", str(out_ll), "-"])
         proc = subprocess.run(cmd, input=wrapper_src, capture_output=True, text=True, check=False, timeout=30)
     except (subprocess.SubprocessError, OSError) as exc:
         raise ValueError(f"failed to emit LLVM IR for {fn_name} (target={triple}, cpu={tc.cpu}): {exc}") from exc

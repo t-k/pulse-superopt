@@ -312,7 +312,9 @@ def test_compute_reads() -> None:
     from unittest.mock import patch
     from pulse_opt import compute_kernels as ck
 
-    tc = SimpleNamespace(pulse_equiv_root=REPO, clang="clang")
+    from pulse_opt.toolchain import Toolchain
+
+    tc = Toolchain(REPO, Path("clang"), Path("llvm-objdump"), "generic", "x86_64", None, REPO)
     with patch.object(ck, "_count_fn_insns", return_value=1), patch.object(ck.subprocess, "run") as run:
         run.return_value = SimpleNamespace(returncode=0, stdout="verdict: Equal", stderr="")
         for spec in ck.COMPUTE_KERNELS.values():
@@ -580,6 +582,10 @@ def test_cli_verdicts() -> None:
     empty = dict(verified_candidates=[], verifier_errors=[], hit_set_size=1, state_kind="toggle",
                  arch="aarch64", width_bytes=16, semantics_kind="any_true")
     with patch.object(cli, "load_toolchain", return_value=SimpleNamespace(cpu="test", arch="aarch64")):
+        bridge = dict(empty, verified_candidates=[dict(name="bridge", proof_mode="two_step_span_bridge", proof_verdict="Equal")])
+        with patch.object(cli, "suggest_span_loop", return_value=bridge), redirect_stdout(io.StringIO()) as output:
+            assert cli.main(["suggest-span", "src", "--fn", "f"]) == 0
+            assert cli.SPAN_BRIDGE_ASSUMPTION in output.getvalue()
         for cmd, fn in (("suggest-span", "suggest_span_loop"), ("suggest-stateful", "suggest_stateful_scan"),
                         ("suggest-rust", "suggest_rust_kernel")):
             prefix = [] if cmd == "suggest-span" else ["experimental"]
@@ -634,7 +640,8 @@ def test_action_scripts() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         stub = root / "pulse-superopt"
-        stub.write_text('#!/bin/sh\necho "$SCAN_JSON"\n')
+        stub.write_text('#!/bin/sh\nif [ "$2" = "--help" ]; then echo --all-candidates; exit; fi\n'
+                        'test "$3" = "--all-candidates" || exit 1\necho "$SCAN_JSON"\n')
         stub.chmod(0o755)
         output, report = root / "output", root / "summary"
         subprocess.run(["bash", "-c", textwrap.dedent(action.rsplit("run: |", 1)[1])],

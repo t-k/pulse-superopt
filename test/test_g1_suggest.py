@@ -464,11 +464,14 @@ def main() -> int:
             [
                 str(rtb_any_ext),
                 "--fn", "rtbdata_escape_any16",
+                "--out", str(tmp / "rtb_sug"),
                 "--evidence", "user-asserted",
             ]
         )
         assert len(r_rtb_sug["verified_candidates"]) >= 1
         assert r_rtb_sug["verified_candidates"][0]["lhs_ir_mode"] == "scalar_undef_free"
+        subprocess.run([sys.executable, str(BIN), "replay", "--bundle", r_rtb_sug["verified_candidates"][0]["bundle_dir"],
+                        "--bind-side", "lhs", "--source", str(rtb_any_ext), "--fn", "rtbdata_escape_any16"], check=True)
         assert "undef-free-ir" in r_rtb_sug["verified_candidates"][0]["proof_verdict"]
 
         # And verify the generated 3-param fixed-width wrapper `rtbdata_escape_end_blk16` works in `emit-kernel` directly
