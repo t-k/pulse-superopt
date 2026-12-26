@@ -198,11 +198,11 @@ def _extract_defined_ir_functions(ll_text: str) -> dict[str, tuple[str, str]]:
     out: dict[str, tuple[str, str]] = {}
     lines = ll_text.splitlines()
     i = 0
-    def_re = re.compile(r"^define\b.*@([A-Za-z0-9_.$]+)\s*\(")
+    def_re = re.compile(r'^define\b.*?@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*\(')
     while i < len(lines):
         m = def_re.match(lines[i])
         if m:
-            sym = m.group(1)
+            sym = m.group(1) or m.group(2)
             body_lines = [lines[i]]
             i += 1
             while i < len(lines):
@@ -246,39 +246,25 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _stub_functions_in_c(src_text: str, fn_names: list[str]) -> str:
-    """Replace definitions of `fn_names` with external declarations (no body) for modular congruence checking."""
-    from .build_driver import _mask_c_comments_and_strings
-
-    out = src_text
-    for fn in fn_names:
-        masked = _mask_c_comments_and_strings(out)
-        sig_re = re.compile(
-            rf"((?:(?:static|inline|__inline__|__always_inline|extern|__attribute__\s*\(\([^)]*\)\))\s+)*)"
-            rf"((?:int|uint32_t|uint64_t|size_t|bool|void)\s+{re.escape(fn)}\s*\([^)]*\)\s*)\{{"
-        )
-        m = sig_re.search(masked)
-        if not m:
-            continue
-        open_brace = m.end() - 1
-        depth = 0
-        end_idx = -1
-        for i in range(open_brace, len(masked)):
-            ch = masked[i]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    end_idx = i + 1
-                    break
-        if end_idx < 0:
-            continue
-        # Preserve exact newline count so subsequent `__LINE__` / `assert()` values do not drift
-        orig_newlines = out[m.start() : end_idx].count("\n")
-        decl = "extern " + out[m.start(2) : open_brace].strip() + ";" + ("\n" * orig_newlines)
-        out = out[: m.start()] + decl + out[end_idx:]
-    return out
+def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
+    """Replace only active main-file definitions using Clang byte offsets."""
+    data = src_text.encode()
+    for node in sorted(definitions, key=lambda n: n["range"]["begin"]["offset"], reverse=True):
+        start = node["range"]["begin"]["offset"]
+        end = node["range"]["end"]["offset"] + 1
+        name = node["loc"]["offset"]
+        ret = node["type"]["qualType"].split("(", 1)[0].strip()
+        if (not 0 <= start <= name < end <= len(data) or data[end-1:end] != b"}"
+                or not data.startswith(node["name"].encode(), name)
+                or not re.fullmatch(r"[\w\s*]+", ret)):
+            raise ValueError("unsupported stub source range")
+        body = next(c for c in node["inner"] if c["kind"] == "CompoundStmt")
+        brace = body["range"]["begin"]["offset"]
+        if not name < brace < end or data[brace:brace+1] != b"{":
+            raise ValueError("unsupported stub body")
+        decl = b"extern " + ret.encode() + b" " + data[name:brace] + b";"
+        data = data[:start] + decl + b"\n" * (data[start:end].count(b"\n") - decl.count(b"\n")) + data[end:]
+    return data.decode()
 
 
 def _emit_tu_ir(
@@ -299,49 +285,54 @@ def _emit_tu_ir(
     `__popt_tv_entry_<fn>` when requested.
     """
     tmp_src = out_ll.with_suffix(".c")
-    src_text = src_path.read_text(encoding="utf-8")
-    if stub_fns:
-        src_text = _stub_functions_in_c(src_text, stub_fns)
-    wrappers: list[str] = []
-    for fn in force_keep_fns or []:
-        validate_c_identifier(fn, "tv_fn")
-        # Detect signature of fn in source to emit an exact forwarding wrapper if static
-        sig_m = re.search(
-            rf"(?:static\s+inline|static|extern)?\s*(int|uint32_t|uint64_t|size_t|bool|void)\s+{re.escape(fn)}\s*\(([^)]*)\)\s*\{{",
-            src_text,
-        )
-        if sig_m:
-            ret_t = sig_m.group(1).strip()
-            params_raw = sig_m.group(2).strip()
-            if params_raw in ("", "void"):
-                call_args = ""
-                decl_params = "void"
-            else:
-                arg_names: list[str] = []
-                for part in params_raw.split(","):
-                    part = part.strip()
-                    am = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", part)
-                    if am:
-                        arg_names.append(am.group(1))
-                call_args = ", ".join(arg_names)
-                decl_params = params_raw
-            ret_kw = "" if ret_t == "void" else "return "
-            wrappers.append(
-                f"__attribute__((noinline, used)) {ret_t} __popt_tv_entry_{fn}({decl_params});\n"
-                f"__attribute__((noinline, used)) {ret_t} __popt_tv_entry_{fn}({decl_params}) "
-                f"{{ {ret_kw}{fn}({call_args}); }}\n"
-            )
-
-    escaped_orig = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
-    full_c = f'#line 1 "{escaped_orig}"\n' + src_text + "\n" + "".join(wrappers)
-    tmp_src.write_text(full_c, encoding="utf-8")
-
+    src_text = src_path.read_bytes().decode("utf-8")
     cmd = [str(tc.clang)]
     if tc.sdk_path and "-isysroot" not in ir_flags:
         cmd.extend(["-isysroot", tc.sdk_path])
     # Preserve original quote-include directory and exact user flags (never silently alter aliasing semantics)
     cmd.append(f"-iquote{orig_dir}")
     cmd.extend(ir_flags)
+    wrappers: list[str] = []
+    if force_keep_fns or stub_fns:
+        ast = _run_bounded([*cmd, "-fsyntax-only", "-Xclang", "-ast-dump=json", str(src_path)], timeout=timeout)
+        if ast.timed_out or ast.returncode:
+            return False, f"ast_failed: {ast.stderr[:300]}"
+        try:
+            nodes = json.loads(ast.stdout)["inner"]
+            definitions = []
+            for fn in (stub_fns or force_keep_fns or []):
+                validate_c_identifier(fn, "tv_fn")
+                matches = [n for n in nodes if n["kind"] == "FunctionDecl" and n.get("name") == fn
+                           and any(c["kind"] == "CompoundStmt" for c in n.get("inner", []))]
+                if len(matches) != 1 or matches[0].get("variadic"):
+                    return False, f"ambiguous_or_unsupported_definition: {fn}"
+                node = matches[0]
+                if stub_fns:
+                    if "includedFrom" in node["loc"]:
+                        return False, f"header_definition: {fn}"
+                    definitions.append(node)
+                    continue
+                ret = node["type"]["qualType"].split("(", 1)[0].strip()
+                params = [c["type"]["qualType"] for c in node["inner"] if c["kind"] == "ParmVarDecl"]
+                names = [f"__popt_arg_{i}" for i in range(len(params))]
+                decl = ", ".join(f"{t} {n}" for t, n in zip(params, names)) or "void"
+                keyword = "" if ret == "void" else "return "
+                # Clang checks the reconstructed definition against the actual function type.
+                wrappers.append(
+                    f"#ifdef {fn}\n#error ambiguous TV target macro\n#endif\n"
+                    f"__typeof__({fn}) __popt_tv_entry_{fn};\n"
+                    f"__attribute__((noinline, used)) {ret} __popt_tv_entry_{fn}({decl}) "
+                    f"{{ {keyword}{fn}({', '.join(names)}); }}\n"
+                )
+            if stub_fns:
+                src_text = _stub_functions_in_c(src_text, definitions)
+        except (KeyError, ValueError, TypeError, RecursionError) as exc:
+            return False, f"unsupported_ast: {exc}"
+
+    escaped_orig = str(src_path).replace("\\", "\\\\").replace('"', '\\"')
+    full_c = f'#line 1 "{escaped_orig}"\n' + src_text + "\n" + "".join(wrappers)
+    tmp_src.write_text(full_c, encoding="utf-8")
+
     cmd.extend(["-Wno-unused-command-line-argument", "-S", "-emit-llvm", str(tmp_src), "-o", str(out_ll)])
 
     res = _run_bounded(cmd, timeout=timeout)
@@ -430,6 +421,13 @@ def validate_tu_patch(
         patched_ll_text = patched_ll.read_text(encoding="utf-8")
         orig_defs = _extract_defined_ir_functions(orig_ll_text)
         patched_defs = _extract_defined_ir_functions(patched_ll_text)
+        for ir, defs in ((orig_ll_text, orig_defs), (patched_ll_text, patched_defs)):
+            if len(re.findall(r"^define\b", ir, re.M)) != len(defs):
+                unchanged_preserved = False
+                unexpected_diffs.append("unparsed_define")
+        if re.findall(r"^module asm\b.*", orig_ll_text, re.M) != re.findall(r"^module asm\b.*", patched_ll_text, re.M):
+            unchanged_preserved = False
+            unexpected_diffs.append("module asm")
         orig_globals = _extract_module_globals(orig_ll_text)
         patched_globals = _extract_module_globals(patched_ll_text)
         orig_attrs = _extract_attr_groups(orig_ll_text)
@@ -484,6 +482,10 @@ def validate_tu_patch(
                 pst_text = patched_st_ll.read_text(encoding="utf-8")
                 ost_defs = _extract_defined_ir_functions(ost_text)
                 pst_defs = _extract_defined_ir_functions(pst_text)
+                if any(len(re.findall(r"^define\b", ir, re.M)) != len(defs)
+                       for ir, defs in ((ost_text, ost_defs), (pst_text, pst_defs))):
+                    unchanged_preserved = False
+                    unexpected_diffs.append("unparsed_stub_define")
                 ost_attrs = _extract_attr_groups(ost_text)
                 pst_attrs = _extract_attr_groups(pst_text)
                 ost_globals = _extract_module_globals(ost_text)
@@ -518,7 +520,7 @@ def validate_tu_patch(
         env_nosolver["PATH"] = "/usr/bin:/bin"
 
         for fn in fn_names:
-            entry_sym = f"__popt_tv_entry_{fn}" if f"__popt_tv_entry_{fn}" in orig_defs else fn
+            entry_sym = f"__popt_tv_entry_{fn}"
             if entry_sym not in orig_defs or entry_sym not in patched_defs:
                 all_ok = False
                 results.append(

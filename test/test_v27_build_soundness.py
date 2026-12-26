@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Regression tests for v2.7 build soundness & UX fixes.
 
+Batch A coverage ledger
+## 対象ファイル
+pulse_opt/{tv_validate,build_driver,cli}.py, verification/tla/BundlePublish*, Makefile
+## PICT
+Existing context matrix plus exhaustive single-factor cases for signature,
+symbol, cache payload, tool identity, output mode and fallback failures.
+## TLA+
+BundlePublish checks TV version binding at both apply sites.
+
 Covers:
 - P0-1: C++ mode detection (clang++, g++, -x c++, .cpp) skips C kernel optimization fail-closed
   so `sizeof('a')` diffs never miscompile under normal or `--cached-only` builds.
@@ -17,6 +26,7 @@ Covers:
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import subprocess
@@ -37,6 +47,7 @@ from pulse_opt.build_driver import (  # noqa: E402
     _is_cpp_compiler_cmd,
     _is_cpp_compiler_driver,
     _parse_compiler_argv_ex,
+    _replace_c_function_body,
     _toolchain_fingerprint,
     _tv_compiler_flags_hash,
     _tv_preprocessed_sha256,
@@ -423,6 +434,46 @@ def test_p0_tv_record_gate_and_tbaa_reason(tc, tmp: Path) -> None:
     assert d4["decisions"][0]["status"] == "cache_hit_applied", d4
     assert d4["assumption_notice"] is not None and "PROVED" in d4["assumption_notice"]
     assert subprocess.check_output([str(p4)], text=True).strip() == "0 1"
+
+    for mode, output in [(["-c", "-MMD"], "pure_ascii.o"), (["-S"], "pure_ascii.s"),
+                         (["-c", "-MD", "-MF", "custom.d"], "pure_ascii.o")]:
+        result = subprocess.run(r4.args[:-2] + mode, cwd=tmp, capture_output=True, text=True, check=True)
+        report = json.loads(result.stdout)
+        assert report["decisions"][0]["status"] == "cache_hit_applied", report
+        assert (tmp / output).is_file()
+    for path in ("pure_ascii.d", "custom.d"):
+        deps = (tmp / path).read_text()
+        assert "patched_" not in deps and str(pure_c) in deps, deps
+
+    index = cache_d / "index.json"
+    original = index.read_text()
+    forged = tmp / "forged.c"
+    cmd = r4.args[r4.args.index("--") + 1:]
+    norm = normalize_single_c_compiler_cmd(cmd, {pure_c.resolve()})
+    for expr in ("sizeof(__func__) == 15U", "__builtin_LINE()", "0U"):
+        data = json.loads(original)
+        for entry in data["entries"].values():
+            code = entry["c_code"].replace("{", "{ if (" + expr + ") return 7U;", 1)
+            entry["c_code"] = code
+            body = _replace_c_function_body(PURE_ASCII_C, "scan_ascii16", code)
+            forged.write_text(f'#line 1 "{pure_c.resolve()}"\n' + body)
+            pp = _tv_preprocessed_sha256(forged, norm, tc, orig_dir=pure_c.resolve().parent,
+                                         source_paths={pure_c.resolve(), forged.resolve()})
+            assert pp
+            record = next(r for r in data["tv_records"].values() if r["tv_verified"])
+            record = dict(record, patched_tu_sha256=hashlib.sha256(forged.read_bytes()).hexdigest(),
+                          patched_pp_sha256=pp, tv_verified=True)
+            key = ProofCache.make_tv_key(
+                record["orig_tu_sha256"], record["orig_pp_sha256"], record["patched_tu_sha256"], pp,
+                record["compiler_flags_hash"], record["checker_digest"], record["fp_mode"],
+                record["evidence"], record["width_bytes"], record["tv_targets"],
+            )
+            data["tv_records"][key] = record
+        index.write_text(json.dumps(data))
+        result = subprocess.run(r4.args, capture_output=True, text=True, check=True)
+        report = json.loads(result.stdout)
+        assert report["decisions"][0]["status"] == "cache_miss_skipped", report
+    index.write_text(original)
 
     # 5. Flag drift back to `-O3` (without `-fno-strict-aliasing`) under `--cached-only`: still tv_rejected!
     p5 = tmp / "pure_o3_drift"
@@ -1668,10 +1719,91 @@ def test_r4_driver_mismatch_and_sibling_iquote(tc, tmp: Path) -> None:
     print("OK   r4/drv_and_sib    : fake driver -DREAL_DRIVER rejected & same-dir sibling bar.cpp reads shared/config.h (42)")
 
 
+def test_batch_a(tc, tmp: Path) -> None:
+    from dataclasses import replace
+    from pulse_opt.tv_validate import validate_tu_patch, _emit_tu_ir
+    from pulse_opt.build_driver import _validate_cached_c_code
+
+    src, alt = tmp / "batch.c", tmp / "alt.c"
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    cmd = [str(tc.clang), *sdk, "-O3", "-c", str(src)]
+    for prefix in ("// bool f(int x) {", 'const char *s = "bool f(int x) {";',
+                   "#if 0\nbool f(int x) { return 0; }\n#endif", ""):
+        src.write_text(prefix + "\nstatic long int f(int x) { return 1L; }\n")
+        alt.write_text(src.read_text().replace("1L", "4294967297L"))
+        ll = tmp / "batch.ll"
+        assert _emit_tu_ir(src, tmp, ["-O3"], tc, ll, force_keep_fns=["f"])[0]
+        assert "i64 @__popt_tv_entry_f" in ll.read_text()
+        assert not validate_tu_patch(src, alt, ["f"], cmd, tc)["verified"]
+    for typ, ir_type in (("long int", "i64"), ("long long int", "i64"), ("unsigned int", "i32"), ("short", "i16")):
+        src.write_text("#if 0\nint f(void) { return 1; }\n#endif\n"
+                       f"static {typ} f(void) {{ return 2; }}\n{typ} g(void) {{ return f(); }}")
+        assert _emit_tu_ir(src, tmp, ["-O3"], tc, ll, stub_fns=["f"])[0]
+        assert f"{ir_type} @f(" in ll.read_text()
+    for extra, label in [('int g(void) __asm__("odd name"); int g(void) {return 1;}', "odd name"),
+                         ('__asm__(".byte 1");', "module asm")]:
+        src.write_text("int f(int x) { return x; }\n" + extra)
+        alt.write_text(src.read_text().replace("1", "2"))
+        rep = validate_tu_patch(src, alt, ["f"], cmd, tc)
+        assert not rep["verified"] and any(label in x for x in rep["unexpected_symbol_diffs"]), rep
+
+    for token in ("__func__", "__FUNCTION__", "__PRETTY_FUNCTION__", "__builtin_LINE",
+                  "__builtin_FILE", "__builtin_FUNCTION", "__STDC_VERSION__", "__CHAR_UNSIGNED__"):
+        assert not _validate_cached_c_code("static inline uint32_t pulse_opt_cand(const uint8_t *p) {return sizeof(" + token + ");}")
+
+    root = tmp / "tools-root"
+    fake = replace(tc, pulse_equiv_root=root)
+    for rel in ("bin/pequiv", "bin/pair-checker", "tools/pequiv-bundle.py"):
+        tool = root / rel
+        tool.parent.mkdir(exist_ok=True, parents=True)
+        tool.write_text("v1")
+        tool.chmod(0o755)
+    fp = _toolchain_fingerprint(fake)
+    def tv_key() -> str:
+        return ProofCache.make_tv_key("a", "b", "c", "d", "flags", _toolchain_fingerprint(fake),
+                                      "window", "user-asserted", 16, ["f"])
+
+    old_key = tv_key()
+    with patch("pulse_opt.__version__", "changed"):
+        assert fp != _toolchain_fingerprint(fake) and tv_key() != old_key
+    for tool in (root / "tools/pequiv-bundle.py", root / "bin/pequiv", root / "bin/pair-checker"):
+        tool.write_text("v2")
+        assert fp != _toolchain_fingerprint(fake) and tv_key() != old_key
+        old_key = tv_key()
+        fp = _toolchain_fingerprint(fake)
+    tool.unlink()
+    try:
+        _toolchain_fingerprint(fake)
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("accepted missing checker")
+
+    cache = tmp / "bad-cache"
+    cache.mkdir()
+    obj = tmp / "batch.o"
+    for mode in ("encoding", "index", "readonly"):
+        src.write_bytes(PURE_ASCII_C.encode() + (b"// \xff\n" if mode == "encoding" else b""))
+        if mode == "index":
+            (cache / "index.json").write_text("{")
+        if mode == "readonly":
+            (cache / "index.json").unlink()
+            cache.chmod(0o555)
+        try:
+            result = subprocess.run([sys.executable, str(BIN), "build", "--cache-dir", str(cache),
+                                     "--target-fn", "scan_ascii16", "--evidence", "user-asserted",
+                                     "--", *cmd, "-o", str(obj)], capture_output=True, check=True)
+            assert obj.is_file() and b"warning: optimization skipped" in result.stderr, result
+            obj.unlink()
+        finally:
+            cache.chmod(0o755)
+
+
 def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
         tmp = Path(tmp_str)
+        test_batch_a(tc, tmp)
         test_unit_lang_and_cache(tmp)
         test_p0_cpp_diff_c(tc, tmp)
         test_p0_tv_record_gate_and_tbaa_reason(tc, tmp)

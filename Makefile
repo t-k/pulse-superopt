@@ -56,6 +56,8 @@ verify-tla:
 	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_tv_bypass.log
 	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_TVContextDrift.cfg verification/tla/BundlePublish.tla > build/tla/neg_tv_ctx.log 2>&1
 	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_tv_ctx.log
+	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_StaleTVVersion.cfg verification/tla/BundlePublish.tla > build/tla/neg_tv_version.log 2>&1
+	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_tv_version.log
 
 verify-formal: verify-pict verify-tla
 

@@ -25,6 +25,7 @@ CONSTANTS
   AllowStaleApply,         \* BOOLEAN: TRUE injects stale-checker apply bug
   AllowContextDrift,       \* BOOLEAN: TRUE injects TU context drift bug
   AllowCachedOnlyTVBypass, \* BOOLEAN: TRUE injects --cached-only TV/lang bypass bug
+  AllowStaleTVVersion,
   AllowTVContextDrift      \* BOOLEAN: TRUE injects stale TV-context reuse bug
 
 VARIABLES
@@ -54,9 +55,10 @@ VARIABLES
   appliedLang,            \* "c" | "cpp"
   appliedActiveLang,      \* "c" | "cpp"
   appliedTvContext,       \* "ctxA" | "ctxB" (tvRecordContext at Apply time)
+  currentTvVersion, tvRecordVersion, appliedTvVersionOK,
   appliedActiveTvContext  \* "ctxA" | "ctxB" (activeTvContext at Apply time)
 
-vars == <<stagingState, stagingChecker, publishedState, publishedChecker,
+baseVars == <<stagingState, stagingChecker, publishedState, publishedChecker,
           publishedContext, publishedLang, activeChecker, activeLang,
           activeTvContext, tvRecord, tvRecordLang, tvRecordContext,
           readerPhase, bufState, bufChecker, bufContext, bufLang,
@@ -64,7 +66,13 @@ vars == <<stagingState, stagingChecker, publishedState, publishedChecker,
           appliedContext, appliedTvStatus, appliedLang, appliedActiveLang,
           appliedTvContext, appliedActiveTvContext>>
 
+versionVars == <<currentTvVersion, tvRecordVersion, appliedTvVersionOK>>
+vars == <<baseVars, versionVars>>
+
 Init ==
+  /\ currentTvVersion \in Checkers
+  /\ tvRecordVersion = currentTvVersion
+  /\ appliedTvVersionOK = TRUE
   /\ stagingState = "empty"
   /\ stagingChecker \in Checkers
   /\ publishedState = "none"
@@ -332,6 +340,7 @@ ReaderApplyReject ==
       \/ bufContext # "same"
       \/ tvRecord # "verified"
       \/ tvRecordLang # "c"
+      \/ tvRecordVersion # currentTvVersion
       \/ tvRecordContext # activeTvContext
       \/ bufLang # "c"
       \/ activeLang # "c")
@@ -345,28 +354,39 @@ ReaderApplyReject ==
                  appliedTvStatus, appliedLang, appliedActiveLang, appliedTvContext,
                  appliedActiveTvContext>>
 
-Next ==
+OtherStep ==
   \/ WritePartial
   \/ FinishStaging
   \/ CrashStaging
-  \/ AtomicPublish
   \/ TamperPublished
   \/ InjectContextDrift
   \/ UpgradeChecker
   \/ LangModeDrift
   \/ TVContextDrift
-  \/ RunTVPass
-  \/ RunTVReject
   \/ ReaderStartRead
   \/ ReaderVerifyPass
   \/ ReaderVerifyFail
-  \/ ReaderApply
-  \/ CachedOnlyApply
   \/ ReaderApplyReject
+
+\* Upgrading TV alone leaves the published proof checker unchanged.
+Next ==
+  \/ (OtherStep /\ UNCHANGED versionVars)
+  \/ /\ currentTvVersion' \in Checkers
+     /\ UNCHANGED <<baseVars, tvRecordVersion, appliedTvVersionOK>>
+  \/ /\ (AtomicPublish \/ RunTVPass \/ RunTVReject)
+     /\ tvRecordVersion' = currentTvVersion
+     /\ UNCHANGED <<currentTvVersion, appliedTvVersionOK>>
+  \/ /\ (ReaderApply \/ CachedOnlyApply)
+     /\ (AllowStaleTVVersion \/ tvRecordVersion = currentTvVersion)
+     /\ appliedTvVersionOK' = (tvRecordVersion = currentTvVersion)
+     /\ UNCHANGED <<currentTvVersion, tvRecordVersion>>
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
+  /\ currentTvVersion \in Checkers
+  /\ tvRecordVersion \in Checkers
+  /\ appliedTvVersionOK \in BOOLEAN
   /\ stagingState \in {"empty", "partial", "complete"}
   /\ stagingChecker \in Checkers
   /\ publishedState \in {"none", "valid", "tampered"}
@@ -404,6 +424,7 @@ SafetyNoUnverifiedAccept ==
     ( /\ appliedState = "valid"
       /\ appliedChecker = appliedActiveChecker
       /\ appliedContext = "same"
+      /\ appliedTvVersionOK
       /\ appliedTvStatus = "verified"
       /\ appliedLang = "c"
       /\ appliedActiveLang = "c"

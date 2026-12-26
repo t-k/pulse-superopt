@@ -3048,7 +3048,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Drop-in verified superoptimization build wrapper (--budget, --cached-only, --profile, --cpu, --objective)",
     )
     p_bld.add_argument("--budget", default="10s", help="Optimization time budget (e.g. 10s, 5m, 8h)")
-    p_bld.add_argument("--cached-only", action="store_true", help="Only replay & apply previously proved cache entries (no SAT solver)")
+    p_bld.add_argument("--cached-only", action="store_true", help="Regenerate and replay only previously proved candidates (no SAT solver). Cache I/O errors fall back to the original compiler command.")
     p_bld.add_argument("--require-proof", dest="require_proof", action="store_true", default=True, help="Require solver-free F* LRAT replay before applying")
     p_bld.add_argument("--require-perf", action="store_true", help="Gate application on ABBA/BAAB non-regression benchmark check")
     p_bld.add_argument("--profile", default=None, help="Hot-function profile (JSON or `perf report --stdio`)")

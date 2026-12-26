@@ -2,9 +2,8 @@
 
 Security & soundness invariants:
 - Original user source files are NEVER modified in place; verified patches are applied into
-  a private temporary copy with `#line 1 "<orig>"` and `-iquote <orig_dir>` (and explicit
-  `-o <stem>.o` when `-c` is used without `-o`) so include resolution, `__FILE__`, and output
-  object names match the original compiler invocation.
+  a private temporary copy mapped to the original input path by a Clang VFS overlay.
+  The compiler retains the original dependency and default output names.
 - Preprocessor flags (`-D`, `-U`, `-I`, `-iquote`, `-include`) are forwarded to proof
   compilation AND bound into the cache key via preprocessed source hash (`clang -E`).
 - Every cached entry used under `--require-proof` (default True) is cryptographically bound
@@ -12,7 +11,7 @@ Security & soundness invariants:
   path strictly from the cache key, replays the bundle solver-free, and verifies that
   `sha256(lhs.ll) == sha256(bundle/a.ll)`, `sha256(rhs.ll) == sha256(bundle/b.ll)`, and
   `manifest.footprint` matches the requested evidence mode.
-- `--cached-only` never invokes any SAT solver or synthesizer.
+- `--cached-only` regenerates recorded candidates without invoking a SAT solver.
 - Cache directory & report output reject symlinks (`O_NOFOLLOW` / ancestor checks) and use
   `fcntl.flock` + atomic replace.
 """
@@ -777,7 +776,9 @@ _ALLOWED_CACHE_INCLUDES = frozenset({
     "<string.h>",
 })
 _FORBIDDEN_CACHE_MACROS_RE = re.compile(
-    r"\b(?:__INCLUDE_LEVEL__|__FILE__|__LINE__|__COUNTER__|__BASE_FILE__|__DATE__|__TIME__|__TIMESTAMP__)\b"
+    r"\b(?:__INCLUDE_LEVEL__|__FILE__|__LINE__|__COUNTER__|__BASE_FILE__|__DATE__|__TIME__|__TIMESTAMP__|"
+    r"__func__|__FUNCTION__|__PRETTY_FUNCTION__|__builtin_(?:LINE|FILE|FILE_NAME|FUNCTION|COLUMN|SOURCE_LOCATION)|"
+    r"__STDC_VERSION__|__CHAR_UNSIGNED__)\b"
 )
 
 
@@ -810,6 +811,24 @@ def _validate_cached_c_code(c_code: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _matches_generated_candidate(entry: dict, fn: str, use_site: str, width: int, tc: Toolchain) -> bool:
+    hits = entry.get("hit_set")
+    if (entry.get("fn_name") != fn or entry.get("use_site") != use_site
+            or entry.get("cpu") != tc.cpu or entry.get("width_bytes") != width
+            or not isinstance(hits, list) or len(hits) > 256
+            or any(type(b) is not int or not 0 <= b <= 255 for b in hits)
+            or hits != sorted(set(hits))
+            or not isinstance(entry.get("c_code"), str)
+            or not all(type(entry.get(k)) is int for k in ("insn_delta", "bytes_delta"))):
+        return False
+    try:
+        candidates = synthesize_candidates(entry.get("kind"), set(hits), fn_name="pulse_opt_cand",
+                                           arch=tc.arch, cpu=tc.cpu, width_bytes=width)
+        return any(c.name == entry.get("candidate") and c.c_code == entry["c_code"] for c in candidates)
+    except (ValueError, TypeError, RuntimeError):
+        return False
 
 
 def _extract_cand_function_body(c_code: str, *, strict_leading: bool = False) -> str:
@@ -1263,10 +1282,20 @@ def _toolchain_fingerprint(tc: Toolchain) -> str:
     h = hashlib.sha256()
     h.update(f"{tc.cpu}:{tc.arch}:{tc.clang}\0".encode("utf-8"))
     h.update(_clang_fingerprint_bytes(tc.clang))
-    for rel in ("build/pequiv", "build/pair-checker"):
-        p = tc.pulse_equiv_root / rel
-        if p.is_file():
-            h.update(hashlib.sha256(p.read_bytes()).digest())
+    from . import __version__, tv_validate
+
+    h.update(__version__.encode())
+    root = tc.pulse_equiv_root
+    for p in (Path(tv_validate.__file__), root / "tools" / "pequiv-bundle.py"):
+        h.update(hashlib.sha256(p.read_bytes()).digest())
+    for name in ("pequiv", "pair-checker"):
+        for subdir in ("build", "bin"):
+            p = root / subdir / name
+            if p.is_file() and os.access(p, os.X_OK):
+                h.update(hashlib.sha256(p.read_bytes()).digest())
+                break
+        else:
+            raise FileNotFoundError(f"missing executable {name} in {root}/build or {root}/bin")
     return h.hexdigest()[:16]
 
 
@@ -1827,8 +1856,6 @@ def run_build_driver(
         _check_no_symlinks_in_path(report_path)
 
     weights = parse_profile(profile_path) if profile_path else {}
-    cache = ProofCache(cache_dir or (Path.cwd() / ".pulse-opt-cache"))
-    tc_fp = _toolchain_fingerprint(tc)
     fp_mode = "lhs-implied" if evidence == "lhs-implied" else "window"
     if evidence == "user-asserted" and not target_specs:
         raise ValueError(
@@ -1936,8 +1963,12 @@ def run_build_driver(
             )
         )
 
-    with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
-        tmp = Path(tmp_str)
+    cache_root = cache_dir or (Path.cwd() / ".pulse-opt-cache")
+
+    def prepare(tmp: Path, cache: ProofCache) -> None:
+        nonlocal decisions
+        tc_fp = _toolchain_fingerprint(tc)
+        overlays: dict[int, dict[str, str]] = {}
         extra_iquotes: list[str] = []
         # Refuse response files, unsafe wrappers, non-Clang drivers, multi-directory patching
         # (across ALL source inputs), or multi-TU `-c` without `-o` to preserve exact header
@@ -2023,7 +2054,9 @@ def run_build_driver(
                     if cached is not None:
                         b_dir = cache.bundle_path_for_key(cache_key)
                         cached_c = str(cached.get("c_code", ""))
-                        proof_ok = _validate_cached_c_code(cached_c)
+                        proof_ok = _validate_cached_c_code(cached_c) and _matches_generated_candidate(
+                            cached, fn_name, use_site, width_bytes, tc
+                        )
                         if proof_ok and require_proof:
                             try:
                                 lhs_art = compile_kernel(
@@ -2322,6 +2355,7 @@ def run_build_driver(
                             "objective": objective,
                             "evidence": evidence,
                             "width_bytes": width_bytes,
+                            "kind": kind,
                             "hit_set": sorted(hit_set),
                             "perf_verified": bool(require_perf),
                             "tv_verified": None,
@@ -2668,12 +2702,12 @@ def run_build_driver(
                             probe_obj=tmp / f"precheck_{arg_idx}.o",
                         )
                         if pre_ok:
-                            patched_cmd[arg_idx] = str(patched_src)
+                            overlays[arg_idx] = {
+                                "type": "file", "name": os.path.abspath(compiler_cmd[arg_idx]),
+                                "external-contents": str(patched_src),
+                            }
                             if iq not in extra_iquotes:
                                 extra_iquotes.append(iq)
-                            # If `-c` without `-o`, preserve default `<stem>.o` output filename (single input only)
-                            if has_compile_only and not has_output_flag and total_source_inputs == 1:
-                                patched_cmd.extend(["-o", f"{src_path.stem}.o"])
                         else:
                             # Pre-compile failed (e.g. missing `-march` for target CPU intrinsics):
                             # revert to original source so a valid user build is never broken.
@@ -2717,7 +2751,7 @@ def run_build_driver(
                         ]
 
             if extra_iquotes:
-                patched_indices = {idx for idx, _ in c_indices if patched_cmd[idx] != compiler_cmd[idx]}
+                patched_indices = set(overlays)
                 all_sources, shared_pp_flags = _collect_sibling_sources_and_flags(compiler_cmd, driver_idx)
                 unmodified_siblings = [(s_i, s_p, s_l) for s_i, s_p, s_l in all_sources if s_i not in patched_indices]
                 sibling_conflict: Path | None = None
@@ -2738,9 +2772,6 @@ def run_build_driver(
                             sibling_conflict = s_path
                             break
                 if sibling_conflict is not None:
-                    for idx in patched_indices:
-                        patched_cmd[idx] = compiler_cmd[idx]
-                    extra_iquotes.clear()
                     sib_reason = "iquote_changed_sibling_tu_resolution"
                     tv_reports.append(
                         {
@@ -2769,7 +2800,11 @@ def run_build_driver(
                     ]
                 else:
                     ins_pos = driver_idx + 1
-                    patched_cmd[ins_pos:ins_pos] = extra_iquotes
+                    overlay = tmp / "sources.yaml"
+                    overlay.write_text(json.dumps({
+                        "version": 0, "use-external-names": False, "roots": list(overlays.values()),
+                    }), encoding="utf-8")
+                    patched_cmd[ins_pos:ins_pos] = ["-ivfsoverlay", str(overlay), *extra_iquotes]
 
         if explicit_targets and not passthrough_only and safe_to_patch:
             for fn_t, us_t in explicit_targets:
@@ -2788,13 +2823,30 @@ def run_build_driver(
                         )
                     )
 
+    with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
+        cache = None
+        try:
+            cache = ProofCache(cache_root)
+            prepare(Path(tmp_str), cache)
+        except (OSError, ValueError) as exc:
+            if cache is None and isinstance(exc, ValueError):
+                # Explicit symlink policy violations remain configuration errors.
+                raise
+            reason = f"optimization skipped: {exc}"
+            print(f"pulse-opt: warning: {reason}", file=sys.stderr)
+            patched_cmd = list(compiler_cmd)
+            decisions = [BuildDecision("<build>", "none", "optimization_skipped", None, 0, 0, None,
+                                       source_path=None, reason=reason)]
+            tv_reports.clear()
+            verified_pal_contracts.clear()
+
         # Execute the wrapped user compiler command without arbitrary short timeout
         if passthrough_io:
             c_proc = subprocess.run(patched_cmd, check=False)
             c_rc = c_proc.returncode
             c_stderr = ""
         else:
-            c_proc = subprocess.run(patched_cmd, capture_output=True, text=True, check=False)
+            c_proc = subprocess.run(patched_cmd, capture_output=True, text=True, errors="replace", check=False)
             c_rc = c_proc.returncode
             c_stderr = c_proc.stderr.strip()[:500]
 
@@ -2809,8 +2861,9 @@ def run_build_driver(
             if tok.startswith("-o") and len(tok) > 2:
                 output_artifact_path = Path(tok[2:])
                 break
-        if output_artifact_path is None and has_compile_only and total_source_inputs == 1 and len(c_indices) == 1:
-            output_artifact_path = Path(f"{c_indices[0][1].stem}.o")
+        if output_artifact_path is None and (has_compile_only or "-S" in compiler_cmd) and total_source_inputs == 1 and len(c_indices) == 1:
+            suffix = ".s" if "-S" in compiler_cmd else ".o"
+            output_artifact_path = Path(c_indices[0][1].stem + suffix)
         if output_artifact_path is not None and output_artifact_path.is_file() and not output_artifact_path.is_symlink():
             output_sha256 = hashlib.sha256(output_artifact_path.read_bytes()).hexdigest()
 
