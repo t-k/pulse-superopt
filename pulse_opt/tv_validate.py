@@ -318,6 +318,16 @@ def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
     return data.decode()
 
 
+def _source_overlay(path: Path, source_name: str, contents: Path) -> list[str]:
+    """Keep the same file identity for the main input and recursive includes."""
+    path.write_text(json.dumps({
+        "version": 0, "use-external-names": False,
+        "roots": [{"type": "file", "name": os.path.abspath(source_name),
+                   "external-contents": str(contents.resolve())}],
+    }), encoding="utf-8")
+    return ["-ivfsoverlay", str(path)]
+
+
 def _emit_tu_ir(
     src_path: Path,
     orig_dir: Path,
@@ -344,9 +354,11 @@ def _emit_tu_ir(
     # Preserve original quote-include directory and exact user flags (never silently alter aliasing semantics)
     cmd.append(f"-iquote{orig_dir}")
     cmd.extend(ir_flags)
+    source_name = source_name or str(src_path)
     wrappers: list[str] = []
     if force_keep_fns or stub_fns:
-        ast = _run_bounded([*cmd, "-fsyntax-only", "-Xclang", "-ast-dump=json", str(src_path)], timeout=timeout)
+        overlay = _source_overlay(out_ll.with_suffix(".ast.yaml"), source_name, src_path)
+        ast = _run_bounded([*cmd, *overlay, "-fsyntax-only", "-Xclang", "-ast-dump=json", source_name], timeout=timeout)
         if ast.timed_out or ast.returncode:
             return False, f"ast_failed: {ast.stderr[:300]}"
         try:
@@ -383,11 +395,11 @@ def _emit_tu_ir(
         except (KeyError, ValueError, TypeError, RecursionError) as exc:
             return False, f"unsupported_ast: {exc}"
 
-    escaped_orig = (source_name or str(src_path)).replace("\\", "\\\\").replace('"', '\\"')
-    full_c = f'#line 1 "{escaped_orig}"\n' + src_text + "\n" + "".join(wrappers)
-    tmp_src.write_text(full_c, encoding="utf-8")
-
-    cmd.extend(["-Wno-unused-command-line-argument", "-S", "-emit-llvm", str(tmp_src), "-o", str(out_ll)])
+    if wrappers:
+        src_text += "\n#if __INCLUDE_LEVEL__ == 0\n" + "".join(wrappers) + "#endif\n"
+    tmp_src.write_text(src_text, encoding="utf-8")
+    cmd.extend(_source_overlay(out_ll.with_suffix(".yaml"), source_name, tmp_src))
+    cmd.extend(["-Wno-unused-command-line-argument", "-S", "-emit-llvm", source_name, "-o", str(out_ll)])
 
     res = _run_bounded(cmd, timeout=timeout)
     if res.timed_out:
@@ -405,8 +417,8 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
     cmd.extend([f"-iquote{orig_dir}", *flags])
     pp = tmp_src.with_suffix(".i")
     try:
-        tmp_src.write_bytes(f'#line 1 {json.dumps(source_name, ensure_ascii=False)}\n'.encode() + src.read_bytes())
-        res = _run_bounded([*cmd, "-E", "-P", str(tmp_src), "-o", str(pp)], timeout=timeout)
+        overlay = _source_overlay(tmp_src.with_suffix(".pp.yaml"), source_name, src)
+        res = _run_bounded([*cmd, *overlay, "-E", source_name, "-o", str(pp)], timeout=timeout)
         if res.timed_out or res.returncode:
             return None
         ast = _run_bounded([*cmd, "-x", "cpp-output", "-fsyntax-only", "-Xclang", "-ast-dump=json", str(pp)], timeout=timeout)
@@ -478,6 +490,20 @@ def validate_tu_patch(
         validate_c_identifier(fn, "tv_fn")
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
+
+    # Mixed-language builds select the C invocation before entering standalone TV.
+    i = _compiler_driver_index(compiler_cmd) + 1
+    while i < len(compiler_cmd):
+        tok = compiler_cmd[i]
+        if tok.startswith("-x"):
+            lang = tok[2:]
+            if tok == "-x" and i + 1 < len(compiler_cmd):
+                lang = compiler_cmd[i + 1]
+            if lang != "c":
+                raise ValueError(f"TV supports only C, got -x {lang}")
+        if _is_cpp_std_flag(tok) or tok == "-P":
+            raise ValueError(f"unsupported C TV flag: {tok}")
+        i += 2 if tok in _FLAGS_WITH_ARG else 1
 
     norm_cmd = normalize_single_c_compiler_cmd(compiler_cmd, {orig_src, patched_src})
     ir_flags = extract_ir_build_flags(norm_cmd, {orig_src, patched_src})

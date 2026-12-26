@@ -1563,19 +1563,23 @@ def test_r3_wrapper_non_clang_and_iquote_hijack(tc, tmp: Path) -> None:
     # 3c. Even if src/config.h only alters an UNUSED macro, line-marker check still catches hijack!
     (iq_src / "config.h").write_text("#define CFG_VAL 42\n#define CFG_UNUSED 999\n", encoding="utf-8")
     iq_exe_unused = tmp / "r3_iq_hijack_unused"
-    rc_iq3, rep_iq3 = run_build_driver(
-        [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "-I", str(iq_shared), str(iq_main), "-o", str(iq_exe_unused)],
-        tc,
-        cached_only=True,
-        evidence="user-asserted",
-        target_specs=["scan_iq16"],
-        cache_dir=iq_cache,
-        passthrough_io=False,
-    )
-    assert rc_iq3 == 0 and rep_iq3["tv_verified"] is False, rep_iq3
-    assert rep_iq3["decisions"][0]["status"] == "tv_rejected", rep_iq3
-    assert rep_iq3["decisions"][0]["reason"] == "iquote_changed_include_resolution", rep_iq3
-    assert subprocess.check_output([str(iq_exe_unused)], text=True).strip() == "0/1/42"
+    # The marker-aware key first misses. Populate it and exercise the TV gate again.
+    for cached_only, expected in ((True, "cache_miss_skipped"), (False, "tv_rejected"), (True, "tv_rejected")):
+        rc_iq3, rep_iq3 = run_build_driver(
+            [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", "-I", str(iq_shared), str(iq_main), "-o", str(iq_exe_unused)],
+            tc,
+            cached_only=cached_only,
+            budget_sec=25.0,
+            evidence="user-asserted",
+            target_specs=["scan_iq16"],
+            cache_dir=iq_cache,
+            passthrough_io=False,
+        )
+        assert rc_iq3 == 0 and rep_iq3["decisions"][0]["status"] == expected, rep_iq3
+        if expected == "tv_rejected":
+            assert rep_iq3["tv_verified"] is False, rep_iq3
+            assert rep_iq3["decisions"][0]["reason"] == "iquote_changed_include_resolution", rep_iq3
+        assert subprocess.check_output([str(iq_exe_unused)], text=True).strip() == "0/1/42"
     print("OK   r3/wrap_gcc_iq    : env/flagged wrappers, gcc-14/mycc non-clang, driver-fp hash, nested -iquote hijack verified")
 
 
@@ -1925,10 +1929,72 @@ def test_r2_patched_siblings(tc, tmp: Path) -> None:
             and d["reason"] == "overlay_changed_patched_tu_resolution"} == {"scan_a", "scan_b"}, rep["decisions"]
 
 
+def test_r3_line_and_language(tc, tmp: Path) -> None:
+    from pulse_opt.tv_validate import validate_tu_patch
+    from pulse_opt.cli import main as cli_main
+    src, alt = tmp / "line.c", tmp / "alt.c"
+    src.write_text("int f(int x) { (void)__COUNTER__; return x; }\n"
+                   "#if __COUNTER__\n#define ROW 128\n#else\n#define ROW 64\n#endif\n"
+                   "#line ROW\nint g(void) { return __builtin_LINE(); }\n")
+    alt.write_text(src.read_text().replace("(void)__COUNTER__;", ""))
+    cmd = [str(tc.clang), "-O3", str(src)]
+    rep = validate_tu_patch(src, alt, ["f"], cmd, tc)
+    assert not rep["verified"] and "non_target_preprocessing" in rep["unexpected_symbol_diffs"], rep
+    src.write_text('#ifdef AGAIN\nint g(void) { return 1; }\n#else\n#define AGAIN\n'
+                   '#include "line.c"\nint f(int x) { return x; }\n#endif\n')
+    alt.write_text(src.read_text().replace("return 1", "return 2"))
+    rep = validate_tu_patch(src, alt, ["f"], cmd, tc)
+    assert not rep["verified"] and "g" in rep["unexpected_symbol_diffs"], rep
+    for flags in (["-xc++"], ["-x", "objective-c"], ["-x", "c++"], ["-xobjective-c++"], ["-std=c++20"], ["-std=gnu++17"]):
+        assert cli_main(["tv-validate", "--orig", str(src), "--patched", str(src), "--fn", "f",
+                         *["--flag=" + flag for flag in flags]]) == 4, flags
+
+
+def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
+    root = tmp / "r3-cache"
+    root.mkdir()
+    src, header, app = root / "a.c", root / "row.h", root / "app"
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
+    cmd = [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(src), "-o", str(app)]
+
+    def build(**options):
+        rc, report = run_build_driver(cmd, tc, budget_sec=30, evidence="user-asserted", target_specs=["scan_ascii16"],
+                                      cache_dir=root / "cache", passthrough_io=False, **options)
+        assert rc == 0 and subprocess.check_output([str(app)]).strip() == b"0 1", report
+        return report["decisions"][0]["status"]
+
+    src.write_text('#include "row.h"\n' + PURE_ASCII_C)
+    header.write_text("#line 128\nint g(void) { return __builtin_LINE(); }\n")
+    assert build() == "synthesized_applied"
+    assert build(cached_only=True) == "cache_hit_applied"
+    norm = normalize_single_c_compiler_cmd(cmd, {src})
+    before = _tv_preprocessed_sha256(src, norm, tc)
+    header.write_text(header.read_text().replace("128", "64"))
+    after = _tv_preprocessed_sha256(src, norm, tc)
+    assert before and after and before != after
+    assert build(cached_only=True) in {"cache_miss_skipped", "tv_rejected"}
+
+    header.write_text(header.read_text().replace("64", "128"))
+    index = root / "cache/index.json"
+    cache = json.loads(index.read_text())
+    for entry in cache["entries"].values():
+        entry["hit_set"] = []
+    index.write_text(json.dumps(cache))
+    with patch("pulse_opt.build_driver._matches_generated_candidate", return_value=True), patch(
+            "pulse_opt.build_driver._quick_perf_gate", return_value=(False, "probe")) as gate:
+        assert build(require_perf=True) == "perf_rejected"
+        assert gate.call_args.args[4] == set()
+
+    src.write_text('#ifndef AGAIN\n#define AGAIN\n#include "a.c"\n' + PURE_ASCII_C + '#else\nint g(void) { return 1; }\n#endif\n')
+    assert build() == "tv_rejected"
+
+
 def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
         tmp = Path(tmp_str)
+        test_r3_line_and_language(tc, tmp)
+        test_r3_cache_and_self_include(tc, tmp)
         test_r2_tv_boundaries(tc, tmp)
         test_r2_perf_bytes(tc, tmp)
         test_r2_patched_siblings(tc, tmp)

@@ -3275,7 +3275,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tv.add_argument("--fn", required=True, help="Comma-separated target function name(s)")
     p_tv.add_argument("--bytes", type=int, default=16, help="Pointer window bytes (0 for scalar)")
     p_tv.add_argument("--footprint", default="lhs-implied", choices=["lhs-implied", "window"])
-    p_tv.add_argument("--flag", action="append", default=[], help="Compiler flag forwarded verbatim (repeatable, e.g. -O3 -funsigned-char)")
+    p_tv.add_argument("--flag", action="append", default=[], help="C compiler flag (repeatable, e.g. --flag=-O3). Only -x c is supported.")
     p_tv.add_argument("--artifact", default=None, help="Optional final compiled object/binary path to SHA-256 bind")
     p_tv.add_argument("--cpu", default=None)
     p_tv.add_argument("--out", default=None)

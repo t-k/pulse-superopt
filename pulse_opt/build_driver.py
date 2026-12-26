@@ -50,6 +50,7 @@ from .tv_validate import (
     _compiler_driver_index,
     _detect_unsafe_wrapper,
     _is_cpp_std_flag,
+    _source_overlay,
     _mask_c_comments_and_strings,
     extract_ir_build_flags,
     normalize_single_c_compiler_cmd,
@@ -575,6 +576,7 @@ def _sibling_tu_preprocess_hash(
     extra_flags: list[str],
     sdk_path: str | None,
     *,
+    reject_includes: set[Path] | None = None,
     timeout: int = 15,
 ) -> str | None:
     """Hash both `-E` and `-E -P` output for a sibling TU with/without `extra_flags`, or None on failure."""
@@ -603,6 +605,15 @@ def _sibling_tu_preprocess_hash(
         res = _run_bounded([*cmd, "-Wno-unused-command-line-argument", *flags, sib_path], timeout=timeout)
         if res.returncode != 0 or res.timed_out:
             return None
+        if reject_includes and flags == ["-E"]:
+            # Flag 1 denotes file entry. Flag 2 returns to the including file.
+            for match in re.finditer(r'^# \d+ ("(?:[^"\\]|\\.)*") 1(?: |$)', res.stdout, re.M):
+                try:
+                    name = json.loads(match[1])
+                    if not name.startswith("<") and Path(name).resolve() in reject_includes:
+                        return None
+                except (OSError, ValueError, RuntimeError):
+                    return None
         digests.update(hashlib.sha256(res.stdout.encode("utf-8")).digest())
     return digests.hexdigest()
 
@@ -615,7 +626,7 @@ def _tv_preprocessed_sha256(
     orig_dir: Path | None = None,
     source_paths: set[Path] | None = None,
     include_orig_iquote: bool = True,
-    include_line_markers: bool = False,
+    overlay: list[str] | None = None,
     source_name: str | None = None,
     timeout: int = 15,
 ) -> str | None:
@@ -634,9 +645,10 @@ def _tv_preprocessed_sha256(
         cmd.append(f"-iquote{eff_orig_dir}")
     cmd.extend(ir_flags)
     cmd.append("-Wno-unused-command-line-argument")
+    if "-P" in ir_flags:
+        return None
+    cmd.extend(overlay or [])
     cmd.append("-E")
-    if not include_line_markers:
-        cmd.append("-P")
     cmd.append(source_name or str(src_path))
     res = _run_bounded(cmd, timeout=timeout)
     if res.returncode != 0 or res.timed_out:
@@ -1763,26 +1775,18 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
     )
 
 
-def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None) -> str:
+def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None) -> str | None:
     """Hash the preprocessed translation unit + semantic flags (binds headers, `-D`/`-U`, `-funsigned-char`, `-std=...`)."""
     cmd = [str(tc.clang)]
     if tc.sdk_path:
         cmd.extend(["-isysroot", tc.sdk_path])
-    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", source_name or str(src_path)])
+    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
         h = hashlib.sha256(res.stdout.encode("utf-8"))
         h.update(b"\0flags\0" + "\0".join(pp_flags).encode("utf-8"))
         return h.hexdigest()
-    # Fallback to raw source + pp_flags + referenced `-include`/`-imacros` file contents hash
-    h = hashlib.sha256(b"raw_fallback\0" + src_path.read_bytes())
-    h.update(b"\0flags\0" + "\0".join(pp_flags).encode("utf-8"))
-    for idx_f, ftok in enumerate(pp_flags):
-        if ftok in ("-include", "-imacros") and idx_f + 1 < len(pp_flags):
-            inc_p = Path(pp_flags[idx_f + 1])
-            if inc_p.is_file():
-                h.update(b"\0inc\0" + inc_p.read_bytes())
-    return "raw_fallback:" + h.hexdigest()
+    return None
 
 
 def run_build_driver(
@@ -1955,12 +1959,7 @@ def run_build_driver(
                 source_name = compiler_cmd[arg_idx]
                 src_text = src_path.read_text(encoding="utf-8")
                 pp_text = _preprocessed_source_text(src_path, include_dirs, pp_flags, tc, source_name=source_name)
-                if pp_text is not None:
-                    h_pp = hashlib.sha256(pp_text.encode("utf-8"))
-                    h_pp.update(b"\0flags\0" + "\0".join(pp_flags).encode("utf-8"))
-                    pp_sha = h_pp.hexdigest()
-                else:
-                    pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tc, source_name=source_name)
+                pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tc, source_name=source_name)
                 if explicit_targets:
                     targets = []
                     for fn_t, us_t in explicit_targets:
@@ -1983,6 +1982,10 @@ def run_build_driver(
                 eff_includes = [src_path.parent] + include_dirs
 
                 for fn_name, use_site in targets:
+                    if pp_sha is None:
+                        decisions.append(BuildDecision(fn_name, use_site, "tv_rejected", None, 0, 0, None,
+                                                       source_path=str(src_path), reason="preprocessing_failed"))
+                        continue
                     if evidence == "pal-derived" and pgs_cert is not None:
                         try:
                             contract = load_pal_contract(
@@ -2065,7 +2068,7 @@ def run_build_driver(
                             if require_perf and not (cached.get("perf_verified") and cached.get("perf_policy") == perf_policy):
                                 cached_hit_set = (
                                     set(int(b) for b in cached["hit_set"])
-                                    if isinstance(cached.get("hit_set"), list) and cached["hit_set"]
+                                    if "hit_set" in cached and cached["hit_set"] is not None
                                     else {0x80}
                                 )
                                 p_ok, p_note = _quick_perf_gate(
@@ -2425,35 +2428,11 @@ def run_build_driver(
                         source_name=source_name,
                         include_orig_iquote=True,
                     )
-                    orig_pp_trace_no_iq = _tv_preprocessed_sha256(
-                        src_path,
-                        norm_c_cmd,
-                        tc,
-                        orig_dir=src_path.parent,
-                        source_paths=tv_src_set,
-                        source_name=source_name,
-                        include_orig_iquote=False,
-                        include_line_markers=True,
-                    )
-                    orig_pp_trace_iq = _tv_preprocessed_sha256(
-                        src_path,
-                        norm_c_cmd,
-                        tc,
-                        orig_dir=src_path.parent,
-                        source_paths=tv_src_set,
-                        source_name=source_name,
-                        include_orig_iquote=True,
-                        include_line_markers=True,
-                    )
                     orig_pp_valid = (
                         isinstance(orig_pp_no_iq, str)
                         and isinstance(orig_pp_sha, str)
-                        and isinstance(orig_pp_trace_no_iq, str)
-                        and isinstance(orig_pp_trace_iq, str)
                         and bool(orig_pp_no_iq)
                         and bool(orig_pp_sha)
-                        and bool(orig_pp_trace_no_iq)
-                        and bool(orig_pp_trace_iq)
                         and not orig_pp_no_iq.startswith("raw_fallback:")
                         and not orig_pp_sha.startswith("raw_fallback:")
                     )
@@ -2506,7 +2485,7 @@ def run_build_driver(
                             }
                         )
                         tv_ok = False
-                    elif orig_pp_no_iq != orig_pp_sha or orig_pp_trace_no_iq != orig_pp_trace_iq:
+                    elif orig_pp_no_iq != orig_pp_sha:
                         tv_reason = "iquote_changed_include_resolution"
                         tv_reports.append(
                             {
@@ -2524,6 +2503,8 @@ def run_build_driver(
                             tc,
                             orig_dir=src_path.parent,
                             source_paths=tv_src_set,
+                            source_name=source_name,
+                            overlay=_source_overlay(tmp / f"tv_{arg_idx}.yaml", source_name, patched_src),
                         )
                         pp_hashes_valid = (
                             isinstance(patched_pp_sha, str)
@@ -2740,6 +2721,7 @@ def run_build_driver(
                 }), encoding="utf-8")
                 overlay_flags = ["-ivfsoverlay", str(overlay), *extra_iquotes]
                 patched_indices = set(overlays)
+                changed_paths = {Path(item["name"]).resolve() for item in overlays.values()}
                 all_sources, shared_pp_flags = _collect_sibling_sources_and_flags(compiler_cmd, driver_idx)
                 # Preserve sibling diagnostics before checking the patched inputs.
                 all_sources.sort(key=lambda item: item[0] in patched_indices)
@@ -2759,7 +2741,10 @@ def run_build_driver(
                         }))
                         baseline = ["-ivfsoverlay", str(single), f"-iquote{s_path.parent}"]
                     before = _sibling_tu_preprocess_hash(*args, baseline, tc.sdk_path)
-                    after = _sibling_tu_preprocess_hash(*args, overlay_flags, tc.sdk_path)
+                    after = _sibling_tu_preprocess_hash(
+                        *args, overlay_flags, tc.sdk_path,
+                        reject_includes=changed_paths if idx in patched_indices else None,
+                    )
                     if before is None or before != after:
                         conflict = s_path
                         if idx in patched_indices:
