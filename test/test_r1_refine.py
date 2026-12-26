@@ -22,6 +22,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
 BIN = REPO / "bin" / "pulse-opt"
 PICT_TSV = REPO / "build" / "pict" / "r1_refine.tsv"
 SEED_TSV = REPO / "verification" / "pict" / "r1_refine.seed.tsv"
@@ -71,7 +72,6 @@ def _make_ll_fn(name: str, kind: str, width: int) -> str:
 
 
 def test_abi_extensions() -> None:
-    sys.path.insert(0, str(REPO))
     from pulse_opt.r1_refine import prove_r1_refinement
 
     with tempfile.TemporaryDirectory() as td:
@@ -87,6 +87,17 @@ def test_abi_extensions() -> None:
 
 
 def main() -> int:
+    from pulse_opt.r1_refine import UnsupportedIR, parse_llvm_scalar_fn
+
+    for bad in ('define i32 @foo() "tag"="@f()" {', 'define i32 @f() {\n  ret i32 1 dead:'):
+        try:
+            parse_llvm_scalar_fn(bad + "\n  ret i32 0\n}", "f")
+        except UnsupportedIR:
+            pass
+        else:
+            raise AssertionError(bad)
+    assert parse_llvm_scalar_fn('define i32 @"f"() {\n"entry block":\n  ret i32 0\n}', "f").body_lines
+
     test_abi_extensions()
     from pulse_opt.r1_refine import prove_r1_refinement
 

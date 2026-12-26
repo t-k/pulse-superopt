@@ -51,6 +51,24 @@ def _build_pass_plugin(tc, out_dir: Path) -> Path:
 
 def test_must_fix_1_manifest(tc, td: Path) -> None:
     plugin = _build_pass_plugin(tc, td)
+    dump = td / "lhs.json"
+    hashes = []
+    for size in (1, 2, 1):
+        ir = f"""%Inner = type {{ [{size} x i8], i8 }}
+%S = type {{ %Inner }}
+define ptr @field(ptr %p) {{
+  %q = getelementptr %S, ptr %p, i32 0, i32 0, i32 1
+  ret ptr %q
+}}
+"""
+        subprocess.run(
+            [str(tc.clang.parent / "opt"), f"-load-pass-plugin={plugin}", "-passes=pulse-superopt", "-disable-output", "-"],
+            input=ir, text=True, check=True,
+            env={**os.environ, "PULSE_OPT_DUMP_LHS_FILE": str(dump), "PULSE_OPT_DUMP_LHS_HASH": "field"},
+        )
+        hashes.append(json.loads(dump.read_text())[0]["lhs_ir_sha256"])
+    assert hashes[0] == hashes[2] != hashes[1], hashes
+
     cpu_flags = [f"-mcpu={tc.cpu}"] if tc.arch == "aarch64" else [f"-march={tc.cpu}"]
 
     kern_h = td / "mf1_kern.h"

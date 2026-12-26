@@ -125,6 +125,10 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
         named = ir_good.replace("%0", "%b").replace("%1", "%c")
         for case, ir in {
             "inline return": ir_good.replace("{", "{ ret i32 0"),
+            "inline label": ir_good.replace("{", "{\n  ret i32 0 dead:"),
+            "index width": ir_good.replace("  %3 =", "  %out = getelementptr i8, ptr %0, i32 4294967295\n  %back = getelementptr i8, ptr %out, i64 -4294967295\n  %3 =").replace("ptr %0, align", "ptr %back, align"),
+            "load suffix": ir_good.replace("align 1", "align 1 ret i32 0", 1),
+            "call suffix": ir_good.replace("%5)", "%5) ret i32 0"),
             "dead block": ir_good.replace("{", "{\n  ret i32 0\ndead:"),
             "second label": ir_good.replace("{", "{\nentry:\ndead:"),
             "after return": ir_good.replace("}", "  ret i32 0\n}"),

@@ -13,7 +13,11 @@
 //   and FunctionType, and rejects `sret`/`byval` ABI attributes.
 // - On any mismatch or I/O error, leaves the module untouched (fail-safe).
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Attributes.h"
@@ -70,6 +74,52 @@ static std::string serializeFunctionIR(const Function &F) {
   std::string out;
   raw_string_ostream os(out);
   F.print(os);
+
+  // Function::print references identified structs without their layouts.
+  SmallVector<Type *> types{F.getFunctionType()};
+  SmallVector<const Value *> operands;
+  for (const Instruction &I : instructions(F)) {
+    types.push_back(I.getType());
+    if (auto *AI = dyn_cast<AllocaInst>(&I))
+      types.push_back(AI->getAllocatedType());
+    if (auto *CB = dyn_cast<CallBase>(&I))
+      types.push_back(CB->getFunctionType());
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
+      types.push_back(GEP->getSourceElementType());
+    for (const Use &U : I.operands())
+      operands.push_back(U.get());
+  }
+  SmallPtrSet<const Value *, 32> seenValues;
+  while (!operands.empty()) {
+    const Value *V = operands.pop_back_val();
+    if (!seenValues.insert(V).second)
+      continue;
+    types.push_back(V->getType());
+    if (auto *C = dyn_cast<Constant>(V); C && !isa<GlobalValue>(C)) {
+      if (auto *GEP = dyn_cast<GEPOperator>(C))
+        types.push_back(GEP->getSourceElementType());
+      for (const Use &U : C->operands())
+        operands.push_back(U.get());
+    }
+  }
+
+  SmallPtrSet<Type *, 32> seenTypes;
+  std::set<std::string> definitions;
+  while (!types.empty()) {
+    Type *T = types.pop_back_val();
+    if (!seenTypes.insert(T).second)
+      continue;
+    if (auto *ST = dyn_cast<StructType>(T); ST && ST->hasName()) {
+      std::string definition;
+      raw_string_ostream stream(definition);
+      ST->print(stream);
+      definitions.insert(definition);
+    }
+    for (Type *child : T->subtypes())
+      types.push_back(child);
+  }
+  for (const auto &definition : definitions)
+    os << definition << '\n';
   os.flush();
   return out;
 }

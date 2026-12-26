@@ -359,6 +359,8 @@ def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, st
         if not s:
             continue
         if s.endswith(":"):
+            if not re.fullmatch(r'(?:[-A-Za-z0-9_.$]+|"[^"]+"):', s):
+                raise ValueError(f"Invalid label: {s}")
             if body or seen_label:
                 raise ValueError("Multiple basic blocks")
             seen_label = True
@@ -432,7 +434,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             stmt = re.sub(r"\s+#\d+\s*$", "", stmt).strip()
 
             # Ignore debug/lifetime metadata calls
-            if stmt.startswith("call void @llvm.dbg.") or stmt.startswith("call void @llvm.lifetime."):
+            if re.fullmatch(r"call void @llvm\.(?:dbg|lifetime)\.[\w.]+\([^()]*\)", stmt):
                 continue
 
             # ret i32 %val
@@ -454,14 +456,17 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
 
             # getelementptr [inbounds] [nuw] i8, ptr %base, i64 <offset>
             m_gep = re.match(
-                r"^getelementptr\s+(?:(inbounds)\s+(?:(nuw)\s+)?)?i8,\s*ptr\s+(%[A-Za-z0-9_.$]+),\s*i(?:32|64)\s+(-?\d+)\s*$",
+                r"^getelementptr\s+(?:(inbounds)\s+(?:(nuw)\s+)?)?i8,\s*ptr\s+(%[A-Za-z0-9_.$]+),\s*i(32|64)\s+(-?\d+)\s*$",
                 rhs,
             )
             if m_gep:
                 base_val = env.get(m_gep.group(3))
                 if not (isinstance(base_val, tuple) and len(base_val) == 3 and base_val[0] == "ptr"):
                     raise ValueError(f"GEP on non-pointer: {stmt}")
-                delta = int(m_gep.group(4))
+                limit = 1 << (int(m_gep.group(4)) - 1)
+                delta = int(m_gep.group(5))
+                if not -limit <= delta < limit:
+                    raise ValueError(f"GEP index outside signed range: {stmt}")
                 base_offset = int(base_val[2])
                 offset = base_offset + delta
                 if m_gep.group(1) and not (0 <= base_offset <= n_elems and 0 <= offset <= n_elems):
@@ -472,7 +477,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 continue
 
             # load <16 x i8>, ptr %p  OR  load <8 x i8>, ptr %p  OR  load i8, ptr %p
-            m_vload = re.match(r"^load\s+<(\d+)\s*x\s*i8>,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,|\s*$)", rhs)
+            m_vload = re.match(r"^load\s+<(\d+)\s*x\s*i8>,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,\s*align\s+\d+)?$", rhs)
             if m_vload:
                 n_lanes = int(m_vload.group(1))
                 ptr_val = env.get(m_vload.group(2))
@@ -484,7 +489,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 env[dst] = [Poly32.var(f"{base_name}{off + j}") for j in range(n_lanes)]
                 continue
 
-            m_sload = re.match(r"^load\s+i8,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,|\s*$)", rhs)
+            m_sload = re.match(r"^load\s+i8,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,\s*align\s+\d+)?$", rhs)
             if m_sload:
                 ptr_val = env.get(m_sload.group(1))
                 if not (isinstance(ptr_val, tuple) and len(ptr_val) == 3 and ptr_val[0] == "ptr"):
@@ -515,7 +520,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 r"^(?:tail\s+)?call\s+(?:noundef\s+)?<4\s*x\s*i32>\s+@llvm\.aarch64\.neon\.sdot\.v4i32\.v16i8\("
                 r"<4\s*x\s*i32>\s+(?:noundef\s+)?([^,]+),\s*"
                 r"<16\s*x\s*i8>\s+(?:noundef\s+)?([^,]+),\s*"
-                r"<16\s*x\s*i8>\s+(?:noundef\s+)?([^)]+)\)",
+                r"<16\s*x\s*i8>\s+(?:noundef\s+)?([^)]+)\)$",
                 rhs,
             )
             if m_sdot4:
@@ -533,7 +538,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 r"^(?:tail\s+)?call\s+(?:noundef\s+)?<2\s*x\s*i32>\s+@llvm\.aarch64\.neon\.sdot\.v2i32\.v8i8\("
                 r"<2\s*x\s*i32>\s+(?:noundef\s+)?([^,]+),\s*"
                 r"<8\s*x\s*i8>\s+(?:noundef\s+)?([^,]+),\s*"
-                r"<8\s*x\s*i8>\s+(?:noundef\s+)?([^)]+)\)",
+                r"<8\s*x\s*i8>\s+(?:noundef\s+)?([^)]+)\)$",
                 rhs,
             )
             if m_sdot2:
@@ -592,7 +597,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             m_red = re.match(
                 r"^(?:tail\s+)?call\s+(?:noundef\s+)?i32\s+"
                 r"@llvm\.(?:vector\.reduce\.add\.v(\d+)i32|aarch64\.neon\.s?addv\.i32\.v(\d+)i32)\("
-                r"<\d+\s*x\s*i32>\s+(?:noundef\s+)?([^)]+)\)",
+                r"<\d+\s*x\s*i32>\s+(?:noundef\s+)?([^)]+)\)$",
                 rhs,
             )
             if m_red:

@@ -763,7 +763,23 @@ def test_direct_target_timeout() -> None:
             raise AssertionError("target check ignored timeout")
 
 
+def test_malformed_relocation_header() -> None:
+    from unittest.mock import patch
+    from pulse_opt.asm_verify_x86 import UnsupportedAsmInsn, extract_strict_x86_64_disasm
+
+    with patch("pulse_opt.asm_verify_x86.subprocess.run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = "RELOCATION RECORDS FOR [.text]: garbage"
+        try:
+            extract_strict_x86_64_disasm(Path("objdump"), Path("unused.o"), "kernel")
+        except UnsupportedAsmInsn as exc:
+            assert "relocation" in str(exc), exc
+        else:
+            raise AssertionError("accepted malformed relocation header")
+
+
 def main() -> int:
+    test_malformed_relocation_header()
     test_direct_target_timeout()
     test_r4_bundle_binding()
     test_cli_verdicts()

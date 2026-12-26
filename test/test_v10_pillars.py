@@ -33,6 +33,18 @@ def main() -> int:
         obj = Path(td) / "custom.o"
         subprocess.run(
             [str(tc.clang), "-target", "x86_64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
+            input='.section ".text.foo]bar","ax"\n.globl kernel\nkernel:\n mov $external, %eax\n ret\n',
+            text=True, check=True,
+        )
+        try:
+            extract_strict_x86_64_disasm(tc.objdump, obj, "kernel")
+        except UnsupportedAsmInsn as exc:
+            assert "unresolved" in str(exc), exc
+        else:
+            raise AssertionError("accepted unresolved relocation in .text.foo]bar")
+
+        subprocess.run(
+            [str(tc.clang), "-target", "x86_64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
             input='.section kernels,"ax"\n.globl kernel\nkernel:\n mov $external, %eax\n ret\n',
             text=True, check=True,
         )

@@ -149,7 +149,8 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
     lines = [_strip_llvm_comment(line) for line in ll_text.splitlines()]
     attr_groups = _parse_attr_groups(lines)
     header_re = re.compile(
-        rf"^define\s+.*?@(?:\"{re.escape(fn_name)}\"|{re.escape(fn_name)})\s*\(([^)]*)\)([^{{]*)\{{\s*$"
+        r'^(?P<prefix>define\s+(?:[^"@]|"[^"]*")*)'
+        rf"@(?:\"{re.escape(fn_name)}\"|{re.escape(fn_name)})\s*\(([^)]*)\)([^{{]*)\{{\s*$"
     )
     start_idx = -1
     ret_width = 0
@@ -161,10 +162,10 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
         m = header_re.match(line)
         if m:
             start_idx = i
-            params_raw = m.group(1).strip()
-            trailing_attrs = m.group(2).strip()
+            params_raw = m.group(2).strip()
+            trailing_attrs = m.group(3).strip()
             ret_noreturn = _check_fn_trailing_attrs(trailing_attrs, attr_groups, fn_name)
-            before_at = line.split(f"@{fn_name}", 1)[0].split(f'@"{fn_name}"', 1)[0]
+            before_at = m.group("prefix")
             # Parse optional `range(iW lo, hi)` return attribute before splitting whitespace tokens
             m_rng = re.search(r"\brange\(\s*(i\d+)\s+(-?\d+)\s*,\s*(-?\d+)\s*\)", before_at)
             if m_rng:
@@ -226,7 +227,9 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
             break
         if not s or s.startswith(";"):
             continue
-        if s.endswith(":") and not s.startswith("%"):
+        if s.endswith(":"):
+            if not re.fullmatch(r'(?:[-A-Za-z0-9_.$]+|"[^"]+"):', s):
+                raise UnsupportedIR(f"invalid label: {s}")
             if body:
                 raise UnsupportedIR(f"multi-block CFG not supported in R1 miter: {s}")
             continue
@@ -274,7 +277,7 @@ def _encode_fn_smt2(fn: ParsedFn, prefix: str, shared_args: list[tuple[str, int]
         return f"{prefix}_{tag}_{step}"
 
     def resolve(op: str, width: int) -> tuple[str, str]:
-        op = op.strip().rstrip(",")
+        op = op.strip()
         if op == "undef":
             raise UnsupportedIR("undef value is not supported in R1 miter (distinct from poison)")
         if op == "poison":

@@ -145,11 +145,13 @@ def extract_strict_x86_64_disasm(objdump: Path, obj_path: Path, sym_name: str) -
     in_code_sec = False
     for rline in rel.stdout.splitlines():
         rs = rline.strip()
-        m_sec = re.match(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:", rs)
+        m_sec = re.fullmatch(r"RELOCATION RECORDS FOR \[(.+)\]:", rs)
         if m_sec:
             sec = m_sec.group(1)
             in_code_sec = _is_code_section(sec)
             continue
+        if rs.startswith("RELOCATION RECORDS FOR"):
+            raise UnsupportedAsmInsn(f"malformed relocation header: {rs}")
         if in_code_sec and re.match(r"^[0-9a-fA-F]+\s+[A-Z0-9_]+\s+", rs):
             raise UnsupportedAsmInsn(f"unresolved x86-64 code relocation in {obj_path.name}: {rs}")
 
