@@ -519,7 +519,7 @@ def _query_llm_adapter(
                             except BlockingIOError:
                                 continue
                             sel.unregister(key.fd)
-                            key.fileobj.close()
+                            getattr(proc, key.data).close()
                 proc.wait(timeout=max(0, deadline - time.monotonic()))
                 completed = True
             finally:

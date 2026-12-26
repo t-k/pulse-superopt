@@ -108,6 +108,22 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
         self.assertEqual(res.status, "VERIFIED_RING")
         self.assertTrue(res.ir_verified)
 
+        named = ir_good.replace("%0", "%b").replace("%1", "%c")
+        for case, ir in {
+            "inline return": ir_good.replace("{", "{ ret i32 0"),
+            "dead block": ir_good.replace("{", "{\n  ret i32 0\ndead:"),
+            "second label": ir_good.replace("{", "{\nentry:\ndead:"),
+            "after return": ir_good.replace("}", "  ret i32 0\n}"),
+            "unnamed": named.replace("ptr noundef readonly captures(none) %b", "ptr, ptr %b"),
+            "wrong type": named.replace("ptr noundef readonly captures(none) %b", "i64 %b"),
+            "range": ir_good.replace("align 1", "align 1, !range !0", 1),
+            "mixed metadata": ir_good.replace("align 1", "align 1, !nonnull !0, !dbg !1", 1),
+        }.items():
+            with self.subTest(case=case):
+                self.assertEqual(verify_sdot_llvm_ir(ir, "dot16", 16).status, "UNSUPPORTED_IR")
+        inline = ir_good.replace("{\n", "{ ", 1).replace("align 1", "align 1, !dbg !1")
+        self.assertTrue(verify_sdot_llvm_ir(inline, "dot16", 16).verified)
+
         alias = ir_good.replace("  %3 =", "  %a = getelementptr i8, ptr %0, i64 0\n  %a. = getelementptr i8, ptr %1, i64 0\n  %3 =").replace("ptr %0, align", "ptr %a., align")
         self.assertEqual(verify_sdot_llvm_ir(alias, "dot16", 16).status, "REFUTED_RING")
         for flag in ("nsw", "nuw"):

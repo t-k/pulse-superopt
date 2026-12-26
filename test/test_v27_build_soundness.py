@@ -469,7 +469,7 @@ def test_p0_tv_record_gate_and_tbaa_reason(tc, tmp: Path) -> None:
             pp = _tv_preprocessed_sha256(forged, norm, tc, orig_dir=pure_c.resolve().parent,
                                          source_paths={pure_c.resolve(), forged.resolve()})
             assert pp
-            record = next(r for r in data["tv_records"].values() if r["tv_verified"])
+            record: dict = next(r for r in data["tv_records"].values() if r["tv_verified"])
             record = dict(record, patched_tu_sha256=hashlib.sha256(forged.read_bytes()).hexdigest(),
                           patched_pp_sha256=pp, tv_verified=True)
             key = ProofCache.make_tv_key(

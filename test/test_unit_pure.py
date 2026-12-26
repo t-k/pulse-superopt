@@ -502,6 +502,13 @@ def test_v10_p0_p1_negative_guards() -> None:
         )
         assert r_elf_neon.status == "VERIFIED_ASM", f"ELF NEON memchr2 failed: {r_elf_neon}"
 
+        lea = verify_asm_against_spec(
+            disasm=["movzx ecx, byte ptr [rdi]", "lea rax, [ecx - 1]", "shr rax, 63", "ret"],
+            raw_code_sha256="synthetic", symbol="lea32", arch="x86_64", width_bytes=1,
+            hit_set=set(), kind="any_true",
+        )
+        assert lea.status == "VERIFIED_ASM", lea
+
         # P2-2: match_mask spec supported cleanly without ValueError
         r_mm = verify_asm_against_spec(
             disasm=["mov w0, #0", "ret"],

@@ -256,6 +256,10 @@ jobs:
           python3 test/test_unit_pure.py
           python3 test/test_dot_verify.py
           python3 test/test_span_soundness.py
+          python3 test/test_footprint.py
+          python3 test/test_g1_suggest.py
+          python3 test/test_span_phase2.py
+          python3 test/test_v10_pillars.py
           python3 test/test_audit_soundness.py
           python3 test/test_scan_ast.py
           python3 test/test_pal_contract.py

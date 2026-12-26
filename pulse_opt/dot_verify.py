@@ -278,8 +278,8 @@ def verify_q8_0_sdot_equivalence(
     )
 
 
-def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[str], list[str]] | None:
-    """Extract (param_names, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
+def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, str]], list[str]] | None:
+    """Extract (typed_params, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
     header_re = re.compile(rf"^\s*define\b.*@{re.escape(fn_name)}\s*\(")
     lines = ir_text.splitlines()
     start = None
@@ -302,40 +302,50 @@ def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[str], list[st
             if close_pos is None:
                 continue
             params_raw = line[open_pos + 1 : close_pos]
-            start = idx + 1
+            _, brace, first = line[close_pos + 1:].partition("{")
+            if not brace:
+                raise ValueError("Missing function body opening brace")
+            lines[idx] = first
+            start = idx
             break
     if start is None:
         return None
-    params: list[str] = []
-    # Split top-level comma-separated parameters (ignoring commas inside attributes like captures(...))
-    depth = 0
-    cur: list[str] = []
-    for ch in params_raw:
+    params: list[tuple[str, str]] = []
+    # Split only at top-level commas, preserving implicit LLVM slot numbers.
+    depth = slot = begin = 0
+    for end, ch in enumerate(params_raw + ","):
         if ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
-        if ch == "," and depth == 0:
-            part = "".join(cur).strip()
-            pm = re.search(r"(%[A-Za-z0-9_.$]+)\s*$", part)
-            if pm:
-                params.append(pm.group(1))
-            cur = []
-        else:
-            cur.append(ch)
-    if cur:
-        part = "".join(cur).strip()
-        pm = re.search(r"(%[A-Za-z0-9_.$]+)\s*$", part)
-        if pm:
-            params.append(pm.group(1))
+        elif ch == "," and depth == 0:
+            part = params_raw[begin:end].strip()
+            begin = end + 1
+            if not part:
+                raise ValueError("Missing parameter")
+            pm = re.search(r"\s(%[A-Za-z0-9_.$]+)$", part)
+            name = pm.group(1) if pm else f"%{slot}"
+            if name[1:].isdigit():
+                slot = int(name[1:]) + 1
+            params.append((part.split()[0], name))
     body: list[str] = []
+    seen_label = False
     for line in lines[start:]:
-        s = line.strip()
+        s = line.partition(";")[0].strip()
         if s == "}":
             break
-        if not s or s.startswith(";") or s.endswith(":"):
+        if not s:
             continue
+        if s.endswith(":"):
+            if body or seen_label:
+                raise ValueError("Multiple basic blocks")
+            seen_label = True
+            continue
+        if body and re.match(r"ret\b", body[-1]):
+            raise ValueError("Instruction after return")
         body.append(s)
+    else:
+        raise ValueError("Unterminated function")
     return params, body
 
 
@@ -348,8 +358,14 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
     """
     if not isinstance(n_elems, int) or isinstance(n_elems, bool) or n_elems <= 0:
         raise ValueError("n_elems must be a positive integer")
-    extracted = _extract_ir_function(ir_text, fn_name)
-    if extracted is None:
+    try:
+        extracted = _extract_ir_function(ir_text, fn_name)
+        if extracted is None:
+            raise ValueError(f"Function @{fn_name} not found in LLVM IR")
+        params, body = extracted
+        if [ty for ty, _ in params] != ["ptr", "ptr"] or params[0][1] == params[1][1]:
+            raise ValueError(f"Expected exactly two distinct pointer parameters, got {params}")
+    except ValueError as exc:
         return DotVerifyResult(
             verified=False,
             status="UNSUPPORTED_IR",
@@ -359,26 +375,13 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             monomials_checked=0,
             widening_lemma_proved=False,
             ir_verified=False,
-            detail=f"Function @{fn_name} not found in LLVM IR",
-        )
-    params, body = extracted
-    if len(params) < 2:
-        return DotVerifyResult(
-            verified=False,
-            status="UNSUPPORTED_IR",
-            n_elems=n_elems,
-            ways=0,
-            input_bits_proved=0,
-            monomials_checked=0,
-            widening_lemma_proved=False,
-            ir_verified=False,
-            detail=f"Expected at least 2 pointer parameters (a, b), got {params}",
+            detail=str(exc),
         )
 
     # Environment maps SSA register -> either ("ptr", base_name, byte_offset), Poly32, or list[Poly32]
     env: dict[str, object] = {
-        params[0]: ("ptr", "a", 0),
-        params[1]: ("ptr", "b", 0),
+        params[0][1]: ("ptr", "a", 0),
+        params[1][1]: ("ptr", "b", 0),
     }
 
     loaded_i8: set[str] = set()
@@ -400,8 +403,10 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
 
     try:
         for stmt in body:
-            # Strip trailing LLVM metadata (, !tbaa !6, !dbg !12) and attribute group refs (#1)
-            stmt = re.sub(r"(?:,\s*![A-Za-z0-9_.]+\s+![0-9]+)+\s*$", "", stmt).strip()
+            # Unknown attachments may impose poison or definedness constraints.
+            stmt = re.sub(r"(?:,\s*!(?:dbg|tbaa|alias\.scope|noalias|llvm\.loop)\s+!\d+)+\s*$", "", stmt).strip()
+            if re.search(r",\s*![A-Za-z_]", stmt):
+                raise ValueError(f"Unsupported metadata: {stmt}")
             stmt = re.sub(r"\s+#\d+\s*$", "", stmt).strip()
 
             # Ignore debug/lifetime metadata calls

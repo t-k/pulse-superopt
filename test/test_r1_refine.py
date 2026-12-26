@@ -243,6 +243,15 @@ def main() -> int:
             assert r_nr.returncode == 2 and nr_d["refined"] is False and nr_d["verdict"] == "Refuted (sat)", (
                 f"{label} must be Refuted (sat): {nr_d}"
             )
+        comdat = tmp / "comdat.ll"
+        constant = tmp / "constant.ll"
+        comdat.write_text("$helper.noreturn = comdat any\ndefine i32 @f(i32 %x) comdat($helper.noreturn) {\n  ret i32 %x\n}\n")
+        constant.write_text("define i32 @f(i32 %x) {\n  ret i32 0\n}\n")
+        result = subprocess.run(
+            [sys.executable, str(BIN), "refine", "--a", str(comdat), "f", "--b", str(constant), "f", "--json"],
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 2 and json.loads(result.stdout)["verdict"] == "Refuted (sat)", result
         r_nr_ok = subprocess.run(
             [sys.executable, str(BIN), "refine", "--a", str(ll_nr_inline), "f", "--b", str(ll_norm), "f", "--json"],
             capture_output=True, text=True, check=False,

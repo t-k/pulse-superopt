@@ -719,11 +719,17 @@ def lift_x86_64_to_smt2(disasm: list[str], width_bytes: int) -> X86LiftOutput:
             # Integer arithmetic lea: `[reg + imm]` or `[reg1 + reg2]`
             if m_ptr and m_ptr.group(1) in _GPR_MAP:
                 rv, rw = read_gpr(m_ptr.group(1))
-                if rw != dbits:
-                    rv = f"((_ extract {dbits - 1} 0) {rv})" if rw > dbits else f"((_ zero_extend {dbits - rw}) {rv})"
+                if rw not in (32, 64) or dbits not in (16, 32, 64):
+                    raise UnsupportedAsmInsn(f"unsupported lea width: {line}")
                 disp = int(m_ptr.group(3), 0)
                 op_f = "bvadd" if m_ptr.group(2) == "+" else "bvsub"
-                write_gpr(dst, fresh("lea", f"(_ BitVec {dbits})", f"({op_f} {rv} {_bv(disp, dbits)})"), dbits)
+                # Wrap at address size before converting to the operand size.
+                addr = fresh("lea", f"(_ BitVec {rw})", f"({op_f} {rv} {_bv(disp, rw)})")
+                if rw > dbits:
+                    addr = f"((_ extract {dbits - 1} 0) {addr})"
+                elif rw < dbits:
+                    addr = f"((_ zero_extend {dbits - rw}) {addr})"
+                write_gpr(dst, addr, dbits)
                 continue
             raise UnsupportedAsmInsn(f"unsupported lea expression: {line}")
 

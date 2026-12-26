@@ -112,14 +112,28 @@ def _check_fn_trailing_attrs(trailing: str, attr_groups: dict[str, str], fn_name
     Returns True if `noreturn` is present (which makes any `ret` immediate UB in LLVM IR).
     Rejects unresolved `#N` references fail-closed.
     """
-    combined_parts = [trailing]
-    for ref in re.findall(r"#\d+", trailing):
-        if ref not in attr_groups:
-            raise UnsupportedIR(f"unresolved attribute group {ref} on @{fn_name}")
-        combined_parts.append(attr_groups[ref])
-    full = " ".join(combined_parts)
-    no_quotes = re.sub(r'"[^"]*"(?:\s*=\s*"[^"]*")?', " ", full)
-    return bool(re.search(r"\bnoreturn\b", no_quotes))
+    def tokens(text: str) -> list[str]:
+        # Keep only top-level tokens. Quoted values and nested arguments
+        # (including COMDAT names) cannot supply attributes or group refs.
+        text = re.sub(r'"[^"]*"', " ", text)
+        while "(" in text:
+            text, count = re.subn(r"\([^()]*\)", " ", text)
+            if not count:
+                raise UnsupportedIR(f"malformed attributes on @{fn_name}")
+        return text.split()
+
+    attrs = tokens(trailing)
+    noreturn = False
+    for token in attrs:
+        if token in ("prefix", "prologue", "personality"):
+            break
+        if re.fullmatch(r"#\d+", token):
+            if token not in attr_groups:
+                raise UnsupportedIR(f"unresolved attribute group {token} on @{fn_name}")
+            noreturn |= "noreturn" in tokens(attr_groups[token])
+        elif token == "noreturn":
+            noreturn = True
+    return noreturn
 
 
 def _abi_extension(tokens: list[str]) -> str | None:

@@ -24,6 +24,13 @@ from pulse_opt.domain_kernels import DOMAIN_BENCH_HEADER, render_swar_parse_8dig
 
 
 def main() -> int:
+    lea = verify_asm_against_spec(
+        disasm=["movzx ecx, byte ptr [rdi]", "lea rax, [ecx - 1]", "shr rax, 63", "ret"],
+        raw_code_sha256="synthetic", symbol="lea32", arch="x86_64", width_bytes=1,
+        hit_set={0}, kind="any_true",
+    )
+    assert lea.status == "REFUTED_ASM", lea
+
     for op in ("mvn", "not"):
         result = verify_asm_against_spec(
             disasm=["ldr d1, [x0]", f"{op} v0.8b, v1.8b", "umaxv b0, v0.16b",

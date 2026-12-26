@@ -771,7 +771,8 @@ def _validate_cached_c_code(c_code: str) -> bool:
 
 def _matches_generated_candidate(entry: dict, fn: str, use_site: str, width: int, tc: Toolchain) -> bool:
     hits = entry.get("hit_set")
-    if (entry.get("fn_name") != fn or entry.get("use_site") != use_site
+    kind = entry.get("kind")
+    if (not isinstance(kind, str) or entry.get("fn_name") != fn or entry.get("use_site") != use_site
             or entry.get("cpu") != tc.cpu or entry.get("width_bytes") != width
             or not isinstance(hits, list) or len(hits) > 256
             or any(type(b) is not int or not 0 <= b <= 255 for b in hits)
@@ -780,7 +781,7 @@ def _matches_generated_candidate(entry: dict, fn: str, use_site: str, width: int
             or not all(type(entry.get(k)) is int for k in ("insn_delta", "bytes_delta"))):
         return False
     try:
-        candidates = synthesize_candidates(entry.get("kind"), set(hits), fn_name="pulse_opt_cand",
+        candidates = synthesize_candidates(kind, set(hits), fn_name="pulse_opt_cand",
                                            arch=tc.arch, cpu=tc.cpu, width_bytes=width)
         return any(c.name == entry.get("candidate") and c.c_code == entry["c_code"] for c in candidates)
     except (ValueError, TypeError, RuntimeError):
@@ -2682,6 +2683,7 @@ def run_build_driver(
                         )
                         if pre_ok:
                             if driver_differs_from_tc:
+                                assert eff_driver is not None
                                 overlay_checks[arg_idx] = (eff_driver, ir_flags_cmp)
                             overlays[arg_idx] = {
                                 "type": "file", "name": os.path.abspath(compiler_cmd[arg_idx]),
