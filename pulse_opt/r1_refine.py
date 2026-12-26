@@ -31,7 +31,7 @@ from .toolchain import Toolchain
 R1_CERT_SCHEMA = "popt-r1-cert-v1"
 
 _ALLOWED_PARAM_ATTRS = frozenset({
-    "noundef", "signext", "zeroext", "returned", "nonnull", "noalias", "nocapture", "readonly", "readnone",
+    "noundef", "signext", "zeroext", "nonnull", "noalias", "nocapture", "readonly", "readnone",
 })
 _ALLOWED_HEADER_PREFIX_TOKENS = frozenset({
     "define", "dso_local", "dso_preemptable", "internal", "private", "external", "linkonce_odr",
@@ -67,6 +67,8 @@ class UnsupportedIR(ValueError):
 class ParsedFn:
     name: str
     ret_width: int
+    ret_ext: str | None
+    param_exts: tuple[str | None, ...]
     ret_noundef: bool
     ret_range: tuple[int, int] | None  # optional LLVM `range(iW lo, hi)` wrapped interval [lo, hi)
     ret_noreturn: bool
@@ -120,6 +122,13 @@ def _check_fn_trailing_attrs(trailing: str, attr_groups: dict[str, str], fn_name
     return bool(re.search(r"\bnoreturn\b", no_quotes))
 
 
+def _abi_extension(tokens: list[str]) -> str | None:
+    attrs = [tok for tok in tokens if tok in ("zeroext", "signext")]
+    if len(attrs) > 1:
+        raise UnsupportedIR("multiple ABI extension attributes")
+    return attrs[0] if attrs else None
+
+
 def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
     """Extract a single straight-line scalar function from LLVM IR text (fail-closed)."""
     validate_c_identifier(fn_name, "fn_name")
@@ -153,6 +162,7 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
             toks = before_at.split()
             if not toks:
                 raise UnsupportedIR(f"empty function header: {line}")
+            ret_ext = _abi_extension(toks[:-1])
             ret_ty = toks[-1]
             ret_width = _parse_int_width(ret_ty)
             if rng_w is not None and rng_w != ret_width:
@@ -169,6 +179,7 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
         raise UnsupportedIR(f"function @{fn_name} not found in LLVM IR")
 
     params: list[tuple[str, int]] = []
+    param_exts: list[str | None] = []
     if params_raw:
         for p_idx, part in enumerate(params_raw.split(",")):
             toks = part.strip().split()
@@ -186,6 +197,7 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
             if name is None:
                 name = f"%{p_idx}"
             params.append((name, w))
+            param_exts.append(_abi_extension(toks[1:]))
 
     body: list[str] = []
     closed = False
@@ -206,6 +218,8 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
     return ParsedFn(
         name=fn_name,
         ret_width=ret_width,
+        ret_ext=ret_ext,
+        param_exts=tuple(param_exts),
         ret_noundef=ret_noundef,
         ret_range=ret_range,
         ret_noreturn=ret_noreturn,
@@ -513,6 +527,10 @@ def prove_r1_refinement(
         rhs_fn = parse_llvm_scalar_fn(rhs_text, rhs_fn_name)
         if lhs_fn.ret_width != rhs_fn.ret_width:
             raise UnsupportedIR(f"return width mismatch: i{lhs_fn.ret_width} vs i{rhs_fn.ret_width}")
+        if lhs_fn.ret_ext != rhs_fn.ret_ext:
+            raise UnsupportedIR("return ABI extension mismatch")
+        if lhs_fn.param_exts != rhs_fn.param_exts:
+            raise UnsupportedIR("parameter ABI extension mismatch")
         shared_args = [(f"arg_{i}", w) for i, (_, w) in enumerate(lhs_fn.params)]
 
         smt: list[str] = ["(set-logic QF_BV)"]

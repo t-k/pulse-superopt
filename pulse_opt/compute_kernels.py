@@ -18,6 +18,7 @@ via PulseEquiv v0.8.0:
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -716,6 +717,8 @@ class ComputeProofReport:
     verdict: str
     detail: str
     bundle_dir: str | None
+    required_readable_bytes: int
+    assumptions: tuple[str, ...]
 
 
 def _count_fn_insns(c_src: str, extra_flags: tuple[str, ...], tc: Toolchain, target_arch: str) -> int | None:
@@ -764,6 +767,24 @@ def verify_compute_kernel(
     out_dir: Path | None = None,
 ) -> ComputeProofReport:
     """Emit LLVM IR for LHS and RHS of a compute kernel, prove F* LRAT equivalence, and replay solver-free."""
+    required = spec.in_bytes or 0
+    assumptions = (f"Input must provide {required} contiguous readable bytes",) if required else ()
+    # PulseEquiv's footprint checker accepts at most one pointer parameter.
+    mode = None
+    if required and spec.out_param is None:
+        mode = "window" if spec.name == "varint_decode_u32" else "lhs-implied"
+
+    def report(*, verdict: str, detail: str, replayed: bool = False, bundle_dir: str | None = None) -> ComputeProofReport:
+        # The CLI projects a fixed set of fields including the verdict.
+        if required:
+            verdict += f" (required_readable_bytes={required}, footprint={mode or 'assumed'})"
+        return ComputeProofReport(
+            name=spec.name, domain=spec.domain, arch=target_arch,
+            verified=replayed, replayed=replayed, lhs_insns=lhs_insns, rhs_insns=rhs_insns,
+            verdict=verdict, detail=detail, bundle_dir=bundle_dir,
+            required_readable_bytes=required, assumptions=assumptions,
+        )
+
     rhs_src = spec.rhs_arm64_c if target_arch == "arm64" else spec.rhs_x86_c
     extra_flags = spec.extra_clang_flags_arm64 if target_arch == "arm64" else spec.extra_clang_flags_x86
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -816,17 +837,9 @@ def verify_compute_kernel(
         for label, cmd in (("lhs_emit", lhs_cmd), ("rhs_emit", rhs_cmd)):
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, start_new_session=True)
             if r.returncode != 0:
-                return ComputeProofReport(
-                    name=spec.name,
-                    domain=spec.domain,
-                    arch=target_arch,
-                    verified=False,
-                    replayed=False,
-                    lhs_insns=lhs_insns,
-                    rhs_insns=rhs_insns,
+                return report(
                     verdict="COMPILE_ERROR",
                     detail=f"{label}: {r.stderr.strip()[:240]}",
-                    bundle_dir=None,
                 )
 
         prove_cmd = [
@@ -847,6 +860,8 @@ def verify_compute_kernel(
             str(staged_bdir),
             "--force",
         ]
+        if mode is not None:
+            prove_cmd.extend(["--footprint", mode])
         if spec.out_bytes is not None:
             prove_cmd.extend(["--out-bytes", str(spec.out_bytes)])
         if spec.out_param is not None:
@@ -862,31 +877,15 @@ def verify_compute_kernel(
                 env=prove_subprocess_env(),
             )
         except subprocess.TimeoutExpired:
-            return ComputeProofReport(
-                name=spec.name,
-                domain=spec.domain,
-                arch=target_arch,
-                verified=False,
-                replayed=False,
-                lhs_insns=lhs_insns,
-                rhs_insns=rhs_insns,
+            return report(
                 verdict="PROVE_TIMEOUT",
                 detail="prove-pair timed out after 60s",
-                bundle_dir=None,
             )
         pr_combined = pr.stdout + "\n" + pr.stderr
         if pr.returncode != 0 or not re.search(r"(?m)(?:^|\bverdict:\s*)Equal\b", pr_combined):
-            return ComputeProofReport(
-                name=spec.name,
-                domain=spec.domain,
-                arch=target_arch,
-                verified=False,
-                replayed=False,
-                lhs_insns=lhs_insns,
-                rhs_insns=rhs_insns,
+            return report(
                 verdict="PROVE_FAILED",
                 detail=pr_combined.strip()[:300],
-                bundle_dir=None,
             )
 
         rp = subprocess.run(
@@ -906,6 +905,10 @@ def verify_compute_kernel(
             # Atomic swap: copy into sibling temp dir first, then swap with rollback on error
             stage_copy = Path(tempfile.mkdtemp(prefix=".popt-pub-", dir=str(out_dir)))
             stage_copy.rmdir()
+            (staged_bdir / "read_footprint.json").write_text(
+                json.dumps({"required_readable_bytes": required, "assumptions": assumptions}, indent=2) + "\n",
+                encoding="utf-8",
+            )
             shutil.copytree(staged_bdir, stage_copy)
             if final_bdir.exists():
                 backup = Path(tempfile.mkdtemp(prefix=".popt-bak-", dir=str(out_dir)))
@@ -920,14 +923,8 @@ def verify_compute_kernel(
             else:
                 stage_copy.rename(final_bdir)
             published_dir = str(final_bdir)
-        return ComputeProofReport(
-            name=spec.name,
-            domain=spec.domain,
-            arch=target_arch,
-            verified=ok_replay,
+        return report(
             replayed=ok_replay,
-            lhs_insns=lhs_insns,
-            rhs_insns=rhs_insns,
             verdict="Equal (checked+replayed)" if ok_replay else "REPLAY_FAILED",
             detail=(rp.stdout.strip() or rp.stderr.strip())[:240],
             bundle_dir=published_dir,

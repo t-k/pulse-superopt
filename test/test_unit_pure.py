@@ -291,8 +291,76 @@ def test_tv_validate_pure_helpers() -> None:
     assert set(fns_o.keys()) == {"lastline"}
 
 
+def test_legacy_sse_alignment() -> None:
+    from pulse_opt.asm_verify_x86 import UnsupportedAsmInsn, lift_x86_64_to_smt2
+
+    for op in "pcmpeqb pcmpgtb por pand pxor pandn pshufb pmaxub pminub paddb psubb".split():
+        def lift(src):
+            lift_x86_64_to_smt2(["pxor xmm0, xmm0", f"{op} xmm0, {src}", "pmovmskb eax, xmm0", "ret"], 16)
+
+        lift("xmm0")
+        try:
+            lift("xmmword ptr [rdi]")
+        except UnsupportedAsmInsn as exc:
+            assert "align" in str(exc)
+        else:
+            raise AssertionError(op)
+
+
+def test_compute_reads() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from pulse_opt import compute_kernels as ck
+
+    tc = SimpleNamespace(pulse_equiv_root=REPO, clang="clang")
+    with patch.object(ck, "_count_fn_insns", return_value=1), patch.object(ck.subprocess, "run") as run:
+        run.return_value = SimpleNamespace(returncode=0, stdout="verdict: Equal", stderr="")
+        for spec in ck.COMPUTE_KERNELS.values():
+            report = ck.verify_compute_kernel(spec, tc, target_arch="x86_64")
+            assert report.verified and report.required_readable_bytes == (spec.in_bytes or 0)
+            if spec.in_bytes:
+                cmd = run.call_args_list[-2].args[0]
+                assert f"required_readable_bytes={spec.in_bytes}" in report.verdict
+                if spec.out_param is None:
+                    mode = "window" if spec.name == "varint_decode_u32" else "lhs-implied"
+                    assert cmd[cmd.index("--footprint") + 1] == mode
+                else:
+                    assert "footprint=assumed" in report.verdict
+                assert f"{spec.in_bytes} contiguous" in report.assumptions[0]
+
+
+def test_stateful_reads() -> None:
+    from unittest.mock import MagicMock, Mock, patch
+    from pulse_opt import stateful_opt as so
+
+    tc = MagicMock(arch="aarch64", clang_base_flags=lambda: [])
+    feat = Mock(insn_count=1, vec_gpr_xfers=0, branch_count=0, code_bytes=4)
+
+    def run(cmd, **kwargs):
+        prove = "prove-pair" in cmd
+        if prove:
+            assert cmd[cmd.index("--footprint") + 1] == "lhs-implied"
+        return Mock(returncode=0, timed_out=False, stdout="verdict: Equal (checked)" if prove else "verdict: Equal (replayed)")
+
+    with patch.object(so, "probe_stateful_block16", return_value=("toggle_prefix_xor", {34})), \
+         patch.object(so.subprocess, "run"), patch.object(so, "_run_bounded", run), \
+         patch.object(so, "_extract_machine_fingerprint", return_value=(None, feat, None)), \
+         patch("pulse_opt.assurance.verify_original_lhs_binding"):
+        result = so.suggest_stateful_scan(Path(__file__), "scan", tc)
+    candidate = result["verified_candidates"][0]
+    assert candidate["read_footprint_bytes"] == 16
+    assert candidate["composition_read_footprint_bytes"] == 32
+    for size in (16, 32):
+        assert any(f"{size} contiguous" in a for a in result["assurance"]["assumptions"])
+
+
 def test_caller_harness_and_checklist() -> None:
     from pulse_opt.caller_harness import build_caller_checklist, render_caller_cbmc_harness
+
+    for kind, hit, miss, op in (("any_true", 1, 0, "!="), ("all_false", 0, 1, "==")):
+        code = render_caller_cbmc_harness(fn_name="scan16", width_bytes=16, kind=kind, hit_set={42})
+        assert f"if (popt_spec_byte_hit(p[i])) return {hit}U;\n  }}\n  return {miss}U;" in code
+        assert f"if (popt_kernel_block(buf + pos) {op} 0U) break;" in code
 
     chk = build_caller_checklist(
         fn_name="any_json16",
@@ -508,6 +576,9 @@ def main() -> int:
     test_k2_and_bench_helpers()
     test_r1_parser_fail_closed()
     test_tv_validate_pure_helpers()
+    test_legacy_sse_alignment()
+    test_compute_reads()
+    test_stateful_reads()
     test_caller_harness_and_checklist()
     test_v10_p0_p1_negative_guards()
     test_v223_scan_and_diagnostics()

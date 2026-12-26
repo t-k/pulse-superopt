@@ -284,7 +284,7 @@ def suggest_stateful_scan(
             p_blk = _run_bounded(
                 [
                     sys.executable, str(b_tool), "--root", str(tc.pulse_equiv_root),
-                    "prove-pair", "--a", str(lhs_ll), "pulse_opt_stateful",
+                    "prove-pair", "--footprint", "lhs-implied", "--a", str(lhs_ll), "pulse_opt_stateful",
                     "--b", str(rhs_ll), "pulse_opt_stateful",
                     "--bytes", "16", "--fuel", "512", "--emit-bundle", str(blk_bundle),
                 ],
@@ -328,7 +328,7 @@ def suggest_stateful_scan(
             p_comp = _run_bounded(
                 [
                     sys.executable, str(b_tool), "--root", str(tc.pulse_equiv_root),
-                    "prove-pair", "--a", str(lhs_2blk_ll), "pulse_opt_stateful_2blk",
+                    "prove-pair", "--footprint", "lhs-implied", "--a", str(lhs_2blk_ll), "pulse_opt_stateful_2blk",
                     "--b", str(rhs_2blk_ll), "pulse_opt_stateful_2blk",
                     "--bytes", "32", "--fuel", "1024", "--emit-bundle", str(comp_bundle),
                 ],
@@ -361,6 +361,8 @@ def suggest_stateful_scan(
                 {
                     "name": cand.name,
                     "state_kind": state_kind,
+                    "read_footprint_bytes": 16,
+                    "composition_read_footprint_bytes": 32,
                     "features": {
                         "insn_count": rhs_feat.insn_count,
                         "vec_gpr_xfers": rhs_feat.vec_gpr_xfers,
@@ -400,6 +402,8 @@ def suggest_stateful_scan(
                     "fixed_width_16B_stateful_and_32B_composition" if any_comp else "fixed_width_16B_stateful",
                     [
                         "carry_in masked by & 1U",
+                        "read_footprint_bytes=16: p must expose 16 contiguous readable bytes per block",
+                        "composition_read_footprint_bytes=32: p must expose 32 contiguous readable bytes for two blocks",
                         "lhs_ir_mode=scalar_no_vectorize (proved against -fno-vectorize -fno-slp-vectorize LHS IR)",
                     ],
                 )

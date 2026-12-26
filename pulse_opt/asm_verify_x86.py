@@ -936,6 +936,8 @@ def lift_x86_64_to_smt2(disasm: list[str], width_bytes: int) -> X86LiftOutput:
 
         # --- SSE2 2-operand vector ops ---
         if mnem in ("pcmpeqb", "pcmpgtb", "por", "pand", "pxor", "pandn", "pshufb", "pmaxub", "pminub", "paddb", "psubb") and len(ops) == 2:
+            if _MEM_RE.match(ops[1].strip()):
+                raise UnsupportedAsmInsn(f"legacy SSE memory operand requires proven 16-byte alignment: {line}")
             d_info = _vreg_info(ops[0])
             if d_info is None:
                 raise UnsupportedAsmInsn(f"unsupported SSE2 dst: {line}")

@@ -25,6 +25,28 @@ from pulse_opt.toolchain import load_toolchain
 
 
 class DotVerifyTest(unittest.TestCase):
+    def test_i16_product_provenance(self) -> None:
+        ir = """define i32 @dot(ptr %a, ptr %b) {
+  %x = load i8, ptr %a
+  %y = load i8, ptr %b
+  %u = sext i8 %x to i16
+  %v = sext i8 %y to i16
+  %p = mul nsw i16 %u, %v
+  %r = sext i16 %p to i32
+  ret i32 %r
+}"""
+        self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 1).status, "VERIFIED_RING")
+        invalid = ir.replace("mul nsw i16", "mul i32")
+        self.assertEqual(verify_sdot_llvm_ir(invalid, "dot", 1).status, "UNSUPPORTED_IR")
+        # 257 * 4278255361 == 1 modulo 2^32, but the intermediate wraps in i16.
+        wrapped = ir.replace("  %r =", "  %q = mul i16 %p, 257\n  %r =").replace(
+            "sext i16 %p", "sext i16 %q"
+        ).replace("ret i32 %r", "%s = mul i32 %r, 4278255361\n  ret i32 %s")
+        self.assertEqual(verify_sdot_llvm_ir(wrapped, "dot", 1).status, "UNSUPPORTED_IR")
+        for expr in ("mul i16 %p, 257", "mul i16 %u, 257", "mul i16 %p, %v"):
+            bad = ir.replace("  %r =", f"  %q = {expr}\n  %r =").replace("sext i16 %p", "sext i16 %q")
+            self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
+
     def test_widening_lemma_exhaustive(self) -> None:
         self.assertTrue(verify_i8_mul_widening_lemma(signed=True))
         self.assertTrue(verify_i8_mul_widening_lemma(signed=False))

@@ -224,13 +224,16 @@ def render_caller_cbmc_harness(
             "}\n"
         )
     else:
-        # any_true / all_false
+        if kind == "all_false":
+            hit, miss, stop_op = 0, 1, "=="
+        else:
+            hit, miss, stop_op = 1, 0, "!="
         kernel_body = (
             "static uint32_t popt_kernel_block(const uint8_t *p) {\n"
             f"  for (unsigned i = 0U; i < {width_bytes}U; i++) {{\n"
-            "    if (popt_spec_byte_hit(p[i])) return 1U;\n"
+            f"    if (popt_spec_byte_hit(p[i])) return {hit}U;\n"
             "  }\n"
-            "  return 0U;\n"
+            f"  return {miss}U;\n"
             "}\n"
         )
         ref_body = (
@@ -246,7 +249,7 @@ def render_caller_cbmc_harness(
             "static size_t caller_fast_path(const uint8_t *buf, size_t len) {\n"
             "  size_t pos = 0U;\n"
             f"  for (unsigned blk = 0U; blk < {max_blocks}U && len - pos >= {width_bytes}U; blk++) {{\n"
-            "    if (popt_kernel_block(buf + pos) != 0U) break;\n"
+            f"    if (popt_kernel_block(buf + pos) {stop_op} 0U) break;\n"
             f"    pos += {width_bytes}U;\n"
             "  }\n"
             f"  for (unsigned t = 0U; t < {width_bytes}U && pos < len; t++) {{\n"

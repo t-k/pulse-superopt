@@ -70,7 +70,24 @@ def _make_ll_fn(name: str, kind: str, width: int) -> str:
     raise ValueError(f"unknown kind: {kind}")
 
 
+def test_abi_extensions() -> None:
+    sys.path.insert(0, str(REPO))
+    from pulse_opt.r1_refine import prove_r1_refinement
+
+    with tempfile.TemporaryDirectory() as td:
+        a, b = Path(td) / "a.ll", Path(td) / "b.ll"
+        template = "define {} i8 @f(i8 %x, i8 {} %y) {{\n  ret i8 %x\n}}\n"
+        for ret, arg in [("zeroext", "returned zeroext"), ("signext", "zeroext"), ("zeroext", "signext"),
+                         ("zeroext", ""), ("", "zeroext"), ("zeroext", "zeroext")]:
+            a.write_text(template.format("zeroext", "zeroext"))
+            b.write_text(template.format(ret, arg))
+            verdict = prove_r1_refinement(a, "f", b, "f").verdict
+            expected = "Refined" if ret == arg == "zeroext" else "Refused (unsupported"
+            assert verdict.startswith(expected), (ret, arg, verdict)
+
+
 def main() -> int:
+    test_abi_extensions()
     rows = _ensure_pict_rows()
     assert len(rows) >= 6
 

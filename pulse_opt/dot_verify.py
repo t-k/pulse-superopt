@@ -379,6 +379,10 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
         params[1]: ("ptr", "b", 0),
     }
 
+    loaded_i8: set[str] = set()
+    widened_i8: set[str] = set()
+    exact_i16_products: set[str] = set()
+
     def eval_val(tok: str, lanes: int = 1) -> object:
         tok = tok.strip()
         if tok == "zeroinitializer":
@@ -416,6 +420,8 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             if not m_asn:
                 raise ValueError(f"Unsupported statement: {stmt}")
             dst, rhs = m_asn.group(1), m_asn.group(2)
+            if dst in env:
+                raise ValueError(f"Duplicate SSA definition: {dst}")
 
             # getelementptr [inbounds] [nuw] i8, ptr %base, i64 <offset>
             m_gep = re.match(
@@ -450,13 +456,22 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 base_name, off = ptr_val[1], int(ptr_val[2])
                 if off < 0 or off >= n_elems:
                     raise ValueError(f"Out-of-bounds scalar load {off} for N={n_elems}")
+                loaded_i8.add(dst)
                 env[dst] = Poly32.var(f"{base_name}{off}")
                 continue
 
             # sext i8 %x to i16/i32  OR  sext i16 %x to i32 (exact for i8 and i8*i8 values)
-            m_sext = re.match(r"^sext\s+i(?:8|16)\s+(%[A-Za-z0-9_.$]+)\s+to\s+i(?:16|32)\s*$", rhs)
+            m_sext = re.match(r"^sext\s+i(8|16)\s+(%[A-Za-z0-9_.$]+)\s+to\s+i(16|32)\s*$", rhs)
             if m_sext:
-                env[dst] = eval_val(m_sext.group(1))
+                width, src, target = m_sext.groups()
+                if width == "8":
+                    if src not in loaded_i8:
+                        raise ValueError(f"Unproven i8 source: {stmt}")
+                    if target == "16":
+                        widened_i8.add(dst)
+                elif target != "32" or (src not in widened_i8 and src not in exact_i16_products):
+                    raise ValueError(f"Unproven sext i16: {stmt}")
+                env[dst] = eval_val(src)
                 continue
 
             # call [tail] <4 x i32> @llvm.aarch64.neon.sdot.v4i32.v16i8(<4 x i32> %acc, <16 x i8> %a, <16 x i8> %b)
@@ -520,10 +535,16 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 continue
 
             # mul [nsw|nuw] i16|i32 %x, %y
-            m_smul = re.match(r"^mul\s+(?:(?:nsw|nuw)\s+)*i(?:16|32)\s+([^,]+),\s*([^,]+)\s*$", rhs)
+            m_smul = re.match(r"^mul\s+(?:(?:nsw|nuw)\s+)*i(16|32)\s+([^,]+),\s*([^,]+)\s*$", rhs)
             if m_smul:
-                vx = eval_val(m_smul.group(1))
-                vy = eval_val(m_smul.group(2))
+                width, x, y = m_smul.groups()
+                if width == "16":
+                    # Only signed byte products are exact in [-16256, 16384].
+                    if x.strip() not in widened_i8 or y.strip() not in widened_i8:
+                        raise ValueError(f"Potentially wrapping mul i16: {stmt}")
+                    exact_i16_products.add(dst)
+                vx = eval_val(x)
+                vy = eval_val(y)
                 if not (isinstance(vx, Poly32) and isinstance(vy, Poly32)):
                     raise ValueError(f"Type mismatch in scalar mul: {stmt}")
                 env[dst] = vx * vy
