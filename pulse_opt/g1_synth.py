@@ -9,7 +9,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .ir_pipeline import USE_SITE_EXPRESSIONS, validate_c_identifier
+from .ir_pipeline import USE_SITE_EXPRESSIONS, target_call_guard, validate_c_identifier
 from .toolchain import Toolchain
 
 
@@ -157,6 +157,7 @@ def extract_byte_truth_table(
         "#include <stdint.h>\n"
         "#include <stdio.h>\n"
         "#include <string.h>\n"
+        f"{target_call_guard(fn_name, check_return=use_site == 'none')}"
         f"static uint32_t probe_eval(const uint8_t *p) {{ return {expr}; }}\n"
         "int main(void) {\n"
         f"  _Alignas(64) uint8_t buf[{width_bytes}];\n"

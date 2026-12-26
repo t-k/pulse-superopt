@@ -132,6 +132,7 @@ def emit_llvm_manifest(
             toolchain=tc,
             include_dirs=include_dirs or [],
             wrapper_sym=fn_a,
+            require_direct_target=True,
             extra_flags=list(extra_cflags or []),
         )
         assert lhs_art.ll_path is not None

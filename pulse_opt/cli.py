@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import __version__
 from .asm_verify import verify_asm_from_source
-from .assurance import make_assurance
+from .assurance import EXIT_ERROR, EXIT_UNPROVED, make_assurance
 from .bench import confirm_bench_dir
 from .build_driver import _canonical_ir_sha256, discover_ptr16_functions, parse_duration, run_build_driver
 from .caller_harness import build_caller_checklist, render_caller_cbmc_harness
@@ -54,7 +54,7 @@ from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .repo_scan import format_scan_text, scan_repository
 from .reprove import reprove_bundle
 from .rust_frontend import suggest_rust_kernel
-from .span_opt import find_span_bridge, verify_span_bridge_binding
+from .span_opt import SPAN_BRIDGE_ASSUMPTION, find_span_bridge, verify_span_bridge_binding
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
 from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
@@ -288,7 +288,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             print(f"error: no matching functions discovered in {src_p}", file=sys.stderr)
             return 4
         any_improved = False
-        first_err_rc = 0
+        had_error = had_unproved = False
         summaries: list[dict] = []
         for fn in discovered:
             sub_args = argparse.Namespace(**vars(args))
@@ -300,8 +300,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             sub_args.fail_on_improvement = False
             sub_args._capture_result = []
             rc_i = cmd_suggest(sub_args)
-            if rc_i != 0 and first_err_rc == 0:
-                first_err_rc = rc_i
+            had_error |= rc_i not in (0, EXIT_UNPROVED)
+            had_unproved |= rc_i == EXIT_UNPROVED
             if sub_args._capture_result:
                 r_i = sub_args._capture_result[0]
                 r_i["exit_code"] = rc_i
@@ -312,11 +312,11 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 summaries.append({"fn": fn, "exit_code": rc_i, "verified_candidates": []})
         if args.json:
             print(json.dumps({"schema": "popt-suggest-batch-v1", "source": str(src_p), "results": summaries}, indent=2))
-        if first_err_rc != 0:
-            return first_err_rc
+        if had_error:
+            return EXIT_ERROR
         if getattr(args, "fail_on_improvement", False) and any_improved:
             return 10
-        return 0
+        return EXIT_UNPROVED if had_unproved else 0
 
     if not args.fn:
         print("error: --fn is required unless --all-fns or --fn-regex is specified", file=sys.stderr)
@@ -345,7 +345,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             )
         except PalContractError as exc:
             print(f"verdict: Refused (pal-derived contract failed: {exc})", file=sys.stderr)
-            return 3
+            return EXIT_ERROR
         footprint_mode = "window"
     elif args.evidence == "lhs-implied":
         footprint_mode = "lhs-implied"
@@ -386,9 +386,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 sig="ptr16",
                 wrapper_sym="pulse_opt_target",
             )
-        except WrapperInlineError as exc:
+        except (WrapperInlineError, OSError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
-            return 4
+            return EXIT_ERROR
         except subprocess.CalledProcessError as exc:
             err_txt = (exc.stderr or exc.stdout or str(exc)).strip()
             head = "\n".join(err_txt.splitlines()[:6])
@@ -416,9 +416,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 width_bytes=args.bytes,
                 reduction=getattr(args, "reduction", "auto"),
             )
-        except ValueError as exc:
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
             print(f"error: {exc}", file=sys.stderr)
-            return 4
+            return EXIT_ERROR
         ms_probe = round((_time.perf_counter() - t_probe0) * 1000.0, 2)
         t_synth0 = _time.perf_counter()
         hit_set_class = classify_hit_set(hit_set)
@@ -1144,6 +1144,7 @@ def cmd_replay_span(args: argparse.Namespace) -> int:
         return 4
     if bridge:
         print("Both span bundles replayed and bridge binding verified.")
+        print(SPAN_BRIDGE_ASSUMPTION)
     return 0
 
 
@@ -1940,6 +1941,11 @@ def cmd_maintain(args: argparse.Namespace) -> int:
     return 0 if res["summary"]["INVALID"] == 0 else 2
 
 
+def _drift_proof_inputs(side: str, current: Path, snapshot: Path) -> tuple[Path, Path]:
+    # Compose directional read contracts as current LHS -> A -> B -> current RHS.
+    return (current, snapshot) if side == "lhs" else (snapshot, current)
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     import hashlib
     import re as _re
@@ -2113,6 +2119,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 drift_bytes = int(orig_manifest.get("bytes") or 16)
                 drift_fp = str(orig_manifest.get("footprint") or "implied")
                 drift_bnd = tmp_p / "drift_bundle"
+                drift_a, drift_b = _drift_proof_inputs(side, cur_art.ll_path, snap_ll_p)
                 p_drift = subprocess.run(
                     [
                         sys.executable,
@@ -2121,10 +2128,10 @@ def cmd_replay(args: argparse.Namespace) -> int:
                         str(tc.pulse_equiv_root),
                         "prove-pair",
                         "--a",
-                        str(snap_ll_p),
+                        str(drift_a),
                         target_sym,
                         "--b",
-                        str(cur_art.ll_path),
+                        str(drift_b),
                         target_sym,
                         "--bytes",
                         str(drift_bytes),
@@ -3441,7 +3448,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         raw_argv = ["experimental", *raw_argv]
 
-    args = parser.parse_args(raw_argv)
+    try:
+        args = parser.parse_args(raw_argv)
+    except SystemExit as exc:
+        if exc.code == 2:
+            return EXIT_ERROR
+        raise
     eff_cmd = args.exp_cmd if args.cmd == "experimental" else args.cmd
     dispatch = {
         "inspect": cmd_inspect,
@@ -3491,9 +3503,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: unknown command {eff_cmd!r}", file=sys.stderr)
             return 4
         return handler(args)
-    except (ToolchainError, WrapperInlineError) as exc:
+    except (ToolchainError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
+    except WrapperInlineError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_UNPROVED
 
 
 if __name__ == "__main__":

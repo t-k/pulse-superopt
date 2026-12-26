@@ -210,6 +210,32 @@ def main() -> int:
         b3_bridge = Path(d3["verified_candidates"][0]["lhs_bridge_bundle_dir"])
         from pulse_opt.span_opt import verify_span_bridge_binding
         verify_span_bridge_binding(b3_bridge, b3, d3["verified_candidates"][0]["bridge_binding"])
+        candidate = d3["verified_candidates"][0]
+        assert "scalar1" in str(candidate["assurance"]["assumptions"])
+        binding = candidate["bridge_binding"]
+        for changes in ({"hit_set_sha256": "g" * 64}, {"hit_set_sha256": "a" * 63},
+                        {"hit_set_sha256": "0" * 64}, {"empty_ret": 1 - binding["empty_ret"]},
+                        {"width_bytes": 48 - binding["width_bytes"]}):
+            try:
+                verify_span_bridge_binding(b3_bridge, b3, {**binding, **changes})
+            except ValueError:
+                continue
+            raise AssertionError(changes)
+        for bundle in (b3_bridge, b3):
+            manifest_path = bundle / "manifest.json"
+            original = manifest_path.read_bytes()
+            for key in ("empty_ret", "width_bytes", "a_ll_sha256", "b_ll_sha256"):
+                manifest = json.loads(original)
+                del manifest[key]
+                manifest_path.write_text(json.dumps(manifest))
+                try:
+                    verify_span_bridge_binding(b3_bridge, b3, binding)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError((bundle, key))
+                finally:
+                    manifest_path.write_bytes(original)
         # Swapping lhs_bridge_bundle with a different valid bundle (b2) or empty binding MUST be rejected
         for bad_b, bad_bind in ((b2, d3["verified_candidates"][0]["bridge_binding"]), (b3_bridge, {})):
             try:

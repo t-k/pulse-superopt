@@ -41,6 +41,13 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="popt-suggest-test-") as tmp_str:
         tmp = Path(tmp_str)
+        for typ in ("uint64_t", "int64_t", "size_t", "long", "float"):
+            wide = tmp / "wide.c"
+            wide.write_text(f"#include <stdint.h>\n#include <stddef.h>\n{typ} wide(const uint8_t *p) {{ return p[0]; }}\n")
+            bad = subprocess.run([sys.executable, str(BIN), "suggest", str(wide), "--fn", "wide"],
+                                 capture_output=True, text=True)
+            assert bad.returncode == 4 and "32-bit" in bad.stderr, bad
+
 
         # 2. Class U1: automatically synthesize SWAR 4-insn version for baseline_first_non_ascii16 != 16U
         out_u1 = tmp / "u1"

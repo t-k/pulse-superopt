@@ -163,7 +163,7 @@ def main() -> int:
                 text=True,
                 check=False,
             )
-            assert r_cli.returncode == 3, f"Expected exit 3 for {label}, got {r_cli.returncode}"
+            assert r_cli.returncode == 4, f"Expected exit 4 for {label}, got {r_cli.returncode}"
 
     print("PASS test_pal_contract: real PGS v3 cert parse, S1 pal-derived auto-SWAR, 4 Fail-Closed rejections")
     return 0

@@ -88,6 +88,23 @@ def validate_c_identifier(name: str, label: str) -> str:
     return name
 
 
+def target_call_guard(fn_name: str, *, check_return: bool) -> str:
+    guard = (
+        f"#ifdef {fn_name}\n"
+        '#error "pulse-opt: target function name is defined as a macro"\n'
+        "#endif\n"
+    )
+    if check_return:
+        call = f"{fn_name}((const uint8_t *)0)"
+        # Unary plus promotes small integers (including bool) without narrowing wide types.
+        guard += (
+            f"_Static_assert(sizeof({call}) <= sizeof(uint32_t) && "
+            f"__builtin_classify_type(+{call}) == __builtin_classify_type(0), "
+            '"pulse-opt: expected a 32-bit or narrower integer or bool return type");\n'
+        )
+    return guard
+
+
 def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str) -> str:
     validate_c_identifier(fn_name, "fn_name")
     validate_c_identifier(wrapper_sym, "wrapper_sym")
@@ -119,6 +136,7 @@ def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str)
         + "#endif\n"
         + "#endif\n"
         + "#endif\n"
+        + target_call_guard(fn_name, check_return=sig == "ptr16" and use_site == "none")
         + body
         + "#if defined(__clang__)\n"
         + "#pragma clang diagnostic pop\n"
@@ -387,6 +405,7 @@ def compile_kernel(
     sig: str = "ptr16",
     wrapper_sym: str = "pulse_opt_target",
     extra_flags: list[str] | None = None,
+    require_direct_target: bool = False,
 ) -> KernelArtifact:
     # Validate identifiers before creating any files.
     validate_c_identifier(fn_name, "fn_name")
@@ -409,6 +428,19 @@ def compile_kernel(
         inc_flags.append(f"-I{d.resolve()}")
     # Pass target source via compiler argv (`-include`) instead of interpolating into C `#include`.
     base = toolchain.clang_base_flags() + inc_flags + (extra_flags or []) + ["-include", str(src_resolved)]
+    if require_direct_target:
+        # Inspect the call before inlining erases the symbol used by the PassPlugin.
+        raw = subprocess.run(
+            base + ["-Xclang", "-disable-llvm-passes", "-S", "-emit-llvm", str(wrapper_c), "-o", "-"],
+            capture_output=True, text=True,
+        )
+        if raw.returncode:
+            raise ValueError(f"cannot verify target symbol {fn_name}: {raw.stderr.strip()}")
+        calls = _find_wrapper_non_intrinsic_calls(raw.stdout, wrapper_sym)
+        if [callee for callee, _ in calls] != [f"@{fn_name}"] or not any(
+            _extract_define_symbol(line) == fn_name for line in raw.stdout.splitlines()
+        ):
+            raise ValueError(f"wrapper must directly call the definition of @{fn_name}")
     subprocess.run(base + ["-S", "-emit-llvm", str(wrapper_c), "-o", str(ll_path)], check=True)
     # Normalize ModuleID and source_filename so proof bundles never leak temporary/host paths.
     logical_src = f"{wrapper_sym}.c"

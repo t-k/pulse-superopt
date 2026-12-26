@@ -911,6 +911,7 @@ def test_ir_pipeline_wrapper_and_unlined_call_detection() -> None:
 
     # Wrapper generation must emit guarded clang::always_inline statement attribute & pragmas for all signatures
     w_ptr = _generate_wrapper_c("my_fn", "none", "pulse_opt_target", "ptr16")
+    assert "#ifdef my_fn" in w_ptr and "_Static_assert" in w_ptr
     assert "uint32_t pulse_opt_target(const uint8_t *p) { _POPT_ALWAYS_INLINE_STMT return my_fn(p); }" in w_ptr
     assert "#pragma clang diagnostic push" in w_ptr
     assert '#pragma clang diagnostic ignored "-Wignored-attributes"' in w_ptr

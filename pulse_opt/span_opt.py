@@ -118,8 +118,30 @@ def find_span_bridge(span_bundle: Path) -> tuple[Path, dict] | None:
     return span_bundle.parent / bridge_name, candidate.get("bridge_binding")
 
 
+SPAN_BRIDGE_ASSUMPTION = (
+    "The two-step span bridge relies on the shared template generator for predicate equivalence "
+    "between scalar1 and scalar2."
+)
+
+
+def _span_digest(manifest: dict) -> str:
+    payload = {k: v for k, v in manifest.items() if k != "bundle_digest"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _bind_span_predicate(bundle: Path, predicate: dict) -> None:
+    # PulseEquiv includes extension fields in its canonical digest. Replay the extended bundle.
+    path = bundle / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest.get("bundle_digest") != _span_digest(manifest):
+        raise ValueError("invalid original span bundle digest")
+    manifest.update(predicate)
+    manifest["bundle_digest"] = _span_digest(manifest)
+    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
 def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridge_binding: dict) -> None:
-    """Verify that a 1-loop bridge bundle and 2-loop span bundle are cryptographically bound to the same predicate."""
+    """Check both bundle inputs and the shared generator parameters."""
     if not isinstance(bridge_binding, dict):
         raise ValueError("bridge_binding must be a dict")
     req_str_keys = (
@@ -133,7 +155,10 @@ def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridg
         val = bridge_binding.get(k)
         if not isinstance(val, str) or not val:
             raise ValueError(f"missing required bridge_binding field: {k}")
-    if bridge_binding.get("empty_ret") not in (0, 1) or bridge_binding.get("width_bytes") not in (16, 32):
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", bridge_binding["hit_set_sha256"]):
+        raise ValueError("invalid hit_set_sha256 in bridge_binding")
+    if (type(bridge_binding.get("empty_ret")) is not int or bridge_binding["empty_ret"] not in (0, 1)
+            or type(bridge_binding.get("width_bytes")) is not int or bridge_binding["width_bytes"] not in (16, 32)):
         raise ValueError("invalid empty_ret or width_bytes in bridge_binding")
     m1_path = lhs_bridge_bundle / "manifest.json"
     m2_path = span_bundle / "manifest.json"
@@ -151,12 +176,16 @@ def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridg
         raise ValueError("lhs_bridge_bundle scalar1 IR digest mismatch")
     if m2.get("b_ll_sha256") != bridge_binding["scalar2_ll_sha256"]:
         raise ValueError("span_bundle scalar2 IR digest mismatch")
-    a_ll = lhs_bridge_bundle / "a.ll"
-    b_ll = span_bundle / "b.ll"
-    if not a_ll.is_file() or hashlib.sha256(a_ll.read_bytes()).hexdigest() != bridge_binding["scalar1_ll_sha256"]:
-        raise ValueError("lhs_bridge_bundle a.ll file digest mismatch")
-    if not b_ll.is_file() or hashlib.sha256(b_ll.read_bytes()).hexdigest() != bridge_binding["scalar2_ll_sha256"]:
-        raise ValueError("span_bundle b.ll file digest mismatch")
+    for bundle, manifest in ((lhs_bridge_bundle, m1), (span_bundle, m2)):
+        for key in ("empty_ret", "width_bytes", "hit_set_sha256"):
+            if type(manifest.get(key)) is not type(bridge_binding[key]) or manifest[key] != bridge_binding[key]:
+                raise ValueError(f"span bridge {key} mismatch in {bundle.name}")
+        if manifest["bundle_digest"] != _span_digest(manifest):
+            raise ValueError(f"invalid span bundle digest in {bundle.name}")
+        for side in ("a", "b"):
+            ir = bundle / f"{side}.ll"
+            if not ir.is_file() or hashlib.sha256(ir.read_bytes()).hexdigest() != manifest.get(f"{side}_ll_sha256"):
+                raise ValueError(f"{bundle.name} {ir.name} file digest mismatch")
 
 
 def _extract_head_ftm_block(raw_text: str, fn_name: str) -> str:
@@ -545,6 +574,11 @@ def suggest_span_loop(
             lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
             return lines[-1] if lines else f"exit code {proc.returncode}"
 
+        predicate = {
+            "empty_ret": empty_ret,
+            "width_bytes": width_bytes,
+            "hit_set_sha256": hashlib.sha256(bytes(sorted(hit_set))).hexdigest(),
+        }
         bridge_attempted = False
         bridge_ok = False
         bridge_err = ""
@@ -594,6 +628,7 @@ def suggest_span_loop(
                 bridge_err = f"1-loop LHS bridge proof failed: {_err_summary(bp_res)}"
                 shutil.rmtree(bridge_dir, ignore_errors=True)
                 return False
+            _bind_span_predicate(bridge_dir, predicate)
             br_res = subprocess.run(
                 [
                     sys.executable,
@@ -715,6 +750,8 @@ def suggest_span_loop(
                     shutil.rmtree(b_dir, ignore_errors=True)
                     continue
 
+            if used_bridge:
+                _bind_span_predicate(b_dir, predicate)
             r_res = subprocess.run(
                 [
                     sys.executable,
@@ -766,14 +803,17 @@ def suggest_span_loop(
                 span_manifest = json.loads((b_dir / "manifest.json").read_text(encoding="utf-8"))
                 cand_entry["lhs_bridge_bundle_dir"] = str(out_dir / bridge_b_rel) if out_dir else None
                 cand_entry["bridge_binding"] = {
-                    "empty_ret": empty_ret,
-                    "hit_set_sha256": hashlib.sha256(bytes(sorted(hit_set))).hexdigest(),
-                    "width_bytes": width_bytes,
+                    **predicate,
                     "scalar1_ll_sha256": scalar1_ll_sha256,
                     "scalar2_ll_sha256": scalar2_ll_sha256,
                     "lhs_bridge_bundle_digest": bridge_bundle_digest,
                     "span_bundle_digest": str(span_manifest.get("bundle_digest", "")),
                 }
+                verify_span_bridge_binding(stage_dir / bridge_b_rel, b_dir, cand_entry["bridge_binding"])
+                cand_entry["assurance"] = make_assurance(
+                    "inductive_checked", "two_step_span_bridge", [SPAN_BRIDGE_ASSUMPTION],
+                    verifier="PulseEquiv Span",
+                )
             verified.append(cand_entry)
 
         if not verified and bridge_ok:

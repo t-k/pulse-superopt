@@ -67,6 +67,12 @@ def run_bundle(args: list[str]) -> subprocess.CompletedProcess:
 
 
 def main() -> int:
+    sys.path.insert(0, str(REPO))
+    from pulse_opt.cli import _drift_proof_inputs
+
+    current, snapshot = Path("current.ll"), Path("snapshot.ll")
+    assert _drift_proof_inputs("lhs", current, snapshot) == (current, snapshot)
+    assert _drift_proof_inputs("rhs", current, snapshot) == (snapshot, current)
     # 1. capabilities --json
     cap_res = subprocess.run([str(PEQUIV), "capabilities", "--json"], capture_output=True, text=True, check=True)
     caps = json.loads(cap_res.stdout)

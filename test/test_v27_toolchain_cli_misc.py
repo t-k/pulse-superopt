@@ -147,6 +147,25 @@ def test_inspect_and_replay_rs_clean_errors() -> None:
     with tempfile.TemporaryDirectory(prefix="popt-t-cli-") as td:
         tmp = Path(td)
         bad_c = tmp / "bad.c"
+        for extra in ([], ["--bytes", "17"]):
+            result = subprocess.run([sys.executable, str(bin_p), "suggest", str(bad_c), "--fn", "f", *extra],
+                                    text=True, capture_output=True)
+            assert result.returncode == 4 and "Traceback" not in result.stderr, result
+        with patch.object(cli, "load_toolchain", side_effect=cli.ToolchainError("missing compiler")):
+            assert cli.main(["suggest", str(bin_p), "--fn", "f"]) == 4
+
+        def fake_suggest(sub):
+            if sub.fn == "win":
+                sub._capture_result.append({"verified_candidates": ["candidate"]})
+                return 0
+            return 4 if sub.fn == "error" else 2
+
+        batch = cli.cmd_suggest
+        for names, fail, expected in [(["miss", "win"], True, 10), (["win", "miss"], False, 2),
+                                      (["miss", "win", "error"], True, 4)]:
+            with patch.object(cli, "discover_ptr16_functions", return_value=names), patch.object(cli, "cmd_suggest", fake_suggest):
+                assert batch(argparse.Namespace(source=str(bin_p), all_fns=True, fn_regex=None,
+                                                out=None, json=False, fail_on_improvement=fail)) == expected
         bad_c.write_text("int broken(const unsigned char *p) { return UNDEFINED_SYMBOL; }\n", encoding="utf-8")
         r_insp = subprocess.run(
             [sys.executable, str(bin_p), "inspect", str(bad_c), "--fn", "broken"],
@@ -196,6 +215,24 @@ def test_inspect_and_replay_rs_clean_errors() -> None:
         assert rc == 4, (rc, err_buf.getvalue())
         assert "Traceback" not in err_buf.getvalue()
         assert ".rs" in err_buf.getvalue() or "Rust" in err_buf.getvalue()
+
+        args.source = str(bad_c)
+        args.prove_drift = True
+        current = tmp / "current.ll"
+        current.write_text("define i32 @f() { ret i32 1 }\n")
+        for side, expected in (("lhs", ("current.ll", "a.ll")), ("rhs", ("b.ll", "current.ll"))):
+            args.bind_side = side
+            with (
+                patch.object(cli, "resolve_pulse_equiv_root", return_value=tmp),
+                patch.object(cli, "load_toolchain", return_value=argparse.Namespace(pulse_equiv_root=tmp)),
+                patch.object(cli, "compile_kernel", return_value=argparse.Namespace(ll_path=current)),
+                patch.object(cli.subprocess, "run", return_value=fake_replay) as run,
+                redirect_stderr(err_buf),
+            ):
+                cli.cmd_replay(args)
+            proof = next(call.args[0] for call in run.call_args_list if "prove-pair" in call.args[0])
+            assert tuple(Path(proof[proof.index(flag) + 1]).name for flag in ("--a", "--b")) == expected
+            assert proof[proof.index("--footprint") + 1] == "lhs-implied"
     print("OK   cli/inspect_and_replay_rs_errors")
 
 

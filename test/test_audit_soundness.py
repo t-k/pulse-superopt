@@ -82,6 +82,25 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
     )
     bdir_128 = sorted(p for p in sug_128.iterdir() if p.is_dir() and p.name.startswith("bundle_"))[0]
 
+    # Reject both preprocessor redirects and symbol aliases before comparing optimized IR.
+    redirected = td / "redirected.c"
+    for body, diagnostic in (
+        ("uint32_t scan(const uint8_t *p) { return 0; }\n#define scan(p) lim_scan(p)", "macro"),
+        ('uint32_t scan(const uint8_t *p) __asm__("other");\n'
+         'uint32_t scan(const uint8_t *p) { return lim_scan(p); }', "directly call"),
+    ):
+        redirected.write_text(f'#include "mf1_kern.h"\n{body}\n')
+        try:
+            emit_llvm_manifest(
+                bundle_dir=bdir_128, source_path=redirected, fn_name="scan",
+                plugin_path=plugin, out_manifest=td / "bad.json", tc=tc,
+                extra_cflags=cpu_flags, allow_window=True,
+            )
+        except ValueError as exc:
+            assert diagnostic in str(exc), exc
+        else:
+            raise AssertionError("accepted a redirected proof")
+
     # 1a. `window` assumption bundle MUST be rejected without allow_window=True
     try:
         emit_llvm_manifest(
