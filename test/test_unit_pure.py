@@ -626,17 +626,27 @@ def test_action_scripts() -> None:
     import textwrap
 
     action = (REPO / "action.yml").read_text()
-    script = action.split("import json, sys\n          d = ", 1)[1].split("' >>", 1)[0]
     scan = subprocess.run([sys.executable, str(REPO / "bin/pulse-opt"), "scan", str(REPO / "benchmarks/spike"),
                            "--json"], capture_output=True, text=True, check=True)
     finding = json.loads(scan.stdout)["findings"][0]
-    summary = subprocess.run([sys.executable, "-c", textwrap.dedent("          import json, sys\n          d = " + script)],
-                             input=scan.stdout, capture_output=True, text=True, check=True).stdout
-    assert "None" not in summary and all(finding[k] in summary for k in ("path", "fn_name", "category"))
     assert 'default: "2.7.0"' in action
     replay = (REPO / ".github/actions/replay-bundles/action.yml").read_text()
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
+        stub = root / "pulse-superopt"
+        stub.write_text('#!/bin/sh\necho "$SCAN_JSON"\n')
+        stub.chmod(0o755)
+        output, report = root / "output", root / "summary"
+        subprocess.run(["bash", "-c", textwrap.dedent(action.rsplit("run: |", 1)[1])],
+                       env=dict(os.environ, PATH=td + ":" + os.environ["PATH"], POPT_MODE="scan",
+                                POPT_PATH=td, POPT_TOP="1", POPT_FAIL="false", GITHUB_OUTPUT=str(output),
+                                GITHUB_STEP_SUMMARY=str(report), SCAN_JSON=json.dumps({"findings": [finding], "total_matches": 7})),
+                       check=True)
+        assert "findings_count=7" in output.read_text().splitlines()
+        assert "Found **7**" in report.read_text() and "Showing **1**" in report.read_text()
+        summary = report.read_text()
+        assert "None" not in summary and all(finding[k] in summary for k in ("path", "fn_name", "category"))
+        stub.unlink()
         (root / "pulse-superopt").symlink_to("/usr/bin/true")
         for schema in ("pequiv-bundle-v1", "unknown-v2"):
             (root / schema).mkdir()
@@ -645,6 +655,14 @@ def test_action_scripts() -> None:
                               env=dict(os.environ, PATH=td + ":" + os.environ["PATH"], BUNDLES_DIR=td, IN_PE_ROOT=""),
                               capture_output=True, text=True)
         assert proc.returncode != 0 and "unknown-v2" in proc.stdout + proc.stderr
+        # Emit a valid prefix before failing, as find can do on a partially unreadable tree.
+        finder = root / "find"
+        finder.write_text('#!/bin/sh\nprintf "%s\\000" "$1/pequiv-bundle-v1/manifest.json"\nexit 42\n')
+        finder.chmod(0o755)
+        proc = subprocess.run(["bash", "-e", "-c", textwrap.dedent(replay.rsplit("run: |", 1)[1])],
+                              env=dict(os.environ, PATH=td + ":" + os.environ["PATH"], BUNDLES_DIR=td, IN_PE_ROOT=""),
+                              capture_output=True, text=True)
+        assert proc.returncode != 0 and "Replaying" not in proc.stdout
 
 
 def main() -> int:

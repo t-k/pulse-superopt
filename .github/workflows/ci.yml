@@ -60,12 +60,12 @@ jobs:
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  /tmp/tla/tla2tools.jar" | sha256sum -c -
 
-      - name: Run TLA+ TLC model checks (positive + 4 negative configs)
+      - name: Run TLA+ TLC model checks (positive + 5 negative configs)
         run: |
           mkdir -p build/tla
           java -XX:+UseParallelGC -jar /tmp/tla/tla2tools.jar -metadir build/tla \
             -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
-          for cfg in BundlePublish_Broken_StaleChecker BundlePublish_Broken_ContextDrift BundlePublish_Broken_CachedOnlyTVBypass BundlePublish_Broken_TVContextDrift; do
+          for cfg in BundlePublish_Broken_StaleChecker BundlePublish_Broken_ContextDrift BundlePublish_Broken_CachedOnlyTVBypass BundlePublish_Broken_TVContextDrift BundlePublish_Broken_StaleTVVersion; do
             if java -XX:+UseParallelGC -jar /tmp/tla/tla2tools.jar -metadir build/tla \
               -config "verification/tla/${cfg}.cfg" verification/tla/BundlePublish.tla > "build/tla/${cfg}.log" 2>&1; then
               echo "FAIL: ${cfg} negative model unexpectedly passed" >&2

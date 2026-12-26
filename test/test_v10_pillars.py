@@ -24,6 +24,15 @@ from pulse_opt.domain_kernels import DOMAIN_BENCH_HEADER, render_swar_parse_8dig
 
 
 def main() -> int:
+    for op in ("mvn", "not"):
+        result = verify_asm_against_spec(
+            disasm=["ldr d1, [x0]", f"{op} v0.8b, v1.8b", "umaxv b0, v0.16b",
+                    "fmov w0, s0", "cmp w0, #0", "cset w0, ne", "ret"],
+            raw_code_sha256="synthetic", symbol=op, arch="aarch64", width_bytes=8,
+            hit_set=set(range(255)), kind="any_true",
+        )
+        assert result.status == "VERIFIED_ASM", result
+
     env_nosolver = dict(os.environ)
     env_nosolver["PATH"] = "/usr/bin:/bin"
 

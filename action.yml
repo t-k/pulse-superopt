@@ -78,28 +78,31 @@ runs:
           } >> "${GITHUB_STEP_SUMMARY}"
         elif [ "${POPT_MODE}" = "scan" ]; then
           OUT="$(pulse-superopt scan "${POPT_PATH}" --top "${POPT_TOP}" --json)"
-          COUNT="$(printf '%s' "${OUT}" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("findings",[])))')"
+          COUNT="$(printf '%s' "${OUT}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("total_matches", len(d.get("findings", []))))')"
           echo "findings_count=${COUNT}" >> "${GITHUB_OUTPUT}"
           echo "verdict=scan_complete" >> "${GITHUB_OUTPUT}"
           printf '%s' "${OUT}" | python3 -c '
-          import json, sys
-          d = json.load(sys.stdin)
-          cands = d.get("findings", [])
-          print("### pulse-superopt Profile-Free Scan")
-          print("")
-          print(f"Found **{len(cands)}** candidate(s).")
-          if cands:
-              print("")
-              print("| Score | Language | File | Function | Kind |")
-              print("|---:|---|---|---|---|")
-              for c in cands:
-                  score = c.get("score")
-                  lang = c.get("lang")
-                  fpath = c.get("path")
-                  line = c.get("line")
-                  fn = c.get("fn_name")
-                  kind = c.get("category")
-                  print(f"| {score} | {lang} | `{fpath}:{line}` | `{fn}` | {kind} |")
+        import json, sys
+        d = json.load(sys.stdin)
+        cands = d.get("findings", [])
+        print("### pulse-superopt Profile-Free Scan")
+        print("")
+        total = d.get("total_matches", len(cands))
+        print(f"Found **{total}** candidate(s).")
+        if total != len(cands):
+            print(f"Showing **{len(cands)}** candidate(s).")
+        if cands:
+            print("")
+            print("| Score | Language | File | Function | Kind |")
+            print("|---:|---|---|---|---|")
+            for c in cands:
+                score = c.get("score")
+                lang = c.get("lang")
+                fpath = c.get("path")
+                line = c.get("line")
+                fn = c.get("fn_name")
+                kind = c.get("category")
+                print(f"| {score} | {lang} | `{fpath}:{line}` | `{fn}` | {kind} |")
           ' >> "${GITHUB_STEP_SUMMARY}"
           if [ "${POPT_FAIL}" = "true" ] && [ "${COUNT}" -gt 0 ]; then
             echo "::error::pulse-superopt scan found ${COUNT} optimization candidate(s)"

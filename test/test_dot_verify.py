@@ -25,6 +25,16 @@ from pulse_opt.toolchain import load_toolchain
 
 
 class DotVerifyTest(unittest.TestCase):
+    def test_nonpositive_ir_size(self) -> None:
+        ir = "define i32 @dot(ptr %a, ptr %b) {\n  ret i32 0\n}"
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "dot.ll"
+            path.write_text(ir)
+            for n in (-1, 0):
+                with self.assertRaises(ValueError):
+                    verify_sdot_llvm_ir(ir, "dot", n)
+                self.assertEqual(cli_main(["verify-dot-sdot", "--ir", str(path), "--fn", "dot", "--elems", str(n)]), 3)
+
     def test_i16_product_provenance(self) -> None:
         ir = """define i32 @dot(ptr %a, ptr %b) {
   %x = load i8, ptr %a
@@ -36,6 +46,14 @@ class DotVerifyTest(unittest.TestCase):
   ret i32 %r
 }"""
         self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 1).status, "VERIFIED_RING")
+        alias = ir.replace("  %x =", "  %a. = getelementptr i8, ptr %b, i64 0\n  %x =").replace("ptr %a\n", "ptr %a.\n")
+        self.assertEqual(verify_sdot_llvm_ir(alias, "dot", 1).status, "REFUTED_RING")
+        for op in ("mul nuw i16", "mul nuw nsw i16"):
+            self.assertEqual(verify_sdot_llvm_ir(ir.replace("mul nsw i16", op), "dot", 1).status, "UNSUPPORTED_IR")
+        for flag in ("nsw", "nuw"):
+            for expr in (f"add {flag} i32 %r, 2147483647", f"mul {flag} i32 %r, 2147483647"):
+                bad = ir.replace("ret i32", f"%q = {expr}\n  ret i32")
+                self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         invalid = ir.replace("mul nsw i16", "mul i32")
         self.assertEqual(verify_sdot_llvm_ir(invalid, "dot", 1).status, "UNSUPPORTED_IR")
         # 257 * 4278255361 == 1 modulo 2^32, but the intermediate wraps in i16.
@@ -85,6 +103,12 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
         self.assertTrue(res.verified)
         self.assertEqual(res.status, "VERIFIED_RING")
         self.assertTrue(res.ir_verified)
+
+        alias = ir_good.replace("  %3 =", "  %a = getelementptr i8, ptr %0, i64 0\n  %a. = getelementptr i8, ptr %1, i64 0\n  %3 =").replace("ptr %0, align", "ptr %a., align")
+        self.assertEqual(verify_sdot_llvm_ir(alias, "dot16", 16).status, "REFUTED_RING")
+        for flag in ("nsw", "nuw"):
+            bad = ir_good.replace("  %6 =", f"  %q = add {flag} <4 x i32> %5, %5\n  %6 =")
+            self.assertEqual(verify_sdot_llvm_ir(bad, "dot16", 16).status, "UNSUPPORTED_IR")
 
         ir_unsupported = """
 define i32 @dot_bad_op(ptr %0, ptr %1) {

@@ -181,7 +181,8 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
     params: list[tuple[str, int]] = []
     param_exts: list[str | None] = []
     if params_raw:
-        for p_idx, part in enumerate(params_raw.split(",")):
+        next_unnamed = 0
+        for part in params_raw.split(","):
             toks = part.strip().split()
             if not toks:
                 continue
@@ -195,7 +196,10 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
                 else:
                     raise UnsupportedIR(f"unsupported parameter attribute {tok!r} in @{fn_name}")
             if name is None:
-                name = f"%{p_idx}"
+                name = f"%{next_unnamed}"
+                next_unnamed += 1
+            elif name[1:].isdigit():
+                next_unnamed = int(name[1:]) + 1
             params.append((name, w))
             param_exts.append(_abi_extension(toks[1:]))
 

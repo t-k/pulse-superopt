@@ -782,7 +782,7 @@ def lift_aarch64_to_smt2(
             else:
                 e = f"(ite (bvsgt {a} {b}) {a} {b})"
             write_reg(ops[0], e, w)
-        elif op == "mvn" and len(ops) in (2, 3):
+        elif op == "mvn" and len(ops) in (2, 3) and "." not in ops[0]:
             dst_i = _reg_info(ops[0])
             if dst_i is None:
                 raise UnsupportedAsmInsn(f"unsupported mvn: {line}")
@@ -840,6 +840,8 @@ def lift_aarch64_to_smt2(
                 _check_arr(ops[1], arr)
                 va, _ = read_vreg(ops[1])
                 vbits = 128 if arr == "16b" else 64
+                if vbits == 64:
+                    va = f"((_ extract 63 0) {va})"
                 write_vreg(ops[0], f"(bvnot {va})", vbits)
             elif nop in ("orr", "and", "eor", "bic") and arr == "16b" and len(ops) == 3:
                 for tok in ops:

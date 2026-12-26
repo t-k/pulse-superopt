@@ -88,6 +88,14 @@ def test_abi_extensions() -> None:
 
 def main() -> int:
     test_abi_extensions()
+    from pulse_opt.r1_refine import prove_r1_refinement
+
+    with tempfile.TemporaryDirectory() as td:
+        ir = Path(td) / "mixed.ll"
+        ir.write_text("define i32 @f(i32 %x, i32, i32) {\n  ret i32 %1\n}\n"
+                      "define i32 @g(i32 %x, i32 %y, i32 %z) {\n  ret i32 %y\n}\n")
+        assert prove_r1_refinement(ir, "f", ir, "g").verdict == "Refuted (sat)"
+
     rows = _ensure_pict_rows()
     assert len(rows) >= 6
 

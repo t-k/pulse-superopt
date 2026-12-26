@@ -46,6 +46,10 @@ runs:
           export PULSE_EQUIV_ROOT="$IN_PE_ROOT"
         fi
         POPT_BIN="$(command -v pulse-superopt)"
+        set -eo pipefail
+        manifests="$(mktemp)"
+        trap 'rm -f "$manifests"' EXIT
+        find "$BUNDLES_DIR" -name manifest.json -print0 | sort -z > "$manifests"
         count=0
         while IFS= read -r -d '' manifest; do
           bdir="$(dirname "$manifest")"
@@ -62,7 +66,7 @@ runs:
             echo "::error::Unknown bundle schema '$schema' in $manifest" >&2
             exit 1
           fi
-        done < <(find "$BUNDLES_DIR" -name manifest.json -print0 | sort -z)
+        done < "$manifests"
         if [ "$count" -eq 0 ]; then
           echo "::error::No pequiv-bundle-v1 or pequiv-span-bundle-v1 bundles found under $BUNDLES_DIR"
           exit 1

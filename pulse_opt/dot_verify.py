@@ -346,6 +346,8 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
     Returns VERIFIED_RING iff the returned i32 polynomial is identically equal to
     sum_{i=0}^{n_elems-1} a_i * b_i (mod 2^32).
     """
+    if not isinstance(n_elems, int) or isinstance(n_elems, bool) or n_elems <= 0:
+        raise ValueError("n_elems must be a positive integer")
     extracted = _extract_ir_function(ir_text, fn_name)
     if extracted is None:
         return DotVerifyResult(
@@ -436,7 +438,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 continue
 
             # load <16 x i8>, ptr %p  OR  load <8 x i8>, ptr %p  OR  load i8, ptr %p
-            m_vload = re.match(r"^load\s+<(\d+)\s*x\s*i8>,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b", rhs)
+            m_vload = re.match(r"^load\s+<(\d+)\s*x\s*i8>,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,|\s*$)", rhs)
             if m_vload:
                 n_lanes = int(m_vload.group(1))
                 ptr_val = env.get(m_vload.group(2))
@@ -448,7 +450,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 env[dst] = [Poly32.var(f"{base_name}{off + j}") for j in range(n_lanes)]
                 continue
 
-            m_sload = re.match(r"^load\s+i8,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b", rhs)
+            m_sload = re.match(r"^load\s+i8,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,|\s*$)", rhs)
             if m_sload:
                 ptr_val = env.get(m_sload.group(1))
                 if not (isinstance(ptr_val, tuple) and len(ptr_val) == 3 and ptr_val[0] == "ptr"):
@@ -510,9 +512,9 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 sdot_count += 1
                 continue
 
-            # add [nsw|nuw] <4 x i32> %x, %y
+            # Reject flagged adds: ring equality does not exclude poison.
             m_vadd = re.match(
-                r"^add\s+(?:(?:nsw|nuw)\s+)*<(\d+)\s*x\s*i32>\s+([^,]+),\s*([^,]+)\s*$",
+                r"^add\s+<(\d+)\s*x\s*i32>\s+([^,]+),\s*([^,]+)\s*$",
                 rhs,
             )
             if m_vadd:
@@ -524,8 +526,8 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 env[dst] = _vaddq_s32(vx, vy)
                 continue
 
-            # add [nsw|nuw] i32 %x, %y
-            m_sadd = re.match(r"^add\s+(?:(?:nsw|nuw)\s+)*i32\s+([^,]+),\s*([^,]+)\s*$", rhs)
+            # add i32 %x, %y
+            m_sadd = re.match(r"^add\s+i32\s+([^,]+),\s*([^,]+)\s*$", rhs)
             if m_sadd:
                 vx = eval_val(m_sadd.group(1))
                 vy = eval_val(m_sadd.group(2))
@@ -534,10 +536,12 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 env[dst] = vx + vy
                 continue
 
-            # mul [nsw|nuw] i16|i32 %x, %y
-            m_smul = re.match(r"^mul\s+(?:(?:nsw|nuw)\s+)*i(16|32)\s+([^,]+),\s*([^,]+)\s*$", rhs)
+            # mul [nsw] i16|i32 %x, %y
+            m_smul = re.match(r"^mul\s+(nsw\s+)?i(16|32)\s+([^,]+),\s*([^,]+)\s*$", rhs)
             if m_smul:
-                width, x, y = m_smul.groups()
+                nsw, width, x, y = m_smul.groups()
+                if nsw and width != "16":
+                    raise ValueError(f"Unproven signed multiply: {stmt}")
                 if width == "16":
                     # Only signed byte products are exact in [-16256, 16384].
                     if x.strip() not in widened_i8 or y.strip() not in widened_i8:
