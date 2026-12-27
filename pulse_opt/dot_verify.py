@@ -413,11 +413,19 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             raise ValueError("reference polynomial term limit exceeded")
         clean = strip_llvm_comments(ir_text)
         lines = re.split(r"\r\n|\n|\r", clean)
+        idx_bits = 64
         i8_align = 1
         for layout in re.findall(r'\btarget\s+datalayout\s*=\s*"([^"]*)"', clean):
             if "\\" in layout:
                 raise ValueError("Escaped DataLayout is unsupported")
             for spec in layout.split("-"):
+                if re.match(r"p0*:", spec):
+                    fields = spec.split(":")
+                    if len(fields) not in (3, 4, 5) or not all(x.isdecimal() for x in fields[1:]):
+                        raise ValueError("Invalid pointer layout")
+                    idx_bits = int(fields[4]) if len(fields) == 5 else 64
+                    if idx_bits < 32:
+                        raise ValueError("Unsupported pointer index width")
                 if spec.startswith("i8:"):
                     if spec not in ("i8:8", "i8:8:8"):
                         raise ValueError("Invalid i8 ABI alignment")
@@ -518,12 +526,15 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 base_val = env.get(m_gep.group(3))
                 if not (isinstance(base_val, tuple) and len(base_val) == 3 and base_val[0] == "ptr"):
                     raise ValueError(f"GEP on non-pointer: {stmt}")
-                limit = 1 << (int(m_gep.group(4)) - 1)
+                limit = 1 << (min(idx_bits, int(m_gep.group(4))) - 1)
                 delta = int(m_gep.group(5))
                 if not -limit <= delta < limit:
                     raise ValueError(f"GEP index outside signed range: {stmt}")
                 base_offset = int(base_val[2])
                 offset = base_offset + delta
+                index_limit = 1 << (min(idx_bits, 64) - 1)
+                if not -index_limit <= offset < index_limit:
+                    raise ValueError(f"GEP offset outside signed range: {stmt}")
                 if m_gep.group(1) and not (0 <= base_offset <= n_elems and 0 <= offset <= n_elems):
                     raise ValueError(f"Out-of-bounds intermediate GEP: {stmt}")
                 if m_gep.group(2) and delta < 0:

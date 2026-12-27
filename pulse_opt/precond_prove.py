@@ -152,6 +152,7 @@ def prove_guarded_u32_pair(
     force: bool = False,
 ) -> tuple[bool, str]:
     from .reprove import decode_make_dependencies, validate_safe_out_dir, verify_inputs
+    from .tv_validate import _reject_time_dependencies
     from .span_opt import _protect_dependencies
     from .cegis_plug import publish_bundle_dir
 
@@ -184,11 +185,12 @@ def prove_guarded_u32_pair(
         ll_p = tmp / "guarded.ll"
         src_c.write_text(wrap_c, encoding="utf-8")
         base = tc.clang_base_flags() + [
-            f"-I{resolved_source.parent}", "-include", str(resolved_source),
+            "-Werror=date-time", f"-I{resolved_source.parent}", "-include", str(resolved_source),
         ]
         overlay = tmp / "inputs.json"
         frozen = {}
         digests = {}
+        mtimes = {}
 
         def freeze(paths):
             for path in paths:
@@ -197,6 +199,8 @@ def prove_guarded_u32_pair(
                     continue
                 st = path.stat()
                 data = path.read_bytes()
+                _reject_time_dependencies(data)
+                mtimes[path] = st.st_mtime_ns
                 copy = tmp / f"input-{len(frozen)}"
                 copy.write_bytes(data)
                 os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
@@ -216,9 +220,9 @@ def prove_guarded_u32_pair(
         if {p.absolute() for p in _protect_dependencies(bundle_dir, base, [str(src_c)])} != frozen.keys():
             raise ValueError("dependency set changed during snapshot")
         verify_inputs(digests)
-        if source_path.suffix.lower() == ".c":
+        if resolved_source.suffix.lower() == ".c":
             path = str(resolved_source)
-            flags = tc.clang_base_flags() + vfs + [f"-I{resolved_source.parent}", "-x", "c"]
+            flags = tc.clang_base_flags() + ["-Werror=date-time"] + vfs + [f"-I{resolved_source.parent}", "-x", "c"]
             sensitive = re.compile(rb"\b(?:__INCLUDE_LEVEL__|__BASE_FILE__|__builtin_(?:LINE|COLUMN|FILE|FILE_NAME))\b")
 
             def preprocess(args):
@@ -295,6 +299,7 @@ def prove_guarded_u32_pair(
             capture_output=True,
             text=True,
             check=False,
+            timeout=120,
             env=prove_subprocess_env(),
         )
         out = (p_res.stdout + "\n" + p_res.stderr).strip()
@@ -316,12 +321,15 @@ def prove_guarded_u32_pair(
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=120,
             )
             if r_res.returncode == 0 and verdict(r_res.stdout, "verdict: Equal (replayed)"):
                 resolved = _protect_dependencies(bundle_dir, real_base, [str(src_c)])
                 if {p.absolute() for p in resolved} != frozen.keys():
                     raise ValueError("dependency set changed before publication")
                 verify_inputs(digests)
+                if any(path.stat().st_mtime_ns != stamp for path, stamp in mtimes.items()):
+                    raise ValueError("input mtime changed before publication")
                 validate_safe_out_dir(bundle_dir, list(digests))
                 if source_path.resolve(strict=True) != resolved_source:
                     raise ValueError("source path changed before publication")

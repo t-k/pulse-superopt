@@ -997,6 +997,12 @@ def test_mutant_inputs():
         a.write_bytes(b"lhs")
         b.write_bytes(b"rhs")
 
+        alias = root / "alias.ll"
+        alias.symlink_to(a)
+        for lhs, rhs in ((alias, b), (a, alias)):
+            result = mp.prove_mutant_pair(lhs, "f", rhs, "g", tc)
+            assert result["classification"] == "unknown" and result["reason"] == "symlink_input_unsupported"
+
         def pair(cmd, **kwargs):
             if "prove-pair" in cmd:
                 stage = Path(cmd[-1])
@@ -1013,6 +1019,21 @@ def test_mutant_inputs():
             return _ProcResult(0, "verdict: Equal (replayed)", "")
 
         with patch.object(mp, "_run_bounded", pair):
+            bad = None
+            out = root / "published"
+            verify = mp.verify_inputs
+
+            def change_after_check(digests):
+                verify(digests)
+                if change_after_check.calls == 1:
+                    a.write_bytes(b"changed")
+                change_after_check.calls += 1
+
+            change_after_check.calls = 0
+            with patch.object(mp, "verify_inputs", change_after_check), TestCase().assertRaisesRegex(ValueError, "changed"):
+                mp.prove_mutant_pair(a, "f", b, "g", tc, out_dir=out)
+            assert not out.exists()
+            a.write_bytes(b"lhs")
             for bad in (None, "fn_a", "fn_b", "bytes", "footprint", "a_ll_sha256", "b_ll_sha256", "a", "b"):
                 result = mp.prove_mutant_pair(a, "f", b, "g", tc)
                 assert result["classification"] == ("unknown" if bad else "equivalent"), result

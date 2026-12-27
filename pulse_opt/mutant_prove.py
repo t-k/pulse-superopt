@@ -190,6 +190,9 @@ def prove_mutant_pair(
     if width_bytes < 0 or width_bytes > 64:
         raise ValueError(f"width_bytes must be in [0, 64], got {width_bytes}")
 
+    if orig_source.is_symlink() or mutant_source.is_symlink():
+        return {"schema": MUTANT_SCHEMA, "classification": "unknown", "reason": "symlink_input_unsupported",
+                "counterexample": None, "bundle_dir": None}
     orig_p = orig_source.resolve()
     mut_p = mutant_source.resolve()
     if not orig_p.is_file() or not mut_p.is_file():
@@ -384,6 +387,7 @@ def prove_mutant_pair(
                         "counterexample": None, "bundle_dir": None}
             published = None
             if out_dir is not None:
+                checks.close()
                 publish_bundle_dir(stage, out_dir, force=force)
                 published = str(out_dir)
             return {

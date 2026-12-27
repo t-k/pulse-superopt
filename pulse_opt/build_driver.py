@@ -65,7 +65,7 @@ REPORT_SCHEMA = "popt-build-report-v1"
 
 # Compiler flags that consume the next argv token (so a following `.c` filename is NOT a source input)
 _FLAGS_WITH_ARG = frozenset({
-    "-Xlinker", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
+    "--config", "--sysroot", "-Xlinker", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
     "-o", "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros", "-ivfsoverlay",
     "-D", "-U", "-arch", "--target", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-x", "-Xclang", "-mllvm",
 })
@@ -277,18 +277,11 @@ def _has_c_function_definition(src_text: str, fn_name: str) -> bool:
     return False
 
 
-def _sdk_flags(flags: list[str], sdk_path: str | None) -> list[str]:
-    if sdk_path and not any(f.startswith(("-isysroot", "--sysroot=")) or f == "--sysroot" for f in flags):
-        return ["-isysroot", sdk_path]
-    return []
-
-
 def _preprocessed_source_text(
     src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None
 ) -> str | None:
     """Run `clang -E -P` on `src_path` and return preprocessed text, or None on failure."""
     cmd = [str(tc.clang)]
-    cmd.extend(_sdk_flags(pp_flags, tc.sdk_path))
     cmd.extend([f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
@@ -503,13 +496,11 @@ def _driver_preprocess_hashes(
     driver_exe: Path | str,
     src_path: Path | str,
     ir_flags: list[str],
-    sdk_path: str | None,
     *,
     timeout: int = 15,
 ) -> tuple[str, str] | None:
     """Return `(sha256(-E -P), sha256(sorted -dM -E))` for `driver_exe` on `src_path`, or None on failure."""
     base = [str(driver_exe)]
-    base.extend(_sdk_flags(ir_flags, sdk_path))
     base.extend(ir_flags)
     base.append("-Wno-unused-command-line-argument")
     res_ep = _run_bounded(base + ["-E", "-P", str(src_path)], timeout=timeout)
@@ -591,7 +582,6 @@ def _sibling_tu_preprocess_hash(
     sib_lang: str | None,
     shared_flags: list[str],
     extra_flags: list[str],
-    sdk_path: str | None,
     *,
     reject_includes: set[Path] | None = None,
     timeout: int = 15,
@@ -611,7 +601,6 @@ def _sibling_tu_preprocess_hash(
                 continue
         lang_flags.append(tok)
     cmd = [str(driver_exe)]
-    cmd.extend(_sdk_flags(lang_flags, sdk_path))
     cmd.extend(extra_flags)
     cmd.extend(lang_flags)
     if sib_lang is not None and sib_lang != "none":
@@ -654,7 +643,6 @@ def _tv_preprocessed_sha256(
     srcs = {p.resolve() for p in (source_paths or {src_path})}
     ir_flags = extract_ir_build_flags(normalized_cmd, srcs)
     cmd = [str(tc.clang)]
-    cmd.extend(_sdk_flags(ir_flags, tc.sdk_path))
     if include_orig_iquote:
         eff_orig_dir = orig_dir if orig_dir is not None else src_path.parent
         cmd.append(f"-iquote{eff_orig_dir}")
@@ -1783,10 +1771,7 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
     is_cpp_driver = _is_cpp_compiler_cmd(compiler_cmd)
     non_clang_driver_reason: str | None = None
     driver_path: Path | None = None
-    if wrapper_skip_reason is None and not is_cpp_driver and compiler_cmd:
-        is_clang_ok, non_clang_driver_reason, driver_path = _inspect_driver_clang(compiler_cmd, driver_idx)
-        if is_clang_ok:
-            non_clang_driver_reason = None
+    reads_stdin = False
     current_lang: str | None = None
 
     i = driver_idx + 1
@@ -1796,7 +1781,8 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             has_response_file = True
             i += 1
             continue
-        if tok in _PASSTHROUGH_ONLY_FLAGS:
+        if tok == "-" or tok in _PASSTHROUGH_ONLY_FLAGS:
+            reads_stdin |= tok == "-"
             passthrough_only = True
             i += 1
             continue
@@ -1833,7 +1819,7 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             i += 1
             continue
         if tok in ("-D", "-U", "-include", "-imacros", "-idirafter", "-iprefix", "-iwithprefix",
-                   "-iwithprefixbefore", "-isysroot", "-arch", "-target", "--target", "-mllvm") and i + 1 < len(compiler_cmd):
+                   "-iwithprefixbefore", "-isysroot", "--sysroot", "-arch", "-target", "--target", "-mllvm") and i + 1 < len(compiler_cmd):
             pp_flags.extend([tok, compiler_cmd[i + 1]])
             i += 2
             continue
@@ -1890,6 +1876,10 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
                 all_source_dirs.add(_src_parent_dir(p))
         i += 1
 
+    if wrapper_skip_reason is None and not is_cpp_driver and compiler_cmd and not reads_stdin:
+        is_clang_ok, non_clang_driver_reason, driver_path = _inspect_driver_clang(compiler_cmd, driver_idx)
+        if is_clang_ok:
+            non_clang_driver_reason = None
     return ParsedCompilerArgv(
         c_indices=c_indices,
         include_dirs=include_dirs,
@@ -1925,7 +1915,9 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
 def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None) -> str | None:
     """Hash the preprocessed translation unit + semantic flags (binds headers, `-D`/`-U`, `-funsigned-char`, `-std=...`)."""
     cmd = [str(tc.clang)]
-    cmd.extend(_sdk_flags(pp_flags, tc.sdk_path))
+    # Standalone suggest/span callers use the toolchain SDK. Builds pass a driver-only toolchain.
+    if tc.sdk_path and not any(f.startswith(("-isysroot", "--sysroot")) for f in pp_flags):
+        cmd.extend(["-isysroot", tc.sdk_path])
     cmd.extend([f"-I{d}" for d in include_dirs] + pp_flags + ["-E", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
@@ -1976,7 +1968,8 @@ def _case_insensitive(path: Path) -> bool:
 
 def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
                         *, cache_root: Path, auxiliary: tuple[Path | None, ...]) -> list[Path]:
-    args = cmd[_compiler_driver_index(cmd) + 1:]
+    prefix = cmd[:_compiler_driver_index(cmd) + 1]
+    args = cmd[len(prefix):]
     if any(token.startswith("@") for token in args):
         if report or cert:
             raise ValueError("cannot exclude build output collision with response file arguments")
@@ -1989,9 +1982,9 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         if any(token.startswith("@") for token in expanded):
             raise ValueError("cannot exclude cache collision with unresolved response file")
         args = expanded
-    if (report or cert) and "-" in args:
-        raise ValueError("cannot exclude build output collision with standard input")
-    forced = []
+    forced = [path for token in prefix
+              if (path := _resolve_driver_path(token)) is not None]
+    reads_stdin = False
     inputs, outputs, deps = [], [], []
     linker_args = []
     scan = []
@@ -2015,6 +2008,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             continue
         if token == "--":
             rest = list(tokens)
+            reads_stdin |= "-" in rest
             inputs.extend(map(Path, rest))
             scan.extend([token, *rest])
             break
@@ -2032,11 +2026,26 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
                 next(tokens, None)
             continue
         scan.append(token)
-        if token in _FLAGS_WITH_ARG:
+        if token == "-":
+            reads_stdin = True
+        elif token.startswith(("--config=", "-ivfsoverlay=")):
+            forced.append(Path(token.partition("=")[2]))
+        elif token == "-Xclang" or token.startswith("-Xclang="):
+            value = token.partition("=")[2]
+            if token == "-Xclang":
+                value = next(tokens, "")
+                scan.append(value)
+            if value.startswith("-"):
+                value = value.partition("=")[2]
+            if value:
+                forced.append(Path(value))
+        elif token.startswith("-ivfsoverlay") and token != "-ivfsoverlay":
+            forced.append(Path(token[len("-ivfsoverlay"):]))
+        elif token in _FLAGS_WITH_ARG:
             value = next(tokens, None)
             if value is not None:
                 scan.append(value)
-                if token in ("-include", "-imacros"):
+                if token in ("-include", "-imacros", "--config", "-ivfsoverlay"):
                     forced.append(Path(value))
         elif token.startswith(("-include", "-imacros")):
             forced.append(Path(token[8:]))
@@ -2127,9 +2136,8 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
     side_inputs = protected + outputs + deps
     check_collisions([report], side_inputs)
     check_collisions([cert], side_inputs + ([report] if report else []))
-    if inputs:
+    if inputs and not reads_stdin:
         # Ask the actual driver to resolve forced includes and transitive dependencies.
-        prefix = cmd[:_compiler_driver_index(cmd) + 1]
         result = subprocess.run([*prefix, "-M", "-MT", "popt", "-MF", "-", *scan],
                                 capture_output=True, text=True, check=False)
         if result.returncode:
@@ -2212,6 +2220,10 @@ def run_build_driver(
     c_indices = parsed_argv.c_indices
     include_dirs = parsed_argv.include_dirs
     pp_flags = parsed_argv.pp_flags
+    # Only trust the configured SDK when the driver explicitly selects it.
+    tv_tc = tc
+    if tc.sdk_path and not any(pp_flags[i:i+2] == ["-isysroot", tc.sdk_path] for i in range(len(pp_flags))):
+        tv_tc = replace(tc, sdk_path=None)
     passthrough_only = parsed_argv.passthrough_only
     has_compile_only = parsed_argv.has_compile_only
     has_output_flag = parsed_argv.has_output_flag
@@ -2303,13 +2315,10 @@ def run_build_driver(
 
     def prepare(tmp: Path, cache: ProofCache) -> None:
         nonlocal decisions
+        if passthrough_only and "-" in compiler_cmd:
+            return
         if any(token.startswith("-ivfsoverlay") for token in compiler_cmd):
             raise ValueError("user -ivfsoverlay cannot be combined with generated overlays")
-        # TV recognizes the separate -isysroot option. Avoid a second SDK for joined options.
-        sdk_flags = _sdk_flags(pp_flags, tc.sdk_path)
-        tv_tc = tc
-        if tc.sdk_path and not sdk_flags and "-isysroot" not in pp_flags:
-            tv_tc = replace(tc, sdk_path=None)
         tc_fp = _toolchain_fingerprint(tc)
         overlays: dict[int, dict[str, str]] = {}
         approved_pp: dict[int, tuple[Path, Path, list[str], str, str]] = {}
@@ -2331,8 +2340,8 @@ def run_build_driver(
             for arg_idx, src_path in c_indices:
                 source_name = compiler_cmd[arg_idx]
                 src_text = src_path.read_text(encoding="utf-8")
-                pp_text = _preprocessed_source_text(src_path, include_dirs, pp_flags, tc, source_name=source_name)
-                pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tc, source_name=source_name)
+                pp_text = _preprocessed_source_text(src_path, include_dirs, pp_flags, tv_tc, source_name=source_name)
+                pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tv_tc, source_name=source_name)
                 if explicit_targets:
                     targets = []
                     for fn_t, us_t in explicit_targets:
@@ -2785,8 +2794,6 @@ def run_build_driver(
                     orig_tu_sha = hashlib.sha256(src_path.read_bytes()).hexdigest()
                     patched_tu_sha = hashlib.sha256(patched_src.read_bytes()).hexdigest()
                     norm_c_cmd = normalize_single_c_compiler_cmd(_without_auxiliary_outputs(compiler_cmd), {src_path.resolve(), patched_src.resolve()})
-                    norm_driver = _compiler_driver_index(norm_c_cmd)
-                    norm_c_cmd[norm_driver + 1:norm_driver + 1] = sdk_flags
                     flags_hash = _tv_compiler_flags_hash(norm_c_cmd, src_path, patched_src, driver_path=driver_path)
                     tv_targets = list(dict.fromkeys(patched_body_fns + patched_caller_fns))
                     tv_mode = _tv_footprint(fp_mode, src_path, patched_caller_fns, width_bytes, verified_pal_contracts)
@@ -2844,8 +2851,8 @@ def run_build_driver(
                             ir_flags_cmp = extract_ir_build_flags(norm_c_cmd, tv_src_set)
                             for path, flags in ((source_name, ir_flags_cmp),
                                                 (source_name, [*tv_overlay, *ir_flags_cmp])):
-                                real_hashes = _driver_preprocess_hashes(driver_tok, path, flags, tc.sdk_path)
-                                tc_hashes = _driver_preprocess_hashes(tc.clang, path, flags, tc.sdk_path)
+                                real_hashes = _driver_preprocess_hashes(driver_tok, path, flags)
+                                tc_hashes = _driver_preprocess_hashes(tc.clang, path, flags)
                                 if real_hashes is None or real_hashes != tc_hashes:
                                     driver_mismatch = True
                                     break
@@ -3134,7 +3141,7 @@ def run_build_driver(
                 changed_paths = {Path(item["name"]).resolve() for item in overlays.values()}
                 all_sources, shared_pp_flags = _collect_sibling_sources_and_flags(compiler_cmd, driver_idx)
                 # Freeze the inputs before the final TV hash check and reuse that exact overlay.
-                scan_cmd = [*compiler_cmd[:driver_idx + 1], *sdk_flags, *overlay_flags,
+                scan_cmd = [*compiler_cmd[:driver_idx + 1], *overlay_flags,
                             *compiler_cmd[driver_idx + 1:]]
                 dependencies = set(check_outputs(scan_cmd))
                 source_paths = {path.resolve() for _, path, _ in all_sources}
@@ -3165,13 +3172,13 @@ def run_build_driver(
                             "version": 0, "use-external-names": False, "roots": [overlays[idx]],
                         }))
                         baseline = ["-ivfsoverlay", str(single)]
-                    before = _sibling_tu_preprocess_hash(*args, baseline, tc.sdk_path)
+                    before = _sibling_tu_preprocess_hash(*args, baseline)
                     # Retain the legacy ambiguity diagnostic without modifying the build.
-                    if idx not in patched_indices and before != _sibling_tu_preprocess_hash(*args, extra_iquotes, tc.sdk_path):
+                    if idx not in patched_indices and before != _sibling_tu_preprocess_hash(*args, extra_iquotes):
                         conflict = s_path
                         break
                     after = _sibling_tu_preprocess_hash(
-                        *args, overlay_flags, tc.sdk_path,
+                        *args, overlay_flags,
                         reject_includes=changed_paths if idx in patched_indices else None,
                     )
                     if before is None or before != after:
@@ -3186,8 +3193,8 @@ def run_build_driver(
                 if conflict is None:
                     for idx, (driver, ir_flags) in overlay_checks.items():
                         flags = [*overlay_flags, *ir_flags]
-                        real = _driver_preprocess_hashes(driver, compiler_cmd[idx], flags, tc.sdk_path)
-                        if real is None or real != _driver_preprocess_hashes(tc.clang, compiler_cmd[idx], flags, tc.sdk_path):
+                        real = _driver_preprocess_hashes(driver, compiler_cmd[idx], flags)
+                        if real is None or real != _driver_preprocess_hashes(tc.clang, compiler_cmd[idx], flags):
                             conflict = Path(compiler_cmd[idx])
                             mode = "driver_preprocess_check"
                             reason = "driver_preprocess_mismatch_with_tv_clang"
@@ -3235,7 +3242,7 @@ def run_build_driver(
                     ins_pos = driver_idx + 1
                     if _toolchain_fingerprint(tc) != tc_fp:
                         raise ValueError("checker fingerprint changed before apply")
-                    patched_cmd[ins_pos:ins_pos] = [*sdk_flags, *overlay_flags]
+                    patched_cmd[ins_pos:ins_pos] = overlay_flags
 
         if explicit_targets and not passthrough_only and safe_to_patch:
             for fn_t, us_t in explicit_targets:
@@ -3275,7 +3282,7 @@ def run_build_driver(
             patched_dependencies = check_outputs(patched_cmd)
             for idx, expected in pal_hashes.items():
                 source = compiler_cmd[idx]
-                if _preprocessed_source_hash(Path(source).resolve(), include_dirs, pp_flags, tc,
+                if _preprocessed_source_hash(Path(source).resolve(), include_dirs, pp_flags, tv_tc,
                                              source_name=source) != expected:
                     raise ValueError(f"PAL preprocessed_sha256 changed before apply: {source}")
 
@@ -3292,14 +3299,17 @@ def run_build_driver(
     # Record SHA-256 of the final compiled artifact if determinable and present
     output_artifact_path: Path | None = None
     output_sha256: str | None = None
-    if c_rc == 0 and "-fsyntax-only" not in compiler_cmd:
-        for idx_tok, tok in enumerate(patched_cmd):
-            if tok == "-o" and idx_tok + 1 < len(patched_cmd):
-                output_artifact_path = Path(patched_cmd[idx_tok + 1])
+    if c_rc == 0 and not _PASSTHROUGH_ONLY_FLAGS.intersection(compiler_cmd):
+        tokens = iter(patched_cmd[driver_idx + 1:])
+        for tok in tokens:
+            if tok == "--":
                 break
-            if tok.startswith("-o") and len(tok) > 2:
+            if tok == "-o":
+                output_artifact_path = Path(next(tokens, "-"))
+            elif tok.startswith("-o") and len(tok) > 2:
                 output_artifact_path = Path(tok[2:])
-                break
+            elif tok in _FLAGS_WITH_ARG:
+                next(tokens, None)
         if output_artifact_path is None and (has_compile_only or "-S" in compiler_cmd) and total_source_inputs == 1 and len(c_indices) == 1:
             suffix = _implicit_suffix(compiler_cmd)
             output_artifact_path = Path(Path(compiler_cmd[c_indices[0][0]]).with_suffix(suffix).name)

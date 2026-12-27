@@ -262,7 +262,7 @@ static bool hasContextIntrinsic(const Function &F) {
     if (!Fn)
       continue;
     StringRef Name = Fn->getName();
-    for (StringRef Prefix : {"llvm.objectsize", "llvm.is.constant", "llvm.returnaddress",
+    for (StringRef Prefix : {"llvm.vscale", "llvm.objectsize", "llvm.is.constant", "llvm.returnaddress",
                              "llvm.frameaddress", "llvm.stacksave", "llvm.stackrestore",
                              "llvm.eh.", "llvm.addressofreturnaddress", "llvm.localescape",
                              "llvm.localrecover", "llvm.preserve.", "llvm.bpf.",
@@ -354,9 +354,12 @@ static bool matchesBundle(ManifestEntry &E) {
     if (files->get("a.ll") && files->getString("a.ll") != StringRef(lhsHash))
       return false;
   auto hash = obj->getString("b_ll_sha256");
-  if (!obj->get("b_ll_sha256"))
-    if (auto *files = obj->getObject("files"))
+  if (auto *files = obj->getObject("files")) {
+    if (files->get("b.ll") && files->getString("b.ll") != StringRef(E.rhs_ir_sha256))
+      return false;
+    if (!obj->get("b_ll_sha256"))
       hash = files->getString("b.ll");
+  }
   return hash == StringRef(E.rhs_ir_sha256) &&
          obj->getInteger("bytes") == E.window_bytes;
 }
@@ -539,6 +542,12 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       !abiSignZeroExtMatch(TargetF, *RhsF)) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
            << ": RHS FunctionType/CallingConv/ABI ext attribute mismatch\n";
+    return false;
+  }
+  if (TargetF.getFnAttribute(Attribute::VScaleRange) != RhsF->getFnAttribute(Attribute::VScaleRange) ||
+      TargetF.getFnAttribute("denormal-fp-math") != RhsF->getFnAttribute("denormal-fp-math") ||
+      TargetF.getFnAttribute("denormal-fp-math-f32") != RhsF->getFnAttribute("denormal-fp-math-f32")) {
+    errs() << "[pulse-superopt-pass] reject " << E.fn_name << ": semantic attribute mismatch\n";
     return false;
   }
   if (!rhsFeaturesSubsetOfLhs(TargetF, *RhsF)) {

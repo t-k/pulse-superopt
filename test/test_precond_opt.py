@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -92,10 +93,18 @@ def main() -> int:
         from unittest import TestCase
         bundle = Path(tmp) / "existing"
         bundle.mkdir()
+        for macro in ("__TIMESTAMP__", "__DATE__", "__TIME__"):
+            source.write_text(FIXTURE_C + f"\n#define UNUSED {macro}\n")
+            with TestCase().assertRaisesRegex(ValueError, "date-time"):
+                prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
         for macro in ("__INCLUDE_LEVEL__", "__BASE_FILE__[0]"):
             source.write_text(FIXTURE_C + f"unsigned level(void) {{ return {macro}; }}")
             with TestCase().assertRaisesRegex(ValueError, "include context"):
                 prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+        disguised = Path(tmp) / "disguised.h"
+        disguised.symlink_to(source)
+        with TestCase().assertRaisesRegex(ValueError, "include context"):
+            prove_guarded_u32_pair(disguised, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
         source.write_text("#define CAT(a,b) a##b\n#if CAT(__INCLUDE_,LEVEL__) && !__has_include(CAT(__BASE_,FILE__))\n"
                           "unsigned only_in_real_wrapper;\n#endif\n" + FIXTURE_C)
         with TestCase().assertRaisesRegex(ValueError, "include context"):
@@ -141,6 +150,8 @@ def main() -> int:
         source.write_text('#if __has_include("feature.h")\n#include "feature.h"\n#endif\n' + FIXTURE_C)
 
         def simulate(cmd, **kwargs):
+            if "prove-pair" in cmd or "replay-pair" in cmd:
+                assert kwargs["timeout"] == 120
             if "prove-pair" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, proof, "verdict: Equal (checked)")
             if "replay-pair" in cmd:
@@ -157,6 +168,14 @@ def main() -> int:
                 ok, _ = prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
                 assert not ok and marker.exists()
             replay = "verdict: Equal (replayed)"
+            def touch_source(cmd, **kwargs):
+                if "replay-pair" in cmd:
+                    stamp = source.stat().st_mtime_ns + 1_000_000_000
+                    os.utime(source, ns=(stamp, stamp))
+                return simulate(cmd, **kwargs)
+
+            with patch.object(subprocess, "run", touch_source), TestCase().assertRaisesRegex(ValueError, "mtime"):
+                prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
             original = Path(tmp) / "original"
             other = Path(tmp) / "other"
             link = Path(tmp) / "current"

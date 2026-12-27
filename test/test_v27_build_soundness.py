@@ -2088,6 +2088,17 @@ def test_r4_tv(tc, tmp: Path) -> None:
     assert all(ll.with_suffix(x).read_text() == "protected" for x in (".d", ".yaml", ".ast.yaml"))
     for flags in (["-working-directory", str(tmp)], [f"-working-directory={tmp}"]):
         assert not validate_tu_patch(src, src, ["f"], cmd + flags, tc)["verified"]
+    other = tmp / "other-r12.c"
+    other.write_bytes(src.read_bytes())
+    rep = validate_tu_patch(src, src, ["f"], cmd + [str(other)], tc)
+    assert not rep["verified"] and rep["error"] == "source_name_mismatch", rep
+    assert validate_tu_patch(src, src, ["f"], cmd, tc, source_name=str(other))["error"] == "source_name_mismatch"
+    for param in ("int a[static 8]", "int a[static 1] __attribute__((unused))"):
+        other.write_text("int f(int a[static 1]) { return 0; }")
+        changed = tmp / "changed-r12.c"
+        changed.write_text(f"int f({param}) {{ return 0; }}")
+        rep = validate_tu_patch(other, changed, ["f"], cmd, tc)
+        assert not rep["verified"] and "target_abi:f" in rep["unexpected_symbol_diffs"], rep
     mismatch = validate_tu_patch(src, src, ["f"], cmd + [str(src)], tc, source_name=src.name)
     assert not mismatch["verified"] and mismatch["error"] == "source_name_mismatch"
 
@@ -2355,6 +2366,10 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     cmd = [str(tc.clang), "-O2", "-c", str(src)]
     report = validate_tu_patch(src, alt, ["f"], cmd, tc)
     assert not report["verified"] and "target_abi:f" in report["unexpected_symbol_diffs"], report
+    alt.write_text("int f(void) { return 2; }\n")
+    report = validate_tu_patch(src, alt, ["f"], cmd, tc, replay_dir=tmp, replay_kinds={})
+    assert {r["ir_symbol"]: r["bundle_id"] for r in report["functions"]} == {
+        "__popt_tv_entry_f": "f", "f": "body-f"}, report
     high, low = tmp / "high", tmp / "low"
     high.mkdir()
     low.mkdir()
@@ -2371,6 +2386,7 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     with patch.object(tv_validate, "_emit_tu_ir", side_effect=shadow):
         report = validate_tu_patch(src, src, ["f"], cmd + ["-I", str(high), "-I", str(low)], tc)
         assert not report["verified"] and "source_changed" in report["unexpected_symbol_diffs"], report
+        assert report["reason"] == "dependency set changed", report
     src.write_text('#if __has_include("late.h")\n#include "late.h"\n#endif\nint f(void) { return sizeof(__FILE__); }\n')
     spelling = os.path.relpath(src)
     cmd = [str(tc.clang), "-O3", "-c", spelling]
@@ -2455,6 +2471,14 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     body = {"kind": "CompoundStmt", "inner": [{"kind": "CallExpr", "inner": [ref]}]}
     fn = {"kind": "FunctionDecl", "name": "f", "inner": [body]}
     assert _ast_has_inline_context_dep([fn], ["f"])
+    spelling = b'alias("f")'
+    alias = {"kind": "FunctionDecl", "name": "h", "inner": [{"kind": "AliasAttr", "range": {
+        "begin": {"offset": 0}, "end": {"offset": len(spelling) - 1, "tokLen": 1}}}]}
+    caller = {"kind": "FunctionDecl", "name": "entry", "inner": [{"kind": "CompoundStmt", "inner": [
+        {"kind": "DeclRefExpr", "referencedDecl": {"kind": "FunctionDecl", "name": "h"}}]}]}
+    assert _ast_has_inline_context_dep([caller, alias, fn], ["entry"], spelling)
+    assert _ast_has_inline_context_dep([caller, alias], ["entry"], spelling)
+    assert not _ast_has_inline_context_dep([caller, alias, dict(fn, inner=[{"kind": "CompoundStmt"}])], ["entry"], spelling)
     body["inner"] = [{"kind": "DeclRefExpr", "referencedDecl": {"name": "__builtin_constant_p"}}]
     assert _ast_has_inline_context_dep([fn], ["other"])
     for kind in ("GenericSelectionExpr", "TypeTraitExpr"):

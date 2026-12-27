@@ -103,6 +103,9 @@ class DotVerifyTest(unittest.TestCase):
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         for bad in ('source_filename = "\n' + ir + '\n"', ir + '\n"open'):
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
+        for spec, expected in (("p:64:64:64:8", False), ("p:64:64:64:31", False), ("p0:64:64:64:32", True)):
+            module = f'target datalayout = "e-{spec}"\n' + ir
+            self.assertEqual(verify_sdot_llvm_ir(module, "dot", 1).verified, expected)
         layout = 'target datalayout = "e-i8:32:32"\n'
         self.assertEqual(verify_sdot_llvm_ir(layout + ir, "dot", 1).status, "UNSUPPORTED_IR")
         for spec in ("32:32", "24:24", "8:16", "8", "8:8"):
@@ -114,6 +117,10 @@ class DotVerifyTest(unittest.TestCase):
         round_trip = ir.replace("  %x = load i8, ptr %a", """  %out = getelementptr inbounds i8, ptr %a, i64 2
   %back = getelementptr inbounds i8, ptr %out, i64 -2
   %x = load i8, ptr %back""")
+        narrow = 'target datalayout = "e-p:64:64:64:32"\n'
+        large = round_trip.replace("inbounds ", "").replace("i64 2", "i64 2147483648").replace("-2", "-2147483648")
+        assert verify_sdot_llvm_ir(large, "dot", 1).verified
+        self.assertEqual(verify_sdot_llvm_ir(narrow + large, "dot", 1).status, "UNSUPPORTED_IR")
         for case, bad in {
             "comment": ir.replace("@dot", "@other(ptr %a, ptr %b) { ; @dot"),
             "quoted": ir.replace("%b", "%0").replace("ptr %0)", 'ptr %")", ptr %0)'),

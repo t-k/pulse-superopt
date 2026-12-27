@@ -172,7 +172,11 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
             if (not alignment or int(alignment[1]) < 4 or f"    Index: {idx}\n" not in metadata
                     or "    Segment: __TEXT (" not in metadata or f"    Name: {sec[1]} (" not in metadata):
                 raise UnsupportedAsmInsn("unverified Mach-O constant section alignment")
-            if subsections and not (sec[1] == "__literal16" and "    Type: 16ByteLiterals (0xE)" in metadata):
+            # llvm-readobj reports flags & SECTION_TYPE separately from attributes.
+            types = re.findall(r"^    Type: .* \((0x[\da-fA-F]+)\)$", metadata, re.M)
+            if len(types) != 1 or int(types[0], 16) != {"__const": 0, "__literal16": 0xE}.get(sec[1]):
+                raise UnsupportedAsmInsn("unsupported Mach-O constant section type")
+            if subsections and sec[1] != "__literal16":
                 for other in symbols:
                     origin = re.search(r"^    Section: .* \((0x[\da-fA-F]+)\)$", other, re.M)
                     address = re.search(r"^    Value: (0x[\da-fA-F]+)$", other, re.M)
@@ -365,6 +369,20 @@ def _extract_strict_aarch64_disasm(
     code_base = int(bases[0], 16)
     if sym_start_addr < code_base:
         raise UnsupportedAsmInsn("symbol precedes code section")
+    if sym_start_addr % 4 or (sym_start_addr - code_base) % 4:
+        raise UnsupportedAsmInsn("misaligned AArch64 function start")
+    try:
+        info = subprocess.run([str(objdump.with_name("llvm-readobj")), "--sections", str(obj_path)],
+                              capture_output=True, text=True, check=False)
+    except (OSError, UnicodeError) as exc:
+        raise UnsupportedAsmInsn("cannot inspect code section alignment") from exc
+    sections = re.findall(r"^  Section \{\n(.*?)^  \}", info.stdout, re.M | re.S)
+    matches = [sec for sec in sections if re.search(rf"^    Name: {re.escape(target_sec_norm)} \(", sec, re.M)]
+    field = "AddressAlignment" if is_elf else "Alignment"
+    align = re.findall(rf"^    {field}: (\d+)$", matches[0], re.M) if len(matches) == 1 else []
+    # Mach-O stores log2(alignment), ELF stores bytes.
+    if info.returncode or info.stderr or len(align) != 1 or int(align[0]) < (4 if is_elf else 2):
+        raise UnsupportedAsmInsn("unverified AArch64 code section alignment")
     code_relocs_by_addr: dict[int, tuple[str, str]] = {}
     ro_relocs_by_sec: dict[str, list[str]] = {}
     cur_sec = ""

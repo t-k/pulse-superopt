@@ -26,12 +26,15 @@ import tempfile
 from pathlib import Path
 
 from .cegis_plug import _check_no_symlinks_in_path
-from .ir_pipeline import canonical_metadata, unsafe_output_flag, _extract_define_symbol, _strip_llvm_comment, compile_kernel, validate_c_identifier
+from .ir_pipeline import (
+    canonical_metadata, unsafe_output_flag, _extract_define_symbol, _extract_non_intrinsic_call_callee,
+    _strip_llvm_comment, compile_kernel, validate_c_identifier,
+)
 from .toolchain import Toolchain, prove_subprocess_env
 
 
 _CONTEXT_INTRINSIC = re.compile(
-    r'@"?llvm\.(?:objectsize|is\.constant|returnaddress|frameaddress|stacksave|stackrestore|'
+    r'@"?llvm\.(?:vscale|objectsize|is\.constant|returnaddress|frameaddress|stacksave|stackrestore|'
     r'eh\.|addressofreturnaddress|localescape|localrecover|preserve\.|bpf\.|type\.|public\.type\.)'
 )
 
@@ -85,7 +88,7 @@ def _ir_definition(lines, start, *, named_type=False):
 
 def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     """Bind the normalized definition to its identified types and target layout."""
-    lines = ll_path.read_text(encoding="utf-8", errors="replace").split("\n")
+    lines = ll_path.read_text(encoding="utf-8").split("\n")
     matches = [
         i for i, line in enumerate(lines)
         if _extract_define_symbol(_strip_llvm_comment(line).lstrip()) == fn_sym
@@ -148,6 +151,8 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     for index in range(start, len(lines)):
         stripped = header if index == start else lines[index].strip()
         code = _strip_llvm_comment(stripped)
+        if _extract_non_intrinsic_call_callee(code) is not None:
+            raise ValueError(f"non-intrinsic call in @{fn_sym} in {ll_path}")
         if _CONTEXT_INTRINSIC.search(code):
             raise ValueError(f"context-sensitive intrinsic in @{fn_sym} in {ll_path}")
         bare = re.sub(quoted, "", code)
@@ -167,14 +172,22 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
 
     def references(text):
         names = (global_key(m[1]) for m in global_token.finditer(text) if m[1])
-        return {name for name in names if not name.startswith("@llvm.")}
+        result = set()
+        for name in names:
+            if _CONTEXT_INTRINSIC.search(name):
+                raise ValueError(f"context-sensitive intrinsic {name}")
+            if not name.startswith("@llvm.") or name in globals_by_name:
+                result.add(name)
+        return result
 
     pending = references("\n".join(fn_lines).replace("@target(", "(", 1))
     reachable = {}
     while pending:
         symbol = pending.pop()
-        if symbol in reachable or symbol not in globals_by_name:
+        if symbol in reachable:
             continue
+        if symbol not in globals_by_name:
+            raise ValueError(f"unresolved or non-intrinsic reference {symbol} in @{fn_sym}")
         parts = [strip_annotations(part) for part in _ir_definition(lines, globals_by_name[symbol])]
         reachable[symbol] = " ".join(parts)
         pending.update(references(reachable[symbol]))
@@ -448,6 +461,7 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
     fn_a = str(bnd_meta.get("fn_a") or "pulse_opt_target")
     fn_b = str(bnd_meta.get("fn_b") or "pulse_opt_target")
     expected_a_sha = _extract_fn_ir_sha256(a_ll, fn_a)
+    _extract_fn_ir_sha256(b_ll, fn_b)
 
     # 2. Prove `--source` / `--fn` matches the bundle's `a.ll` (prevents binding wrong fn or -D drift)
     with tempfile.TemporaryDirectory(prefix="popt-llvmm-") as tmp_str:

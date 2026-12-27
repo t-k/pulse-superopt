@@ -191,14 +191,28 @@ def test_side_output_collisions() -> None:
                           ["-L", str(root), f"-l:{library.name}"]):
                 with TestCase().assertRaisesRegex(ValueError, "collision"):
                     _check_side_outputs(["clang", *flags], library, None, cache_root=root / "cache", auxiliary=())
-        for flag in ("-", "-Wl,-Map,file", "-Wl,-Map=file", "-Wl,-T,file", "-Wl,-Tfile",
+        for flag in ("-Wl,-Map,file", "-Wl,-Map=file", "-Wl,-T,file", "-Wl,-Tfile",
                      "-Wl,-o,file", "-Wl,--version-script=file"):
             with TestCase().assertRaisesRegex(ValueError, "collision"):
                 _check_side_outputs(["clang", flag], Path("file"), None, cache_root=root / "cache", auxiliary=())
-        from pulse_opt.build_driver import _sdk_flags
-        assert _sdk_flags([], "/sdk") == ["-isysroot", "/sdk"]
-        for flags in (["-isysroot", "/other"], ["-isysroot/other"], ["--sysroot=/other"]):
-            assert not _sdk_flags(flags, "/sdk")
+        from unittest.mock import patch
+        cfg = root / "build.cfg"
+        cfg.touch()
+        wrapper = root / "ccache"
+        wrapper.touch(mode=0o755)
+        for flags, protected in (([f"--config={cfg}"], cfg), (["--config", str(cfg)], cfg),
+                                 (["-ivfsoverlay", str(cfg)], cfg),
+                                 (["-Xclang", "-ivfsoverlay", "-Xclang", str(cfg)], cfg),
+                                 ([], wrapper), ([], Path(sys.executable))):
+            cmd = [str(wrapper), sys.executable, *flags, "-c", "test.c"]
+            for report, cert, extra in ((protected, None, []), (None, protected, []),
+                                        (None, None, ["-o", str(protected)])):
+                with TestCase().assertRaisesRegex(ValueError, "^build output collision:"):
+                    _check_side_outputs(cmd + extra, report, cert, cache_root=root / "cache", auxiliary=())
+        with patch("subprocess.run") as run:
+            _check_side_outputs(["clang", "test.c", "-x", "c", "-"], root / "report", None,
+                                cache_root=root / "cache", auxiliary=())
+            run.assert_not_called()
         for flag, name in [("-ftime-trace", "obj.json"), ("-ftime-trace=custom", "custom"),
                            ("-fstack-usage", "obj.su"), ("-save-temps=obj", "test.i")]:
             with TestCase().assertRaisesRegex(ValueError, "collision"):
@@ -315,9 +329,17 @@ def test_build_guards() -> None:
         assert bd._parse_compiler_argv_ex(["clang", *pp, str(probe)]).pp_flags == pp
         stale = root / "old.o"
         stale.write_text("stale")
-        rc, report = bd.run_build_driver([str(tc.clang), "-fsyntax-only", str(src), "-o", str(stale)],
+        for flags in ([], ["-isysroot", "/other"], ["-isysroot/other"], ["--sysroot=/other"], ["--sysroot", "/other"]):
+            with patch.object(bd, "_run_bounded") as run:
+                bd._preprocessed_source_text(src, [], flags, tc)
+                assert run.call_args.args[0] == [str(tc.clang), *flags, "-E", "-P", str(src)]
+        for mode in ("-fsyntax-only", "-E", "-M", "-MM"):
+            rc, report = bd.run_build_driver([str(tc.clang), mode, str(src), "-o", str(stale)],
+                                             tc, cache_dir=root / "cache")
+            assert rc == 0 and report["output_artifact"] is None and report["output_sha256"] is None
+        rc, report = bd.run_build_driver([str(tc.clang), "-c", str(src), "-o", str(stale), f"-o{obj}"],
                                          tc, cache_dir=root / "cache")
-        assert rc == 0 and report["output_artifact"] is None and report["output_sha256"] is None
+        assert rc == 0 and report["output_artifact"] == str(obj) and report["output_sha256"]
         broken = bd.ProofCache(root / "broken-cache")
         broken._ensure_dirs()
         broken.index_path.write_text(json.dumps({"schema": bd.CACHE_SCHEMA, "entries": {"bad": 5}}))

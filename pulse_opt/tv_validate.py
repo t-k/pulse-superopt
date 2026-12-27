@@ -291,11 +291,24 @@ def _extract_module_globals(ll_text: str) -> dict[str, str]:
 
 def _extract_ir_declares(ll_text: str) -> list[str]:
     groups = dict(re.findall(r"^attributes (#\d+) = (.*)$", ll_text, re.M))
-    return sorted(
-        _expand_attrs(line, groups)
-        for line in ll_text.splitlines()
-        if line.startswith("declare ") and not re.match(r'^declare [^@]*@"?llvm\.', line)
-    )
+    declarations = []
+    parts = []
+    depth = 0
+    for raw in ll_text.splitlines():
+        line = _strip_llvm_comment(raw).strip()
+        if not parts and not re.match(r"declare\s", line):
+            continue
+        parts.append(line)
+        bare = re.sub(r'"(?:\\.|[^"\\])*"', "", line)
+        depth += bare.count("(") - bare.count(")")
+        if depth == 0 and ")" in bare:
+            declaration = " ".join(parts)
+            if not re.match(r'^declare\s+[^@]*@"?llvm\.', declaration):
+                declarations.append(_expand_attrs(declaration, groups))
+            parts.clear()
+    if parts:
+        raise ValueError("incomplete IR declaration")
+    return sorted(declarations)
 
 
 def _observable_globals(ir: str, roots: set[str] | None = None) -> set[str]:
@@ -379,6 +392,12 @@ def _mask_c_comments_and_strings(src: str) -> str:
                 i += 2
             else:
                 break
+        elif ch.isdigit() and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            # C23 preprocessing numbers can contain apostrophes between digits.
+            i += 1
+            while i < n and (src[i].isalnum() or src[i] in "_." or
+                             (src[i] == "'" and i + 1 < n and src[i + 1].isalnum())):
+                i += 1
         elif ch in ('"', "'"):
             quote = ch
             i += 1
@@ -476,10 +495,24 @@ _CONTEXT_DEP_BUILTINS = frozenset({
 })
 
 
-def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str]) -> bool:
+def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str], data: bytes = b"") -> bool:
     """Return True if any target function (or transitive TU callee) uses inline-context-dependent constructs."""
     fn_defs: dict[str, list[dict]] = {}
+    aliases = {}
     for n in nodes:
+        if n.get("kind") == "FunctionDecl":
+            for attr in n.get("inner", []):
+                if attr.get("kind") == "AliasAttr":
+                    span = attr.get("range", {})
+                    begin, end = span.get("begin", {}), span.get("end", {})
+                    target = None
+                    if ("offset" in begin and "offset" in end and
+                            "includedFrom" not in begin and "includedFrom" not in end):
+                        spelling = data[begin["offset"]:end["offset"] + end["tokLen"]]
+                        match = re.fullmatch(rb'(?:alias|__alias__)\s*\(\s*"([a-zA-Z_]\w*)"\s*\)', spelling)
+                        if match:
+                            target = match[1].decode()
+                    aliases[n["name"]] = target
         if n.get("kind") == "FunctionDecl" and n.get("name") and any(
             c.get("kind") == "CompoundStmt" for c in n.get("inner", [])
         ):
@@ -495,6 +528,17 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str]) -> bool:
         if cur in visited:
             continue
         visited.add(cur)
+        if reachable and cur in aliases:
+            target = aliases[cur]
+            chain = {cur}
+            while target in aliases:
+                if target in chain:
+                    return True
+                chain.add(target)
+                target = aliases[target]
+            if target not in fn_defs:
+                return True
+            queue.append(target)
         defs = fn_defs.get(cur)
         if not defs:
             continue
@@ -517,7 +561,7 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str]) -> bool:
                 rname = ref.get("name")
                 if rname in _CONTEXT_DEP_BUILTINS:
                     return True
-                if reachable and isinstance(rname, str) and rname in fn_defs and rname not in visited:
+                if reachable and isinstance(rname, str) and (rname in fn_defs or rname in aliases) and rname not in visited:
                     queue.append(rname)
             for child in node.get("inner", []):
                 if isinstance(child, dict):
@@ -535,13 +579,22 @@ def _reject_time_dependencies(raw):
     text = re.sub(r"\\\r?\n", "", raw.decode("utf-8", "replace"))
     masked = _mask_c_comments_and_strings(text)
     if (re.search(r"\b(?:__TIMESTAMP__|__DATE__|__TIME__)\b", masked)
-            or re.search(r"(?:pragma|_Pragma)[^\n]*diagnostic[^\n]*date-time", text)):
+            or re.search(r"(?:#\s*pragma\b|\b_Pragma\b)[^\n]*date-time", text)):
         raise ValueError("unsupported date-time dependency")
 
 
 def _target_attributes(node, data):
     attrs = []
-    for attr in node["inner"]:
+    for attr in node.get("inner", []):
+        if attr["kind"] == "ParmVarDecl":
+            begin, end = (attr["range"][key] for key in ("begin", "end"))
+            start, stop = begin["offset"], end["offset"] + end["tokLen"]
+            if "includedFrom" in begin or "includedFrom" in end or not 0 <= start < stop <= len(data):
+                raise ValueError("cannot bind parameter spelling")
+            ty = attr["type"]
+            attrs.append(("ParmVarDecl", ty["qualType"], ty.get("desugaredQualType"),
+                          data[start:stop], _target_attributes(attr, data)))
+            continue
         if not attr["kind"].endswith("Attr"):
             continue
         begin, end = (attr["range"][key] for key in ("begin", "end"))
@@ -599,7 +652,7 @@ def _emit_tu_ir_in(
     wrappers: list[str] = []
     if force_keep_fns or stub_fns:
         overlay = _source_overlay(aux / "source.ast.yaml", source_name, src_path)
-        ast = _run_clang([*cmd, *overlay, "-fsyntax-only", "-Xclang", "-ast-dump=json", source_name], timeout=timeout)
+        ast = _run_clang([*cmd, *overlay, "-fsyntax-only", "-Xclang", "-ast-dump=json", "-x", "c", source_name], timeout=timeout)
         if ast.timed_out or ast.returncode:
             return False, f"ast_failed: {ast.stderr[:300]}"
         try:
@@ -649,7 +702,7 @@ def _emit_tu_ir_in(
                     f"{{ {keyword}{fn}({', '.join(names)}); }}\n"
                 )
             if stub_fns:
-                if context_dep_out is not None and _ast_has_inline_context_dep(nodes, stub_fns):
+                if context_dep_out is not None and _ast_has_inline_context_dep(nodes, stub_fns, src_text.encode()):
                     context_dep_out.append(True)
                 src_text = _stub_functions_in_c(src_text, definitions)
         except (KeyError, ValueError, TypeError, RecursionError) as exc:
@@ -667,7 +720,7 @@ def _emit_tu_ir_in(
         os.utime(tmp_src, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
         cmd.extend(_source_overlay(aux / "source.yaml", source_name, tmp_src))
         cmd.extend(["-Werror=date-time", "-MD", "-MT", "inputs", "-MF", str(aux / "inputs.d"),
-                    "-Wno-unused-command-line-argument", "-S", "-emit-llvm", source_name, "-o", str(out_ll)])
+                    "-Wno-unused-command-line-argument", "-S", "-emit-llvm", "-x", "c", source_name, "-o", str(out_ll)])
 
         res = _run_clang(cmd, timeout=timeout)
     if res.timed_out:
@@ -693,7 +746,7 @@ def _compare_pp(cmd, src, source_name, scratch, targets, timeout, trusted):
     pp = scratch / "source.i"
     try:
         overlay = _source_overlay(scratch / "source.pp.yaml", source_name, src)
-        res = _run_clang([*cmd, *overlay, "-E", source_name, "-o", str(pp)], timeout=timeout)
+        res = _run_clang([*cmd, *overlay, "-E", "-x", "c", source_name, "-o", str(pp)], timeout=timeout)
         if res.timed_out or res.returncode:
             return None
         ast = _run_clang([*cmd, "-x", "cpp-output", "-fsyntax-only", "-Xclang", "-ast-dump=json", str(pp)], timeout=timeout)
@@ -872,7 +925,8 @@ def validate_tu_patch(
     i = _compiler_driver_index(compiler_cmd) + 1
     while i < len(compiler_cmd):
         tok = compiler_cmd[i]
-        if not tok.startswith("-") and _is_source_input_token(tok, {orig_src, patched_src}):
+        if not tok.startswith("-") and (_is_source_input_token(tok, {orig_src, patched_src})
+                                        or (active_lang == "c" and Path(tok).is_file())):
             if source_name is not None and source_name != tok:
                 return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": "source_name_mismatch",
                         "reason": "source_name_mismatch", "source_name": source_name, "functions": []}
@@ -889,6 +943,9 @@ def validate_tu_patch(
         i += 2 if tok in _FLAGS_WITH_ARG else 1
 
     source_name = source_name or default_name
+    if Path(source_name).resolve() not in (orig_src, patched_src):
+        return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": "source_name_mismatch",
+                "reason": "source_name_mismatch", "source_name": source_name, "functions": []}
     effective = input_lang if seen_input else active_lang
     force_c = effective == "c"
     if effective is not None and not force_c:
@@ -938,7 +995,7 @@ def validate_tu_patch(
                 _reject_time_dependencies(snapshot.read_bytes())
                 overlay = _source_overlay(snapshot.with_suffix(".deps.yaml"), source_name, snapshot)
                 deps = _run_clang([str(tc.clang), *sdk, *ir_flags, *overlay, "-M", "-MT", "inputs",
-                                     "-MF", "-", source_name], timeout=timeout)
+                                     "-MF", "-", "-x", "c", source_name], timeout=timeout)
                 if deps.timed_out or deps.returncode or not deps.stdout.startswith("inputs:"):
                     raise ValueError(deps.stderr[:300] or "invalid dependency list")
                 scanned[snapshot] = dependency_paths(deps.stdout)
@@ -980,24 +1037,29 @@ def validate_tu_patch(
                         quote = []
                         if snapshot == patched and inputs[1].parent != inputs[0].parent:
                             quote = ["-iquote", str(Path(source_name).parent)]
-                        deps = _run_clang([str(tc.clang), *sdk, *quote, *ir_flags, "-x", "c", "-M", "-MT",
-                                             "inputs", "-MF", "-", main], timeout=timeout)
+                        deps = _run_clang([str(tc.clang), *sdk, *quote, *ir_flags, "-M", "-MT",
+                                             "inputs", "-MF", "-", "-x", "c", main], timeout=timeout)
                         if deps.timed_out or deps.returncode:
-                            return False
+                            return False, "dependency rescan failed"
                         paths = dependency_paths(deps.stdout, main)
                         if {p.absolute() for p in paths} != {p.absolute() for p in scanned[snapshot]}:
-                            return False
-                return (tuple(_sha256_file(path) for path in inputs) == hashes
-                        and all(_sha256_file(path) == digest for path, digest in dependencies.items())
-                        and all(path.stat().st_mtime_ns == stamp for path, stamp in mtimes.items()))
-            except (OSError, ValueError):
-                return False
+                            return False, "dependency set changed"
+                if tuple(_sha256_file(path) for path in inputs) != hashes:
+                    return False, "source_changed"
+                if any(_sha256_file(path) != digest for path, digest in dependencies.items()):
+                    return False, "dependency content changed"
+                if any(path.stat().st_mtime_ns != stamp for path, stamp in mtimes.items()):
+                    return False, "input mtime changed"
+                return True, "ok"
+            except (OSError, ValueError) as exc:
+                return False, f"input check failed: {exc}"
 
         target_abi = {original: {}, patched: {}}
 
         def compile_checked(snapshot, ll):
-            if not sources_match(rescan=False):
-                return False, "source_changed"
+            ok, reason = sources_match(rescan=False)
+            if not ok:
+                return False, reason
             depfiles = []
             try:
                 ok, note = _emit_tu_ir(snapshot, orig_src.parent, build_flags, tc, ll,
@@ -1009,17 +1071,17 @@ def validate_tu_patch(
                     return False, "dependency set changed"
             except (OSError, ValueError) as exc:
                 return False, f"invalid depfile: {exc}"
-            return (True, note) if sources_match(rescan=False) else (False, "source_changed")
+            return sources_match(rescan=False)
 
         for label, snapshot, ll in (("orig", original, orig_ll), ("patched", patched, patched_ll)):
             ok, note = compile_checked(snapshot, ll)
             if not ok:
-                diffs = {"source_changed": ["source_changed"],
+                diffs = {"source_changed": ["source_changed"], "dependency content changed": ["source_changed"],
                          "dependency set changed": ["non_target_preprocessing"]}
                 return {
                     "schema": TV_REPORT_SCHEMA,
                     "verified": False,
-                    "error": f"{label}_{note}",
+                    "error": f"{label}_{note}", "reason": note,
                     "orig_src_sha256": hashes[0], "patched_src_sha256": hashes[1],
                     "unchanged_symbols_preserved": False,
                     "unexpected_symbol_diffs": diffs.get(note, []),
@@ -1277,10 +1339,15 @@ def validate_tu_patch(
         # (e.g. __builtin_constant_p), modular congruence does not apply and changed callers
         # must be directly proved and replayed on the original IR.
         entries: list[tuple[str, str, bool]] = [(fn, f"__popt_tv_entry_{fn}", False) for fn in fn_names]
+        # A separately emitted body may differ even when its inlined wrapper is identical.
+        entries.extend((fn, fn, False) for fn in fn_names
+                       if fn in orig_defs and fn in patched_defs and orig_defs[fn] != patched_defs[fn])
         if unchanged_preserved and inline_context_dep:
             entries.extend((sym, sym, True) for sym in non_target_fn_diffs)
         for fn, entry_sym, caller in entries:
             bundle_id = f"caller-{len(results)}" if caller else fn
+            if not caller and entry_sym == fn:
+                bundle_id = f"body-{fn}"
             if entry_sym not in orig_defs or entry_sym not in patched_defs:
                 all_ok = False
                 if caller:
@@ -1419,7 +1486,8 @@ def validate_tu_patch(
                 }
             )
 
-        all_ok = all_ok and sources_match()
+        inputs_ok, reason = sources_match()
+        all_ok = all_ok and inputs_ok
         # Publish TV bundles ONLY when every function and unchanged-symbol check passes
         if out_dir is not None and all_ok and unchanged_preserved:
             for _, name, _ in staged_tv_bundles:
@@ -1443,7 +1511,9 @@ def validate_tu_patch(
     if output_artifact is not None and output_artifact.is_file():
         artifact_sha = _sha256_file(output_artifact)
 
-    if not sources_match():
+    if inputs_ok:
+        inputs_ok, reason = sources_match()
+    if not inputs_ok:
         all_ok = False
         unexpected_diffs.append("source_changed")
     report = {
@@ -1475,4 +1545,6 @@ def validate_tu_patch(
         ),
         "functions": results,
     }
+    if not inputs_ok:
+        report["reason"] = reason
     return report

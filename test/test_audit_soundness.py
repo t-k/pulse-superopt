@@ -77,7 +77,8 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         ("", "memory(inaccessiblemem: read)", "load"), ("", "memory(argmem: read, inaccessiblemem: write)", "store"),
         ("", "", "indirect"), ("", "", "triple"), ("", "", "features"), ("", "", "blockaddress"),
         ("", "", "cpu"), ("", "", "prefix"), ("", "", "prologue"), ("", "", "metadata"),
-        ("", "", "bad_lhs"), ("", "", "bad_files_lhs"),
+        ("", "", "bad_lhs"), ("", "", "bad_files_lhs"), ("", "", "bad_files_rhs"),
+        ("", "", "vscale"), ("", "", "vscale_range"), ("", "", "denormal-fp-math"), ("", "", "denormal-fp-math-f32"),
     )):
         lhs = f"define void @f(ptr {param} %p) {effect} {{\n br label %exit\nexit:\n ret void\n}}\n"
         if access == "metadata":
@@ -94,6 +95,11 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         rhs = td / "memory.ll"
         op = "store i8 1, ptr %p" if access == "store" else "%v = load i8, ptr %p"
         rhs.write_text(f"define void @g(ptr %p) {{\n {op}\n ret void\n}}\n")
+        if access == "vscale":
+            rhs.write_text("declare i32 @llvm.vscale.i32()\n" + rhs.read_text().replace(op, "%v = call i32 @llvm.vscale.i32()"))
+        if access == "vscale_range" or access.startswith("denormal-"):
+            attr = "vscale_range(1,4)" if access == "vscale_range" else f'"{access}"="preserve-sign"'
+            rhs.write_text(rhs.read_text().replace(") {", f") {attr} {{"))
         if access == "cpu":
             rhs.write_text(rhs.read_text().replace(") {", ') "target-cpu"="haswell" {'))
         if access in ("prefix", "prologue"):
@@ -111,6 +117,8 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         if access in ("bad_lhs", "bad_files_lhs"):
             field = {"a_ll_sha256": "0" * 64} if access == "bad_lhs" else {"files": {"a.ll": "0" * 64}}
             binding = json.dumps({**json.loads(binding), **field}).encode()
+        if access == "bad_files_rhs":
+            binding = json.dumps({**json.loads(binding), "files": {"b.ll": "0" * 64}}).encode()
         (td / "manifest.json").write_bytes(binding)
         (td / "a.ll").write_text(lhs)
         entry.update(window_bytes=16, bundle_dir=str(td),
@@ -124,6 +132,9 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
                                 env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
         reason = {"bad_lhs": "invalid bundle binding", "bad_files_lhs": "invalid bundle binding",
+                  "bad_files_rhs": "invalid bundle binding", "vscale": "context-sensitive intrinsic",
+                  "vscale_range": "semantic attribute mismatch", "denormal-fp-math": "semantic attribute mismatch",
+                  "denormal-fp-math-f32": "semantic attribute mismatch",
                   "cpu": "SIGILL guard", "prefix": "RHS function missing or invalid",
                   "prologue": "RHS function missing or invalid", "metadata": "unsupported ABI attributes",
                   "blockaddress": "address-taken block", "indirect": "non-intrinsic function",
@@ -703,6 +714,12 @@ def test_multiline_ir():
     from pulse_opt.tv_validate import _extract_defined_ir_functions, _extract_module_globals, _extract_named_types
     from pulse_opt.llvm_manifest import _extract_fn_ir_sha256
 
+    from pulse_opt.tv_validate import _extract_ir_declares, _reject_time_dependencies
+    from unittest import TestCase
+    decl = "declare void @g(\n ptr byval(i32),\n i8\n)"
+    assert _extract_ir_declares(decl) != _extract_ir_declares(decl.replace("i8", "i16"))
+    with TestCase().assertRaises(ValueError):
+        _reject_time_dependencies(b"int x=1'000; const char *t=__TIME__;")
     body = "define i32 @f() { %p = alloca { i32 } ; }\n ret i32 1\n}"
     assert _extract_defined_ir_functions(body)["f"][1] == body
     glob = "@g = constant [1 x i32] [\n i32 1\n]"
@@ -711,12 +728,15 @@ def test_multiline_ir():
     assert _extract_named_types(ty) != _extract_named_types(ty.replace("32", "64"))
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ll"
+        for expr in (b"call i32 @helper()", b"call i32 @llvm.vscale.i32()", b"load i32, ptr @missing", b"add i32 1, 2 ;\x80"):
+            path.write_bytes(b"define i32 @f() {\n %x = " + expr + b"\n ret i32 %x\n}")
+            with TestCase().assertRaises(ValueError):
+                _extract_fn_ir_sha256(path, "f")
         def digest(t):
             path.write_text(t + "\ndefine ptr @f() {\n %p = alloca %T\n ret ptr %p\n}")
             return _extract_fn_ir_sha256(path, "f")
         assert digest(ty) != digest(ty.replace("32", "64"))
         assert digest("%T =\ntype { i8 }") != digest("%T =\ntype { i32 }")
-        from unittest import TestCase
         with TestCase().assertRaises(ValueError):
             digest("")
         path.write_text(body.replace("{ i32 }", "{\n i32\n}"))
