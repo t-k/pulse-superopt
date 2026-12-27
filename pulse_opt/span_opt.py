@@ -56,16 +56,26 @@ def _publish_directory(stage: Path, out: Path, force: bool, verify, *, allow_emp
             shutil.rmtree(backup, ignore_errors=True)
 
 
+class _CandidateDependencyError(ValueError):
+    """A candidate dependency scan failed or publication would remove an input."""
+
+
+def _parse_dependencies(output: str) -> list[Path]:
+    if not output.startswith("deps:"):
+        raise ValueError("invalid compiler dependency output")
+    # Decode Clang's Make escaping without interpreting quotes as shell syntax.
+    body = output[5:].replace("\\\n", " ").replace("$$", "$")
+    return [Path(re.sub(r"\\([ #\t])", r"\1", word))
+            for word in re.findall(r"(?:\\.|[^\s\\])+", body)]
+
+
 def _protect_dependencies(out_dir: Path | None, flags: list[str], inputs: list[str]) -> list[Path]:
     from .cegis_plug import _run_bounded
 
     result = _run_bounded([*flags, "-M", "-MT", "deps", *inputs], timeout=20)
     if result.timed_out or result.returncode or not result.stdout.startswith("deps:"):
         raise ValueError(f"cannot determine C dependencies: {result.stderr.strip()[:300]}")
-    # Decode Clang's Make escaping without interpreting quotes as shell syntax.
-    body = result.stdout[5:].replace("\\\n", " ").replace("$$", "$")
-    paths = [Path(re.sub(r"\\([ #\t])", r"\1", word))
-             for word in re.findall(r"(?:\\.|[^\s\\])+", body)]
+    paths = _parse_dependencies(result.stdout)
     if out_dir is not None:
         validate_safe_out_dir(out_dir, paths)
     return paths
@@ -92,6 +102,11 @@ class _CSource:
     def __init__(self, path: Path, tmp: Path, tc: Toolchain, include_dirs: list[Path] | None,
                  out_dir: Path | None, *, adapter: Path | None = None,
                  compilers: list[list[str]] | None = None):
+        for directory in include_dirs or []:
+            for name in ("immintrin.h", "x86intrin.h", "emmintrin.h", "tmmintrin.h", "smmintrin.h",
+                         "avx2intrin.h", "avx512fintrin.h", "arm_neon.h", "arm_acle.h", "stdint.h", "stddef.h"):
+                if (directory / name).is_file():
+                    raise ValueError(f"user include shadows standard header: {directory / name}")
         self.original = path.resolve()
         data = self.original.read_bytes()
         _check_span_context(self.original, data)
@@ -739,7 +754,10 @@ def _emit_span_ll(
                 snapshot.check_context(cmd[:-2])
                 snapshot.check()
             elif out_dir is not None:
-                _protect_dependencies(out_dir, cmd, [str(wrapper)])
+                try:
+                    _protect_dependencies(out_dir, cmd, [str(wrapper)])
+                except (ValueError, OSError) as exc:
+                    raise _CandidateDependencyError(str(exc)) from exc
             check_direct_target(cmd, str(wrapper), "pequiv_entry", fn_name)
             cmd.extend(["-S", "-emit-llvm", "-o", str(out_ll), str(wrapper)])
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
@@ -913,7 +931,9 @@ def suggest_span_loop(
             c_hdr.write_text(cand_c, encoding="utf-8")
             rhs_ll = tmp / f"rhs_{idx}.ll"
             try:
-                _emit_span_ll(c_hdr, "pulse_opt_span_cand", rhs_ll, tc, include_dirs)
+                _emit_span_ll(c_hdr, "pulse_opt_span_cand", rhs_ll, tc, include_dirs, out_dir=out_dir)
+            except _CandidateDependencyError:
+                raise
             except (subprocess.SubprocessError, OSError, ValueError) as exc:
                 verifier_errors.append({"candidate": cand.name, "stage": "emit_ll", "detail": str(exc)})
                 continue
@@ -1539,7 +1559,7 @@ def suggest_span_transform(
                 lhs_flags = cc_flags + [*inc_flags, "-include", str(snapshot.path)]
                 check_direct_target(lhs_flags, str(lhs_2w_c), "pulse_opt_sep", fn_name)
                 c_a = _run_bounded(lhs_flags + [str(lhs_2w_c), "-o", str(lhs_2w_ll)], timeout=20)
-                c_b = _run_bounded(cc_flags + [str(rhs_2w_c), "-o", str(rhs_2w_ll)], timeout=20)
+                c_b = _run_bounded(cc_flags + inc_flags + [str(rhs_2w_c), "-o", str(rhs_2w_ll)], timeout=20)
                 if c_a.returncode == 0 and c_b.returncode == 0:
                     sep_bundle = stage / f"sep_2block_{idx:02d}_{cand['name']}"
                     b_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"

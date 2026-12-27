@@ -246,16 +246,30 @@ def _expand_attrs(text, attrs):
     return re.sub(r'"(?:\\.|[^"\\])*"|#\d+\b', lambda m: attrs.get(m[0], m[0]), text)
 
 
+def _global_key(token: str) -> str:
+    if token.isdigit():
+        return str(int(token))
+    if token.startswith('"'):
+        name = re.sub(r'\\([0-9a-fA-F]{2})', lambda m: chr(int(m[1], 16)), token[1:-1])
+        # Keep numeric names quoted and preserve readable LLVM escapes in reports.
+        if name.isdigit():
+            return f'"{name}"'
+        return re.sub(r'[\x00-\x1f"\\]', lambda m: f"\\{ord(m[0]):02X}", name)
+    return token
+
+
 def _extract_module_globals(ll_text: str) -> dict[str, str]:
     """Extract `{symbol: line_sha256}` for ALL module-level global definitions/aliases (`@sym = ...`),
     including private string literals (`@.str*`) and constant pools (`@__const.*`)."""
     out: dict[str, str] = {}
     attrs = _extract_attr_groups(ll_text)
-    glob_re = re.compile(r'^[ \t]*@(?:"((?:\\.|[^"\\])*)"|([-A-Za-z0-9_.$]+))\s*=')
+    glob_re = re.compile(r'^[ \t]*@("(?:\\.|[^"\\])*"|[-A-Za-z0-9_.$]+)\s*=')
     for line in ll_text.splitlines():
         m = glob_re.match(line)
         if m:
-            sym = m.group(1) if m.group(1) is not None else m.group(2)
+            sym = _global_key(m[1])
+            if sym in out:
+                raise ValueError(f"duplicate global: {sym!r}")
             out[sym] = hashlib.sha256(_expand_attrs(line, attrs).encode("utf-8")).hexdigest()
     return out
 
@@ -263,7 +277,7 @@ def _extract_module_globals(ll_text: str) -> dict[str, str]:
 def _extract_ir_declares(ll_text: str) -> list[str]:
     groups = dict(re.findall(r"^attributes (#\d+) = (.*)$", ll_text, re.M))
     return sorted(
-        re.sub(r"#\d+", lambda m: groups.get(m.group(0), m.group(0)), line)
+        _expand_attrs(line, groups)
         for line in ll_text.splitlines()
         if line.startswith("declare ") and not re.match(r'^declare [^@]*@"?llvm\.', line)
     )
@@ -273,8 +287,8 @@ def _observable_globals(ir: str, roots: set[str] | None = None) -> set[str]:
     result = set(roots or ())
     edges = {}
     for match in re.finditer(r'^@("[^"]*"|[-\w.$]+) = (.*)$', ir, re.M):
-        name, body = match[1].strip('"'), match[2]
-        edges[name] = {ref.strip('"') for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', body)}
+        name, body = _global_key(match[1]), match[2]
+        edges[name] = {_global_key(ref) for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', body)}
         if (re.search(r"\balias\b", body) or name in ("llvm.used", "llvm.compiler.used") or 'section "' in body
                 or not body.startswith(("internal ", "private "))):
             result.add(name)
@@ -490,7 +504,14 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str]) -> bool:
     return False
 
 
-def _emit_tu_ir(
+def _emit_tu_ir(src_path, orig_dir, ir_flags, tc, out_ll, **kwargs):
+    if any(arg == "-working-directory" or arg.startswith("-working-directory=") for arg in ir_flags):
+        return False, "unsupported working directory"
+    with tempfile.TemporaryDirectory(prefix="popt-tv-emit-") as scratch:
+        return _emit_tu_ir_in(src_path, orig_dir, ir_flags, tc, out_ll, aux=Path(scratch), **kwargs)
+
+
+def _emit_tu_ir_in(
     src_path: Path,
     orig_dir: Path,
     ir_flags: list[str],
@@ -502,6 +523,8 @@ def _emit_tu_ir(
     stub_fns: list[str] | None = None,
     source_name: str | None = None,
     context_dep_out: list[bool] | None = None,
+    aux: Path,
+    depfile_out: list[str] | None = None,
 ) -> tuple[bool, str]:
     """Compile a translation unit to LLVM IR using exact normalized flags.
 
@@ -520,7 +543,7 @@ def _emit_tu_ir(
     source_name = source_name or str(src_path)
     wrappers: list[str] = []
     if force_keep_fns or stub_fns:
-        overlay = _source_overlay(out_ll.with_suffix(".ast.yaml"), source_name, src_path)
+        overlay = _source_overlay(aux / "source.ast.yaml", source_name, src_path)
         ast = _run_bounded([*cmd, *overlay, "-fsyntax-only", "-Xclang", "-ast-dump=json", source_name], timeout=timeout)
         if ast.timed_out or ast.returncode:
             return False, f"ast_failed: {ast.stderr[:300]}"
@@ -575,15 +598,15 @@ def _emit_tu_ir(
     if wrappers:
         src_text += "\n#if __INCLUDE_LEVEL__ == 0\n" + "".join(wrappers) + "#endif\n"
     source_stat = src_path.stat()
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".c", dir=out_ll.parent) as stream:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".c", dir=aux) as stream:
         tmp_src = Path(stream.name)
         if tmp_src.resolve() == src_path.resolve():
             return False, "temporary file overlaps source"
         stream.write(src_text)
         stream.flush()
         os.utime(tmp_src, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
-        cmd.extend(_source_overlay(out_ll.with_suffix(".yaml"), source_name, tmp_src))
-        cmd.extend(["-Werror=date-time", "-MD", "-MT", "inputs", "-MF", str(out_ll.with_suffix(".d")),
+        cmd.extend(_source_overlay(aux / "source.yaml", source_name, tmp_src))
+        cmd.extend(["-Werror=date-time", "-MD", "-MT", "inputs", "-MF", str(aux / "inputs.d"),
                     "-Wno-unused-command-line-argument", "-S", "-emit-llvm", source_name, "-o", str(out_ll)])
 
         res = _run_bounded(cmd, timeout=timeout)
@@ -591,6 +614,8 @@ def _emit_tu_ir(
         return False, "ir_emit_timeout"
     if res.returncode != 0:
         return False, f"ir_emit_failed: {res.stderr.strip()[:300]}"
+    if depfile_out is not None:
+        depfile_out.append((aux / "inputs.d").read_text())
     return True, "ok"
 
 
@@ -600,9 +625,14 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
     if tc.sdk_path and "-isysroot" not in flags:
         cmd.extend(["-isysroot", tc.sdk_path])
     cmd.extend(flags)
-    pp = tmp_src.with_suffix(".i")
+    with tempfile.TemporaryDirectory(prefix="popt-tv-pp-") as scratch:
+        return _compare_pp(cmd, src, source_name, Path(scratch), targets, timeout, trusted)
+
+
+def _compare_pp(cmd, src, source_name, scratch, targets, timeout, trusted):
+    pp = scratch / "source.i"
     try:
-        overlay = _source_overlay(tmp_src.with_suffix(".pp.yaml"), source_name, src)
+        overlay = _source_overlay(scratch / "source.pp.yaml", source_name, src)
         res = _run_bounded([*cmd, *overlay, "-E", source_name, "-o", str(pp)], timeout=timeout)
         if res.timed_out or res.returncode:
             return None
@@ -720,7 +750,7 @@ def validate_tu_patch(
     if any(arg.startswith("@") for arg in compiler_cmd):
         reason = "response file unsupported"
     if any(arg.startswith(("-Xclang", "-Xpreprocessor", "-Wp,", "-mllvm", "--config",
-                           "-dependency-file", "-ivfsoverlay", "--output", "-fplugin", "-fpass-plugin")) for arg in compiler_cmd):
+                           "-working-directory", "-dependency-file", "-ivfsoverlay", "--output", "-fplugin", "-fpass-plugin")) for arg in compiler_cmd):
         reason = "unsupported compiler forwarding or output flag"
     if reason:
         return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": reason, "functions": []}
@@ -769,7 +799,10 @@ def validate_tu_patch(
     i = _compiler_driver_index(compiler_cmd) + 1
     while i < len(compiler_cmd):
         tok = compiler_cmd[i]
-        if source_name is None and not tok.startswith("-") and Path(tok).resolve() == orig_src:
+        if not tok.startswith("-") and _is_source_input_token(tok, {orig_src, patched_src}):
+            if source_name is not None and source_name != tok:
+                return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": "source_name_mismatch",
+                        "reason": "source_name_mismatch", "source_name": source_name, "functions": []}
             source_name = tok
         if tok.startswith("-x"):
             force_c = True
@@ -787,7 +820,7 @@ def validate_tu_patch(
     ir_flags = extract_ir_build_flags(norm_cmd, {orig_src, patched_src})
     if force_c:
         ir_flags.extend(["-x", "c"])
-    flags_sha = hashlib.sha256("\0".join(ir_flags).encode("utf-8")).hexdigest()
+    flags_sha = hashlib.sha256("\0".join([source_name, *ir_flags]).encode("utf-8")).hexdigest()
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
 
     results: list[dict] = []
@@ -850,7 +883,7 @@ def validate_tu_patch(
             build_flags = [*ir_flags, "-ivfsoverlay", str(headers)]
         except (OSError, ValueError) as exc:
             return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": f"dependency scan failed: {exc}",
-                    "functions": [], "ir_flags": ir_flags, "ir_flags_sha256": flags_sha}
+                    "functions": [], "source_name": source_name, "ir_flags": ir_flags, "ir_flags_sha256": flags_sha}
 
         if out_dir is not None:
             for name in fn_names:
@@ -867,12 +900,14 @@ def validate_tu_patch(
         def compile_checked(snapshot, ll):
             if not sources_match():
                 return False, "source_changed"
-            ok, note = _emit_tu_ir(snapshot, orig_src.parent, build_flags, tc, ll,
-                                   force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
-            if not ok:
-                return ok, note
+            depfiles = []
             try:
-                if dependency_paths(ll.with_suffix(".d").read_text()) != scanned[snapshot]:
+                ok, note = _emit_tu_ir(snapshot, orig_src.parent, build_flags, tc, ll,
+                                       force_keep_fns=fn_names, timeout=timeout, source_name=source_name,
+                                       depfile_out=depfiles)
+                if not ok:
+                    return ok, note
+                if not depfiles or dependency_paths(depfiles[0]) != scanned[snapshot]:
                     return False, "dependency set changed"
             except (OSError, ValueError) as exc:
                 return False, f"invalid depfile: {exc}"
@@ -890,15 +925,34 @@ def validate_tu_patch(
                     "orig_src_sha256": hashes[0], "patched_src_sha256": hashes[1],
                     "unchanged_symbols_preserved": False,
                     "unexpected_symbol_diffs": diffs.get(note, []),
-                    "ir_flags": ir_flags,
+                    "source_name": source_name, "ir_flags": ir_flags,
                     "ir_flags_sha256": flags_sha,
                     "functions": [],
                 }
 
-        orig_ll_text = orig_ll.read_text(encoding="utf-8")
-        patched_ll_text = patched_ll.read_text(encoding="utf-8")
-        orig_defs = _extract_defined_ir_functions(orig_ll_text)
-        patched_defs = _extract_defined_ir_functions(patched_ll_text)
+        def checked_globals(ir: str) -> dict[str, str]:
+            nonlocal unchanged_preserved
+            parsed = _extract_module_globals(ir)
+            if len(re.findall(r"^[ \t]*@[^\n]*=", ir, re.M)) != len(parsed):
+                unchanged_preserved = False
+                if "unparsed_global" not in unexpected_diffs:
+                    unexpected_diffs.append("unparsed_global")
+            return parsed
+
+        def read_ir(path):
+            ir = path.read_text(encoding="utf-8")
+            return ir, _extract_defined_ir_functions(ir), checked_globals(ir)
+
+        def invalid_ir(exc):
+            return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": f"invalid IR: {exc}",
+                    "source_name": source_name, "functions": [], "unchanged_symbols_preserved": False,
+                    "unexpected_symbol_diffs": ["invalid_ir"]}
+
+        try:
+            orig_ll_text, orig_defs, orig_globals = read_ir(orig_ll)
+            patched_ll_text, patched_defs, patched_globals = read_ir(patched_ll)
+        except (OSError, ValueError) as exc:
+            return invalid_ir(exc)
         for ir, defs in ((orig_ll_text, orig_defs), (patched_ll_text, patched_defs)):
             if len(re.findall(r"^define\b", ir, re.M)) != len(defs):
                 unchanged_preserved = False
@@ -956,17 +1010,6 @@ def validate_tu_patch(
             unchanged_preserved = False
             unexpected_diffs.append("module asm")
 
-        def checked_globals(ir: str) -> dict[str, str]:
-            nonlocal unchanged_preserved
-            parsed = _extract_module_globals(ir)
-            if len(re.findall(r"^[ \t]*@[^\n]*=", ir, re.M)) != len(parsed):
-                unchanged_preserved = False
-                if "unparsed_global" not in unexpected_diffs:
-                    unexpected_diffs.append("unparsed_global")
-            return parsed
-
-        orig_globals = checked_globals(orig_ll_text)
-        patched_globals = checked_globals(patched_ll_text)
         orig_attrs = _extract_attr_groups(orig_ll_text)
         patched_attrs = _extract_attr_groups(patched_ll_text)
 
@@ -1011,7 +1054,7 @@ def validate_tu_patch(
                 raw_global_diffs.append(f"added_global:{sym}")
 
         # Stubbing a target can erase static storage still read by an inlined caller.
-        roots = {ref.strip('"') for defs in (orig_defs, patched_defs)
+        roots = {_global_key(ref) for defs in (orig_defs, patched_defs)
                  for sym, (_, body) in defs.items() if sym not in allowed_changed
                  for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', body)}
         for sym in sorted(_observable_globals(orig_ll_text, roots) | _observable_globals(patched_ll_text, roots)):
@@ -1087,19 +1130,18 @@ def validate_tu_patch(
                     context_dep_out=inline_context_dep,
                 )
                 if ok_ost and ok_pst:
-                    ost_text = orig_st_ll.read_text(encoding="utf-8")
-                    pst_text = patched_st_ll.read_text(encoding="utf-8")
+                    try:
+                        ost_text, ost_defs, ost_globals = read_ir(orig_st_ll)
+                        pst_text, pst_defs, pst_globals = read_ir(patched_st_ll)
+                    except (OSError, ValueError) as exc:
+                        return invalid_ir(exc)
                     check_named_types(ost_text, pst_text)
-                    ost_defs = _extract_defined_ir_functions(ost_text)
-                    pst_defs = _extract_defined_ir_functions(pst_text)
                     if any(len(re.findall(r"^define\b", ir, re.M)) != len(defs)
                            for ir, defs in ((ost_text, ost_defs), (pst_text, pst_defs))):
                         unchanged_preserved = False
                         unexpected_diffs.append("unparsed_stub_define")
                     ost_attrs = _extract_attr_groups(ost_text)
                     pst_attrs = _extract_attr_groups(pst_text)
-                    ost_globals = checked_globals(ost_text)
-                    pst_globals = checked_globals(pst_text)
                     for sym, diff_item in non_target_fn_diffs.items():
                         o_st = ost_defs.get(sym)
                         p_st = pst_defs.get(sym)
@@ -1125,8 +1167,7 @@ def validate_tu_patch(
                     unexpected_diffs.extend(non_target_fn_diffs.values())
                     unexpected_diffs.extend(raw_global_diffs)
 
-        env_nosolver = dict(os.environ)
-        env_nosolver["PATH"] = "/usr/bin:/bin"
+        from .build_driver import _replay_and_bind_bundle
 
         # Stubs isolate source drift; when targets use inline-context-dependent constructs
         # (e.g. __builtin_constant_p), modular congruence does not apply and changed callers
@@ -1168,17 +1209,26 @@ def validate_tu_patch(
             identical_ir = (not caller and not has_call and not has_global_ref
                             and _expand_attrs(o_body, orig_attrs) == _expand_attrs(p_body, patched_attrs))
             if replay_dir is not None:
-                from .build_driver import _replay_and_bind_bundle
-
                 kind = "identical_ir" if identical_ir else "bundle"
                 ok = replay_kinds is not None and replay_kinds.get(bundle_id) == kind
                 bundle = replay_dir / f"tv_bundle_{bundle_id}"
+                manifest_sha = None
                 if ok and not identical_ir:
-                    _check_no_symlinks_in_path(bundle)
-                    ok = _replay_and_bind_bundle(
-                        bundle, orig_ll, patched_ll, fp_mode, tc, width_bytes=width_bytes,
-                        fn_a=entry_sym, fn_b=entry_sym, timeout=timeout,
-                    )
+                    from .llvm_manifest import snapshot_pair
+
+                    # Bind the reported digest to the exact replay input even on cache replacement.
+                    try:
+                        _check_no_symlinks_in_path(bundle)
+                        with tempfile.TemporaryDirectory(dir=tmp) as replay_tmp:
+                            snapshot_pair(bundle, Path(replay_tmp))
+                            ok = _replay_and_bind_bundle(
+                                Path(replay_tmp), orig_ll, patched_ll, fp_mode, tc, width_bytes=width_bytes,
+                                fn_a=entry_sym, fn_b=entry_sym, timeout=timeout,
+                            )
+                            if ok:
+                                manifest_sha = _sha256_file(Path(replay_tmp) / "manifest.json")
+                    except (OSError, ValueError):
+                        ok = False
                 all_ok = all_ok and ok
                 if caller and not ok:
                     unchanged_preserved = False
@@ -1186,7 +1236,7 @@ def validate_tu_patch(
                 results.append(dict(fn_name=fn, ir_symbol=entry_sym, bundle_id=bundle_id, verified=ok,
                                     verdict=kind if ok else "cached_tv_replay_failed",
                                     bundle_dir=None if identical_ir else str(bundle),
-                                    bundle_manifest_sha256=None))
+                                    bundle_manifest_sha256=manifest_sha))
                 continue
             if identical_ir:
                 results.append(
@@ -1229,24 +1279,14 @@ def validate_tu_patch(
             p_out = (p_res.stdout + "\n" + p_res.stderr).strip()
             proved = (not p_res.timed_out) and p_res.returncode == 0 and ("verdict: Equal (checked)" in p_out)
             replayed = False
-            manifest_sha: str | None = None
+            manifest_sha = None
             pub_path: str | None = None
 
             if proved:
-                r_res = _run_bounded(
-                    [
-                        sys.executable,
-                        str(bundle_tool),
-                        "--root",
-                        str(tc.pulse_equiv_root),
-                        "replay-pair",
-                        "--bundle",
-                        str(staged),
-                    ],
-                    timeout=timeout,
-                    env=env_nosolver,
+                replayed = _replay_and_bind_bundle(
+                    staged, orig_ll, patched_ll, fp_mode, tc, width_bytes=width_bytes,
+                    fn_a=entry_sym, fn_b=entry_sym, timeout=timeout,
                 )
-                replayed = (not r_res.timed_out) and r_res.returncode == 0 and ("verdict: Equal (replayed)" in r_res.stdout)
                 if replayed:
                     manifest_sha = _sha256_file(staged / "manifest.json")
                     staged_tv_bundles.append((len(results), bundle_id, staged))
@@ -1307,7 +1347,7 @@ def validate_tu_patch(
         "orig_src_sha256": hashes[0],
         "patched_src": str(patched_src),
         "patched_src_sha256": hashes[1],
-        "ir_flags": ir_flags,
+        "source_name": source_name, "ir_flags": ir_flags,
         "ir_flags_sha256": flags_sha,
         "footprint_mode": fp_mode,
         "width_bytes": width_bytes,

@@ -107,7 +107,26 @@ def main() -> int:
                           "#line 100\n#else\n#line 200\n#endif\nunsigned n = JOIN(__builtin_,LINE)();\n")
         with TestCase().assertRaisesRegex(ValueError, "include context"):
             prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+        import subprocess
+        from unittest.mock import patch
+        run = subprocess.run
+        header.write_text("// original\n")
+        overlays = []
+
+        def change_after_ast(cmd, **kwargs):
+            if "-ast-dump=json" in cmd or "-emit-llvm" in cmd:
+                overlays.append(cmd[cmd.index("-ivfsoverlay") + 1])
+            if "-emit-llvm" in cmd:
+                header.write_text("#error changed\n")
+            return run(cmd, **kwargs)
+
+        with patch.object(subprocess, "run", change_after_ast), TestCase().assertRaisesRegex(ValueError, "input changed"):
+            prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+        assert len(overlays) >= 2 and len(set(overlays)) == 1
         source.write_text(FIXTURE_C)
+        for lhs, rhs in (("guarded_rhs", "div10_lhs"), ("div10_lhs", "guarded_lhs")):
+            with TestCase().assertRaisesRegex(ValueError, "wrapper name"):
+                prove_guarded_u32_pair(source, lhs, rhs, [], bundle, tc, force=True)
         for dest in (Path(tmp), bundle):
             with TestCase().assertRaises(ValueError):
                 prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], dest, tc)

@@ -473,7 +473,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 stmt = stmt[:group.start()]
 
             # Ignore only debug calls
-            if re.fullmatch(r"call void @llvm\.dbg\.[\w.]+\([^()]*\)", stmt):
+            if re.fullmatch(r"call void @llvm\.dbg\.(?:value|declare|addr|assign|label)\([^()]*\)", stmt):
                 continue
 
             # ret i32 %val

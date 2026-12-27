@@ -60,6 +60,8 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
 
     ir = '%S = type {\n i8, i32\n}\n@0 = global i32 1\n@"0" = global i32 2\ndefine ptr @f() {\n %p = getelementptr %S, ptr @0, i32 0\n ret ptr %p\n}\n'
     assert digest(ir) != digest(ir.replace("i8,", "i16,"))
+    assert digest(ir) == digest(ir.replace("%S =", '%"S" =')) == digest(ir.replace("%S,", r'%"\53",'))
+    assert digest(ir) != digest(ir.replace("%S =", '%"S" =').replace("i8,", "i16,"))
     assert digest(ir) != digest(ir.replace("i32 1", "i32 3"))
     for bad in (ir + '@0 = global i32 3\n', ir.replace(" ret ptr", " call i1 @llvm.type.test(ptr %p, metadata !0)\n ret ptr")):
         try:
@@ -72,24 +74,42 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
     for idx, (param, effect, access) in enumerate((
         ("", "memory(none)", "load"), ("", "memory(read)", "store"), ("", "memory(write)", "load"),
         ("readnone", "", "load"), ("readonly", "", "store"), ("writeonly", "", "load"),
-        ("", "", "blockaddress"),
+        ("", "memory(inaccessiblemem: read)", "load"), ("", "memory(argmem: read, inaccessiblemem: write)", "store"),
+        ("", "", "indirect"), ("", "", "triple"), ("", "", "features"), ("", "", "blockaddress"),
     )):
         lhs = f"define void @f(ptr {param} %p) {effect} {{\n br label %exit\nexit:\n ret void\n}}\n"
         if access == "blockaddress":
             lhs += "@addr = global ptr blockaddress(@f, %exit)\n"
+        if access == "triple":
+            lhs = 'target triple = "x86_64-unknown-linux-gnu"\n' + lhs
+        if access == "features":
+            lhs = lhs.replace(")  {", ') "target-features"="+avx2,-avx2" {')
         dump = td / f"mem_{idx}.json"
         subprocess.run(opt, input=lhs, text=True, check=True,
                        env={**os.environ, "PULSE_OPT_DUMP_LHS_FILE": str(dump), "PULSE_OPT_DUMP_LHS_HASH": "f"})
         rhs = td / "memory.ll"
         op = "store i8 1, ptr %p" if access == "store" else "%v = load i8, ptr %p"
         rhs.write_text(f"define void @g(ptr %p) {{\n {op}\n ret void\n}}\n")
+        if access == "indirect":
+            rhs.write_text(rhs.read_text().replace(op, "call void %p()"))
+        if access == "triple":
+            rhs.write_text('target triple = "x86_64-unknown-linux-musl"\n' + rhs.read_text())
+        if access == "features":
+            rhs.write_text(rhs.read_text().replace(") {", ') "target-features"="+avx2" {'))
         entry = dict(json.loads(dump.read_text())[0], rhs_ll_path=str(rhs), rhs_fn_name="g",
                      rhs_ir_sha256=hashlib.sha256(rhs.read_bytes()).hexdigest(), footprint="lhs-implied")
+        binding = json.dumps(dict(fn_b="g", b_ll_sha256=entry["rhs_ir_sha256"],
+                                  footprint="lhs-implied", bytes=16)).encode()
+        (td / "manifest.json").write_bytes(binding)
+        (td / "a.ll").write_text(lhs)
+        entry.update(window_bytes=16, bundle_dir=str(td),
+                     bundle_digest=hashlib.sha256(binding + lhs.encode() + rhs.read_bytes()).hexdigest())
         manifest = td / "memory.json"
         manifest.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
         result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
                                 env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
-        reason = "address-taken block" if access == "blockaddress" else "incompatible memory effects"
+        reason = {"blockaddress": "address-taken block", "indirect": "non-intrinsic function",
+                  "triple": "target triple", "features": "SIGILL guard"}.get(access, "incompatible memory effects")
         assert reason in result.stderr, result.stderr
     hashes = []
     for idx, size in enumerate((1, 2, 1)):
@@ -110,6 +130,7 @@ define ptr @field(ptr %p) {{
     assert hashes[0] == hashes[2] != hashes[1], hashes
 
     cpu_flags = [f"-mcpu={tc.cpu}"] if tc.arch == "aarch64" else [f"-march={tc.cpu}"]
+    cpu_flags.append(f"--target={tc.target_triple()}")
 
     kern_h = td / "mf1_kern.h"
     kern_h.write_text(
@@ -288,6 +309,7 @@ define ptr @field(ptr %p) {{
     assert "APPLIED verified replacement for lim_scan" in r_allow.stderr, r_allow.stderr
 
     for key, value in (("use_site", "ne16"), ("rhs_fn_name", "other"), ("window_bytes", 17),
+                       ("window_bytes", 8), ("bundle_dir", ""), ("bundle_digest", "0" * 64),
                        ("footprint", "lhs-implied"), ("rhs_ir_sha256", "0" * 64)):
         invalid = td / "invalid.json"
         invalid.write_text(json.dumps({**doc, "entries": [{**doc["entries"][0], key: value}]}))

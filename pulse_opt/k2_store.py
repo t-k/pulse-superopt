@@ -204,13 +204,24 @@ def load_k2_store(store_path: Path, require_exists: bool = True, *, dir_fd: int 
     raw_rules = data.get("rules")
     if not isinstance(raw_rules, list):
         raise ValueError("K2 store 'rules' must be a JSON array")
+    _validate_rewrite_rules(data.get("rewrite_rules", []))
     return _validate_rules(raw_rules)
+
+
+def _rule_key(rule: K2Rule) -> tuple[str, ...]:
+    return rule.arch, rule.semantics_kind, rule.hit_set_class, rule.template, rule.reduction
 
 
 def _validate_rules(items: list) -> list[K2Rule]:
     rules = [_validate_rule_dict(item) for item in items]
     if len({rule.rule_id for rule in rules}) != len(rules):
         raise ValueError("duplicate K2 rule ID")
+    seen = set()
+    for rule in rules:
+        key = _rule_key(rule)
+        if rule.rule_id not in (json.dumps(key, separators=(",", ":")), ":".join(key)) or key in seen:
+            raise ValueError("mismatched or duplicate K2 rule identity")
+        seen.add(key)
     return rules
 
 
@@ -258,7 +269,7 @@ def _save_k2_store_unlocked(
     *,
     dir_fd: int,
 ) -> None:
-    load_k2_store(store_path, require_exists=False, dir_fd=dir_fd)
+    prior = load_k2_store(store_path, require_exists=False, dir_fd=dir_fd)
     stored = load_rewrite_rules(store_path, require_exists=False, dir_fd=dir_fd)
     if rewrite_rules is None:
         rewrite_rules = stored
@@ -268,10 +279,17 @@ def _save_k2_store_unlocked(
                                      or not all(isinstance(r, ProvedRewriteRule) for r in rewrite_rules)):
         raise ValueError("invalid K2 rewrite rules")
     items = [r.to_dict() for r in rules]
-    _validate_rules(items)
+    previous_keys = {r.rule_id: _rule_key(r) for r in prior}
+    for rule in _validate_rules(items):
+        if rule.rule_id in previous_keys and previous_keys[rule.rule_id] != _rule_key(rule):
+            raise ValueError("conflicting K2 rule identity")
     payload = {"schema": K2_SCHEMA, "rules": sorted(items, key=lambda item: item["rule_id"])}
     if rewrite_rules:
         validated = _validate_rewrite_rules([r.to_dict() for r in rewrite_rules])
+        previous = {r.rule_id: r for r in stored}
+        for rule in validated:
+            if rule.rule_id in previous:
+                _check_rewrite_update(previous[rule.rule_id], rule)
         payload["rewrite_rules"] = [r.to_dict() for r in sorted(validated, key=lambda r: r.rule_id)]
     tmp_name = f".tmp-k2-{uuid.uuid4().hex}"
     fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
@@ -295,7 +313,21 @@ def load_rewrite_rules(store_path: Path, require_exists: bool = False, *, dir_fd
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict) or data.get("schema") != K2_SCHEMA:
         raise ValueError(f"unsupported K2 store schema in {store_path}")
+    if not isinstance(data.get("rules"), list):
+        raise ValueError("invalid K2 rules")
+    _validate_rules(data["rules"])
     return _validate_rewrite_rules(data.get("rewrite_rules", []))
+
+
+def _rewrite_id(width: int, params: list[str], preconds: list[str], lhs: str, rhs: str) -> str:
+    raw = f"{width}|{','.join(params)}|{';'.join(preconds)}|{lhs}=>{rhs}"
+    return "rw_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _check_rewrite_update(old: ProvedRewriteRule, new: ProvedRewriteRule) -> None:
+    if (old.width, old.params, old.preconds, old.lhs_expr, old.rhs_expr) != (
+            new.width, new.params, new.preconds, new.lhs_expr, new.rhs_expr):
+        raise ValueError("conflicting K2 rewrite rule identity")
 
 
 def _validate_rewrite_rules(items: object) -> list[ProvedRewriteRule]:
@@ -320,6 +352,8 @@ def _validate_rewrite_rules(items: object) -> list[ProvedRewriteRule]:
                 or (item.get("bundle_digest") is not None and not isinstance(item["bundle_digest"], str))):
             raise ValueError("invalid K2 rewrite rule fields")
         validate_params(params)
+        if item["rule_id"] != _rewrite_id(item["width"], params, preconds, item["lhs_expr"], item["rhs_expr"]):
+            raise ValueError("mismatched K2 rewrite rule ID")
         out.append(ProvedRewriteRule(
             rule_id=item["rule_id"], lhs_expr=item["lhs_expr"], rhs_expr=item["rhs_expr"],
             params=params, width=item["width"], preconds=preconds,
@@ -429,7 +463,9 @@ def _prove_conditional_expr_pair(
             if bundle_out is not None:
                 publish_bundle_dir(stage, bundle_out, force=force)
             return "equal", digest
-        if "verdict: NotEqual" in out_txt or "NotEqual" in out_txt:
+        # PulseEquiv exits with 1 for a replayed counterexample.
+        verdicts = [line.strip() for line in r_p.stdout.splitlines() if line.strip().startswith("verdict:")]
+        if r_p.returncode == 1 and verdicts in (["verdict: NotEqual"], ["verdict: NotEqual (replayed)"]):
             return "not_equal", None
         return "error", None
 
@@ -488,8 +524,7 @@ def prove_and_store_rewrite_rule(
     if not rhs_vars.issubset(lhs_vars):
         raise ValueError(f"RHS introduces unbound variable(s) not present in LHS: {sorted(rhs_vars - lhs_vars)}")
 
-    rid_raw = f"{width}|{','.join(params)}|{';'.join(preconds)}|{lhs_str}=>{rhs_str}"
-    rid = "rw_" + hashlib.sha256(rid_raw.encode("utf-8")).hexdigest()[:16]
+    rid = _rewrite_id(width, params, preconds, lhs_str, rhs_str)
     with _locked_store(store_path) as (store_path, dir_fd):
         existing_k2 = load_k2_store(store_path, require_exists=False, dir_fd=dir_fd)
         existing_rw = {r.rule_id: r for r in load_rewrite_rules(store_path, require_exists=False, dir_fd=dir_fd)}
@@ -528,6 +563,8 @@ def prove_and_store_rewrite_rule(
                 preconds_necessary=necessary,
             )
 
+            if rid in existing_rw:
+                _check_rewrite_update(existing_rw[rid], rule)
             existing_rw[rid] = rule
             _save_k2_store_unlocked(store_path, existing_k2, list(existing_rw.values()), dir_fd=dir_fd)
         except BaseException:
@@ -641,7 +678,7 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
             prev = existing.get(rid)
             if prev is None:
                 legacy = existing.get(":".join(key))
-                if legacy and (legacy.arch, legacy.semantics_kind, legacy.hit_set_class, legacy.template, legacy.reduction) == key:
+                if legacy and _rule_key(legacy) == key:
                     rid, prev = legacy.rule_id, legacy
             if prev is not None:
                 new_samples = prev.samples + 1

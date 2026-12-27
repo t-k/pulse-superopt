@@ -65,10 +65,10 @@ def test_store_transactions() -> None:
         with mock.patch.object(store.fcntl, "flock", wraps=store.fcntl.flock) as lock:
             store.save_k2_store(path, [])
             lock.assert_any_call(mock.ANY, store.fcntl.LOCK_EX)
-        regular = store.K2Rule("id", "aarch64", "any_true", "t", "r", "general", "f", -1)
-        rw = store.ProvedRewriteRule("rw", "x", "x", ["x"], 32, [], None, None)
+        regular = store.K2Rule("aarch64:any_true:general:t:r", "aarch64", "any_true", "t", "r", "general", "f", -1)
+        rw = store.ProvedRewriteRule("rw_0d042440d89c14b7", "x", "x", ["x"], 32, [], None, None)
         original = path.read_bytes()
-        for rules, rewrites in (([regular, regular], []), ([], [rw, rw]), ([], [changed(rw, width=16)]),
+        for rules, rewrites in (([changed(regular, template="other")], []), ([regular, regular], []), ([], [changed(rw, width=64)]), ([], [rw, rw]), ([], [changed(rw, width=16)]),
                                 ([], [changed(rw, params=["x", "x"])]), ([], [changed(rw, lhs_expr=" ")])):
             with check.assertRaises(ValueError):
                 store.save_k2_store(path, rules, rewrites)
@@ -135,7 +135,7 @@ def test_store_transactions() -> None:
             saved = path.read_bytes()
             payload = json.loads(saved)
             valid = payload["rewrite_rules"][0]
-            for bad in ({}, [None], [{}], [valid, valid]):
+            for bad in ([{**valid, "lhs_expr": "y"}], {}, [None], [{}], [valid, valid]):
                 path.write_text(json.dumps({**payload, "rewrite_rules": bad}))
                 with check.assertRaises(ValueError):
                     store.load_rewrite_rules(path)
@@ -144,7 +144,7 @@ def test_store_transactions() -> None:
                 register(published / "nested")
             nested = published / "child"
             nested.mkdir()
-            payload["rewrite_rules"].append({**valid, "rule_id": "z_other", "bundle_dir": str(nested)})
+            payload["rewrite_rules"].append({**valid, "rule_id": "rw_f34d9e92cdeaa3ba", "width": 64, "bundle_dir": str(nested)})
             path.write_text(json.dumps(payload))
             current = Path(register().bundle_dir)
             assert nested.is_dir()
@@ -153,7 +153,7 @@ def test_store_transactions() -> None:
             shared = Path(register().bundle_dir)
             assert marker.exists()
             payload = json.loads(path.read_text())
-            payload["rules"] = [dict(rule_id="regular", arch="aarch64", semantics_kind="any_true",
+            payload["rules"] = [dict(rule_id="aarch64:any_true:general:t:r", arch="aarch64", semantics_kind="any_true",
                                      template="t", reduction="r", hit_set_class="general", origin_fn="f",
                                      avg_insn_delta=-1, bundle_dir=str(shared))]
             path.write_text(json.dumps(payload))
@@ -170,13 +170,13 @@ def test_store_transactions() -> None:
                 register()
                 assert child.exists()
             for ref in (bundles, shared / "missing"):
-                rule = store.K2Rule("id", "aarch64", "any_true", "t", "r", "general", "f", -1, bundle_dir=str(ref))
+                rule = store.K2Rule("aarch64:any_true:general:t:r", "aarch64", "any_true", "t", "r", "general", "f", -1, bundle_dir=str(ref))
                 store._remove_unused_generation(shared, [rule])
                 assert shared.is_dir()
             unused = root / "unused"
             unused.mkdir()
             (unused / "a.ll").touch()
-            missing = store.K2Rule("id", "aarch64", "any_true", "t", "r", "general", "f", -1,
+            missing = store.K2Rule("aarch64:any_true:general:t:r", "aarch64", "any_true", "t", "r", "general", "f", -1,
                                    bundle_dir=str(root / "missing"))
             store._remove_unused_generation(unused, [missing])
             assert not unused.exists()
@@ -243,6 +243,15 @@ def test_structured_rule_ids() -> None:
                                           fn="f", verified_candidates=candidates)))
         legacy = "aarch64:any_true:interval_le_3:a:b:c"
         store.save_k2_store(path, [store.K2Rule(legacy, "aarch64", "any_true", "a:b", "c", "interval_le_3", "f", -1)])
+        from unittest import TestCase
+        payload = json.loads(path.read_text())
+        entry = payload["rules"][0]
+        rid = json.dumps(["aarch64", "any_true", "interval_le_3", "a:b", "c"], separators=(",", ":"))
+        for rows in ([dict(entry, rule_id=rid, template="wrong")], [entry, dict(entry, rule_id=rid)]):
+            path.write_text(json.dumps(dict(payload, rules=rows)))
+            with TestCase().assertRaises(ValueError):
+                store.learn_rules_from_result(source, path)
+        path.write_text(json.dumps(payload))
         for n in (1, 2):
             store.learn_rules_from_result(source, path)
             rules = store.load_k2_store(path)

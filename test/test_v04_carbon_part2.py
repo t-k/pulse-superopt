@@ -243,6 +243,12 @@ def main() -> int:
         bdata = json.loads(bridge_p.read_text(encoding="utf-8"))
         assert bdata["schema"] == "popt-pgs-bridge-v1" and len(bdata["derived_functions"]) == 1
         assert bdata["derived_functions"][0]["chain_sha256"]
+        unchecked = subprocess.run([*r_br.args[:3], "--no-validate-tu", *r_br.args[3:]],
+                                   capture_output=True, text=True, check=True)
+        unchecked_report = json.loads(unchecked.stdout)
+        assert unchecked_report["decisions"][0]["status"] == "cache_hit_applied", unchecked_report
+        assert unchecked_report["pgs_derived_functions"] == 0
+        assert json.loads(bridge_p.read_bytes())["derived_functions"] == []
         print("OK   pgs-bridge        : popt-pgs-bridge-v1 chained PGS v3 + F* LRAT bundle digest emitted")
 
         # 6. PMU-feedback K2 rule store

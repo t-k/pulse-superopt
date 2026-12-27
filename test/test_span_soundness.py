@@ -157,6 +157,22 @@ def main() -> int:
         from pulse_opt.span_opt import _CSource
 
         root = tmp.resolve()
+        from unittest.mock import patch
+        from pulse_opt import span_opt
+
+        candidate_src = root / "clean.h"
+        candidate_src.write_text(CLEAN_SPAN_H)
+        dest = root / "old"
+        dest.mkdir()
+        protected = dest / "candidate_only.h"
+        protected.write_text("/* keep */")
+        with patch.object(span_opt, "build_span_candidate_c", return_value=f'#include "{protected}"\n'):
+            with TestCase().assertRaisesRegex(ValueError, "overlap"):
+                span_opt.suggest_span_loop(candidate_src, "clean_is_ascii", tc, dest, force=True)
+        assert protected.read_text() == "/* keep */"
+        (dest / "arm_neon.h").touch()
+        with TestCase().assertRaisesRegex(ValueError, "shadows"):
+            _CSource(candidate_src, root, tc, [dest], None)
         header = root / "short.h"
         dep = root / "dep.h"
         src = root / "scan.c"
@@ -242,9 +258,14 @@ def main() -> int:
         assert "VERIFIED" not in r2.stdout, f"false VERIFIED printed for len==40 transform bug:\n{r2.stdout}"
         assert "BLOCK-ONLY" in r2.stdout, f"expected BLOCK-ONLY in output:\n{r2.stdout}"
 
+        transform_args = ["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "-I", str(other), "--bytes", "16", "--json"]
         for name in ("arm_neon.h", "immintrin.h"):
-            (other / name).write_text("#error candidate used user search path")
-        r2j = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "-I", str(other), "--bytes", "16", "--json"])
+            shadow = other / name
+            shadow.write_text("#error shadowed SIMD header")
+            rejected = _run_cli(transform_args)
+            assert rejected.returncode == 4 and "shadows" in rejected.stderr, rejected
+            shadow.unlink()
+        r2j = _run_cli(transform_args)
         assert r2j.returncode == EXIT_BLOCK_ONLY
         d2 = json.loads(r2j.stdout)
         assert d2["verdict"] == "BLOCK-ONLY", d2

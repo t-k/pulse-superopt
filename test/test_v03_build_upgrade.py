@@ -120,6 +120,19 @@ def main() -> int:
         d2 = json.loads(r2.stdout)
         assert d2["decisions"][0]["status"] == "cache_hit_applied", f"use-site cache hit failed: {d2}"
         assert "USE_SITE_APP_OK" in subprocess.check_output([str(exe2)], text=True)
+        from unittest.mock import patch
+        from pulse_opt import build_driver as bd
+
+        index = cache_d / "index.json"
+        data = json.loads(index.read_bytes())
+        for entry in data["entries"].values():
+            entry["perf_verified"] = "false"
+        index.write_text(json.dumps(data))
+        with patch.object(bd, "_quick_perf_gate", return_value=(False, "rechecked")) as gate:
+            rc, report = bd.run_build_driver(cc_cmd2, tc_m5, cached_only=True, require_perf=True,
+                                             target_specs=["first_non_ascii16:ne16"], cache_dir=cache_d)
+            gate.assert_called_once()
+            assert rc == 0 and report["decisions"][0]["status"] == "perf_rejected", report
         print("OK   build/use_site    : first_non_ascii16:ne16 synthesized_applied + --require-perf + cache_hit_applied + binary OK")
 
         # 2. Wide 64B build on Zen 5 (`--bytes 64 --cpu znver5`)

@@ -362,7 +362,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 source_path=src_path,
                 fn_name=args.fn,
                 required_window_bytes=args.bytes,
-                key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
+                key_file=Path(args.pgs_key_file) if args.pgs_key_file is not None else None,
                 expected_abi_flags=[],
                 expected_pp_sha256=pp_sha,
             )
@@ -1078,7 +1078,7 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
                 source_path=Path(args.source),
                 fn_name=args.fn,
                 required_window_bytes=0,
-                key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
+                key_file=Path(args.pgs_key_file) if args.pgs_key_file is not None else None,
                 expected_abi_flags=[],
                 expected_pp_sha256=pp_sha,
             )
@@ -1397,6 +1397,11 @@ def cmd_build(args: argparse.Namespace) -> int:
         print("error: pulse-opt build requires a compiler command after '--'", file=sys.stderr)
         return 4
     try:
+        emits_stdout = any(t in ("-E", "-M", "-MM", "-o-") or
+                           (t == "-o" and cmd[i + 1:i + 2] == ["-"]) for i, t in enumerate(cmd))
+        if args.json and emits_stdout:
+            raise ValueError("--json conflicts with compiler stdout")
+        summary = sys.stderr if emits_stdout or "-fsyntax-only" in cmd else sys.stdout
         budget_sec = parse_duration(args.budget)
         rc, report = run_build_driver(
             compiler_cmd=cmd,
@@ -1408,10 +1413,10 @@ def cmd_build(args: argparse.Namespace) -> int:
             perf_policy=args.perf_policy,
             validate_tu=args.validate_tu,
             objective=args.objective,
-            evidence=args.evidence,
+            evidence="assume-window" if args.evidence == "user-asserted" else args.evidence,
             width_bytes=args.bytes,
             pgs_cert=Path(args.pgs_cert) if args.pgs_cert else None,
-            pgs_key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
+            pgs_key_file=Path(args.pgs_key_file) if args.pgs_key_file is not None else None,
             emit_pgs_derived_cert_path=Path(args.emit_pgs_derived_cert) if args.emit_pgs_derived_cert else None,
             cache_dir=Path(args.cache_dir) if args.cache_dir else None,
             profile_path=Path(args.profile) if args.profile else None,
@@ -1429,13 +1434,13 @@ def cmd_build(args: argparse.Namespace) -> int:
         print(
             f"pulse-opt build (cpu={report['cpu']}, evidence={report['evidence']}, "
             f"budget={report['budget_sec']}s, cached_only={report['cached_only']}, "
-            f"rc={rc}, elapsed={report['elapsed_sec']}s)"
+            f"rc={rc}, elapsed={report['elapsed_sec']}s)", file=summary
         )
         if report.get("assumption_notice"):
-            print(f"  [ASSUMPTION] {report['assumption_notice']}")
+            print(f"  [ASSUMPTION] {report['assumption_notice']}", file=summary)
         for d in report["decisions"]:
             reason_suffix = f" ({d['reason']})" if d.get("reason") else ""
-            print(f"  {d['fn_name']}: {d['status']} cand={d['candidate']} insns={d['insn_delta']:+d} bytes={d['bytes_delta']:+d}{reason_suffix}")
+            print(f"  {d['fn_name']}: {d['status']} cand={d['candidate']} insns={d['insn_delta']:+d} bytes={d['bytes_delta']:+d}{reason_suffix}", file=summary)
     return rc
 
 
@@ -1995,6 +2000,20 @@ def cmd_maintain(args: argparse.Namespace) -> int:
     return 0 if res["summary"]["INVALID"] == 0 else 2
 
 
+def _drift_contract_flags(manifest: dict) -> list[str]:
+    width = manifest.get("bytes")
+    if width is None:
+        width = 16
+    if type(width) is not int or width < 0:
+        raise ValueError("invalid drift contract width")
+    flags = ["--bytes", str(width), "--fuel", str(max(256, width * 8)),
+             "--footprint", str(manifest.get("footprint") or "implied")]
+    for field in ("out_param", "out_bytes", "out_init"):
+        if manifest.get(field) is not None:
+            flags.extend(["--" + field.replace("_", "-"), str(manifest[field])])
+    return flags
+
+
 def _drift_proof_inputs(side: str, current: Path, snapshot: Path) -> tuple[Path, Path]:
     # Compose directional read contracts as current LHS -> A -> B -> current RHS.
     return (current, snapshot) if side == "lhs" else (snapshot, current)
@@ -2190,8 +2209,11 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 source_bound = True
                 source_bound_mode = "ir_sha256"
             elif prove_drift:
-                drift_bytes = int(orig_manifest.get("bytes") or 16)
-                drift_fp = str(orig_manifest.get("footprint") or "implied")
+                try:
+                    contract_flags = _drift_contract_flags(orig_manifest)
+                except ValueError as exc:
+                    print(f"error: {exc}", file=sys.stderr)
+                    return EXIT_ERROR
                 drift_bnd = tmp_p / "drift_bundle"
                 drift_a, drift_b = _drift_proof_inputs(side, current_ll, snap_ll_p)
                 p_drift = subprocess.run(
@@ -2207,12 +2229,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                         "--b",
                         str(drift_b),
                         target_sym,
-                        "--bytes",
-                        str(drift_bytes),
-                        "--fuel",
-                        str(max(256, drift_bytes * 8)),
-                        "--footprint",
-                        drift_fp,
+                        *contract_flags,
                         "--emit-bundle",
                         str(drift_bnd),
                     ],
@@ -3207,7 +3224,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Disable post-patch Translation Validation on the full TU (not recommended)",
     )
     p_bld.add_argument("--objective", default="latency", choices=["latency", "size", "pareto"])
-    p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "pal-derived"])
+    p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "assume-window", "pal-derived"])
     p_bld.add_argument("--pgs-cert", default=None, help="PGS v3 certificate path for --evidence pal-derived")
     p_bld.add_argument("--pgs-key-file", default=None, help="Optional HMAC-SHA256 key file for --pgs-cert")
     p_bld.add_argument("--emit-pgs-derived-cert", default=None, help="Emit popt-pgs-bridge-v1 chained certificate JSON for downstream pgs-cc")
@@ -3557,6 +3574,9 @@ def main(argv: list[str] | None = None) -> int:
         if exc.code == 2:
             return EXIT_ERROR
         raise
+    if getattr(args, "pgs_key_file", None) is not None and not args.pgs_key_file.strip():
+        print("error: --pgs-key-file requires a nonempty path", file=sys.stderr)
+        return EXIT_ERROR
     eff_cmd = args.exp_cmd if args.cmd == "experimental" else args.cmd
     dispatch = {
         "inspect": cmd_inspect,

@@ -52,17 +52,39 @@ def test_1_verify_asm_const_pool(tc) -> None:
     )
     with tempfile.TemporaryDirectory(prefix="popt-v21-lut-") as d:
         td = Path(d)
-        (td / "ref.h").write_text(ref_c, encoding="utf-8")
+        from pulse_opt import asm_verify, g1_synth
+
+        ref, dep = td / "ref.h", td / "dep.h"
+        ref.write_text('#include "dep.h"\n')
+        dep.write_text(ref_c)
+
+        def during_change(func):
+            def run(**kwargs):
+                if kwargs["source_path"] != ref.resolve():
+                    return func(**kwargs)
+                originals = {file: file.read_bytes() for file in (ref, dep)}
+                try:
+                    for file in originals:
+                        file.write_text("#error transient input")
+                    return func(**kwargs)
+                finally:
+                    for file, data in originals.items():
+                        file.write_bytes(data)
+            return run
+
         (td / "lut.h").write_text(lut_c, encoding="utf-8")
         (td / "lut_bad.h").write_text(lut_c.replace("0x0B,0x03", "0x0A,0x03"), encoding="utf-8")
-        r_ok = verify_asm_from_source(
-            source_path=td / "lut.h",
-            fn_name="lut_b64_16",
-            tc=tc,
-            width_bytes=16,
-            ref_source_path=td / "ref.h",
-            ref_fn_name="ref_b64_16",
-        )
+        with patch.object(g1_synth, "extract_byte_truth_table", during_change(g1_synth.extract_byte_truth_table)), patch.object(
+            asm_verify, "compile_kernel", during_change(asm_verify.compile_kernel)
+        ):
+            r_ok = verify_asm_from_source(
+                source_path=td / "lut.h",
+                fn_name="lut_b64_16",
+                tc=tc,
+                width_bytes=16,
+                ref_source_path=td / "ref.h",
+                ref_fn_name="ref_b64_16",
+            )
         assert r_ok.status == "VERIFIED_ASM", r_ok
         r_bad = verify_asm_from_source(
             source_path=td / "lut_bad.h",
@@ -218,6 +240,7 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
 
         # 1. Valid chain-of-evidence manifest creation & PassPlugin application (matching target CPU)
         cpu_flags = [f"-mcpu={tc.cpu}"] if tc.arch == "aarch64" else [f"-march={tc.cpu}"]
+        cpu_flags.append(f"--target={tc.target_triple()}")
         man_p = td / "manifest.json"
         man_p.write_text("previous manifest")
         link = td / "linked"
@@ -346,7 +369,7 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         # CPU attributes can already block manifest generation. Isolate the plugin guard
         # by pairing the actual low-baseline hash with the high-baseline RHS.
         low_dump = td / "low.json"
-        subprocess.run(tc.clang_host_flags() + ["-O3", f"-I{td}", f"-fpass-plugin={plugin}", "-S",
+        subprocess.run(tc.clang_host_flags() + ["-O3", f"--target={tc.target_triple()}", f"-I{td}", f"-fpass-plugin={plugin}", "-S",
                        "-emit-llvm", str(src_c), "-o", os.devnull], check=True,
                        env=dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(low_dump),
                                 PULSE_OPT_DUMP_LHS_HASH="ascii16_fn"))
@@ -354,7 +377,7 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         low_doc["entries"][0]["lhs_ir_sha256"] = json.loads(low_dump.read_text())[0]["lhs_ir_sha256"]
         man_low.write_text(json.dumps(low_doc))
         r_sigill = subprocess.run(
-            tc.clang_host_flags() + ["-O3", f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(src_c), "-o", str(td / "low.o")],
+            tc.clang_host_flags() + ["-O3", f"--target={tc.target_triple()}", f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(src_c), "-o", str(td / "low.o")],
             env={**os.environ, "PULSE_OPT_MANIFEST": str(man_low), "PULSE_OPT_STRICT": "1", "PULSE_OPT_ALLOW_WINDOW": "1"},
             capture_output=True,
             text=True,
@@ -464,18 +487,65 @@ def test_manifest_symbol() -> None:
             raise AssertionError(invalid)
 
 
+def test_object_constants(tc) -> None:
+    from unittest import TestCase
+    from pulse_opt import asm_verify as asm
+
+    check = TestCase()
+    with tempfile.TemporaryDirectory() as directory:
+        obj = Path(directory) / "kernel.o"
+        for header in (b"\xcf\xfa\xed\xfe", bytes.fromhex("cffaedfe07000001") + bytes(4) + b"\x01" + bytes(19),
+                       bytes.fromhex("cffaedfe0c000001") + bytes(24), b"\x7fELF\x02\x01" + bytes(12) + b"\xb7" + bytes(45)):
+            obj.write_bytes(header)
+            with check.assertRaises(asm.UnsupportedAsmInsn):
+                asm._validate_object_header(obj, 183)
+
+        source = ".section __TEXT,__padding,regular\n.space 64\n.section __TEXT,__code,regular,pure_instructions\n.globl _f\n_f:\nbl _external\nret\n"
+        subprocess.run([str(tc.clang), "-target", "arm64-apple-macos", "-x", "assembler", "-c", "-", "-o", str(obj)],
+                       input=source, text=True, check=True)
+        with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "unresolved code"):
+            asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
+
+        for flags, stride, offset, global_symbol, accepted in (
+            ("aM", 16, 16, False, True), ("aM", 8, 0, False, False),
+            ("aMS", 16, 0, False, False), ("aM", 16, 8, False, False),
+            ("aM", 16, 0, True, False),
+        ):
+            source = (".text\n.globl f\nf:\nadrp x8, c\nldr q0, [x8, :lo12:c]\nret\n"
+                      f'.section .rodata.cst16.test,"{flags}",@progbits,{stride}\n'
+                      + (".globl c\n" if global_symbol else "") + f".space {offset}\nc: .space 32\n")
+            subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
+                           input=source, text=True, check=True)
+            if accepted:
+                assert asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")[2][1][2] == bytes(16)
+            else:
+                with check.assertRaises(asm.UnsupportedAsmInsn):
+                    asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
+
+
 def test_relocation_overlap() -> None:
     from unittest import TestCase
     from pulse_opt import asm_verify as asm
 
     dis = "Disassembly of section .text:\n4 <f>:\n4: d65f03c0 ret"
+    for op in ("mov w18, #1", "mov x18, #1", "ldr w18, [x0]", "adrp x18, 0"):
+        with TestCase().assertRaises(asm.UnsupportedAsmInsn):
+            asm.lift_aarch64_to_smt2([op, "mov w0, #0", "ret"], 16, {0: ("PAGE", "key", bytes(16))} if op.startswith("adrp") else {}, is_darwin=True)
+    asm.lift_aarch64_to_smt2(["mov w18, #1", "mov w0, w18", "ret"], 16)
+    for body, records, reason in (
+        (dis + "\n\n8 <f>:", "", "duplicate symbol"),
+        (dis.replace("4", "40"), "RELOCATION RECORDS FOR [.text]:\n0 R_AARCH64_ABS64 external", "unresolved code"),
+    ):
+        responses = [subprocess.CompletedProcess([], 0, out) for out in (body, records, "1 .text 00000008 00000040 TEXT")]
+        with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses), TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, reason):
+            asm._extract_strict_aarch64_disasm(Path("objdump"), Path("f.o"), "f")
     for kind, offset, rejected in (
         ("R_AARCH64_ABS64", 0, True), ("R_AARCH64_ABS32", 0, False),
         ("R_AARCH64_ABS16", 2, False), ("R_AARCH64_ABS16", 3, True),
         ("R_AARCH64_UNKNOWN32", 0, True), ("R_AARCH64_UNKNOWN32", 8, False),
     ):
         rel = f"RELOCATION RECORDS FOR [.text]:\n{offset:x} {kind} external"
-        responses = [subprocess.CompletedProcess([], 0, out) for out in (dis, rel)]
+        responses = [subprocess.CompletedProcess([], 0, out) for out in (dis, rel, "  1 .text 00000008 0000000000000000 TEXT")]
         with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses):
             args = (Path("objdump"), Path("f.o"), "f")
             if rejected:
@@ -515,6 +585,7 @@ def main() -> int:
         assert all(file.read_text() == "protected" for file in (src, plugin, proof))
     test_manifest_symbol()
     tc = load_toolchain()
+    test_object_constants(tc)
     test_1_verify_asm_const_pool(tc)
     test_2_gf2_crc32c()
     test_3_llvm_manifest_and_plugin_hardening(tc)

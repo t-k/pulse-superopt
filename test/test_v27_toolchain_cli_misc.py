@@ -870,6 +870,35 @@ def test_replay_guards():
             assert "did not confirm Equal" in errors.getvalue()
 
 
+def test_drift_contract():
+    from unittest import TestCase
+
+    flags = cli._drift_contract_flags(dict(bytes=0, footprint="none", out_param=0, out_bytes=8, out_init="zero"))
+    assert flags == ["--bytes", "0", "--fuel", "256", "--footprint", "none",
+                     "--out-param", "0", "--out-bytes", "8", "--out-init", "zero"]
+    for width in (False, "0", -1):
+        with TestCase().assertRaises(ValueError):
+            cli._drift_contract_flags({"bytes": width})
+
+
+def test_build_streams():
+    with tempfile.TemporaryDirectory() as directory:
+        src = Path(directory) / "probe.c"
+        src.write_text("int item;")
+        base = ["build", "--cache-dir", str(src.parent / "cache")]
+        for flags in (["-E"], ["-M"], ["-MM"], ["-S", "-o", "-"]):
+            cmd = ["--", "clang", *flags, str(src)]
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                assert cli.main([*base, "--json", *cmd]) != 0
+                assert cli.main([*base, "--pgs-key-file=", *cmd]) != 0
+                with patch.object(cli, "run_build_driver", return_value=(0, dict(
+                        cpu="test", evidence="lhs-implied", budget_sec=1, cached_only=False,
+                        elapsed_sec=0, decisions=[]))) as driver:
+                    assert cli.main([*base, *cmd]) == 0
+                    assert driver.call_args.kwargs["passthrough_io"]
+                assert not out.getvalue() and "pulse-opt build (" in err.getvalue()
+
+
 def test_mutant_inputs():
     from unittest import TestCase
     from pulse_opt import mutant_prove as mp
@@ -920,6 +949,47 @@ def test_mutant_inputs():
             mp.prove_mutant_pair(a, "f", b, "f", tc)
         assert proved == [True]
 
+        dep.write_text("typedef int R;")
+        a.write_bytes(original)
+        higher = root / "higher"
+        higher.mkdir()
+        b = higher / "b.c"
+        b.write_bytes(original)
+
+        def shadow(cmd, **kwargs):
+            if "replay-pair" in cmd:
+                (higher / "dep.h").write_text("typedef unsigned R;")
+            return run(cmd, **kwargs)
+
+        with patch.object(mp, "_run_bounded", shadow):
+            result = mp.prove_mutant_pair(a, "f", b, "f", tc, include_dirs=[root])
+            assert result["classification"] == "unknown" and "dependency set changed" in result["reason"], result
+
+        import hashlib
+        a, b = root / "a.ll", root / "b.ll"
+        a.write_bytes(b"lhs")
+        b.write_bytes(b"rhs")
+
+        def pair(cmd, **kwargs):
+            if "prove-pair" in cmd:
+                stage = Path(cmd[-1])
+                stage.mkdir()
+                manifest = dict(fn_a="f", fn_b="g", bytes=0, footprint="none", bundle_digest="a" * 64)
+                for side, src in (("a", a), ("b", b)):
+                    data = src.read_bytes()
+                    manifest[f"{side}_ll_sha256"] = hashlib.sha256(data).hexdigest()
+                    (stage / f"{side}.ll").write_bytes(b"other" if bad == side else data)
+                if bad in manifest:
+                    manifest[bad] = False if bad == "bytes" else "wrong"
+                (stage / "manifest.json").write_text(json.dumps(manifest))
+                return _ProcResult(0, "verdict: Equal (checked)", "")
+            return _ProcResult(0, "verdict: Equal (replayed)", "")
+
+        with patch.object(mp, "_run_bounded", pair):
+            for bad in (None, "fn_a", "fn_b", "bytes", "footprint", "a_ll_sha256", "b_ll_sha256", "a", "b"):
+                result = mp.prove_mutant_pair(a, "f", b, "g", tc)
+                assert result["classification"] == ("unknown" if bad else "equivalent"), result
+
 
 def test_directory_publication():
     import fcntl
@@ -962,6 +1032,8 @@ def test_directory_publication():
 
 def main() -> int:
     test_replay_guards()
+    test_drift_contract()
+    test_build_streams()
     test_mutant_inputs()
     test_directory_publication()
     test_output_inputs()

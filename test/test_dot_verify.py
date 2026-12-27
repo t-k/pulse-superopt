@@ -56,6 +56,10 @@ class DotVerifyTest(unittest.TestCase):
   %r = sext i16 %p to i32
   ret i32 %r
 }"""
+        for name in ("value", "declare", "addr", "assign", "label", "unknown", "value.extra"):
+            debug = ir.replace("  ret", f"  call void @llvm.dbg.{name}()\n  ret")
+            expected = "UNSUPPORTED_IR" if name in ("unknown", "value.extra") else "VERIFIED_RING"
+            self.assertEqual(verify_sdot_llvm_ir(debug, "dot", 1).status, expected)
         bad = ir[:ir.index("  %u =")] + "  %r = mul i32 %x, %y\n  ret i32 %r\n}"
         self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         unknown = ir.replace("ret i32 %r", "ret i32 %missing")

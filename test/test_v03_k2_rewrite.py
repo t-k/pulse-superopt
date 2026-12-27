@@ -17,7 +17,27 @@ sys.path.insert(0, str(REPO))
 from pulse_opt.k2_store import learn_rules_from_result, load_k2_store  # noqa: E402
 
 
+def test_counterexample_verdict() -> None:
+    from unittest.mock import Mock, patch
+    from pulse_opt import k2_store as store
+
+    tc = Mock(pulse_equiv_root=REPO)
+    tc.clang_base_flags.return_value = []
+    compiled = Mock(timed_out=False, returncode=0)
+    expr = store.parse_expr("x")
+    verdict = "verdict: NotEqual"
+    for code, stdout, stderr, expected in (
+        (1, verdict, "", "not_equal"), (1, verdict + " (replayed)", "", "not_equal"),
+        (-9, verdict, "", "error"), (2, verdict, "", "error"), (1, "", verdict, "error"),
+        (1, "error: NotEqual", "", "error"), (1, verdict + " failed", "", "error"),
+    ):
+        result = Mock(timed_out=False, returncode=code, stdout=stdout, stderr=stderr)
+        with patch.object(store, "_run_bounded", side_effect=[compiled, compiled, result]):
+            assert store._prove_conditional_expr_pair(expr, expr, ["x"], 32, [], tc) == (expected, None)
+
+
 def main() -> int:
+    test_counterexample_verdict()
     env_nosolver = dict(os.environ)
     env_nosolver["PATH"] = "/usr/bin:/bin"
 

@@ -85,6 +85,23 @@ def main() -> int:
         conditional = tmp / "conditional.json"
         cert = make_cert(SPIKE_H, "fn")
         entry = cert["files"][str(SPIKE_H.resolve())]
+        meta = entry["functions"]["fn"]
+        region = meta["regions"][0]
+        for count, ptr, kind in ((0, 0, "const"), (None, -1, "const"), (1, 0, "other")):
+            meta["param_count"] = count
+            region.update(ptr_param=ptr, len_kind=kind)
+            conditional.write_text(json.dumps(cert))
+            with TestCase().assertRaises(PalContractError):
+                load_pal_contract(conditional, SPIKE_H, "fn", required_window_bytes=0)
+        del meta["param_count"]
+        region.update(ptr_param=0, len_kind="const")
+        conditional.write_text(json.dumps(cert))
+        key = tmp / "key"
+        key.write_bytes(b"secret")
+        Path(f"{conditional}.sig").write_text("é" * 64)
+        for invalid in ("", "  ", key):
+            with TestCase().assertRaises(PalContractError):
+                load_pal_contract(conditional, SPIKE_H, "fn", key_file=invalid)
         flags = ["-DSIZE=16", "-UOTHER"]
         entry["abi_flags"] = flags
         conditional.write_text(json.dumps(cert))

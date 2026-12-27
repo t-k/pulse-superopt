@@ -38,6 +38,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/ModRef.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
@@ -58,8 +59,10 @@ struct ManifestEntry {
   std::string lhs_ir_sha256;
   std::string rhs_ll_path;
   std::string bundle_dir;
+  std::string bundle_digest;
   std::string rhs_fn_name;
   std::string rhs_ir_sha256;
+  std::string rhs_bytes;
   std::string target_triple;
   std::string data_layout;
   unsigned calling_conv = 0;
@@ -267,6 +270,9 @@ static bool hasExternalDependency(const Function &F) {
   if (hasContextIntrinsic(F))
     return true;
   for (const Instruction &I : instructions(F)) {
+    if (const auto *Call = dyn_cast<CallBase>(&I))
+      if (!Call->getCalledFunction() || !Call->getCalledFunction()->isIntrinsic())
+        return true;
     for (const Use &U : I.operands()) {
       if (valueHasForbiddenGlobalRef(U.get(), F))
         return true;
@@ -285,7 +291,9 @@ static std::set<std::string> extractEnabledTargetFeatures(const Function &F) {
   for (StringRef p : parts) {
     p = p.trim();
     if (p.starts_with("+"))
-      feats.insert(p.str());
+      feats.insert(p.drop_front().str());
+    else if (p.starts_with("-"))
+      feats.erase(p.drop_front().str());
   }
   return feats;
 }
@@ -300,13 +308,23 @@ static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
   return true;
 }
 
-static bool matchesBundle(const ManifestEntry &E) {
-  if (E.bundle_dir.empty())
-    return true;
-  auto file = MemoryBuffer::getFile(E.bundle_dir + "/manifest.json", false, false, true);
-  if (!file)
+static bool matchesBundle(ManifestEntry &E) {
+  // Parse only the same owned bytes that passed both hash checks.
+  auto rhs = MemoryBuffer::getFileAsStream(E.rhs_ll_path);
+  if (!rhs)
+    return false;
+  E.rhs_bytes = (*rhs)->getBuffer().str();
+  if (sha256Hex(E.rhs_bytes) != E.rhs_ir_sha256) {
+    errs() << "[pulse-superopt-pass] rhs_ir_sha256 mismatch for " << E.fn_name << "\n";
+    return false;
+  }
+  auto file = MemoryBuffer::getFileAsStream(E.bundle_dir + "/manifest.json");
+  auto lhs = MemoryBuffer::getFileAsStream(E.bundle_dir + "/a.ll");
+  if (!file || !lhs)
     return false;
   std::string bytes = (*file)->getBuffer().str();
+  if (sha256Hex(bytes + (*lhs)->getBuffer().str() + E.rhs_bytes) != E.bundle_digest)
+    return false;
   auto parsed = json::parse(bytes);
   if (!parsed) {
     consumeError(parsed.takeError());
@@ -321,7 +339,7 @@ static bool matchesBundle(const ManifestEntry &E) {
     if (auto *files = obj->getObject("files"))
       hash = files->getString("b.ll");
   return hash == StringRef(E.rhs_ir_sha256) &&
-         (E.footprint != "window" || obj->getInteger("bytes").value_or(0) >= E.window_bytes);
+         obj->getInteger("bytes") == E.window_bytes;
 }
 
 static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
@@ -366,7 +384,7 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
     auto cc = obj->getInteger("calling_conv");
     auto fp = obj->getString("footprint");
     if (!fn || !lhs_sha || !rhs_path || !rhs_fn || !rhs_sha || !triple || !dl ||
-        !cc || !fp) {
+        !cc || *cc < 0 || *cc > UINT32_MAX || !fp) {
       errs() << "[pulse-superopt-pass] skipping incomplete manifest entry (missing required fields or footprint)\n";
       hadInvalidEntry = true;
       continue;
@@ -394,6 +412,8 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
     e.fn_name = fn->str();
     e.lhs_ir_sha256 = lhs_sha->lower();
     e.rhs_ll_path = rhs_path->str();
+    if (auto digest = obj->getString("bundle_digest"))
+      e.bundle_digest = digest->lower();
     if (auto dir = obj->getString("bundle_dir"))
       e.bundle_dir = dir->str();
     e.rhs_fn_name = rhs_fn->str();
@@ -404,7 +424,9 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
     e.footprint = fp->str();
     e.window_bytes = wb;
     if ((obj->get("use_site") && obj->getString("use_site") != StringRef("none")) ||
-        (obj->get("bundle_dir") && !obj->getString("bundle_dir")) || !matchesBundle(e)) {
+        e.bundle_dir.empty() || e.bundle_digest.size() != 64 ||
+        e.bundle_digest.find_first_not_of("0123456789abcdef") != std::string::npos ||
+        !matchesBundle(e)) {
       errs() << "[pulse-superopt-pass] invalid bundle binding for " << e.fn_name << "\n";
       hadInvalidEntry = true;
       continue;
@@ -460,26 +482,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     return false;
   }
 
-  // 2. Read RHS into an owned, non-mmap byte buffer (IsVolatile=true + std::string copy)
-  // before hashing and parsing to eliminate mmap TOCTOU races completely.
-  auto rhsBufOrErr = MemoryBuffer::getFile(
-      E.rhs_ll_path, /*IsText=*/false, /*RequiresNullTerminator=*/false,
-      /*IsVolatile=*/true);
-  if (!rhsBufOrErr) {
-    errs() << "[pulse-superopt-pass] reject " << E.fn_name
-           << ": cannot read rhs_ll_path\n";
-    return false;
-  }
-  std::string ownedRhsBytes(rhsBufOrErr.get()->getBufferStart(),
-                            rhsBufOrErr.get()->getBufferSize());
-  std::string actualRhsSha = sha256Hex(ownedRhsBytes);
-  if (actualRhsSha != E.rhs_ir_sha256) {
-    errs() << "[pulse-superopt-pass] reject " << E.fn_name
-           << ": rhs_ir_sha256 mismatch (got " << actualRhsSha << ")\n";
-    return false;
-  }
-
-  // 3. Parse the owned hashed bytes into a temporary Module in the SAME LLVMContext.
+  // 2. Parse the owned hashed bytes into a temporary Module in the SAME LLVMContext.
   // Clang -O3 enables discardValueNames on its LLVMContext, which rejects textual `.ll`
   // unless temporarily disabled during parseIR.
   SMDiagnostic Err;
@@ -487,7 +490,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
   const bool prevDiscard = Ctx.shouldDiscardValueNames();
   Ctx.setDiscardValueNames(false);
   std::unique_ptr<Module> RhsMod =
-      parseIR(MemoryBufferRef(ownedRhsBytes, "pulse_opt_rhs.ll"), Err, Ctx);
+      parseIR(MemoryBufferRef(E.rhs_bytes, "pulse_opt_rhs.ll"), Err, Ctx);
   Ctx.setDiscardValueNames(prevDiscard);
   if (!RhsMod) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
@@ -496,10 +499,9 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     return false;
   }
   if (RhsMod->getDataLayoutStr() != E.data_layout ||
-      RhsMod->getTargetTriple().getArch() != M.getTargetTriple().getArch() ||
-      RhsMod->getTargetTriple().getOS() != M.getTargetTriple().getOS()) {
+      RhsMod->getTargetTriple().str() != M.getTargetTriple().str()) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
-           << ": RHS module arch/OS/data_layout mismatch\n";
+           << ": RHS module target triple/data_layout mismatch\n";
     return false;
   }
   Function *RhsF = RhsMod->getFunction(E.rhs_fn_name);
@@ -539,8 +541,12 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
 
   // Without pointer provenance, conservatively treat every access as potentially
   // through each restricted argument, including accesses via calls or casts.
-  bool forbidRead = TargetF.doesNotAccessMemory() || TargetF.onlyWritesMemory();
-  bool forbidWrite = TargetF.doesNotAccessMemory() || TargetF.onlyReadsMemory();
+  const auto effects = TargetF.getMemoryEffects();
+  bool forbidRead = false, forbidWrite = false;
+  for (auto loc : MemoryEffects::locations()) {
+    forbidRead |= !isRefSet(effects.getModRef(loc));
+    forbidWrite |= !isModSet(effects.getModRef(loc));
+  }
   for (const Argument &A : TargetF.args()) {
     forbidRead |= A.hasAttribute(Attribute::ReadNone) || A.hasAttribute(Attribute::WriteOnly);
     forbidWrite |= A.hasAttribute(Attribute::ReadNone) || A.hasAttribute(Attribute::ReadOnly);
@@ -551,7 +557,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       return false;
     }
 
-  // 4. Stage clone into an ISOLATED temporary Module BEFORE touching M at all,
+  // 3. Stage clone into an ISOLATED temporary Module BEFORE touching M at all,
   // so M (including its intrinsic declarations) remains 100% untouched on failure.
   auto StageMod = std::make_unique<Module>("pulse_opt_stage", Ctx);
   StageMod->setTargetTriple(M.getTargetTriple());
@@ -586,7 +592,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     return false;
   }
 
-  // 5. Commit verified staged body into TargetF while PRESERVING LHS function
+  // 4. Commit verified staged body into TargetF while PRESERVING LHS function
   // attributes (hardening attrs like branch-target-enforcement, sign-return-address,
   // stack-protector, target-features), visibility, section, linkage, and dso_local.
   const AttributeList savedAttrs = TargetF.getAttributes();
@@ -618,12 +624,11 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
   TargetF.setLinkage(savedLinkage);
   TargetF.setVisibility(savedVis);
   TargetF.setDSOLocal(savedDsoLocal);
-  if (!savedSection.empty())
-    TargetF.setSection(savedSection);
+  TargetF.setSection(savedSection);
 
   errs() << "[pulse-superopt-pass] APPLIED verified replacement for "
          << E.fn_name << " (lhs=" << actualLhsSha.substr(0, 12)
-         << " rhs=" << actualRhsSha.substr(0, 12) << ")\n";
+         << " rhs=" << E.rhs_ir_sha256.substr(0, 12) << ")\n";
   return true;
 }
 

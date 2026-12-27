@@ -182,7 +182,7 @@ def prove_mutant_pair(
         tmp = Path(tmp_str)
         a_ll = tmp / "orig.ll"
         b_ll = tmp / "mutant.ll"
-        from .span_opt import _check_time_macros, _protect_dependencies
+        from .span_opt import _check_time_macros, _parse_dependencies, _protect_dependencies
 
         frozen = {}
         digests = {}
@@ -210,18 +210,26 @@ def prove_mutant_pair(
         checks.callback(verify_inputs, digests)
         base = tc.clang_base_flags() + inc_flags + ["-ivfsoverlay", str(overlay)]
         sources = [src for src in (orig_p, mut_p) if src.suffix != ".ll"]
+        dependencies = {}
         for src in sources:
-            freeze(_protect_dependencies(out_dir, base, [str(src)]))
-        for src in sources:
-            if set(_protect_dependencies(out_dir, base, [str(src)])) - frozen.keys():
-                raise ValueError("dependency set changed during snapshot")
+            paths = set(_protect_dependencies(out_dir, base, [str(src)]))
+            dependencies[src] = paths
+            freeze(paths)
 
+        def check_dependencies():
+            for src, expected in dependencies.items():
+                if set(_protect_dependencies(out_dir, base, [str(src)])) != expected:
+                    raise ValueError(f"dependency set changed for {src}")
+            verify_inputs(digests)
+
+        check_dependencies()
         signatures = []
         for src_p, ll_p, name in ((orig_p, a_ll, orig_fn), (mut_p, b_ll, mutant_fn)):
             if src_p.suffix == ".ll":
                 ll_p.write_bytes(frozen[src_p].read_bytes())
             else:
-                r_cc = _run_bounded(base + ["-S", "-emit-llvm", str(src_p), "-o", str(ll_p)], timeout=20)
+                depfile = ll_p.with_suffix(".d")
+                r_cc = _run_bounded(base + ["-MD", "-MF", str(depfile), "-MT", "deps", "-S", "-emit-llvm", str(src_p), "-o", str(ll_p)], timeout=20)
                 if r_cc.timed_out or r_cc.returncode != 0:
                     return {
                         "schema": MUTANT_SCHEMA,
@@ -231,6 +239,8 @@ def prove_mutant_pair(
                         "bundle_dir": None,
                     }
 
+                if set(_parse_dependencies(depfile.read_text())) != dependencies[src_p]:
+                    raise ValueError(f"dependency set changed during IR compilation for {src_p}")
                 ast = _run_bounded(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", str(src_p)], timeout=20)
                 if ast.timed_out or ast.returncode:
                     raise ValueError(f"cannot check C symbol {name}: {ast.stderr[:200]}")
@@ -276,6 +286,12 @@ def prove_mutant_pair(
             cmd.extend(["--footprint", footprint])
         cmd.extend(["--emit-bundle", str(stage)])
 
+        expected = {
+            "fn_a": orig_fn, "fn_b": mutant_fn, "bytes": width_bytes,
+            "footprint": footprint if width_bytes else "none",
+            "a_ll_sha256": hashlib.sha256(a_ll.read_bytes()).hexdigest(),
+            "b_ll_sha256": hashlib.sha256(b_ll.read_bytes()).hexdigest(),
+        }
         p_res = _run_bounded(cmd, timeout=timeout)
         out_txt = (p_res.stdout + "\n" + p_res.stderr).strip()
 
@@ -304,10 +320,20 @@ def prove_mutant_pair(
                     "counterexample": None,
                     "bundle_dir": None,
                 }
-            manifest = json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
+            try:
+                manifest = json.loads((stage / "manifest.json").read_bytes())
+                if (not isinstance(manifest, dict) or type(manifest.get("bytes")) is not int
+                        or not isinstance(manifest.get("bundle_digest"), str)
+                        or any(manifest.get(k) != v for k, v in expected.items())
+                        or any(hashlib.sha256((stage / f"{side}.ll").read_bytes()).hexdigest()
+                               != expected[f"{side}_ll_sha256"] for side in ("a", "b"))):
+                    raise ValueError("bundle does not match requested proof")
+                check_dependencies()
+            except (ValueError, OSError) as exc:
+                return {"schema": MUTANT_SCHEMA, "classification": "unknown", "reason": str(exc),
+                        "counterexample": None, "bundle_dir": None}
             published = None
             if out_dir is not None:
-                verify_inputs(digests)
                 publish_bundle_dir(stage, out_dir, force=force)
                 published = str(out_dir)
             return {

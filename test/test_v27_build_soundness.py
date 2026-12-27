@@ -2071,6 +2071,30 @@ def test_r4_tv(tc, tmp: Path) -> None:
         assert sentinel.read_text() == "protected" and rep["verified"], rep
     assert not validate_tu_patch(src, src, ["f"], cmd + ["@flags"], tc)["verified"]
     assert not validate_tu_patch(src, src, ["f"], cmd + ["-Xclang", "-dependency-file"], tc)["verified"]
+    from pulse_opt.tv_validate import _extract_module_globals, _extract_ir_declares
+    from pulse_opt.llvm_manifest import _extract_fn_ir_sha256
+    from unittest import TestCase
+    globals_ir = '@0 = global i8 0\n@"0" = global i8 1\n'
+    assert len(_extract_module_globals(globals_ir)) == len(_observable_globals(globals_ir)) == 2
+    with TestCase().assertRaises(ValueError):
+        _extract_module_globals(globals_ir * 2)
+    assert _extract_ir_declares('declare void @"f#0"() #0\nattributes #0 = { nounwind }') == [
+        'declare void @"f#0"() { nounwind }']
+    ll = tmp / "isolated.ll"
+    for suffix in (".d", ".yaml", ".ast.yaml"):
+        ll.with_suffix(suffix).write_text("protected")
+    assert _emit_tu_ir(src, tmp, cmd[1:], tc, ll, force_keep_fns=["f"])[0]
+    assert all(ll.with_suffix(x).read_text() == "protected" for x in (".d", ".yaml", ".ast.yaml"))
+    for flags in (["-working-directory", str(tmp)], [f"-working-directory={tmp}"]):
+        assert not validate_tu_patch(src, src, ["f"], cmd + flags, tc)["verified"]
+    mismatch = validate_tu_patch(src, src, ["f"], cmd + [str(src)], tc, source_name=src.name)
+    assert not mismatch["verified"] and mismatch["error"] == "source_name_mismatch"
+
+    def type_hash(field, triple="x86_64-linux-gnu"):
+        ll.write_text(f'target triple = "{triple}"\n%"T" = type {{ {field} }}\ndefine %T @f() {{\n  ret %T zeroinitializer\n}}\n')
+        return _extract_fn_ir_sha256(ll, "f")
+    assert type_hash("i8") != type_hash("i32")
+    assert type_hash("i8") != type_hash("i8", "x86_64-linux-musl")
     for root in ("llvm.used", "llvm.compiler.used", "alias"):
         kind = "internal alias" if root == "alias" else "appending global"
         assert "leaf" in _observable_globals(f"@{root} = {kind} ptr @mid\n@mid = internal global ptr @leaf\n")

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -100,8 +101,10 @@ def _verify_hmac_sig(cert_bytes: bytes, cert_path: Path, key_file: Path) -> None
     if not key:
         raise PalContractError("empty HMAC key file")
     expected_sig = hmac.new(key, cert_bytes, hashlib.sha256).hexdigest()
-    actual_sig = sig_path.read_text(encoding="utf-8").strip().lower()
-    if not hmac.compare_digest(expected_sig, actual_sig):
+    actual_sig = sig_path.read_bytes().strip().lower()
+    if not re.fullmatch(rb"[0-9a-f]{64}", actual_sig):
+        raise PalContractError("invalid HMAC-SHA256 signature format")
+    if not hmac.compare_digest(expected_sig.encode("ascii"), actual_sig):
         raise PalContractError("PGS certificate HMAC-SHA256 signature mismatch")
 
 
@@ -151,7 +154,7 @@ def load_pal_contract(
     source_path: Path,
     fn_name: str,
     required_window_bytes: int = 16,
-    key_file: Path | None = None,
+    key_file: Path | str | None = None,
     expected_abi_flags: list[str] | None = None,
     expected_pp_sha256: str | None = None,
 ) -> PalContract:
@@ -166,7 +169,9 @@ def load_pal_contract(
     cert_bytes = cert_resolved.read_bytes()
     hmac_ok = False
     if key_file is not None:
-        _verify_hmac_sig(cert_bytes, cert_resolved, key_file.resolve())
+        if not str(key_file).strip():
+            raise PalContractError("empty HMAC key file path")
+        _verify_hmac_sig(cert_bytes, cert_resolved, Path(key_file).resolve())
         hmac_ok = True
 
     try:
@@ -247,10 +252,13 @@ def load_pal_contract(
         elem_sz = reg.get("elem_size")
         len_c = reg.get("len_const")
         align = reg.get("align")
-        if not _is_strict_int(ptr_param) or not isinstance(is_write, bool):
+        if (not _is_strict_int(ptr_param) or ptr_param < 0
+                or (param_count is not None and ptr_param >= param_count) or not isinstance(is_write, bool)):
             raise PalContractError("invalid ptr_param/is_write in region entry")
         if not _is_strict_int(elem_sz) or elem_sz <= 0 or not _is_strict_int(align) or not _is_power_of_two(align):
             raise PalContractError("invalid elem_size/align in region entry")
+        if len_kind not in ("const", "param"):
+            raise PalContractError("invalid len_kind in region entry")
         if len_kind == "const":
             if not _is_strict_int(len_c) or len_c <= 0:
                 raise PalContractError("invalid len_const in region entry")

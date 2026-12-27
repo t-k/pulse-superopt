@@ -298,7 +298,7 @@ def _preprocessed_source_text(
     """Run `clang -E -P` on `src_path` and return preprocessed text, or None on failure."""
     cmd = [str(tc.clang)]
     cmd.extend(_sdk_flags(pp_flags, tc.sdk_path))
-    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", source_name or str(src_path)])
+    cmd.extend([f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
         return res.stdout
@@ -1400,8 +1400,9 @@ class ProofCache:
             data = json.load(fh)
         if not isinstance(data, dict) or data.get("schema") != CACHE_SCHEMA or not isinstance(data.get("entries"), dict):
             raise ValueError("corrupted proof cache index")
-        if "tv_records" not in data or not isinstance(data["tv_records"], dict):
-            data["tv_records"] = {}
+        for records in (data["entries"], data.setdefault("tv_records", {})):
+            if not isinstance(records, dict) or any(not isinstance(v, dict) for v in records.values()):
+                raise ValueError("corrupted proof cache entry")
         return data
 
     def _write_index_unlocked(self, data: dict) -> None:
@@ -1803,7 +1804,7 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             pp_flags.append(tok)
             i += 1
             continue
-        if tok in _SEMANTIC_FLAGS or (tok.startswith("-std=") and not _is_cpp_std_flag(tok)):
+        if tok.startswith(("-O", "-g")) or tok in _SEMANTIC_FLAGS or (tok.startswith("-std=") and not _is_cpp_std_flag(tok)):
             pp_flags.append(tok)
             i += 1
             continue
@@ -1883,7 +1884,7 @@ def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags
     """Hash the preprocessed translation unit + semantic flags (binds headers, `-D`/`-U`, `-funsigned-char`, `-std=...`)."""
     cmd = [str(tc.clang)]
     cmd.extend(_sdk_flags(pp_flags, tc.sdk_path))
-    cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", source_name or str(src_path)])
+    cmd.extend([f"-I{d}" for d in include_dirs] + pp_flags + ["-E", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
         h = hashlib.sha256(res.stdout.encode("utf-8"))
@@ -2103,6 +2104,11 @@ def run_build_driver(
     passthrough_io: bool = True,
 ) -> tuple[int, dict]:
     """Run drop-in verified superoptimization build wrapping `compiler_cmd`."""
+    if evidence not in ("lhs-implied", "pal-derived", "assume-window", "user-asserted"):
+        raise ValueError(f"unknown evidence: {evidence!r}")
+    # Preserve the existing cache keys, reports and explicit-target guard.
+    if evidence == "assume-window":
+        evidence = "user-asserted"
     if not compiler_cmd:
         raise ValueError("compiler command cannot be empty")
     if width_bytes not in (16, 32, 64):
@@ -2375,7 +2381,7 @@ def run_build_driver(
                             except Exception:
                                 proof_ok = False
                         if proof_ok:
-                            if require_perf and not (cached.get("perf_verified") and cached.get("perf_policy") == perf_policy):
+                            if require_perf and not (cached.get("perf_verified") is True and cached.get("perf_policy") == perf_policy):
                                 cached_hit_set = (
                                     set(int(b) for b in cached["hit_set"])
                                     if "hit_set" in cached and cached["hit_set"] is not None
@@ -3308,10 +3314,10 @@ def run_build_driver(
                 "pal_contract_rejected",
                 "perf_rejected",
             ):
-                print(f"  [pulse-opt] {d.fn_name}: {d.status} ({d.reason})")
+                print(f"  [pulse-opt] {d.fn_name}: {d.status} ({d.reason})", file=sys.stderr)
     if emit_pgs_derived_cert_path is not None and evidence == "pal-derived" and c_rc == 0 and require_proof:
         check_outputs()
-        derived_cert = emit_pgs_derived_cert(emit_pgs_derived_cert_path, verified_pal_contracts, report["decisions"])
+        derived_cert = emit_pgs_derived_cert(emit_pgs_derived_cert_path, verified_pal_contracts, report["decisions"] if validate_tu else [])
         report["pgs_derived_cert"] = str(emit_pgs_derived_cert_path)
         report["pgs_derived_functions"] = len(derived_cert["derived_functions"])
     if report_path is not None:

@@ -8,7 +8,9 @@ Given single-parameter uint32_t preconditions P(x), checks:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -149,7 +151,8 @@ def prove_guarded_u32_pair(
     fuel: int = 32,
     force: bool = False,
 ) -> tuple[bool, str]:
-    from .reprove import decode_make_dependencies, validate_safe_out_dir
+    from .reprove import decode_make_dependencies, validate_safe_out_dir, verify_inputs
+    from .span_opt import _protect_dependencies
     from .cegis_plug import publish_bundle_dir
 
     validate_safe_out_dir(bundle_dir, [source_path])
@@ -157,6 +160,8 @@ def prove_guarded_u32_pair(
         raise ValueError(f"bundle output path already exists: {bundle_dir}")
     validate_c_identifier(lhs_fn, "lhs_fn")
     validate_c_identifier(rhs_fn, "rhs_fn")
+    if {lhs_fn, rhs_fn} & {"guarded_lhs", "guarded_rhs"}:
+        raise ValueError("target collides with generated wrapper name")
     cond = normalize_and_check_u32_preconds(preconds)[1] if preconds else None
     targets = (("guarded_lhs", lhs_fn), ("guarded_rhs", rhs_fn))
     wrap_c = "#include <stdint.h>\n"
@@ -174,9 +179,44 @@ def prove_guarded_u32_pair(
     with tempfile.TemporaryDirectory(prefix="popt-precond-") as tmp_str:
         tmp = Path(tmp_str)
         staged = tmp / "proof"
+        src_c = tmp / "guarded.c"
+        ll_p = tmp / "guarded.ll"
+        src_c.write_text(wrap_c, encoding="utf-8")
+        base = tc.clang_base_flags() + [
+            f"-I{source_path.resolve().parent}", "-include", str(source_path.resolve()),
+        ]
+        overlay = tmp / "inputs.json"
+        frozen = {}
+        digests = {}
+
+        def freeze(paths):
+            for path in paths:
+                path = path.absolute()
+                if path in frozen:
+                    continue
+                st = path.stat()
+                data = path.read_bytes()
+                copy = tmp / f"input-{len(frozen)}"
+                copy.write_bytes(data)
+                os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
+                frozen[path] = copy
+                digests[path] = hashlib.sha256(data).digest()
+            overlay.write_text(json.dumps({
+                "version": 0, "use-external-names": False,
+                "roots": [{"type": "file", "name": str(path), "external-contents": str(copy)}
+                          for path, copy in frozen.items()],
+            }))
+
+        freeze([source_path.resolve(), src_c])
+        vfs = ["-ivfsoverlay", str(overlay)]
+        base.extend(vfs)
+        freeze(_protect_dependencies(bundle_dir, base, [str(src_c)]))
+        if {p.absolute() for p in _protect_dependencies(bundle_dir, base, [str(src_c)])} != frozen.keys():
+            raise ValueError("dependency set changed during snapshot")
+        verify_inputs(digests)
         if source_path.suffix.lower() == ".c":
             path = str(source_path.resolve())
-            flags = tc.clang_base_flags() + [f"-I{source_path.resolve().parent}", "-x", "c"]
+            flags = tc.clang_base_flags() + vfs + [f"-I{source_path.resolve().parent}", "-x", "c"]
             sensitive = re.compile(rb"\b(?:__INCLUDE_LEVEL__|__BASE_FILE__|__builtin_(?:LINE|COLUMN|FILE|FILE_NAME))\b")
 
             def preprocess(args):
@@ -188,7 +228,9 @@ def prove_guarded_u32_pair(
 
                 deps = run(["-MM", "-MT", "popt", "-MF", "-"]).decode()
                 for dep in decode_make_dependencies(deps):
-                    if sensitive.search(re.sub(rb"\\\r?\n", b"", dep.read_bytes())):
+                    if dep.absolute() not in frozen:
+                        raise ValueError(f"dependency changed in include context: {dep}")
+                    if sensitive.search(re.sub(rb"\\\r?\n", b"", frozen[dep.absolute()].read_bytes())):
                         raise ValueError(f"source depends on include context: {dep}")
 
                 # Drop only Clang's outer driver frame. Keep nested line markers and columns.
@@ -201,22 +243,26 @@ def prove_guarded_u32_pair(
 
             if preprocess([path]) != preprocess(["-include", path, "-"]):
                 raise ValueError("source depends on include context")
-        src_c = tmp / "guarded.c"
-        ll_p = tmp / "guarded.ll"
-        src_c.write_text(wrap_c, encoding="utf-8")
-        base = tc.clang_base_flags() + [
-            f"-I{source_path.resolve().parent}", "-include", str(source_path.resolve()),
-        ]
-        ast = subprocess.run(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", str(src_c)],
+        depfile = tmp / "guarded.d"
+        track = ["-MD", "-MF", str(depfile), "-MT", "popt"]
+
+        def check_inputs():
+            if {p.absolute() for p in decode_make_dependencies(depfile.read_text())} != frozen.keys():
+                raise ValueError("dependency set changed during compilation")
+            verify_inputs(digests)
+
+        ast = subprocess.run(base + track + ["-fsyntax-only", "-Xclang", "-ast-dump=json", str(src_c)],
                              capture_output=True, text=True, timeout=30)
         if ast.returncode:
             raise ValueError(f"invalid guarded wrapper: {ast.stderr}")
+        check_inputs()
         nodes = json.loads(ast.stdout)["inner"]
         for wrapper, fn in targets:
             _check_guarded_wrapper(nodes, wrapper, fn)
             check_direct_target(base, str(src_c), wrapper, fn)
-        cmd = base + ["-S", "-emit-llvm", str(src_c), "-o", str(ll_p)]
+        cmd = base + track + ["-S", "-emit-llvm", str(src_c), "-o", str(ll_p)]
         subprocess.run(cmd, check=True, timeout=30)
+        check_inputs()
 
         p_res = subprocess.run(
             [
@@ -260,7 +306,8 @@ def prove_guarded_u32_pair(
                 check=False,
             )
             if r_res.returncode == 0 and "verdict: Equal (replayed)" in r_res.stdout:
-                validate_safe_out_dir(bundle_dir, [source_path])
+                verify_inputs(digests)
+                validate_safe_out_dir(bundle_dir, list(digests))
                 publish_bundle_dir(staged, bundle_dir, force=force)
                 return True, "Equal (checked+replayed)"
             return False, "replay failed"

@@ -128,7 +128,12 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         pending.update(references(reachable[symbol]))
     fn_lines.extend(sorted(reachable.values()))
     fn_lines = canonical_metadata(fn_lines, lines)
-    type_ref = re.compile(r'%(?:"[^"]*"|[-a-zA-Z$._0-9]+)')
+    type_ref = re.compile(rf'%(?:{quoted}|[-a-zA-Z$._0-9]+)')
+
+    def type_key(token):
+        # Reuse the global identifier decoder, preserving unnamed numeric slots.
+        return global_key("@" + token[1:])
+
     definitions = {}
     stream = iter(lines)
     for line in stream:
@@ -146,17 +151,32 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
                 if depth < 0 or (raw := next(stream, None)) is None:
                     raise ValueError(f"unbalanced type definition: {match[0]}")
                 line = _strip_llvm_comment(raw).strip()
-            definitions[match[0]] = " ".join(parts)
-        elif re.match(r"target\s+datalayout\s*=", line):
+            key = type_key(match[0])
+            if key in definitions:
+                raise ValueError(f"duplicate type definition: {match[0]}")
+            definitions[key] = " ".join(parts)
+        elif re.match(r"target\s+(?:datalayout|triple)\s*=", line):
             fn_lines.append(line)
-    pending = set(type_ref.findall("\n".join(fn_lines)))
+    pending = {type_key(t) for t in type_ref.findall("\n".join(fn_lines))}
     selected = {}
     while pending:
         name = pending.pop()
         if name in definitions and name not in selected:
             selected[name] = definitions[name]
-            pending.update(type_ref.findall(selected[name]))
-    fn_lines.extend(sorted(selected.values()))
+            pending.update(type_key(t) for t in type_ref.findall(selected[name]))
+    def normalize_type(match):
+        if not match[1]:
+            return match[0]
+        key = type_key(match[1])
+        if key in selected and re.fullmatch(r"@[-a-zA-Z$._][-a-zA-Z$._0-9]*", key):
+            return "%" + key[1:]
+        return match[0]
+
+    def canonical_types(line):
+        return re.sub(rf'{quoted}|(%{quoted})', normalize_type, line)
+
+    fn_lines = [canonical_types(line) for line in fn_lines]
+    fn_lines.extend(sorted(canonical_types(line) for line in selected.values()))
     return hashlib.sha256("\n".join(fn_lines).encode("utf-8")).hexdigest()
 
 

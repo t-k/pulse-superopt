@@ -10,6 +10,8 @@ any unmodeled instruction, uninitialized register/flag read, or ABI violation).
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -81,7 +83,7 @@ def _is_allowed_ro_section(sec_name: str, is_elf: bool) -> bool:
     return sec_name in _ALLOWED_AARCH64_RO_SECTIONS_MACHO
 
 
-def _require_readonly_elf_section(objdump: Path, obj_path: Path, section: str) -> None:
+def _require_readonly_elf_section(objdump: Path, obj_path: Path, section: str) -> int:
     # Objdump labels both writable and immutable ELF data as DATA.
     try:
         result = subprocess.run([str(objdump.with_name("llvm-readelf")), "-SW", str(obj_path)],
@@ -93,6 +95,72 @@ def _require_readonly_elf_section(objdump: Path, obj_path: Path, section: str) -
     if (result.returncode or result.stderr or len(fields) != 9 or fields[0] != "PROGBITS"
             or "A" not in fields[5] or not set(fields[5]) <= set("AMSGR")):
         raise UnsupportedAsmInsn(f"cannot verify read-only section {section!r}")
+    if "M" in fields[5]:
+        if "S" in fields[5] or not re.fullmatch("[0-9a-fA-F]+", fields[4]) or int(fields[4], 16) < 16:
+            raise UnsupportedAsmInsn("unsafe mergeable constant section")
+        return int(fields[4], 16)
+    return 0
+
+
+def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, is_elf: bool,
+                       relocs: dict[int, tuple[str, str]], base: int) -> dict[int, tuple[str, int, int]]:
+    """Resolve the relocation's actual symbol index, including unnamed ELF section symbols."""
+    try:
+        result = subprocess.run([str(objdump.with_name("llvm-readobj")), "--relocs", "--expand-relocs",
+                                 "--symbols", str(obj_path)], capture_output=True, text=True, check=False)
+    except (OSError, UnicodeError) as exc:
+        raise UnsupportedAsmInsn("cannot inspect indexed relocations") from exc
+    if result.returncode or result.stderr:
+        raise UnsupportedAsmInsn("cannot inspect indexed relocations")
+    symbols = re.findall(r"^  Symbol \{\n(.*?)^  \}", result.stdout, re.M | re.S)
+    names = re.findall(r"^    Name: (.*) \(\d+\)$", result.stdout, re.M)
+    if len(names) != len(symbols):
+        raise UnsupportedAsmInsn("malformed symbol table")
+    section = (r"\(\d+\) \.rela" if is_elf else "") + re.escape(code)
+    blocks = re.findall(rf"^  Section {section} \{{\n(.*?)^  \}}", result.stdout, re.M | re.S)
+    if len(blocks) != 1:
+        raise UnsupportedAsmInsn("missing or ambiguous relocation section")
+    resolved = {}
+    for record in re.findall(r"^    Relocation \{\n(.*?)^    \}", blocks[0], re.M | re.S):
+        offset = re.search(r"^      Offset: (0x[\da-fA-F]+)$", record, re.M)
+        if not offset:
+            raise UnsupportedAsmInsn("missing relocation offset")
+        addr = base + int(offset[1], 16)
+        if addr not in relocs:
+            continue
+        kind, target = relocs[addr]
+        ref = re.search(r"^      Symbol: (\S+) \((\d+)\)$", record, re.M)
+        if (not ref or addr in resolved or int(ref[2]) >= len(symbols)
+                or not re.search(rf"^      Type: {re.escape(kind)} \(", record, re.M)):
+            raise UnsupportedAsmInsn("unverified relocation symbol index")
+        name, index = ref[1], int(ref[2])
+        sym = symbols[index]
+        sec = re.search(r"^    Section: (\S+) \((0x[\da-fA-F]+)\)$", sym, re.M)
+        value = re.search(r"^    Value: (0x[\da-fA-F]+)$", sym, re.M)
+        if not sec or not value or names[index] != name or names.count(name) != 1:
+            raise UnsupportedAsmInsn("missing or ambiguous constant symbol")
+        rows = re.findall(rf"^\s*(\d+)\s+{re.escape(sec[1])}\s+", headers, re.M)
+        if len(rows) != 1 or int(rows[0]) + int(not is_elf) != int(sec[2], 16):
+            raise UnsupportedAsmInsn("constant section index mismatch")
+        addend = 0
+        if is_elf:
+            add = re.search(r"^      Addend: (0x[\da-fA-F]+)$", record, re.M)
+            if (not add or "Binding: Local (0x0)" not in sym
+                    or not re.search(r"^    Type: (None|Object|Section) \(", sym, re.M)):
+                raise UnsupportedAsmInsn("expected local ELF constant")
+            addend = int(add[1], 16)
+            section_name = sec[1]
+        else:
+            if "Extern" in sym or "Type: Section (0xE)" not in sym:
+                raise UnsupportedAsmInsn("expected local Mach-O constant")
+            section_name = "__TEXT," + sec[1]
+        if ("+" in name or not _is_allowed_ro_section(section_name, is_elf)
+                or target != name + (f"+0x{addend:x}" if addend else "")):
+            raise UnsupportedAsmInsn("unverified constant relocation target")
+        resolved[addr] = section_name, int(value[1], 16), addend
+    if resolved.keys() != relocs.keys():
+        raise UnsupportedAsmInsn("missing indexed relocation")
+    return resolved
 
 
 def _extract_section_bytes(objdump: Path, obj_path: Path, sec_name: str, is_elf: bool) -> tuple[int, bytes]:
@@ -117,7 +185,7 @@ def _extract_section_bytes(objdump: Path, obj_path: Path, sec_name: str, is_elf:
     in_sec = False
     for line in res.stdout.splitlines():
         if line.startswith("Contents of section "):
-            in_sec = line.strip() in (f"Contents of section {sec_name}:", f"Contents of section {query_sec}:")
+            in_sec = line.strip() == f"Contents of section {sec_name}:"
             continue
         if not in_sec:
             continue
@@ -146,12 +214,15 @@ def _extract_section_bytes(objdump: Path, obj_path: Path, sec_name: str, is_elf:
 def _validate_object_header(obj_path: Path, machine: int) -> bool:
     """Return True for ELF and False for little-endian Mach-O64."""
     with obj_path.open("rb") as stream:
-        header = stream.read(20)
+        header = stream.read(64)
     if header[:4] == b"\x7fELF":
-        if len(header) < 20 or header[4:6] != b"\x02\x01" or int.from_bytes(header[18:20], "little") != machine:
+        if len(header) < 64 or header[16:18] != b"\x01\x00" or header[4:6] != b"\x02\x01" or int.from_bytes(header[18:20], "little") != machine:
             raise UnsupportedAsmInsn(f"expected little-endian ELF64 machine {machine} for {obj_path.name}")
         return True
     if header[:4] == b"\xcf\xfa\xed\xfe":
+        cpu = {183: 0x0100000C, 62: 0x01000007}.get(machine)
+        if len(header) < 32 or int.from_bytes(header[4:8], "little") != cpu or int.from_bytes(header[12:16], "little") != 1:
+            raise UnsupportedAsmInsn("expected matching Mach-O64 MH_OBJECT")
         return False
     raise UnsupportedAsmInsn(f"unsupported object file format magic {header[:4].hex()!r} for {obj_path.name}")
 
@@ -201,11 +272,12 @@ def _extract_strict_aarch64_disasm(
     for line in out_txt.splitlines():
         m_sec = sec_hdr_pat.match(line)
         if m_sec:
+            in_sym = False
             cur_dis_sec = m_sec.group(1)
             continue
         m_hdr = sym_hdr_pat.match(line)
         if m_hdr:
-            if in_sym:
+            if sym_start_addr is not None:
                 raise UnsupportedAsmInsn(f"duplicate symbol header for {target_sym!r}")
             in_sym = True
             target_sec = cur_dis_sec
@@ -214,11 +286,12 @@ def _extract_strict_aarch64_disasm(
         if not in_sym:
             continue
         if any_sym_pat.match(line):
-            break
+            in_sym = False
+            continue
         stripped = line.strip()
         if not stripped:
             if disasm:
-                break
+                in_sym = False
             continue
         m = insn_pat.match(line)
         if not m:
@@ -256,8 +329,15 @@ def _extract_strict_aarch64_disasm(
 
     # 2. Inspect relocations scoped strictly to the target symbol's section and address range
     rel = subprocess.run([str(objdump), "-r", str(obj_path)], capture_output=True, text=True, check=False)
-    if rel.returncode != 0:
+    if rel.returncode != 0 or rel.stderr:
         raise UnsupportedAsmInsn(f"failed to inspect relocations in {obj_path}: {rel.stderr.strip()[:200]}")
+    headers = subprocess.run([str(objdump), "--section-headers", str(obj_path)], capture_output=True, text=True, check=False)
+    bases = re.findall(rf"^\s*\d+\s+{re.escape(target_sec_norm)}\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\b", headers.stdout, re.M)
+    if headers.returncode or headers.stderr or len(bases) != 1:
+        raise UnsupportedAsmInsn("missing or ambiguous code section VMA")
+    code_base = int(bases[0], 16)
+    if sym_start_addr < code_base:
+        raise UnsupportedAsmInsn("symbol precedes code section")
     code_relocs_by_addr: dict[int, tuple[str, str]] = {}
     ro_relocs_by_sec: dict[str, list[str]] = {}
     cur_sec = ""
@@ -280,6 +360,8 @@ def _extract_strict_aarch64_disasm(
         r_type = m_rel.group(2)
         r_target = m_rel.group(3).strip()
         cur_sec_norm = _norm_sec_name(cur_sec)
+        if cur_sec_norm == target_sec_norm:
+            r_addr += code_base
         if cur_sec_norm == target_sec_norm and r_addr < sym_end_addr:
             width = _RELOC_WIDTHS.get(r_type)
             if width is not None and r_addr + width <= sym_start_addr:
@@ -298,48 +380,14 @@ def _extract_strict_aarch64_disasm(
     const_pool_relocs: dict[int, tuple[str, str, bytes]] = {}
     sym_reloc_addrs = [a for a in insn_addrs if a in code_relocs_by_addr]
     if sym_reloc_addrs:
-        # Parse symbol table (`llvm-objdump -t`) to enforce local binding + read-only section
-        st_res = subprocess.run([str(objdump), "-t", str(obj_path)], capture_output=True, text=True, check=False)
-        if st_res.returncode != 0:
-            raise UnsupportedAsmInsn(f"failed to read symbol table for {obj_path.name}")
-        local_ro_syms: dict[str, tuple[str, int]] = {}
-        ambiguous_ro_syms: set[str] = set()
-        for sline in st_res.stdout.splitlines():
-            # Format: `0000000000000040 l     O __TEXT,__literal16 lCPI0_0`
-            # or ELF: `0000000000000000 l    d  .rodata.cst16 0000000000000000 .rodata.cst16`
-            ms = re.match(r"^([0-9a-fA-F]+)\s+([lgwu! ])\s+[A-Za-z0-9 ]*\s+(\S+)\s+(?:[0-9a-fA-F]+\s+)?(\S+)$", sline)
-            if not ms:
-                continue
-            s_addr = int(ms.group(1), 16)
-            s_bind = ms.group(2)
-            s_sec = ms.group(3)
-            s_name = ms.group(4)
-            if s_bind == "l" and _is_allowed_ro_section(s_sec, is_elf):
-                if s_name in local_ro_syms:
-                    ambiguous_ro_syms.add(s_name)
-                    continue
-                local_ro_syms[s_name] = (s_sec, s_addr)
-
+        indexed = _indexed_constants(objdump, obj_path, target_sec_norm, headers.stdout, is_elf, code_relocs_by_addr, code_base)
+        merge_sizes = {}
         sec_cache: dict[str, tuple[int, bytes]] = {}
         addr_to_idx = {a: idx for idx, a in enumerate(insn_addrs)}
         for r_addr in sym_reloc_addrs:
             r_type, r_target = code_relocs_by_addr[r_addr]
-            # Parse optional `+0xNN` addend (ELF section+addend form)
-            m_add = re.match(r"^([^\s+]+)(?:\+(0x[0-9a-fA-F]+|[0-9]+))?$", r_target)
-            if not m_add:
-                raise UnsupportedAsmInsn(f"unsupported relocation target syntax: {r_target!r}")
-            t_sym = m_add.group(1)
-            addend = int(m_add.group(2), 0) if m_add.group(2) else 0
-            if t_sym in ambiguous_ro_syms:
-                raise UnsupportedAsmInsn(f"ambiguous local constant symbol: {t_sym!r}")
-            if t_sym in local_ro_syms:
-                t_sec, t_sym_addr = local_ro_syms[t_sym]
-            elif is_elf and _is_allowed_ro_section(t_sym, is_elf):
-                t_sec, t_sym_addr = t_sym, 0
-            else:
-                raise UnsupportedAsmInsn(
-                    f"relocation target {r_target!r} is not a local symbol in an allowed read-only constant section"
-                )
+            t_sec, t_sym_addr, addend = indexed[r_addr]
+            t_sym = r_target.split("+", 1)[0]
             t_sec_norm = _norm_sec_name(t_sec)
             if t_sec_norm in ro_relocs_by_sec:
                 raise UnsupportedAsmInsn(
@@ -347,10 +395,13 @@ def _extract_strict_aarch64_disasm(
                 )
             if t_sec not in sec_cache:
                 if is_elf:
-                    _require_readonly_elf_section(objdump, obj_path, t_sec)
+                    merge_sizes[t_sec] = _require_readonly_elf_section(objdump, obj_path, t_sec)
                 sec_cache[t_sec] = _extract_section_bytes(objdump, obj_path, t_sec, is_elf)
             sec_start, sec_bytes = sec_cache[t_sec]
-            off = (t_sym_addr + addend) - sec_start
+            off = t_sym_addr + addend - (0 if is_elf else sec_start)
+            stride = merge_sizes.get(t_sec, 0)
+            if stride and off % stride + 16 > stride:
+                raise UnsupportedAsmInsn("constant load crosses mergeable entries")
             if off < 0 or off + 16 > len(sec_bytes):
                 raise UnsupportedAsmInsn(
                     f"constant-pool target {r_target!r} offset {off}..{off + 16} out of bounds for {t_sec!r} ({len(sec_bytes)}B)"
@@ -511,6 +562,7 @@ def lift_aarch64_to_smt2(
     disasm: list[str],
     width_bytes: int,
     const_pool_relocs: dict[int, tuple[str, str, bytes]] | None = None,
+    is_darwin: bool = False,
 ) -> tuple[list[str], str]:
     """Symbolically execute straight-line AArch64 disassembly into QF_BV SMT2 definitions.
 
@@ -564,6 +616,8 @@ def lift_aarch64_to_smt2(
             return (val64, 64)
         return (f"((_ extract 31 0) {val64})", 32)
 
+    reserved = _CALLEE_SAVED_REGS | {"x18"} if is_darwin else _CALLEE_SAVED_REGS
+
     def write_reg(tok: str, expr: str, w: int) -> None:
         info = _reg_info(tok)
         if info is None:
@@ -571,8 +625,8 @@ def lift_aarch64_to_smt2(
         cname, rw = info
         if cname == "zr":
             return
-        if cname in _CALLEE_SAVED_REGS:
-            raise UnsupportedAsmInsn(f"write to callee-saved register {tok!r} is not supported")
+        if cname in reserved:
+            raise UnsupportedAsmInsn(f"write to reserved or callee-saved register {tok!r} is not supported")
         v = bind(expr, w)
         if rw == 32 or w == 32:
             # AArch64 writing to wD zero-extends to xD
@@ -695,7 +749,7 @@ def lift_aarch64_to_smt2(
             continue
         elif op == "adrp" and len(ops) == 2:
             ri = _reg_info(ops[0])
-            if ri is None or ri[1] != 64 or ri[0] == "zr" or ri[0] in _CALLEE_SAVED_REGS:
+            if ri is None or ri[1] != 64 or ri[0] == "zr" or ri[0] in reserved:
                 raise UnsupportedAsmInsn(f"unsupported adrp destination register: {line}")
             rel_entry = reloc_map.get(insn_idx)
             if rel_entry is None or rel_entry[0] != "PAGE":
@@ -1117,6 +1171,7 @@ def verify_asm_against_spec(
     spec_origin: str = "explicit_spec",
     use_site: str = "none",
     const_pool_relocs: dict[int, tuple[str, str, bytes]] | None = None,
+    is_darwin: bool = False,
 ) -> AsmVerifyResult:
     """Verify AArch64 or x86-64 machine code disassembly against a byte-class specification using Z3 QF_BV."""
     arch_norm = "x86_64" if arch.lower() in ("x86_64", "x86-64", "amd64") else arch.lower()
@@ -1142,7 +1197,7 @@ def verify_asm_against_spec(
         # Validate width_bytes, hit_set, and kind BEFORE lifting or probing Z3.
         spec_expr = _spec_smt2_for_byte_class(hit_set, width_bytes, kind)
         if arch_norm == "aarch64":
-            defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes, const_pool_relocs=const_pool_relocs)
+            defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes, const_pool_relocs=const_pool_relocs, is_darwin=is_darwin)
         else:
             from .asm_verify_x86 import lift_x86_64_to_smt2
 
@@ -1272,21 +1327,9 @@ def verify_asm_from_source(
     )
     from .reprove import kernel_dependencies, snapshot_inputs
 
-    def snapshot() -> dict[Path, bytes]:
-        inputs = {source_path, spec_src}
-        for src in inputs.copy():
-            inputs.update(kernel_dependencies(src, include_dirs or [], tc))
-        return snapshot_inputs(list(inputs))
-
-    initial = snapshot()
-    kind, hit_set = extract_byte_truth_table(
-        source_path=spec_src,
-        fn_name=spec_fn,
-        use_site=use_site,
-        toolchain=tc,
-        include_dirs=include_dirs,
-        width_bytes=width_bytes,
-    )
+    def snapshot() -> tuple[dict[Path, set[Path]], dict[Path, bytes]]:
+        deps = {src: set(kernel_dependencies(src, include_dirs or [], tc)) for src in {source_path, spec_src}}
+        return deps, snapshot_inputs(list(set(deps).union(*deps.values())))
 
     def prove(source_path: Path, fn_name: str) -> AsmVerifyResult:
         with tempfile.TemporaryDirectory(prefix="popt-vasm-") as tmp_str:
@@ -1297,6 +1340,7 @@ def verify_asm_from_source(
                 out_dir=Path(tmp_str),
                 toolchain=tc,
                 include_dirs=include_dirs,
+                extra_flags=overlay,
                 wrapper_sym="pulse_opt_target",
             )
             arch_norm = "x86_64" if tc.arch.lower() in ("x86_64", "x86-64", "amd64") else tc.arch.lower()
@@ -1355,6 +1399,7 @@ def verify_asm_from_source(
                 spec_origin=spec_origin,
                 use_site=use_site,
                 const_pool_relocs=const_relocs,
+                is_darwin=any(tag in tc.target_triple().lower() for tag in ("apple", "darwin")),
             )
 
     def _prove_ref_ir_matches_spec() -> bool:
@@ -1415,6 +1460,7 @@ def verify_asm_from_source(
                 out_dir=td / "ref",
                 toolchain=tc,
                 include_dirs=include_dirs,
+                extra_flags=overlay,
                 wrapper_sym="pulse_opt_target",
             )
             spec_art = compile_kernel(
@@ -1452,15 +1498,43 @@ def verify_asm_from_source(
             )
             return r_res.returncode == 0 and "verdict: Equal (replayed)" in r_res.stdout
 
-    if ref_source_path is not None or ref_fn_name is not None:
-        reference = prove(spec_src, spec_fn)
-        if not reference.verified:
-            if not (reference.status == "UNSUPPORTED_ASM" and _prove_ref_ir_matches_spec()):
-                return replace(reference, status="UNPROVED_REF", detail=f"reference {reference.status}: {reference.detail}")
-    result = prove(source_path, fn_name)
-    try:
-        if snapshot() != initial:
-            return replace(result, status="UNPROVED_REF", detail="source or dependencies changed during verification")
-    except (OSError, ValueError) as exc:
-        return replace(result, status="UNPROVED_REF", detail=f"cannot recheck source dependencies: {exc}")
-    return result
+    source_path = source_path.resolve()
+    spec_src = spec_src.resolve()
+    dependencies, initial = snapshot()
+    with tempfile.TemporaryDirectory(prefix="popt-asm-inputs-") as directory:
+        roots = []
+        for index, (path, digest) in enumerate(initial.items()):
+            copy = Path(directory) / str(index)
+            with path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                data = stream.read()
+            if hashlib.sha256(data).digest() != digest:
+                raise ValueError(f"input changed while snapshotting: {path}")
+            copy.write_bytes(data)
+            os.utime(copy, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            roots.append({"type": "file", "name": str(path.absolute()), "external-contents": str(copy)})
+        manifest = Path(directory) / "inputs.json"
+        manifest.write_text(json.dumps({"version": 0, "use-external-names": False, "roots": roots}), encoding="utf-8")
+        overlay = ["-ivfsoverlay", str(manifest)]
+        kind, hit_set = extract_byte_truth_table(
+            source_path=spec_src,
+            fn_name=spec_fn,
+            use_site=use_site,
+            toolchain=tc,
+            include_dirs=include_dirs,
+            extra_flags=overlay,
+            width_bytes=width_bytes,
+        )
+
+        if ref_source_path is not None or ref_fn_name is not None:
+            reference = prove(spec_src, spec_fn)
+            if not reference.verified:
+                if not (reference.status == "UNSUPPORTED_ASM" and _prove_ref_ir_matches_spec()):
+                    return replace(reference, status="UNPROVED_REF", detail=f"reference {reference.status}: {reference.detail}")
+        result = prove(source_path, fn_name)
+        try:
+            if snapshot() != (dependencies, initial):
+                return replace(result, status="UNPROVED_REF", detail="source or dependencies changed during verification")
+        except (OSError, ValueError) as exc:
+            return replace(result, status="UNPROVED_REF", detail=f"cannot recheck source dependencies: {exc}")
+        return result

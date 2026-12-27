@@ -360,6 +360,11 @@ def test_track4_integrations(tc) -> None:
             meta = json.loads(
                 [l for l in rd.stderr.splitlines() if l.startswith("PULSE_OPT_LHS_META ")][0][len("PULSE_OPT_LHS_META "):]
             )
+            binding = json.dumps(dict(fn_b="rhs_f", b_ll_sha256=rhs_sha, footprint="lhs-implied", bytes=16)).encode()
+            (td / "manifest.json").write_bytes(binding)
+            lhs = subprocess.run(tc.clang_host_flags() + ["-O3", "-S", "-emit-llvm", str(app_c), "-o", "-"],
+                                 capture_output=True, check=True).stdout
+            (td / "a.ll").write_bytes(lhs)
             man = td / "man.json"
             man.write_text(
                 json.dumps(
@@ -368,6 +373,8 @@ def test_track4_integrations(tc) -> None:
                         "entries": [
                             {
                                 **meta,
+                                "bundle_dir": str(td),
+                                "bundle_digest": hashlib.sha256(binding + lhs + rhs_ll.read_bytes()).hexdigest(),
                                 "rhs_ll_path": str(rhs_ll),
                                 "rhs_fn_name": "rhs_f",
                                 "rhs_ir_sha256": rhs_sha,

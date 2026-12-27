@@ -291,6 +291,22 @@ def test_build_guards() -> None:
         if insensitive:
             with TestCase().assertRaisesRegex(ValueError, "collision"):
                 bd._check_side_outputs(cmd, alias, None, cache_root=root / "cache", auxiliary=())
+        with TestCase().assertRaisesRegex(ValueError, "evidence"):
+            bd.run_build_driver(cmd, tc, evidence="lhs_implied")
+        include = root / "user-headers"
+        include.mkdir()
+        (root / "choice.h").write_text("#error wrong header")
+        (include / "choice.h").write_text("int selected;")
+        probe = root / "probe_flags.c"
+        probe.write_text("#include <choice.h>\n#ifndef __OPTIMIZE__\n#error missing optimization\n#endif")
+        parsed = bd._parse_compiler_argv_ex(["clang", "-O0", "-O2", "-I", str(include), str(probe)])
+        assert parsed.pp_flags == ["-O0", "-O2"]
+        assert bd._preprocessed_source_hash(probe, parsed.include_dirs, parsed.pp_flags, tc)
+        broken = bd.ProofCache(root / "broken-cache")
+        broken._ensure_dirs()
+        broken.index_path.write_text(json.dumps({"schema": bd.CACHE_SCHEMA, "entries": {"bad": 5}}))
+        with TestCase().assertRaises(ValueError):
+            broken.lookup("bad")
         pal_src = root / "pal.c"
         pal_src.write_text("int f(const unsigned char *p) { return p[SIZE-1]; }")
         cert = root / "pal.json"
@@ -430,7 +446,7 @@ def main() -> int:
                                 "subprocess.run", side_effect=race
                             ) as calls:
                                 rc, report = build_driver.run_build_driver(
-                                    cc_row, row_tc, cached_only=True, evidence="user-asserted",
+                                    cc_row, row_tc, cached_only=True, evidence="assume-window",
                                     target_specs=tgt_args[1::2], objective=obj, cache_dir=row_cache, passthrough_io=False,
                                 )
                             if fp == final_fp:
@@ -449,7 +465,7 @@ def main() -> int:
                                 build_driver.ProofCache, "store" if fresh else "record_tv_result"
                             ) as publication:
                                 rc, report = build_driver.run_build_driver(
-                                    cc_row, row_tc, evidence="user-asserted", budget_sec=25,
+                                    cc_row, row_tc, evidence="assume-window", budget_sec=25,
                                     target_specs=tgt_args[1::2], objective=obj, cache_dir=dest, passthrough_io=False,
                                 )
                                 publication.assert_not_called()
