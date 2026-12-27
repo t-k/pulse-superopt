@@ -111,7 +111,8 @@ def _require_readonly_elf_section(objdump: Path, obj_path: Path, section: str) -
 
 
 def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, is_elf: bool,
-                       relocs: dict[int, tuple[str, str]], base: int) -> dict[int, tuple[str, int, int, bool]]:
+                       relocs: dict[int, tuple[str, str]], base: int,
+                       start: int, end: int) -> dict[int, tuple[str, int, int, bool]]:
     """Resolve the relocation's actual symbol index, including unnamed ELF section symbols."""
     try:
         result = subprocess.run([str(objdump.with_name("llvm-readobj")), "--relocs", "--expand-relocs",
@@ -120,21 +121,26 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
         raise UnsupportedAsmInsn("cannot inspect indexed relocations") from exc
     if result.returncode or result.stderr:
         raise UnsupportedAsmInsn("cannot inspect indexed relocations")
+    def relocation_blocks(name: str) -> list[str]:
+        prefix = r"\(\d+\) \.rela?" if is_elf else ""
+        return re.findall(rf"^  Section {prefix}{re.escape(name)} \{{\n(.*?)^  \}}", result.stdout, re.M | re.S)
+
+    blocks = relocation_blocks(code)
+    if not blocks and not relocs:
+        return {}
+    if len(blocks) != 1:
+        raise UnsupportedAsmInsn("missing or ambiguous relocation section")
     symbols = re.findall(r"^  Symbol \{\n(.*?)^  \}", result.stdout, re.M | re.S)
     names = re.findall(r"^    Name: (.*) \(\d+\)$", result.stdout, re.M)
     if len(names) != len(symbols):
         raise UnsupportedAsmInsn("malformed symbol table")
-    if not is_elf:
+    if not is_elf and relocs:
         with obj_path.open("rb") as stream:
             header = stream.read(32)
         if len(header) != 32:
             raise UnsupportedAsmInsn("missing Mach-O flags")
         subsections = int.from_bytes(header[24:28], "little") & 0x2000  # MH_SUBSECTIONS_VIA_SYMBOLS
         sections = re.findall(r"^  Section \{\n(.*?)^  \}", result.stdout, re.M | re.S)
-    section = (r"\(\d+\) \.rela" if is_elf else "") + re.escape(code)
-    blocks = re.findall(rf"^  Section {section} \{{\n(.*?)^  \}}", result.stdout, re.M | re.S)
-    if len(blocks) != 1:
-        raise UnsupportedAsmInsn("missing or ambiguous relocation section")
     resolved = {}
     for record in re.findall(r"^    Relocation \{\n(.*?)^    \}", blocks[0], re.M | re.S):
         offset = re.search(r"^      Offset: (0x[\da-fA-F]+)$", record, re.M)
@@ -142,6 +148,13 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
             raise UnsupportedAsmInsn("missing relocation offset")
         addr = base + int(offset[1], 16)
         if addr not in relocs:
+            types = re.findall(r"^      Type: (\S+) \(", record, re.M)
+            width = _RELOC_WIDTHS.get(types[0]) if len(types) == 1 else None
+            if not is_elf:
+                lengths = re.findall(r"^      Length: ([0-3])$", record, re.M)
+                width = 1 << int(lengths[0]) if len(lengths) == 1 else None
+            if addr < end and (width is None or addr + width > start):
+                raise UnsupportedAsmInsn("unaccounted indexed code relocation")
             continue
         kind, target = relocs[addr]
         if not is_elf:
@@ -162,6 +175,8 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
         rows = re.findall(rf"^\s*(\d+)\s+{re.escape(sec[1])}\s+", headers, re.M)
         if len(rows) != 1 or int(rows[0]) + int(not is_elf) != int(sec[2], 16):
             raise UnsupportedAsmInsn("constant section index mismatch")
+        if any(block.strip() for block in relocation_blocks(sec[1])):
+            raise UnsupportedAsmInsn("indexed constant section contains relocation")
         addend = 0
         if is_elf:
             sym_type = re.search(r"^    Type: (None|Object|Section) \(", sym, re.M)
@@ -391,12 +406,22 @@ def _extract_strict_aarch64_disasm(
     if info.returncode or info.stderr or len(align) != 1 or int(align[0]) < (4 if is_elf else 2):
         raise UnsupportedAsmInsn("unverified AArch64 code section alignment")
     if is_elf:
+        alignment = int(align[0])
+        if alignment & (alignment - 1):
+            raise UnsupportedAsmInsn("invalid ELF code section alignment")
         flags = re.findall(r"^    Flags \[ \((0x[\da-fA-F]+)\)$", matches[0], re.M)
         bits = int(flags[0], 16) if len(flags) == 1 else 0
         # Require SHF_ALLOC | SHF_EXECINSTR and forbid SHF_MERGE | SHF_STRINGS.
         if (re.findall(r"^    Type: (.*)$", matches[0], re.M) != ["SHT_PROGBITS (0x1)"]
                 or bits & 0x6 != 0x6 or bits & 0x30):
             raise UnsupportedAsmInsn("unsafe ELF code section type or flags")
+    else:
+        attrs = re.findall(r"^    Attributes \[ \((0x[\da-fA-F]+)\)$", matches[0], re.M)
+        # llvm-readobj shifts Mach-O section attributes right by eight bits.
+        if (re.findall(r"^    Segment: (\S+) \(", matches[0], re.M) != ["__TEXT"]
+                or re.findall(r"^    Type: (.*)$", matches[0], re.M) != ["Regular (0x0)"]
+                or len(attrs) != 1 or not int(attrs[0], 16) & 0x800004):
+            raise UnsupportedAsmInsn("unsafe Mach-O code section segment, type or attributes")
     code_relocs_by_addr: dict[int, tuple[str, str]] = {}
     ro_relocs_by_sec: dict[str, list[str]] = {}
     cur_sec = ""
@@ -438,8 +463,9 @@ def _extract_strict_aarch64_disasm(
     # 3. Resolve constant-pool relocations belonging to this symbol body
     const_pool_relocs: _Relocations = {}
     sym_reloc_addrs = [a for a in insn_addrs if a in code_relocs_by_addr]
+    indexed = _indexed_constants(objdump, obj_path, target_sec_norm, headers.stdout, is_elf,
+                                 code_relocs_by_addr, code_base, sym_start_addr, sym_end_addr)
     if sym_reloc_addrs:
-        indexed = _indexed_constants(objdump, obj_path, target_sec_norm, headers.stdout, is_elf, code_relocs_by_addr, code_base)
         merge_sizes = {}
         sec_cache: dict[str, tuple[int, bytes]] = {}
         addr_to_idx = {a: idx for idx, a in enumerate(insn_addrs)}
@@ -1399,7 +1425,7 @@ def verify_asm_from_source(
 
     validate_c_identifier(fn_name, "fn_name")
     spec_src = ref_source_path or source_path
-    spec_fn = ref_fn_name or fn_name
+    spec_fn = fn_name if ref_fn_name is None else ref_fn_name
     validate_c_identifier(spec_fn, "ref_fn_name")
     spec_origin = (
         f"reference_source:{spec_src.name}:{spec_fn} (compiled by pulse-opt toolchain, not project build)"
@@ -1432,7 +1458,7 @@ def verify_asm_from_source(
                 or set(paths[1:]) != dependencies[src, host]):
             raise ValueError(f"compilation dependencies changed for {src} ({depfile.name})")
 
-    def checked_kernel(src: Path, name: str, out: Path):
+    def checked_kernel(src: Path, name: str, out: Path, site: str = use_site):
         # compile_kernel reuses its compiler command for four frontend invocations.
         # Give each one its own depfile so the assembly pass cannot hide an IR change.
         driver = """
@@ -1451,7 +1477,7 @@ os.execv(clang, [clang, *args])
             def clang_base_flags(self):
                 return [sys.executable, "-I", "-S", "-c", driver, str(out), *tc.clang_base_flags()]
 
-        art = compile_kernel(source_path=src, fn_name=name, use_site=use_site, out_dir=out,
+        art = compile_kernel(source_path=src, fn_name=name, use_site=site, out_dir=out,
                              toolchain=RecordingToolchain(), include_dirs=include_dirs,
                              extra_flags=overlay, wrapper_sym="pulse_opt_target")
         for stage in ("direct", "ast", "ir", "asm"):
@@ -1567,17 +1593,23 @@ os.execv(clang, [clang, *args])
         )
         with tempfile.TemporaryDirectory(prefix="popt-vasm-ref-") as td_str:
             td = Path(td_str)
-            spec_h = td / "spec.h"
+            spec_h = td.resolve() / "spec.h"
             spec_h.write_text(spec_c, encoding="utf-8")
             ref_art = checked_kernel(spec_src, spec_fn, td / "ref")
-            spec_art = compile_kernel(
-                source_path=spec_h,
-                fn_name="_popt_ref_spec",
-                use_site="none",
-                out_dir=td / "spec",
-                toolchain=tc,
-                wrapper_sym="pulse_opt_target",
-            )
+            spec_deps = scan(spec_h, False)
+            before = snapshot_inputs(list(spec_deps))
+            if (before[spec_h] != hashlib.sha256(spec_c.encode()).digest()
+                    or any(initial.get(path) != before[path] for path in spec_deps - {spec_h})):
+                raise ValueError("unexpected generated spec dependencies")
+            pinned = Path(directory) / "spec.h"
+            pinned.write_text(spec_c, encoding="utf-8")
+            roots.append({"type": "file", "name": str(spec_h), "external-contents": str(pinned)})
+            manifest.write_text(json.dumps({"version": 0, "use-external-names": False, "roots": roots}), encoding="utf-8")
+            dependencies[spec_h, False] = spec_deps
+            spec_art = checked_kernel(spec_h, "_popt_ref_spec", td / "spec", "none")
+            del dependencies[spec_h, False]
+            if scan(spec_h, False) != spec_deps or snapshot_inputs(list(spec_deps)) != before:
+                raise ValueError("generated spec dependencies changed")
             if ref_art.ll_path is None or spec_art.ll_path is None:
                 return False
             bdir = td / "bundle"

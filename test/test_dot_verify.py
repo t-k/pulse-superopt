@@ -86,8 +86,7 @@ class DotVerifyTest(unittest.TestCase):
                 x = x * x
         for name in ("value", "declare", "addr", "assign", "label", "unknown", "value.extra"):
             debug = ir.replace("  ret", f"  call void @llvm.dbg.{name}()\n  ret")
-            expected = "UNSUPPORTED_IR" if name in ("unknown", "value.extra") else "VERIFIED_RING"
-            self.assertEqual(verify_sdot_llvm_ir(debug, "dot", 1).status, expected)
+            self.assertEqual(verify_sdot_llvm_ir(debug, "dot", 1).status, "UNSUPPORTED_IR")
         bad = ir[:ir.index("  %u =")] + "  %r = mul i32 %x, %y\n  ret i32 %r\n}"
         self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         unknown = ir.replace("ret i32 %r", "ret i32 %missing")
@@ -190,9 +189,16 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
 }
 """
         decl = "declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)"
+        sdot = "declare <4 x i32> @llvm.aarch64.neon.sdot.v4i32.v16i8(<4 x i32>, <16 x i8>, <16 x i8>)"
+        for suffix in ("", sdot, decl, decl + "\n" + decl + "\n" + sdot,
+                       decl.replace("<4 x i32>", "i32") + "\n" + sdot):
+            self.assertFalse(verify_sdot_llvm_ir(ir_good + suffix, "dot16", 16).verified)
+        ir_good += sdot + "\n"
         for extra in ('target datalayout = "e-p:16:16"', decl.replace("i32 @", "noundef i32 @"),
                       decl.replace(">)", "> noundef)"), decl + " #2\nattributes #2 = { unknown }"):
-            self.assertEqual(verify_sdot_llvm_ir(ir_good + extra, "dot16", 16).status, "UNSUPPORTED_IR")
+            module = ir_good + (decl + "\n" if extra.startswith("target") else "") + extra
+            self.assertEqual(verify_sdot_llvm_ir(module, "dot16", 16).status, "UNSUPPORTED_IR")
+        ir_good += decl + "\n"
         for bad in (ir_good.replace("<4 x i32> %5", "<8 x i32> %5"),
                     ir_good.replace("v4i32(<4 x i32> %5", "v8i32(<8 x i32> %5")):
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot16", 16).status, "UNSUPPORTED_IR")

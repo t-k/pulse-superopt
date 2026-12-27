@@ -93,6 +93,12 @@ def _ir_definition(lines, start, *, named_type=False):
     raise ValueError(f"incomplete LLVM definition: {lines[start]}")
 
 
+def _check_single_record(tail):
+    bare = re.sub(_QUOTED, '""', tail)
+    if re.search(r'(?:^|\s)(?:define\s|declare\s|attributes\s*#|target\s|[@%](?:""|[-\w.$]+)\s*=)|=\s*type\b', bare):
+        raise ValueError("multiple LLVM records on one line")
+
+
 def _module_records(lines, *, tv=False):
     """Yield complete module records, skipping function bodies and quoted delimiters."""
     i = 0
@@ -117,6 +123,7 @@ def _module_records(lines, *, tv=False):
                 raise ValueError(f"invalid type: {line}")
             if re.search(r'\bgetelementptr(?:\s+inbounds)?$', line):
                 raise ValueError(f"incomplete initializer: {line}")
+            _check_single_record(line[re.match(pattern, line).end():])
             yield line
             continue
         define = bool(re.match(r'define\s', line))
@@ -152,6 +159,7 @@ def _module_records(lines, *, tv=False):
                 raise ValueError(f"invalid function definition: {line}")
             continue
         if declare:
+            _check_single_record(line[len("declare"):])
             if (not _DECLARE.match(line) or line.endswith((",", "="))
                     or re.search(r'#(?!\d+\b)', re.sub(_QUOTED, '', line))):
                 raise ValueError(f"invalid declaration: {line}")
@@ -194,7 +202,11 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     global_token = re.compile(rf'{quoted}|({global_name})')
     def global_key(token):
         if token.startswith('@"'):
-            return "@" + re.sub(r'\\([0-9a-fA-F]{2})', lambda m: chr(int(m[1], 16)), token[2:-1])
+            raw = re.sub(rb'\\([0-9a-fA-F]{2}|\\)',
+                         lambda m: b"\\" if m[1] == b"\\" else bytes([int(m[1], 16)]),
+                         token[2:-1].encode("utf-8"))
+            # Surrogate escapes keep arbitrary bytes distinct in string keys.
+            return "@" + raw.decode("utf-8", "surrogateescape")
         return token[1:] if token[1:].isdigit() else token
 
     records = list(_module_records(lines))
@@ -322,11 +334,14 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
             locals_.add(type_key("%" + label[1]))
     pending = percent_names("\n".join(fn_lines))
     # An SSA argument cannot satisfy a type operand of the same spelling.
-    for line in fn_lines:
-        for m in re.finditer(rf'{quoted}|\b(?:define|declare|alloca|load|store|phi|ret|getelementptr|byval|sret|byref|elementtype|extractvalue|insertvalue|call|to)\b'
-                             rf'(?:\s+(?:inbounds|nuw|nusw|atomic|volatile))*[\s(]+({type_ref.pattern})', line):
-            if m[1] and type_key(m[1]) not in definitions:
-                raise ValueError(f"unresolved LLVM type: {m[1]}")
+    array_element = r'[\[<]\s*(?:vscale\s+x\s+)?\d+\s+x\s+'
+    struct_field = rf'(?:\{{|,)\s*(?={type_ref.pattern}\s*(?:\}}|,[^=!]*\}}))'
+    operand = (r'\b(?:define|declare|alloca|load|store|phi|ret|getelementptr|byval|sret|byref|elementtype|extractvalue|insertvalue|call|to)\b'
+               r'(?:\s+(?:inbounds|nuw|nusw|atomic|volatile))*[\s(]+')
+    type_position = re.compile(rf'{quoted}|(?:{array_element}|{struct_field}|{operand})({type_ref.pattern})')
+    for m in type_position.finditer("\n".join(fn_lines)):
+        if m[1] and type_key(m[1]) not in definitions:
+            raise ValueError(f"unresolved LLVM type: {m[1]}")
     selected = {}
     while pending:
         name = pending.pop()

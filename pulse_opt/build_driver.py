@@ -57,7 +57,6 @@ from .tv_validate import (
     _mask_c_comments_and_strings,
     extract_ir_build_flags,
     normalize_single_c_compiler_cmd,
-    validate_tu_patch,
 )
 
 CACHE_SCHEMA = "popt-proof-cache-v1"
@@ -1791,11 +1790,15 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             has_compile_only = True
             i += 1
             continue
+        if tok in ("-MF-", "-MJ-") or (tok in ("-MF", "-MJ") and compiler_cmd[i + 1:i + 2] == ["-"]):
+            passthrough_only = True
         if tok == "-o":
+            passthrough_only |= compiler_cmd[i + 1:i + 2] == ["-"]
             has_output_flag = True
             i += 2
             continue
         if tok.startswith("-o") and len(tok) > 2:
+            passthrough_only |= tok == "-o-"
             has_output_flag = True
             i += 1
             continue
@@ -1967,6 +1970,10 @@ def _case_insensitive(path: Path) -> bool:
     return False
 
 
+class _OutputCollision(ValueError):
+    """A fallback compilation would overwrite a protected input."""
+
+
 def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
                         *, cache_root: Path, auxiliary: tuple[Path | None, ...]) -> list[Path]:
     prefix = cmd[:_compiler_driver_index(cmd) + 1]
@@ -1987,6 +1994,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
               if (path := _resolve_driver_path(token)) is not None]
     reads_stdin = False
     inputs, outputs, deps = [], [], []
+    explicit_output = False
     linker_args = []
     scan = []
     auxiliary_flags = []
@@ -2016,6 +2024,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         output_flag = next((f for f in ("-MF", "-MJ", "-o", "--serialize-diagnostics")
                             if token.startswith(f)), None)
         if output_flag:
+            explicit_output |= output_flag == "-o"
             value = token[len(output_flag):].lstrip("=") or next(tokens, None)
             if value and value != "-":
                 (outputs if output_flag == "-o" else deps).append(Path(value))
@@ -2074,7 +2083,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             continue
         if value and value != "-":
             deps.append(Path(value))
-    if not outputs and inputs:
+    if not explicit_output and inputs:
         if "-c" in args or "-S" in args:
             suffix = _implicit_suffix(args)
             outputs = [Path(src.stem + suffix) for src in inputs]
@@ -2125,15 +2134,13 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
                 if folded is not None:
                     other_folded = Path(str(target).casefold())
                     if folded == other_folded or folded in other_folded.parents or other_folded in folded.parents:
-                        raise ValueError(f"build output collision: {path} and {other}")
+                        raise _OutputCollision(f"build output collision: {path} and {other}")
                 if (resolved == target or target in resolved.parents or resolved in target.parents
                         or path.parent.resolve() / path.name == other.parent.resolve() / other.name
                         or (path.exists() and other.exists() and os.path.samefile(path, other))):
-                    raise ValueError(f"build output collision: {path} and {other}")
+                    raise _OutputCollision(f"build output collision: {path} and {other}")
 
     check_collisions(outputs + deps, protected)
-    if report is None and cert is None and "-ivfsoverlay" not in args:
-        return []
     if reads_stdin and (report is not None or cert is not None):
         raise ValueError("cannot safely combine stdin source input with --report/--emit-pgs-derived-cert")
     side_inputs = protected + outputs + deps
@@ -2141,14 +2148,65 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
     check_collisions([cert], side_inputs + ([report] if report else []))
     if inputs and not reads_stdin:
         # Ask the actual driver to resolve forced includes and transitive dependencies.
-        result = subprocess.run([*prefix, "-M", "-MT", "popt", "-MF", "-", *scan],
+        # Keep launcher options and the driver together.
+        pos = scan.index("--") if "--" in scan else len(scan)
+        scan[pos:pos] = ["-M", "-MT", "popt", "-MF", "-"]
+        result = subprocess.run([*prefix, *scan],
                                 capture_output=True, text=True, check=False)
         if result.returncode:
             raise ValueError(f"cannot exclude build output collision: {result.stderr[:240]}")
         deps_from_m = list(decode_make_dependencies(result.stdout))
-        check_collisions([report, cert], list(deps_from_m))
+        check_collisions([*outputs, *deps, report, cert], deps_from_m)
         return deps_from_m
     return []
+
+
+def validate_tu_patch(*, frozen_flags, frozen_paths, **kwargs):
+    """Bind the build snapshot without enabling user overlays in standalone TV."""
+    from types import FunctionType
+    from . import tv_validate as tv
+
+    checked_headers = set()
+
+    def scan(cmd, **options):
+        if "-M" in cmd and "-ivfsoverlay" in cmd:
+            cmd = [cmd[0], *frozen_flags, *cmd[1:]]
+        return tv._run_clang(cmd, **options)
+
+    def pinned_flags(flags):
+        # Standalone TV normally appends its own, later snapshot of live headers.
+        if len(flags) < 2 or flags[-2] != "-ivfsoverlay":
+            raise ValueError("missing TV header overlay")
+        headers = json.loads(Path(flags[-1]).read_text())["roots"]
+        for entry in headers:
+            path = Path(entry["name"]).absolute()
+            if path not in frozen_paths:
+                raise ValueError("TV dependency outside build snapshot")
+            if path not in checked_headers:
+                tv._reject_time_dependencies(Path(frozen_paths[path]["external-contents"]).read_bytes())
+                checked_headers.add(path)
+        return [*flags[:-2], *frozen_flags]
+
+    def emit(src, directory, flags, *args, **options):
+        return tv._emit_tu_ir(src, directory, pinned_flags(flags), *args, **options)
+
+    def preprocess(src, name, directory, flags, *args, **options):
+        return tv._non_target_pp(src, name, directory, pinned_flags(flags), *args, **options)
+
+    # TV has no trusted-overlay argument. Keep these bindings local to this call,
+    # including when multiple builds run concurrently in the same interpreter.
+    fn = tv.validate_tu_patch
+    bindings = dict(vars(tv), _run_clang=scan, _emit_tu_ir=emit, _non_target_pp=preprocess)
+    validate = FunctionType(fn.__code__, bindings, fn.__name__, fn.__defaults__, fn.__closure__)
+    validate.__kwdefaults__ = fn.__kwdefaults__
+    report = validate(**kwargs)
+    if report.get("verified"):
+        original = frozen_paths[Path(kwargs["source_name"]).absolute()]
+        for key, path in (("orig_src_sha256", Path(original["external-contents"])),
+                          ("patched_src_sha256", kwargs["patched_src"])):
+            if report.get(key) != hashlib.sha256(path.read_bytes()).hexdigest():
+                raise ValueError("TV source differs from build snapshot")
+    return report
 
 
 def run_build_driver(
@@ -2193,17 +2251,25 @@ def run_build_driver(
     patched_dependencies: set[Path] = set()
     verified_hashes: dict[Path, bytes] = {}
 
+    real_scans = []
+
+    def verify_real_inputs() -> None:
+        for command, expected in real_scans:
+            if set(check_outputs(command)) != expected:
+                raise ValueError("dependency set changed during build")
+        verify_inputs(verified_hashes)
+
     def verify_snapshot() -> None:
         if {p.resolve() for p in check_outputs(patched_cmd)} != patched_dependencies:
             raise ValueError("dependency set changed during final compilation")
-        verify_inputs(verified_hashes)
+        verify_real_inputs()
 
     def check_outputs(command: list[str] = compiler_cmd) -> list[Path]:
         signatures = certificate_signatures(pgs_cert) if pgs_cert else ()
         return _check_side_outputs(command, report_path, emit_pgs_derived_cert_path, cache_root=cache_root,
                                    auxiliary=(pgs_cert, *signatures, pgs_key_file, profile_path, *patched_dependencies))
 
-    check_outputs()
+    original_dependencies = set(check_outputs())
     if emit_pgs_derived_cert_path is not None:
         _check_no_symlinks_in_path(emit_pgs_derived_cert_path)
     if report_path is not None:
@@ -2345,6 +2411,37 @@ def run_build_driver(
             and len(distinct_src_dirs) <= 1
             and not (has_compile_only and not has_output_flag and total_source_inputs > 1)
         )
+        frozen = {}
+        copies = {}
+        frozen_flags = []
+
+        def with_overlay(flags):
+            return [*compiler_cmd[:driver_idx + 1], *flags, *compiler_cmd[driver_idx + 1:]]
+
+        def freeze(paths):
+            additions = []
+            for path in sorted(paths):
+                absolute = path.absolute()
+                if absolute in frozen:
+                    continue
+                stat = path.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                if identity not in copies:
+                    copy = tmp / f"input-{len(copies)}"
+                    shutil.copy2(path, copy)
+                    copies[identity] = copy
+                    verified_hashes.update(snapshot_inputs([copy]))
+                copy = copies[identity]
+                verified_hashes[absolute] = verified_hashes[copy]
+                frozen[absolute] = {"type": "file", "name": str(absolute), "external-contents": str(copy)}
+                additions.append(frozen[absolute])
+            if additions:
+                overlay = tmp / f"inputs-{len(frozen)}.yaml"
+                overlay.write_text(json.dumps({"version": 0, "use-external-names": False,
+                                               "roots": additions}))
+                verified_hashes.update(snapshot_inputs([overlay]))
+                frozen_flags.extend(["-ivfsoverlay", str(overlay)])
+
         if safe_to_patch:
             for arg_idx, src_path in c_indices:
                 source_name = compiler_cmd[arg_idx]
@@ -2800,7 +2897,19 @@ def run_build_driver(
                     # Preserve __FILE__ and relative quote-includes from original source directory
                     escaped_orig = source_name.replace("\\", "\\\\").replace('"', '\\"')
                     patched_src.write_text(f'#line 1 "{escaped_orig}"\n' + cur_text, encoding="utf-8")
-                    orig_tu_sha = hashlib.sha256(src_path.read_bytes()).hexdigest()
+                    source_flags = _source_overlay(tmp / f"tv_{arg_idx}.yaml", source_name, patched_src)
+                    real_cmd = with_overlay(source_flags)
+                    patched_inputs = set(check_outputs(real_cmd))
+                    if not real_scans:
+                        real_scans.append((compiler_cmd, original_dependencies))
+                    real_scans.append((real_cmd, patched_inputs))
+                    freeze(original_dependencies | patched_inputs)
+                    verified_hashes.update(snapshot_inputs([patched_src, Path(source_flags[1])]))
+                    verify_real_inputs()
+                    tv_overlay = [*frozen_flags, *source_flags]
+                    if Path(source_name).absolute() not in frozen:
+                        raise ValueError("source missing from dependency scan")
+                    orig_tu_sha = verified_hashes[Path(source_name).absolute()].hex()
                     patched_tu_sha = hashlib.sha256(patched_src.read_bytes()).hexdigest()
                     norm_c_cmd = normalize_single_c_compiler_cmd(_without_auxiliary_outputs(compiler_cmd), {src_path.resolve(), patched_src.resolve()})
                     flags_hash = _tv_compiler_flags_hash(norm_c_cmd, src_path, patched_src, driver_path=driver_path)
@@ -2818,7 +2927,7 @@ def run_build_driver(
                         orig_dir=src_path.parent,
                         source_paths=tv_src_set,
                         source_name=source_name,
-                        include_orig_iquote=False,
+                        include_orig_iquote=False, overlay=frozen_flags,
                     )
                     diagnostic_pp_sha = _tv_preprocessed_sha256(
                         src_path,
@@ -2827,7 +2936,7 @@ def run_build_driver(
                         orig_dir=src_path.parent,
                         source_paths=tv_src_set,
                         source_name=source_name,
-                        include_orig_iquote=True,
+                        include_orig_iquote=True, overlay=frozen_flags,
                     )
                     orig_pp_valid = (
                         isinstance(diagnostic_pp_sha, str)
@@ -2851,14 +2960,13 @@ def run_build_driver(
                         or _clang_fingerprint_bytes(eff_driver) != _clang_fingerprint_bytes(tc.clang)
                     ):
                         driver_differs_from_tc = True
-                    tv_overlay = _source_overlay(tmp / f"tv_{arg_idx}.yaml", source_name, patched_src)
                     driver_mismatch = False
                     if driver_differs_from_tc:
                         if eff_driver is None:
                             driver_mismatch = True
                         else:
                             ir_flags_cmp = extract_ir_build_flags(norm_c_cmd, tv_src_set)
-                            for path, flags in ((source_name, ir_flags_cmp),
+                            for path, flags in ((source_name, [*frozen_flags, *ir_flags_cmp]),
                                                 (source_name, [*tv_overlay, *ir_flags_cmp])):
                                 real_hashes = _driver_preprocess_hashes(driver_tok, path, flags)
                                 tc_hashes = _driver_preprocess_hashes(tc.clang, path, flags)
@@ -2984,6 +3092,7 @@ def run_build_driver(
                                             directory = cache.tv_generation(tv_key, relative)
                                             if directory is not None and directory.is_dir():
                                                 replay = validate_tu_patch(
+                                                    frozen_flags=frozen_flags, frozen_paths=frozen,
                                                     orig_src=src_path, source_name=source_name, patched_src=patched_src,
                                                     fn_names=tv_targets, compiler_cmd=norm_c_cmd, tc=tv_tc,
                                                     width_bytes=width_bytes, fp_mode=tv_mode,
@@ -3037,6 +3146,7 @@ def run_build_driver(
                                 )
                                 generation = f"tv_bundles/{tv_key}.gen-{uuid.uuid4().hex}"
                                 tv_rep = validate_tu_patch(
+                                    frozen_flags=frozen_flags, frozen_paths=frozen,
                                     out_dir=cache.root / generation,
                                     orig_src=src_path,
                                     source_name=source_name,
@@ -3060,6 +3170,7 @@ def run_build_driver(
                                 if tv_relative:
                                     shutil.rmtree(cache.root / tv_relative, ignore_errors=True)
                                 raise ValueError("checker fingerprint changed before TV publication")
+                            verify_real_inputs()
                             cache.record_tv_result(
                                 orig_tu_sha256=orig_tu_sha,
                                 orig_pp_sha256=orig_pp_sha,
@@ -3149,24 +3260,17 @@ def run_build_driver(
                 patched_indices = set(overlays)
                 changed_paths = {Path(item["name"]).resolve() for item in overlays.values()}
                 all_sources, shared_pp_flags = _collect_sibling_sources_and_flags(compiler_cmd, driver_idx)
-                # Freeze the inputs before the final TV hash check and reuse that exact overlay.
-                scan_cmd = [*compiler_cmd[:driver_idx + 1], *overlay_flags,
-                            *compiler_cmd[driver_idx + 1:]]
-                dependencies = set(check_outputs(scan_cmd))
+                real_cmd = with_overlay(overlay_flags)
+                dependencies = set(check_outputs(real_cmd))
+                real_scans.append((real_cmd, dependencies))
+                if any(path.absolute() not in frozen for path in dependencies):
+                    raise ValueError("new dependency after TV")
                 patched_dependencies.update(path.resolve() for path in dependencies)
-                verified_hashes.update(snapshot_inputs(list(patched_dependencies)))
-                source_paths = {path.resolve() for _, path, _ in all_sources}
-                roots = list(overlays.values())
-                for dep in sorted(dependencies):
-                    if dep.resolve() in source_paths:
-                        continue
-                    copy = tmp / f"header-{len(roots)}"
-                    shutil.copy2(dep, copy)
-                    roots.append({"type": "file", "name": str(dep.absolute()), "external-contents": str(copy)})
-                overlay.write_text(json.dumps({"version": 0, "use-external-names": False, "roots": roots}))
-                verified_hashes.update(snapshot_inputs([overlay, *(Path(item["external-contents"]) for item in roots)]))
-                if set(check_outputs(scan_cmd)) != dependencies:
+                verified_hashes.update(snapshot_inputs([overlay]))
+                overlay_flags = [*frozen_flags, *overlay_flags]
+                if set(check_outputs(with_overlay(overlay_flags))) != dependencies:
                     raise ValueError("dependency set changed during final snapshot")
+                verify_real_inputs()
                 # Preserve sibling diagnostics before checking the patched inputs.
                 all_sources.sort(key=lambda item: item[0] in patched_indices)
                 conflict = None
@@ -3215,7 +3319,7 @@ def run_build_driver(
                     for idx, (src, patched, cmd, original_hash, patched_hash) in approved_pp.items():
                         sources = {src, patched}
                         original = _tv_preprocessed_sha256(
-                            src, cmd, tc, source_paths=sources, source_name=compiler_cmd[idx], include_orig_iquote=False,
+                            src, cmd, tc, source_paths=sources, source_name=compiler_cmd[idx], include_orig_iquote=False, overlay=frozen_flags,
                         )
                         final = _tv_preprocessed_sha256(
                             patched, cmd, tc, source_paths=sources, source_name=compiler_cmd[idx],
@@ -3275,6 +3379,9 @@ def run_build_driver(
 
     def fallback(exc):
         nonlocal patched_cmd, decisions
+        if isinstance(exc, _OutputCollision):
+            raise exc
+        check_outputs()
         reason = f"optimization skipped: {exc}"
         print(f"pulse-opt: warning: {reason}", file=sys.stderr)
         patched_cmd = list(compiler_cmd)

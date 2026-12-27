@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Regression tests for v2.7 build soundness & UX fixes.
 
+Round 14 coverage ledger and work log
+## 対象ファイル
+pulse_opt/build_driver.py, pulse_opt/mutant_prove.py
+## PICT
+not_applicable: exhaustive output forms and independent symbol and input-change checks.
+必須の組み合わせ: なし: direct enumeration.
+## TLA+
+not_applicable: immutable input binding and verdict checks, no protocol changes.
+
 P0-D coverage ledger and work log (2026-12-27)
 ## 対象ファイル
 pulse_opt/{build_driver,maintain,tv_validate}.py, verification/tla/BundlePublish*, Makefile, test/{test_build_and_avx512,test_v03_build_upgrade}.py
@@ -473,6 +482,12 @@ def test_p0_tv_record_gate_and_tbaa_reason(tc, tmp: Path) -> None:
     retry = json.loads(subprocess.check_output(r4.args, env=env_nosolver))
     assert retry["decisions"][0]["status"] == "tv_rejected", retry
     proof.write_bytes(original)
+
+    stdout_cmd = r4.args[r4.args.index("--") + 1:-2] + ["-S", "-o", "-"]
+    with patch("pulse_opt.build_driver.validate_tu_patch", side_effect=AssertionError("unexpected TV")):
+        rc, report = run_build_driver(stdout_cmd, tc, cached_only=True, evidence="user-asserted",
+                                      target_specs=["scan_ascii16"], cache_dir=cache_d, passthrough_io=False)
+    assert rc == 0 and not report["decisions"], report
 
     for mode, output in [(["-c", "-MMD"], "pure_ascii.o"), (["-S"], "pure_ascii.s"),
                          (["-c", "-MD", "-MF", "custom.d"], "pure_ascii.o")]:
@@ -2003,18 +2018,52 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
 
     src.write_text('#include "row.h"\n' + PURE_ASCII_C)
     header.write_text("#line 128\nint g(void) { return __builtin_LINE(); }\n")
-    assert build() == "synthesized_applied"
+    from pulse_opt import build_driver, tv_validate
+    validate = build_driver.validate_tu_patch
+    emit = tv_validate._emit_tu_ir
+    seen = []
+
+    def transient_header(**kwargs):
+        original = header.read_bytes()
+        header.write_bytes(original.replace(b"128", b"64"))
+        try:
+            return validate(**kwargs)
+        finally:
+            header.write_bytes(original)
+
+    def observe_snapshot(src, directory, flags, tools, ll, **kwargs):
+        result = emit(src, directory, flags, tools, ll, **kwargs)
+        if result[0]:
+            seen.append("ret i32 128" in ll.read_text())
+        return result
+
+    with patch.object(build_driver, "validate_tu_patch", side_effect=transient_header), patch.object(
+            tv_validate, "_emit_tu_ir", side_effect=observe_snapshot):
+        assert build() == "synthesized_applied"
+    assert len(seen) >= 2 and all(seen), seen
     assert build(cached_only=True) == "cache_hit_applied"
-    from pulse_opt import build_driver
+    from unittest import TestCase
+    source_overlay = build_driver._source_overlay
+
+    def late_collision(path, source_name, contents):
+        if path.name.startswith("tv_"):
+            contents.write_text('#include "app"\n' + contents.read_text())
+        return source_overlay(path, source_name, contents)
+
+    app.write_text("/* protected header */")
+    with patch.object(build_driver, "_source_overlay", side_effect=late_collision), TestCase().assertRaisesRegex(
+            ValueError, "build output collision"):
+        build(cached_only=True)
+    assert app.read_text() == "/* protected header */"
     scan = build_driver._check_side_outputs
     early = root / "row.h"
     original = header.read_bytes()
-    for change_at, target in ((3, early), (4, early), (3, header)):
+    for change_at, target in ((2, early), (3, early), (2, header)):
         scans = 0
 
         def change_set(command, *args, **kwargs):
             nonlocal scans
-            if "-ivfsoverlay" in command:
+            if command.count("-ivfsoverlay") == 2:
                 scans += 1
                 if scans == change_at:
                     target.write_bytes(original + b"/* changed */")
@@ -2033,7 +2082,7 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
         return result
 
     with patch.object(build_driver, "_precompile_check_tu", side_effect=change_header):
-        assert build(cached_only=True) == "tv_rejected"
+        assert build(cached_only=True) == "optimization_skipped"
     header.write_text(header.read_text().replace("64", "128"))
     norm = normalize_single_c_compiler_cmd(cmd, {src})
     before = _tv_preprocessed_sha256(src, norm, tc)
@@ -2199,6 +2248,22 @@ def test_publication_and_outputs(tc, tmp):
         pass
     else:
         raise AssertionError("accepted out-of-cache generation")
+
+    from pulse_opt.build_driver import _parse_compiler_argv_ex
+    from unittest import TestCase
+    nested = tmp / "nested.c"
+    nested.write_text('#include "outer.h"\n')
+    (tmp / "outer.h").write_text('#include "inner.h"\n')
+    inner = tmp / "inner.h"
+    inner.write_text("#define X 1\n")
+    base = [str(tc.clang), str(nested)]
+    for flags in (["-S", "-o", "-"], ["-o-"], ["-S", "-"], ["-E"]):
+        assert _parse_compiler_argv_ex(base + flags).passthrough_only
+    for flags in (["-o", str(inner)], ["-MD", "-MF", str(inner)], ["-MJ", str(inner)],
+                  [f"-ftime-trace={inner}"], [f"-Wl,-Map,{inner}"]):
+        with TestCase().assertRaisesRegex(ValueError, "build output collision"):
+            run_build_driver(base + flags, tc, cache_dir=tmp / "nested-cache")
+        assert inner.read_text() == "#define X 1\n"
 
     src = tmp / "protected.c"
     src.write_text(PURE_ASCII_C)
@@ -2386,6 +2451,44 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     from pulse_opt.tv_validate import validate_tu_patch
     from pulse_opt import tv_validate
     from pulse_opt.ir_pipeline import compile_kernel
+    header = tmp / "r14 header.h"
+    header.write_text("#define K 1\n")
+    hardlink = tmp / "r14.ll"
+    os.link(header, hardlink)
+    unit = tmp / "r14.c"
+    unit.write_text('#include "r14 header.h"\nint f(void) { return K; }\n')
+    for dest in (hardlink, header):
+        ok, note = tv_validate._emit_tu_ir(unit, tmp, [], tc, dest)
+        assert not ok and "overlaps dependency" in note and header.read_text() == "#define K 1\n", note
+    sibling = tmp / "r14"
+    sibling.mkdir()
+    other = sibling / unit.name
+    other.write_bytes(unit.read_bytes())
+    (sibling / header.name).write_text("#define K 2\n")
+    result = validate_tu_patch(unit, other, ["f"], [str(tc.clang), "-O2", str(other)], tc)
+    assert not result["verified"], result
+    unit.write_text(r'_Pragma("clang diagnostic ignored \"-Wdate-time\"")' + '\n#define CAT(a,b) a##b\n'
+                    'const char *clock_value = CAT(__TI,ME__);\n')
+    ok, note = tv_validate._emit_tu_ir(unit, tmp, [], tc, tmp / "clock.ll")
+    assert not ok and "date-time" in note, note
+    unit.write_text("int f(int x) { return x; }\nint g(void) { return 1; }\n")
+    real_emit = tv_validate._emit_tu_ir
+
+    def change_only_real_g(*args, **kwargs):
+        result = real_emit(*args, **kwargs)
+        ll = args[4]
+        if ll.stem == "patched":
+            ll.write_text(ll.read_text().replace("ret i32 1", "ret i32 2"))
+        return result
+
+    with patch.object(tv_validate, "_emit_tu_ir", side_effect=change_only_real_g):
+        result = validate_tu_patch(unit, unit, ["f"], [str(tc.clang), "-O2"], tc)
+    assert not result["verified"] and any(row["ir_symbol"] == "g" and "NotEqual" in row["verdict"]
+                                          for row in result["functions"]), result
+    for file, ty in ((unit, "unsigned"), (other, "int")):
+        file.write_text(f"typedef {ty} R;\nR f(void) {{ return 1; }}\n")
+    result = validate_tu_patch(unit, other, ["f"], [str(tc.clang), "-O2"], tc)
+    assert "target_abi:f" in result["unexpected_symbol_diffs"], result
     cpp = tmp / "late.cpp"
     cpp.write_text("int f(void) { return 1; }\n")
     cmd = [str(tc.clang), "-O2", "-c", str(cpp), "-x", "c"]

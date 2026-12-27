@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
-from .ir_pipeline import _strip_llvm_comment, canonical_metadata, unsafe_output_flag, validate_c_identifier, wrapper_macro_guard
+from .ir_pipeline import _extract_non_intrinsic_call_callee, _strip_llvm_comment, canonical_metadata, unsafe_output_flag, validate_c_identifier, wrapper_macro_guard
 from .llvm_manifest import _module_records
 from .toolchain import Toolchain
 
@@ -211,6 +211,8 @@ def _extract_defined_ir_functions(ll_text: str) -> dict[str, tuple[str, str]]:
                 raise ValueError(f"invalid or duplicate define: {sym}")
             start = i
             depth = 0
+            params = 1
+            opened = False
             while i < len(lines):
                 if i > start and re.match(r"^\s*define\b", lines[i]):
                     raise ValueError(f"unterminated define: {sym}")
@@ -218,14 +220,18 @@ def _extract_defined_ir_functions(ll_text: str) -> dict[str, tuple[str, str]]:
                 if i == start:
                     code = code[m.end():]
                 bare = re.sub(r'"(?:\\.|[^"\\])*"', "", code)
-                if i == start and "{" not in bare:
-                    raise ValueError(f"missing function body: {sym}")
                 for char in bare:
+                    if params:
+                        params += (char == "(") - (char == ")")
+                        continue
+                    if opened and not depth and not char.isspace():
+                        raise ValueError(f"trailing tokens after define: {sym}")
+                    opened |= char == "{"
                     depth += (char == "{") - (char == "}")
                     if depth < 0:
                         raise ValueError(f"unbalanced define: {sym}")
                 i += 1
-                if not depth:
+                if opened and not depth:
                     if not bare.rstrip().endswith("}"):
                         raise ValueError(f"invalid define: {sym}")
                     break
@@ -496,9 +502,15 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str], data: by
     """Return True if any target function (or transitive TU callee) uses inline-context-dependent constructs."""
     fn_defs: dict[str, list[dict]] = {}
     aliases = {}
-    for n in nodes:
+    labels = {}
+    pending = list(nodes)
+    while pending:
+        n = pending.pop()
+        pending.extend(n.get("inner", []))
         if n.get("kind") == "FunctionDecl":
             for attr in n.get("inner", []):
+                if attr.get("kind") == "AsmLabelAttr":
+                    labels[n["name"]] = n.get("mangledName", "").lstrip("\x01")
                 if attr.get("kind") == "AliasAttr":
                     span = attr.get("range", {})
                     begin, end = span.get("begin", {}), span.get("end", {})
@@ -514,6 +526,12 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str], data: by
             c.get("kind") == "CompoundStmt" for c in n.get("inner", [])
         ):
             fn_defs.setdefault(n["name"], []).append(n)
+
+    for name, label in labels.items():
+        matches = {key for key, defs in fn_defs.items() if label and (
+            key == label or "_" + key == label or any(d.get("mangledName") == label for d in defs))}
+        if matches != {name}:
+            aliases[name] = next(iter(matches)) if len(matches) == 1 else None
 
     visited: set[str] = set()
     queue = list(fn_names)
@@ -613,6 +631,36 @@ def _target_attributes(node, data):
     return tuple(attrs)
 
 
+def _dependency_paths(contents, main):
+    if not contents.startswith("inputs:"):
+        raise ValueError("invalid depfile")
+    paths_seen = set()
+    paths = contents[7:].replace("\\\n", " ")
+    for token in re.findall(r"(?:\\.|[^\s\\])+", paths):
+        path = Path(re.sub(r"\\([ #\t])", r"\1", token).replace("$$", "$"))
+        paths_seen.add(path)
+    if Path(main) not in paths_seen:
+        raise ValueError("missing main input in depfile")
+    return paths_seen - {Path(main)}
+
+
+def _direct_callees(body):
+    return {callee[1:] for line in body.splitlines()
+            if (callee := _extract_non_intrinsic_call_callee(_strip_llvm_comment(line)))
+            and callee.startswith("@")}
+
+
+def _canonical_return_type(node, nodes):
+    # Clang often emits only qualType on the function itself.
+    ty = node["type"]
+    ret = ty.get("desugaredQualType", ty["qualType"]).split("(", 1)[0].strip()
+    for decl in nodes:
+        if decl.get("kind") == "TypedefDecl" and decl.get("name") == ret:
+            typ = decl["type"]
+            return typ.get("desugaredQualType", typ["qualType"])
+    return ret
+
+
 def _emit_tu_ir(src_path, orig_dir, ir_flags, tc, out_ll, **kwargs):
     if any(arg == "-working-directory" or arg.startswith("-working-directory=") for arg in ir_flags):
         return False, "unsupported working directory"
@@ -685,7 +733,8 @@ def _emit_tu_ir_in(
                     # Internal functions may disappear entirely after inlining.
                     attrs = _target_attributes(node, src_text.encode())
                     abi_out[fn] = (node.get("storageClass"), node.get("inline"), node.get("isInlineSpecified"),
-                                   node["type"]["qualType"], attrs)
+                                   node["type"]["qualType"], node["type"].get("desugaredQualType"),
+                                   _canonical_return_type(node, nodes), attrs)
                 if stub_fns:
                     if "includedFrom" in node["loc"]:
                         return False, f"header_definition: {fn}"
@@ -722,6 +771,14 @@ def _emit_tu_ir_in(
         stream.flush()
         os.utime(tmp_src, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
         cmd.extend(_source_overlay(aux / "source.yaml", source_name, tmp_src))
+        pp = [*cmd, "-E", "-x", "c", source_name]
+        first = _run_clang(pp, timeout=timeout)
+        second = _run_bounded(pp, timeout=timeout, env={**os.environ, "SOURCE_DATE_EPOCH": "86401"})
+        for result in (first, second):
+            if result.timed_out or result.returncode:
+                return False, f"preprocessing failed: {result.stderr.strip()[:300]}"
+        if first.stdout != second.stdout or re.search(r"^\s*#\s*pragma\b.*diagnostic.*date-time", first.stdout, re.M):
+            return False, "unsupported date-time dependency"
         cmd.extend(["-Werror=date-time", "-MD", "-MT", "inputs", "-MF", str(aux / "inputs.d"),
                     "-Wno-unused-command-line-argument", "-S", "-emit-llvm", "-x", "c", source_name, "-o", str(aux / "fresh.ll")])
 
@@ -738,11 +795,15 @@ def _emit_tu_ir_in(
                            timeout=timeout)
         if check.timed_out or check.returncode:
             return False, f"ir_emit_failed: invalid LLVM IR: {check.stderr[:300]}"
+        depfile = (aux / "inputs.d").read_text()
+        for path in _dependency_paths(depfile, source_name):
+            if out_ll.resolve() == path.resolve() or (out_ll.exists() and out_ll.samefile(path)):
+                return False, "output overlaps dependency"
         out_ll.write_text(fresh, encoding="utf-8")
     except (ValueError, OSError) as exc:
         return False, f"ir_emit_failed: {exc}"
     if depfile_out is not None:
-        depfile_out.append((aux / "inputs.d").read_text())
+        depfile_out.append(depfile)
     return True, "ok"
 
 
@@ -991,18 +1052,6 @@ def validate_tu_patch(
         orig_ll = tmp / "orig.ll"
         patched_ll = tmp / "patched.ll"
 
-        def dependency_paths(contents, main=source_name):
-            if not contents.startswith("inputs:"):
-                raise ValueError("invalid depfile")
-            paths_seen = set()
-            paths = contents[7:].replace("\\\n", " ")
-            for token in re.findall(r"(?:\\.|[^\s\\])+", paths):
-                path = Path(re.sub(r"\\([ #\t])", r"\1", token).replace("$$", "$"))
-                paths_seen.add(path)
-            if Path(main) not in paths_seen:
-                raise ValueError("missing main input in depfile")
-            return paths_seen - {Path(main)}
-
         scanned = {}
         header_roots = []
         snapshots = {}
@@ -1014,7 +1063,7 @@ def validate_tu_patch(
                                      "-MF", "-", "-x", "c", source_name], timeout=timeout)
                 if deps.timed_out or deps.returncode or not deps.stdout.startswith("inputs:"):
                     raise ValueError(deps.stderr[:300] or "invalid dependency list")
-                scanned[snapshot] = dependency_paths(deps.stdout)
+                scanned[snapshot] = _dependency_paths(deps.stdout, source_name)
                 for path in scanned[snapshot]:
                     if path in dependencies:
                         continue
@@ -1046,7 +1095,11 @@ def validate_tu_patch(
         def sources_match(*, rescan=True):
             try:
                 if rescan:
-                    for snapshot, main in ((original, source_name), (patched, str(inputs[1]))):
+                    for snapshot, path in zip((original, patched), inputs):
+                        # Preserve the driver's spelling for the corresponding input only
+                        # (e.g. /var vs /private/var in quoted include paths).
+                        main = (source_name if path.resolve() == source_target
+                                and path.parent.resolve() == Path(source_name).parent.resolve() else str(path))
                         if snapshot == patched and inputs[0] == inputs[1]:
                             continue
                         # Build stages patched inputs outside the original quote-search directory.
@@ -1057,7 +1110,7 @@ def validate_tu_patch(
                                              "inputs", "-MF", "-", "-x", "c", main], timeout=timeout)
                         if deps.timed_out or deps.returncode:
                             return False, "dependency rescan failed"
-                        paths = dependency_paths(deps.stdout, main)
+                        paths = _dependency_paths(deps.stdout, main)
                         if {p.absolute() for p in paths} != {p.absolute() for p in scanned[snapshot]}:
                             return False, "dependency set changed"
                 if Path(source_name).resolve() != source_target or _sha256_file(Path(source_name)) != source_hash:
@@ -1085,7 +1138,7 @@ def validate_tu_patch(
                                        depfile_out=depfiles, abi_out=target_abi[snapshot])
                 if not ok:
                     return ok, note
-                if not depfiles or dependency_paths(depfiles[0]) != scanned[snapshot]:
+                if not depfiles or _dependency_paths(depfiles[0], source_name) != scanned[snapshot]:
                     return False, "dependency set changed"
             except (OSError, ValueError) as exc:
                 return False, f"invalid depfile: {exc}"
@@ -1260,6 +1313,7 @@ def validate_tu_patch(
         # exact scan for each compile and check any delta against the PP trace.
         added = scanned[patched] - scanned[original]
         removed = scanned[original] - scanned[patched]
+        exempt_callers = set()
         needs_stubs = bool(non_target_fn_diffs or raw_global_diffs)
         if needs_stubs or added or removed:
             trusted = []
@@ -1334,6 +1388,11 @@ def validate_tu_patch(
                             unchanged_preserved = False
                             unexpected_diffs.append(diff_item)
                             continue
+                        # The target may be inlined away in both real builds.
+                        if (_direct_callees(o_st[1]).intersection(fn_names)
+                                and all(sym in defs and _direct_callees(defs[sym][1]) - defs.keys() - set(fn_names)
+                                        for defs in (orig_defs, patched_defs))):
+                            exempt_callers.add(sym)
                         # Also verify every `#N` attribute group referenced by `sym` matches in the stubbed IR
                         for ref in set(re.findall(r"#\d+", o_st[1])):
                             if ost_attrs.get(ref) != pst_attrs.get(ref):
@@ -1362,11 +1421,11 @@ def validate_tu_patch(
         entries.extend((fn, fn, False) for fn in fn_names
                        if fn in orig_defs and fn in patched_defs
                        and _expand_attrs(orig_defs[fn][1], orig_attrs) != _expand_attrs(patched_defs[fn][1], patched_attrs))
-        if unchanged_preserved:
-            for sym in non_target_fn_diffs:
-                after = patched_defs.get(sym, ("", ""))[1]
-                if inline_context_dep or re.search(r"\b(poison|undef|unreachable)\b", after):
-                    entries.append((sym, sym, True))
+        for sym in non_target_fn_diffs:
+            after = patched_defs.get(sym, ("", ""))[1]
+            if (sym not in exempt_callers or inline_context_dep
+                    or re.search(r"\b(poison|undef|unreachable)\b", orig_defs[sym][1] + "\n" + after)):
+                entries.append((sym, sym, True))
         for fn, entry_sym, caller in entries:
             bundle_id = f"caller-{len(results)}" if caller else fn
             if not caller and entry_sym == fn:

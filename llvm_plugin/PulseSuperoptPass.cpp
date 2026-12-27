@@ -19,6 +19,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -593,14 +594,16 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       continue;
     bool sync = isa<FenceInst>(I);
     if (auto *L = dyn_cast<LoadInst>(&I))
-      sync |= isStrongerThanMonotonic(L->getOrdering());
+      sync |= L->isVolatile() || isStrongerThanMonotonic(L->getOrdering());
     if (auto *S = dyn_cast<StoreInst>(&I))
-      sync |= isStrongerThanMonotonic(S->getOrdering());
+      sync |= S->isVolatile() || isStrongerThanMonotonic(S->getOrdering());
     if (auto *R = dyn_cast<AtomicRMWInst>(&I))
-      sync |= isStrongerThanMonotonic(R->getOrdering());
+      sync |= R->isVolatile() || isStrongerThanMonotonic(R->getOrdering());
     if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I))
-      sync |= isStrongerThanMonotonic(X->getSuccessOrdering()) ||
+      sync |= X->isVolatile() || isStrongerThanMonotonic(X->getSuccessOrdering()) ||
               isStrongerThanMonotonic(X->getFailureOrdering());
+    if (auto *M = dyn_cast<MemIntrinsic>(&I))
+      sync |= M->isVolatile();
     if (auto *CB = dyn_cast<CallBase>(&I))
       sync |= !CB->hasFnAttr(Attribute::NoSync);
     if (sync) {

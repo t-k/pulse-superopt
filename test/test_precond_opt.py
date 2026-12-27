@@ -56,17 +56,24 @@ def main() -> int:
     body = {"kind": "CompoundStmt", "inner": [{"kind": "ReturnStmt", "inner": [expr]}]}
     nodes = [{"kind": "FunctionDecl", "name": "w", "mangledName": "w", "inner": [param, body]}]
     from unittest import TestCase
+    expected = [ScalarPrecond(kind="nonzero", param=0)]
+    zero = {"kind": "IntegerLiteral", "value": "0"}
+    guard = {"kind": "BinaryOperator", "opcode": "!=", "inner": [arg, zero]}
+    expr["inner"][0] = guard
     with TestCase().assertRaises(ValueError):
-        _check_guarded_wrapper(nodes, "w", "f")
+        _check_guarded_wrapper(nodes, "w", "f", preconds=expected)
     fallback["value"] = "0"
-    _check_guarded_wrapper(nodes, "w", "f")
-    call["inner"][1] = {"kind": "IntegerLiteral", "value": "0"}
-    try:
-        _check_guarded_wrapper(nodes, "w", "f")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("constant argument accepted")
+    other = dict(arg, referencedDecl=dict(param, id="2"))
+    for bad in (zero, dict(guard, opcode="=="), dict(guard, inner=[other, zero]),
+                dict(guard, inner=[arg, dict(zero, value="1")])):
+        expr["inner"][0] = bad
+        with TestCase().assertRaises(ValueError):
+            _check_guarded_wrapper(nodes, "w", "f", preconds=expected)
+    expr["inner"][0] = guard
+    _check_guarded_wrapper(nodes, "w", "f", preconds=expected)
+    call["inner"][1] = zero
+    with TestCase().assertRaises(ValueError):
+        _check_guarded_wrapper(nodes, "w", "f", preconds=expected)
     tc = load_toolchain()
 
     # Contradictory preconditions must be rejected before proving (prevents vacuous UNSAT).
@@ -100,6 +107,11 @@ def main() -> int:
         from unittest import TestCase
         bundle = Path(tmp) / "existing"
         bundle.mkdir()
+        source.write_text(FIXTURE_C)
+        link = Path(tmp) / "link.c"
+        link.symlink_to(source)
+        with TestCase().assertRaisesRegex(ValueError, "symlink"):
+            prove_guarded_u32_pair(link, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
         for macro in ("__TIMESTAMP__", "__DATE__", "__TIME__"):
             source.write_text(FIXTURE_C + f"\n#define UNUSED {macro}\n")
             with TestCase().assertRaisesRegex(ValueError, "date-time"):
@@ -115,7 +127,7 @@ def main() -> int:
                 prove_guarded_u32_pair(other, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
         disguised = Path(tmp) / "disguised.h"
         disguised.symlink_to(source)
-        with TestCase().assertRaisesRegex(ValueError, "include context"):
+        with TestCase().assertRaisesRegex(ValueError, "symlink"):
             prove_guarded_u32_pair(disguised, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
         source.write_text("#define CAT(a,b) a##b\n#if CAT(__INCLUDE_,LEVEL__) && !__has_include(CAT(__BASE_,FILE__))\n"
                           "unsigned only_in_real_wrapper;\n#endif\n" + FIXTURE_C)

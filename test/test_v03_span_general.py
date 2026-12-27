@@ -135,8 +135,8 @@ def test_include_dirs(tmp: Path) -> None:
 
     for decl in ('int f(void) __asm__("actual_f");', 'int helper(void) __asm__("f");'):
         src.write_text(decl + ' int f(void) { return 1; }')
-        with TestCase().assertRaisesRegex(ValueError, "AsmLabelAttr"):
-            prove_mutant_pair(src, "f", src, "f", tc)
+        result = prove_mutant_pair(src, "f", src, "f", tc)
+        assert result["classification"] == "unknown" and "symbol" in result["reason"], result
 
     from pulse_opt.outbuf_opt import suggest_transform
     generated = tmp / "generated $ #headers"

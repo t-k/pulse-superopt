@@ -60,6 +60,11 @@ def test_1_verify_asm_const_pool(tc) -> None:
 
         def during_change(func):
             def run(**kwargs):
+                if kwargs["source_path"].name == "spec.h":
+                    assert "-ivfsoverlay" in kwargs["extra_flags"]
+                    art = func(**kwargs)
+                    assert (kwargs["out_dir"] / "ir.d").is_file()
+                    return art
                 if kwargs["source_path"] != ref.resolve():
                     return func(**kwargs)
                 originals = {file: file.read_bytes() for file in (ref, dep)}
@@ -113,6 +118,19 @@ def test_1_verify_asm_const_pool(tc) -> None:
                 result = verify_asm_from_source(source_path=td / "lut.h", fn_name="lut_b64_16", tc=tc,
                                                 ref_source_path=ref, ref_fn_name="ref_b64_16", include_dirs=[fallback])
                 assert result.status == "UNPROVED_REF" and "PulseEquiv timeout" in result.detail, result
+
+        real_compile = asm_verify.compile_kernel
+
+        def change_spec_deps(**kwargs):
+            art = real_compile(**kwargs)
+            if kwargs["source_path"].name == "spec.h":
+                (kwargs["out_dir"] / "ir.d").write_text("popt: unexpected.h\n")
+            return art
+
+        from unittest import TestCase
+        with patch.object(asm_verify, "compile_kernel", change_spec_deps), TestCase().assertRaisesRegex(ValueError, "dependencies.*spec.h"):
+            verify_asm_from_source(source_path=td / "lut.h", fn_name="lut_b64_16", tc=tc,
+                                   ref_source_path=ref, ref_fn_name="ref_b64_16", include_dirs=[fallback])
 
         for stage in ("probe.c", "pulse_opt_target.ll"):
             observed = []
@@ -583,6 +601,16 @@ def test_object_constants(tc) -> None:
             obj.write_bytes(data.replace(field, name.encode().ljust(16, b"\0")))
             if accepted:
                 asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
+                real_run = subprocess.run
+
+                def extra_constant_reloc(cmd, **kwargs):
+                    result = real_run(cmd, **kwargs)
+                    if "--expand-relocs" in cmd:
+                        result.stdout = result.stdout.replace("Relocations [", "Relocations [\n  Section __literal16 {\n    Relocation {\n      Offset: 0x0\n    }\n  }")
+                    return result
+
+                with patch.object(subprocess, "run", extra_constant_reloc), check.assertRaisesRegex(asm.UnsupportedAsmInsn, "constant section"):
+                    asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
                 valid = obj.read_bytes()
                 # Flip r_pcrel and one r_length bit independently in each relocation.
                 for tag in (0x3D, 0x4C):
@@ -650,12 +678,38 @@ def test_relocation_overlap() -> None:
 
     dis = "Disassembly of section .text:\n4 <f>:\n4: d65f03c0 ret"
     sections = "  Section {\n    Name: .text (1)\n    Type: SHT_PROGBITS (0x1)\n    Flags [ (0x6)\n    ]\n    AddressAlignment: 4\n  }"
+    with TestCase().assertRaisesRegex(ValueError, "ref_fn_name"):
+        verify_asm_from_source(source_path=Path("f.c"), fn_name="f", ref_fn_name="", tc=None)
+
+    from itertools import product
+    for segment, typ, attrs in product(("__TEXT", "__DATA"), (0, 3), (0, 4, 0x800000)):
+        metadata = ("  Section {\n"
+            f"    Name: __text (1)\n    Segment: {segment} (2)\n    Alignment: 2\n"
+            f"    Type: {'Regular' if not typ else '4ByteLiterals'} (0x{typ:x})\n    Attributes [ (0x{attrs:x})\n    ]\n  }}")
+        outputs = (dis.replace(".text", "__TEXT,__text").replace("<f>", "<_f>"), "", "1 __text 8 0 TEXT", metadata, "Relocations [\n]")
+        responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
+        with patch.object(asm, "_validate_object_header", return_value=False), patch.object(subprocess, "run", side_effect=responses):
+            args = (Path("objdump"), Path("f.o"), "f")
+            if segment == "__TEXT" and not typ and attrs:
+                asm._extract_strict_aarch64_disasm(*args)
+            else:
+                with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "Mach-O code section"):
+                    asm._extract_strict_aarch64_disasm(*args)
+
+    for offset in (0, 4, 7):
+        indexed = ("  Section (2) .rela.text {\n    Relocation {\n"
+                   f"      Offset: 0x{offset:x}\n      Type: R_AARCH64_ABS64 (257)\n    }}\n  }}")
+        outputs = (dis, "", "1 .text 8 0 TEXT", sections, indexed)
+        responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
+        with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses):
+            with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "unaccounted"):
+                asm._extract_strict_aarch64_disasm(Path("objdump"), Path("f.o"), "f")
     for start, base, alignment, reason in (
         (2, 2, 4, "misaligned"), (4, 2, 4, "misaligned"), (2, 0, 4, "misaligned"),
-        (4, 0, 2, "code section alignment"),
+        (4, 0, 2, "code section alignment"), (4, 0, 6, "code section alignment"),
     ):
         body = dis.replace("4", str(start))
-        outputs = (body, "", f"1 .text 00000008 {base} TEXT", sections.replace(": 4", f": {alignment}"))
+        outputs = (body, "", f"1 .text 00000008 {base} TEXT", sections.replace(": 4", f": {alignment}"), "Relocations [\n]")
         responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
         with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses), TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, reason):
             asm._extract_strict_aarch64_disasm(Path("objdump"), Path("f.o"), "f")
@@ -694,7 +748,7 @@ def test_relocation_overlap() -> None:
         ("R_AARCH64_UNKNOWN32", 0, True), ("R_AARCH64_UNKNOWN32", 8, False),
     ):
         rel = f"RELOCATION RECORDS FOR [.text]:\n{offset:x} {kind} external"
-        responses = [subprocess.CompletedProcess([], 0, out) for out in (dis, rel, "  1 .text 00000008 0000000000000000 TEXT", sections)]
+        responses = [subprocess.CompletedProcess([], 0, out) for out in (dis, rel, "  1 .text 00000008 0000000000000000 TEXT", sections, "Relocations [\n]")]
         with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses):
             args = (Path("objdump"), Path("f.o"), "f")
             if rejected:

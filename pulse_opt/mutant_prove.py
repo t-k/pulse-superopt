@@ -8,7 +8,6 @@ import os
 import re
 import sys
 import tempfile
-from contextlib import ExitStack
 from pathlib import Path
 
 from .reprove import validate_safe_out_dir, verify_inputs
@@ -233,7 +232,7 @@ def prove_mutant_pair(
     inc_flags = [f"-I{d.resolve()}" for d in (include_dirs or [])]
     fuel = max(64, width_bytes * 4) if width_bytes > 0 else 64
 
-    with tempfile.TemporaryDirectory(prefix="popt-mutant-") as tmp_str, ExitStack() as checks:
+    with tempfile.TemporaryDirectory(prefix="popt-mutant-") as tmp_str:
         tmp = Path(tmp_str)
         a_ll = tmp / "orig.ll"
         b_ll = tmp / "mutant.ll"
@@ -268,7 +267,6 @@ def prove_mutant_pair(
                 }))
 
         freeze([orig_p, mut_p])
-        checks.callback(verify_inputs, digests)
         common = tc.clang_base_flags() + inc_flags + ["-Werror=date-time"]
         if not in_place:
             # Keep sibling lookup intact and reject filename macros, including token pastes.
@@ -320,6 +318,7 @@ def prove_mutant_pair(
                 ast = _run_bounded(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", logical], timeout=20)
                 if ast.timed_out or ast.returncode:
                     raise ValueError(f"cannot check C symbol {name}: {ast.stderr[:200]}")
+                expected = ("_" if "-apple-" in tc.target_triple() else "") + name
                 definitions = []
                 tree = json.loads(ast.stdout)
                 pending = [tree]
@@ -327,14 +326,23 @@ def prove_mutant_pair(
                     node = pending.pop()
                     children = node.get("inner", [])
                     pending.extend(children)
-                    if (node.get("kind") == "FunctionDecl"
-                            and name in (node.get("name"), node.get("mangledName"))
-                            and any(child.get("kind") == "AsmLabelAttr" for child in children)):
-                        raise ValueError(f"AsmLabelAttr conflicts with C function {name}")
-                    if (node.get("kind") == "FunctionDecl" and node.get("name") == name
-                            and any(c.get("kind") == "CompoundStmt" for c in children)):
+                    if node.get("kind") != "FunctionDecl":
+                        continue
+                    declared = node.get("name")
+                    symbol = node.get("mangledName")
+                    attrs = {child.get("kind") for child in children}
+                    if ("OverloadableAttr" in attrs
+                            or (declared == name and symbol != expected)
+                            or (symbol == expected and declared != name)
+                            or ("AsmLabelAttr" in attrs and (declared == name or symbol in (name, expected)))):
+                        return {"schema": MUTANT_SCHEMA, "classification": "unknown",
+                                "reason": f"ambiguous or mangled C symbol {name}",
+                                "counterexample": None, "bundle_dir": None}
+                    if declared == name and any(c.get("kind") == "CompoundStmt" for c in children):
                         definitions.append(_signature(tree, node))
-                if len(definitions) != 1 or definitions[0] is None or (signatures and definitions[0] != signatures[0]):
+                ir_definitions = re.findall(r"(?m)^define\b[^\n@]*@" + re.escape(name) + r"\(", ll_p.read_text())
+                if (len(ir_definitions) != 1 or len(definitions) != 1 or definitions[0] is None
+                        or (signatures and definitions[0] != signatures[0])):
                     return {"schema": MUTANT_SCHEMA, "classification": "unknown",
                             "reason": "missing, ambiguous or mismatched C function type",
                             "counterexample": None, "bundle_dir": None}
@@ -381,7 +389,9 @@ def prove_mutant_pair(
                 "bundle_dir": None,
             }
 
-        if p_res.returncode == 0 and "verdict: Equal (checked)" in out_txt:
+        equal = p_res.returncode == 0 and "verdict: Equal (checked)" in out_txt
+        unequal = p_res.returncode == 1 and re.search(r"(?m)^verdict:\s*NotEqual\b", p_res.stdout)
+        if equal:
             env_ns = dict(os.environ)
             env_ns["PATH"] = "/usr/bin:/bin"
             r_v = _run_bounded(
@@ -405,13 +415,20 @@ def prove_mutant_pair(
                         or any(hashlib.sha256((stage / f"{side}.ll").read_bytes()).hexdigest()
                                != expected[f"{side}_ll_sha256"] for side in ("a", "b"))):
                     raise ValueError("bundle does not match requested proof")
+            except (ValueError, OSError) as exc:
+                return {"schema": MUTANT_SCHEMA, "classification": "unknown", "reason": str(exc),
+                        "counterexample": None, "bundle_dir": None}
+        if equal or unequal:
+            try:
+                verify_inputs(digests)
                 check_dependencies()
             except (ValueError, OSError) as exc:
                 return {"schema": MUTANT_SCHEMA, "classification": "unknown", "reason": str(exc),
                         "counterexample": None, "bundle_dir": None}
+
+        if equal:
             published = None
             if out_dir is not None:
-                checks.close()
                 publish_bundle_dir(stage, out_dir, force=force)
                 published = str(out_dir)
             return {
@@ -423,8 +440,7 @@ def prove_mutant_pair(
                 "bundle_dir": published,
             }
 
-        if p_res.returncode == 1 and re.search(r"(?m)^verdict:\s*NotEqual\b", p_res.stdout):
-            check_dependencies()
+        if unequal:
             return {
                 "schema": MUTANT_SCHEMA,
                 "classification": "non_equivalent",

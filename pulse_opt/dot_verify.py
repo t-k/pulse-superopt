@@ -313,7 +313,7 @@ def _check_intrinsic_declarations(lines, body):
     from .llvm_manifest import _module_records, _DECLARE
 
     used = set(re.findall(r'@(llvm\.[\w.]+)\(', "\n".join(body)))
-    if not used or not any(re.match(r'\s*declare\b', line) for line in lines):
+    if not used:
         return
     records = list(_module_records(lines))
     allowed = r'mustprogress|nocallback|nocreateundeforpoison|nofree|nosync|nounwind|speculatable|willreturn|memory\(none\)'
@@ -327,9 +327,18 @@ def _check_intrinsic_declarations(lines, body):
             raise ValueError("Escaped intrinsic name")
         if name not in used:
             continue
-        ty = r'(?:i\d+|<\d+ x i\d+>)'
+        dot = re.fullmatch(r"llvm\.aarch64\.neon\.sdot\.v(4|2)i32\.v(16|8)i8", name)
+        reduce = re.fullmatch(r"llvm\.(?:vector\.reduce\.add|aarch64\.neon\.s?addv\.i32)\.v(\d+)i32", name)
+        if dot and int(dot[2]) == 4 * int(dot[1]):
+            ret = f"<{dot[1]} x i32>"
+            args = [ret, f"<{dot[2]} x i8>", f"<{dot[2]} x i8>"]
+        elif reduce:
+            ret, args = "i32", [f"<{reduce[1]} x i32>"]
+        else:
+            raise ValueError(f"Unsupported intrinsic: {name}")
+        params = r",\s*".join(args)
         if name in seen or not re.fullmatch(
-                rf'declare\s+{ty}\s+{re.escape(decl[1])}\s*\({ty}(?:,\s*{ty})*\)(?:\s+(?:#\d+|{allowed}))*', line):
+                rf'declare\s+{ret}\s+{re.escape(decl[1])}\s*\({params}\)(?:\s+(?:#\d+|{allowed}))*', line):
             raise ValueError(f"Unsupported intrinsic declaration: {line}")
         seen.add(name)
         for ref in re.findall(r'#\d+', line):
@@ -337,6 +346,8 @@ def _check_intrinsic_declarations(lines, body):
                       if (m := re.fullmatch(rf'attributes\s+{ref}\s*=\s*\{{(.*)\}}', record))]
             if len(groups) != 1 or any(not re.fullmatch(allowed, token) for token in groups[0].split()):
                 raise ValueError(f"Unsupported intrinsic attributes: {ref}")
+    if seen != used:
+        raise ValueError("Missing intrinsic declaration")
 
 
 def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str, str, int, tuple[int, ...]]], list[str]] | None:

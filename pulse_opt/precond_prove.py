@@ -114,7 +114,7 @@ def check_preconds_satisfiable(preconds: list[ScalarPrecond]) -> int:
     return witness
 
 
-def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, guarded=True) -> None:
+def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, preconds: list[ScalarPrecond]) -> None:
     decls = [n for n in nodes if n.get("kind") == "FunctionDecl" and n.get("name") == wrapper]
     if (len(decls) != 1 or decls[0].get("previousDecl")
             or decls[0].get("mangledName") not in (wrapper, "_" + wrapper)
@@ -126,11 +126,42 @@ def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, guarded=
     if len(statements) != 1 or statements[0]["kind"] != "ReturnStmt" or len(statements[0].get("inner", [])) != 1:
         raise ValueError("wrapper must contain a single return")
     expr = statements[0]["inner"][0]
-    if guarded:
+    if preconds:
         branches = expr.get("inner", [])
         if (expr["kind"] != "ConditionalOperator" or len(branches) != 3
                 or branches[2]["kind"] != "IntegerLiteral" or branches[2].get("value") != "0"):
             raise ValueError("wrapper must return zero outside the guard")
+
+        def terms(node):
+            children = node.get("inner", [])
+            kind = node["kind"]
+            if len(children) == 1 and (kind == "ParenExpr" or (
+                    kind == "ImplicitCastExpr" and node.get("castKind") == "LValueToRValue")):
+                return terms(children[0])
+            if kind == "IntegerLiteral":
+                return [int(node["value"])]
+            if kind == "DeclRefExpr" and len(params) == 1 and node["referencedDecl"]["id"] == params[0]["id"]:
+                return ["x"]
+            if kind == "BinaryOperator" and len(children) == 2:
+                left, right = map(terms, children)
+                if node["opcode"] == "&&":
+                    return left + right
+                if len(left) == len(right) == 1:
+                    return [(node["opcode"], left[0], right[0])]
+            raise ValueError("invalid guard expression")
+
+        expected = []
+        for p in preconds:
+            if p.kind == "range":
+                expected.extend([(">=", "x", p.lo), ("<=", "x", p.hi)])
+            elif p.kind == "nonzero":
+                expected.append(("!=", "x", 0))
+            elif p.kind == "known_bits":
+                expected.append(("==", ("&", "x", p.zero_mask | p.one_mask), p.one_mask))
+            else:
+                raise ValueError("unsupported guard")
+        if terms(branches[0]) != expected:
+            raise ValueError("wrapper guard differs from preconditions")
         expr = branches[1]
     if expr["kind"] != "CallExpr":
         raise ValueError("wrapper must return the target call")
@@ -169,6 +200,8 @@ def prove_guarded_u32_pair(
     from .span_opt import _protect_dependencies
     from .cegis_plug import publish_bundle_dir
 
+    if source_path.is_symlink():
+        raise ValueError("symlink source path")
     resolved_source = source_path.resolve(strict=True)
     validate_safe_out_dir(bundle_dir, [source_path])
     if bundle_dir.exists() and not force:
@@ -283,7 +316,7 @@ def prove_guarded_u32_pair(
         check_inputs()
         nodes = json.loads(ast.stdout)["inner"]
         for wrapper, fn in targets:
-            _check_guarded_wrapper(nodes, wrapper, fn, guarded=bool(cond))
+            _check_guarded_wrapper(nodes, wrapper, fn, preconds=preconds)
             check_direct_target(base, str(src_c), wrapper, fn)
         cmd = base + track + ["-S", "-emit-llvm", str(src_c), "-o", str(ll_p)]
         subprocess.run(cmd, check=True, timeout=30)
@@ -344,7 +377,7 @@ def prove_guarded_u32_pair(
                 if any(path.stat().st_mtime_ns != stamp for path, stamp in mtimes.items()):
                     raise ValueError("input mtime changed before publication")
                 validate_safe_out_dir(bundle_dir, list(digests))
-                if source_path.resolve(strict=True) != resolved_source:
+                if source_path.is_symlink() or source_path.resolve(strict=True) != resolved_source:
                     raise ValueError("source path changed before publication")
                 publish_bundle_dir(staged, bundle_dir, force=force)
                 return True, "Equal (checked+replayed)"

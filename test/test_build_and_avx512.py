@@ -511,9 +511,23 @@ def main() -> int:
 
                         def race(cmd, **kwargs):
                             if "-ivfsoverlay" in cmd and str(out_obj) in cmd and "-c" in cmd:
-                                header.write_text("#error late change")
+                                header.write_text(late_change)
                             return run(cmd, **kwargs)
 
+                        from unittest import TestCase
+                        late_change = "#error late change"
+                        with patch("subprocess.run", side_effect=race) as calls, TestCase().assertRaisesRegex(
+                                ValueError, "cannot exclude build output collision"):
+                            build_driver.run_build_driver(
+                                cc_row, row_tc, cached_only=True, evidence="assume-window",
+                                target_specs=tgt_args[1::2], objective=obj, cache_dir=row_cache, passthrough_io=False,
+                            )
+                        assert header.read_text() == late_change
+                        assert all(call.args[0] != cc_row for call in calls.call_args_list)
+                        header.write_text(LOCAL_HELPER_H)
+
+                        # A syntax error still allows a safe dependency scan before fallback.
+                        late_change = "int invalid = ;"
                         for final_fp in (fp, "changed"):
                             with patch.object(build_driver, "_toolchain_fingerprint", side_effect=[fp, final_fp]), patch(
                                 "subprocess.run", side_effect=race
@@ -523,7 +537,7 @@ def main() -> int:
                                     target_specs=tgt_args[1::2], objective=obj, cache_dir=row_cache, passthrough_io=False,
                                 )
                             if fp == final_fp:
-                                assert header.read_text() == "#error late change"
+                                assert header.read_text() == late_change
                                 header.write_text(LOCAL_HELPER_H)
                             assert calls.call_args.args[0] == cc_row
                             decision = report["decisions"][0]
@@ -531,7 +545,8 @@ def main() -> int:
                                 assert rc != 0 and decision["status"] == "optimization_skipped"
                                 assert "input changed" in decision["reason"]
                                 assert "-M" in calls.call_args_list[-2].args[0]
-                                applied = calls.call_args_list[-3].args[0]
+                                applied, = [call.args[0] for call in calls.call_args_list
+                                            if "-c" in call.args[0] and str(out_obj) in call.args[0] and "-ivfsoverlay" in call.args[0]]
                                 assert "-ivfsoverlay" in applied and not any(t.startswith("-iquote") for t in applied)
                             else:
                                 assert rc == 0 and "fingerprint" in decision["reason"]

@@ -916,6 +916,11 @@ def test_mutant_inputs():
         b.write_text("typedef unsigned int R; R f(int x) { return x; }")
         tc = load_toolchain()
         assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
+        overloaded = root / "overloaded.c"
+        overloaded.write_text("__attribute__((overloadable)) int g(int x){return x;}\n"
+                              "__attribute__((overloadable)) int _Z1gi(int x){return x+1;}")
+        result = mp.prove_mutant_pair(overloaded, "_Z1gi", overloaded, "_Z1gi", tc)
+        assert result["classification"] == "unknown" and "symbol" in result["reason"], result
         longer = root / "aa.c"
         for macro in ("__FILE__", "__BASE_FILE__", "__FILE_NAME__"):
             body = '#include "dep.h"\nR f(int x) { return sizeof(' + macro + ') - '
@@ -968,8 +973,9 @@ def test_mutant_inputs():
                 b.write_text("#error changed")
             return result
 
-        with patch.object(mp, "_run_bounded", change), TestCase().assertRaisesRegex(ValueError, "changed"):
-            mp.prove_mutant_pair(a, "f", b, "f", tc)
+        with patch.object(mp, "_run_bounded", change):
+            result = mp.prove_mutant_pair(a, "f", b, "f", tc)
+            assert result["classification"] == "unknown" and "changed" in result["reason"], result
         assert proved == [True]
 
         dep.write_text("typedef int R;")
@@ -989,8 +995,9 @@ def test_mutant_inputs():
                 return _ProcResult(1, "verdict: NotEqual", "")
             return run(cmd, **kwargs)
 
-        with patch.object(mp, "_run_bounded", shadow_before_refutation), TestCase().assertRaisesRegex(ValueError, "dependency set changed"):
-            mp.prove_mutant_pair(a, "f", b, "f", tc, include_dirs=[root])
+        with patch.object(mp, "_run_bounded", shadow_before_refutation):
+            result = mp.prove_mutant_pair(a, "f", b, "f", tc, include_dirs=[root])
+            assert result["classification"] == "unknown" and "dependency set changed" in result["reason"], result
         (higher / "dep.h").unlink()
 
         def shadow(cmd, **kwargs):
@@ -1041,8 +1048,9 @@ def test_mutant_inputs():
                 change_after_check.calls += 1
 
             change_after_check.calls = 0
-            with patch.object(mp, "verify_inputs", change_after_check), TestCase().assertRaisesRegex(ValueError, "changed"):
-                mp.prove_mutant_pair(a, "f", b, "g", tc, out_dir=out)
+            with patch.object(mp, "verify_inputs", change_after_check):
+                result = mp.prove_mutant_pair(a, "f", b, "g", tc, out_dir=out)
+                assert result["classification"] == "unknown" and "changed" in result["reason"], result
             assert not out.exists()
             a.write_bytes(b"lhs")
             for bad in (None, "schema", "out_param", "out_bytes", "out_init", "fn_a", "fn_b", "bytes", "footprint", "a_ll_sha256", "b_ll_sha256", "a", "b"):

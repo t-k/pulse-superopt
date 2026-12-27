@@ -58,6 +58,21 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         path.write_text(ir)
         return _extract_fn_ir_sha256(path, "f")
 
+    from unittest import TestCase
+    aggregate = "define ptr @f(i32 %T) {\n %p = alloca [1 x %T]\n ret ptr %p\n}\n"
+    for prefix in ("", "@unused = global i32 0 %T = type { i8 }\n"):
+        with TestCase().assertRaises(ValueError):
+            digest(prefix + aggregate)
+    for prefix in ("@unused = global i32 0", "%U = type { i32 }", "declare void @h()"):
+        with TestCase().assertRaises(ValueError):
+            digest(prefix + " %T = type { i8 }\ndefine void @f() { ret void }\n")
+    for ty in ("<4 x %T>", "{ %T, i8 }", "{ i8, %T }", "{ %T, { i32 } }", "[1 x\n %T]"):
+        with TestCase().assertRaises(ValueError):
+            digest(aggregate.replace("[1 x %T]", ty))
+    literal = '@"é" = global i32 1\ndefine ptr @f() {\n ret ptr @"é"\n}\n'
+    digest(literal.replace('é', r'\C3\A9', 1))
+    with TestCase().assertRaises(ValueError):
+        digest(literal.replace('é', r'\E9', 1))
     ir = '%S = type {\n i8, i32\n}\n@0 = global i32 1\n@"0" = global i32 2\ndefine ptr @f() {\n %p = getelementptr %S, ptr @0, i32 0\n ret ptr %p\n}\n'
     assert digest(ir) != digest(ir.replace("i8,", "i16,"))
     assert digest(ir) == digest(ir.replace("%S =", '%"S" =')) == digest(ir.replace("%S,", r'%"\53",'))
@@ -71,11 +86,18 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         raise AssertionError(bad)
     plugin = _build_pass_plugin(tc, td)
     opt = [str(tc.clang.parent / "opt"), f"-load-pass-plugin={plugin}", "-passes=pulse-superopt", "-disable-output", "-"]
+    volatile_ops = {
+        "volatile_load": "%v = load volatile i8, ptr %p",
+        "volatile_store": "store volatile i8 1, ptr %p",
+        "volatile_rmw": "%v = atomicrmw volatile add ptr %p, i8 1 monotonic",
+        "volatile_cmp": "%v = cmpxchg volatile ptr %p, i8 0, i8 1 monotonic monotonic",
+        "volatile_set": "call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 1, i1 true)",
+    }
     for idx, (param, effect, access) in enumerate((
         ("", "memory(none)", "load"), ("", "memory(read)", "store"), ("", "memory(write)", "load"),
         ("readnone", "", "load"), ("readonly", "", "store"), ("writeonly", "", "load"),
         ("", "memory(inaccessiblemem: read)", "load"), ("", "memory(argmem: read, inaccessiblemem: write)", "store"),
-        ("", "nosync", "fence"), ("", "nosync", "acquire"), ("", "", "disabled"),
+        *(("", "nosync", key) for key in volatile_ops), ("", "nosync", "fence"), ("", "nosync", "acquire"), ("", "", "disabled"),
         ("", "", "intrinsic_collision"),
         ("", "", "indirect"), ("", "", "triple"), ("", "", "features"), ("", "", "blockaddress"),
         ("", "", "cpu"), ("", "", "prefix"), ("", "", "prologue"), ("", "", "metadata"),
@@ -101,6 +123,10 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         rhs = td / "memory.ll"
         op = "store i8 1, ptr %p" if access == "store" else "%v = load i8, ptr %p"
         rhs.write_text(f"define void @g(ptr %p) {{\n {op}\n ret void\n}}\n")
+        if access in volatile_ops:
+            rhs.write_text(rhs.read_text().replace(op, volatile_ops[access]))
+            if access == "volatile_set":
+                rhs.write_text("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)\n" + rhs.read_text())
         if access == "fence":
             rhs.write_text(rhs.read_text().replace(op, "fence seq_cst"))
         if access == "acquire":
@@ -143,7 +169,7 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         manifest.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
         result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
                                 env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
-        reason = {"disabled": "SIGILL guard", "acquire": "nosync", "fence": "nosync",
+        reason = {**dict.fromkeys(volatile_ops, "nosync"), "disabled": "SIGILL guard", "acquire": "nosync", "fence": "nosync",
                   "intrinsic_collision": "intrinsic declaration mismatch", "bad_lhs": "invalid bundle binding", "bad_files_lhs": "invalid bundle binding",
                   "bad_files_rhs": "invalid bundle binding", "vscale": "context-sensitive intrinsic",
                   "vscale_range": "semantic attribute mismatch", "denormal-fp-math": "semantic attribute mismatch",
@@ -743,6 +769,15 @@ def test_multiline_ir():
         _reject_time_dependencies(b"int x=1'000; const char *t=__TIME__;")
     body = "define i32 @f() { %p = alloca { i32 } ; }\n ret i32 1\n}"
     assert _extract_defined_ir_functions(body)["f"][1] == body
+    nested = 'define i32 @f({ i32 }\n %arg) {\n ret i32 1\n}'
+    assert _extract_defined_ir_functions(nested)["f"][1] == nested
+    from pulse_opt.tv_validate import _ast_has_inline_context_dep
+    alias = {"kind": "FunctionDecl", "name": "alt", "inner": [{"kind": "AsmLabelAttr"}]}
+    helper = {"kind": "FunctionDecl", "name": "helper", "inner": [
+        {"kind": "CompoundStmt", "inner": [{"kind": "BinaryOperator", "opcode": "/"}]}]}
+    for label in ("helper", "_helper", "unknown"):
+        alias["mangledName"] = label
+        assert _ast_has_inline_context_dep([alias, helper], ["alt"])
     glob = "@g = constant [1 x i32] [\n i32 1\n]"
     assert _extract_module_globals(glob) != _extract_module_globals(glob.replace("32 1", "32 2"))
     ty = "%T = type\n{\n i32\n}"
