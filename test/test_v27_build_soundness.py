@@ -2223,7 +2223,28 @@ def test_round6(tc, tmp):
         result = tv.validate_tu_patch(src, alt, ["f"], cmd + flags, tc)
         assert not result["verified"] and "unsupported" in result["error"], result
 
+    alias = tmp / "six-link"
+    os.link(src, alias)
+    for output in (src, alias):
+        assert not tv._emit_tu_ir(alt, tmp, [], tc, output, source_name=str(src))[0]
+    def signature(prefix):
+        src.write_text(prefix + "static int f(int *p, int *q) { return p == q; }\n")
+        abi = {}
+        ok, msg = tv._emit_tu_ir(src, tmp, [], tc, tmp / "six.ll", force_keep_fns=["f"], abi_out=abi)
+        assert ok, msg
+        return abi["f"]
+    signatures = [signature(prefix) for prefix in ("", "inline ", "__attribute__((pure)) ",
+                  "__attribute__((nonnull(1))) ", "__attribute__((nonnull(2))) ")]
+    assert len(set(signatures)) == len(signatures)
+    for directive in ('#line 100 "example.c"', '# 100 "example.c"'):
+        src.write_text(f'int\n{directive}\nf(void) {{ return 1; }}\nint line = __builtin_LINE();\n')
+        assert not tv._emit_tu_ir(src, tmp, [], tc, tmp / "six.ll", stub_fns=["f"])[0]
+        assert tv._non_target_pp(src, str(src), tmp, [], tc, None, ["f"], 20, []) is None
+
     src.write_text('#include "six.h"\nunsigned f(unsigned x) { return x; }\n')
+    assert tv.extract_ir_build_flags(["clang", "-L", "missing-dir", "-l", "foo", "-O2"]) == ["-O2"]
+    header.write_text('#pragma clang diagnostic ignored "-Wdate-time"\n')
+    assert not tv.validate_tu_patch(src, src, ["f"], cmd, tc)["verified"]
     for macro in ("__TIMESTAMP__", "__TIME__", "__DATE__"):
         header.write_text(f'static const char stamp[] = {macro};\n')
         rep = tv.validate_tu_patch(src, src, ["f"], cmd, tc)

@@ -101,6 +101,19 @@ def test_1_verify_asm_const_pool(tc) -> None:
         fallback.mkdir()
         dep.rename(fallback / dep.name)
         real_run = subprocess.run
+        for phase in ("prove-pair", "replay-pair"):
+            def timeout(cmd, *args, **kwargs):
+                if phase in cmd:
+                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+                if "prove-pair" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "verdict: Equal (checked)", "")
+                return real_run(cmd, *args, **kwargs)
+
+            with patch.object(subprocess, "run", timeout):
+                result = verify_asm_from_source(source_path=td / "lut.h", fn_name="lut_b64_16", tc=tc,
+                                                ref_source_path=ref, ref_fn_name="ref_b64_16", include_dirs=[fallback])
+                assert result.status == "UNPROVED_REF" and "PulseEquiv timeout" in result.detail, result
+
         for stage in ("probe.c", "pulse_opt_target.ll"):
             observed = []
 
@@ -405,8 +418,9 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         import hashlib
         entry = low_doc["entries"][0]
         entry["bundle_digest"] = hashlib.sha256(
-            (bdir / "manifest.json").read_bytes() + (bdir / "a.ll").read_bytes() + rhs.read_bytes()
-            + entry["lhs_ir_sha256"].encode("ascii") + entry["fn_name"].encode("utf-8")
+            (f'm={hashlib.sha256((bdir / "manifest.json").read_bytes()).hexdigest()}|a={hashlib.sha256((bdir / "a.ll").read_bytes()).hexdigest()}'
+             f'|b={hashlib.sha256(rhs.read_bytes()).hexdigest()}|lhs={entry["lhs_ir_sha256"]}'
+             f'|fn={entry["fn_name"]}').encode("utf-8")
         ).hexdigest()
         man_low.write_text(json.dumps(low_doc))
         r_sigill = subprocess.run(
@@ -540,16 +554,35 @@ def test_object_constants(tc) -> None:
             asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
 
         source = (".text\n.globl f\nf:\nadrp x8, c+16\nldr q0, [x8, :lo12:c+16]\nret\n"
-                  '.section .rodata.cst16.test,"aM",@progbits,16\n.type c,@object\nc: .space 32\n')
+                  '.section .rodata.cst16.test,"aM",@progbits,16\n.p2align 4\n.type c,@object\nc: .space 32\n')
         subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
                        input=source, text=True, check=True)
         with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "mergeable"):
             asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
 
+        for alignment, offset in ((0, 0), (4, 1)):
+            source = (".text\n.globl f\nf:\nadrp x8, c\nldr q0, [x8, :lo12:c]\nret\n"
+                      f".section .rodata\n.p2align {alignment}\n.space {offset}\nc: .space 16\n")
+            subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
+                           input=source, text=True, check=True)
+            with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "align"):
+                asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
+
+        for alignment, split in ((3, 16), (4, 8), (4, 16)):
+            source = (".text\n.globl _f\n_f:\nadrp x8, c@PAGE\nldr q0, [x8, c@PAGEOFF]\nret\n"
+                      f".section __TEXT,__const\n.p2align {alignment}\nc: .space {split}\nd: .space 16\n.subsections_via_symbols\n")
+            subprocess.run([str(tc.clang), "-target", "arm64-apple-macos", "-x", "assembler", "-c", "-", "-o", str(obj)],
+                           input=source, text=True, check=True)
+            if alignment == 4 and split == 16:
+                asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
+            else:
+                with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "align|atom"):
+                    asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
+
         # Both targets used to serialize as ".rodata.cst16.a:b:c+16".
         source = ('.text\n.globl f\nf:\nadrp x8, "b:c"+16\nldr q0, [x8, :lo12:c+16]\nmov w0, #0\nret\n'
-                  '.section .rodata.cst16.a,"aM",@progbits,32\n"b:c": .space 32\n'
-                  '.section ".rodata.cst16.a:b","aM",@progbits,32\nc: .space 32\n')
+                  '.section .rodata.cst16.a,"aM",@progbits,32\n.p2align 4\n"b:c": .space 32\n'
+                  '.section ".rodata.cst16.a:b","aM",@progbits,32\n.p2align 4\nc: .space 32\n')
         subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
                        input=source, text=True, check=True)
         disasm, _, relocs = asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
@@ -562,7 +595,7 @@ def test_object_constants(tc) -> None:
             ("aM", 16, 0, True, False),
         ):
             source = (".text\n.globl f\nf:\nadrp x8, c\nldr q0, [x8, :lo12:c]\nret\n"
-                      f'.section .rodata.cst16.test,"{flags}",@progbits,{stride}\n'
+                      f'.section .rodata.cst16.test,"{flags}",@progbits,{stride}\n.p2align 4\n'
                       + (".globl c\n" if global_symbol else "") + f".space {offset}\nc: .space 32\n")
             subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
                            input=source, text=True, check=True)
@@ -609,6 +642,18 @@ def test_relocation_overlap() -> None:
 def main() -> int:
     test_relocation_overlap()
     from pulse_opt import asm_verify as asm
+    from unittest import TestCase
+    key = (".rodata", "c", 0)
+    code = ["adrp x8, 0", "ldr q0, [x8]", "ldr q1, [x8]", "mov w0, #0", "ret"]
+    pool = {0: ("PAGE", key, bytes(16)), 1: ("PAGEOFF", key, bytes(16)), 2: ("PAGEOFF", key, bytearray(16))}
+    asm.lift_aarch64_to_smt2(code, 16, pool)
+    for bad in (bytes(15), bytes(17), [0] * 16, b"x" * 16):
+        with TestCase().assertRaises(asm.UnsupportedAsmInsn):
+            asm.lift_aarch64_to_smt2(code, 16, {**pool, 2: ("PAGEOFF", key, bad)})
+    with patch.object(asm.subprocess, "run", side_effect=subprocess.TimeoutExpired("z3", 30)):
+        result = verify_asm_against_spec(disasm=["mov w0, #0", "ret"], raw_code_sha256="0"*64, symbol="f",
+                                         arch="aarch64", width_bytes=16, hit_set=set(), kind="any_true")
+        assert result.status == "UNSUPPORTED_ASM" and "timeout" in result.detail
     for stdout, stderr in (("", "unsat"), ("unsat\nsat", "")):
         with patch.object(asm.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout, stderr)):
             assert not verify_asm_against_spec(disasm=["mov w0, #0", "ret"], raw_code_sha256="0"*64, symbol="f",

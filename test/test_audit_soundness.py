@@ -77,6 +77,7 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         ("", "memory(inaccessiblemem: read)", "load"), ("", "memory(argmem: read, inaccessiblemem: write)", "store"),
         ("", "", "indirect"), ("", "", "triple"), ("", "", "features"), ("", "", "blockaddress"),
         ("", "", "cpu"), ("", "", "prefix"), ("", "", "prologue"), ("", "", "metadata"),
+        ("", "", "bad_lhs"), ("", "", "bad_files_lhs"),
     )):
         lhs = f"define void @f(ptr {param} %p) {effect} {{\n br label %exit\nexit:\n ret void\n}}\n"
         if access == "metadata":
@@ -107,18 +108,23 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
                      rhs_ir_sha256=hashlib.sha256(rhs.read_bytes()).hexdigest(), footprint="lhs-implied")
         binding = json.dumps(dict(fn_b="g", b_ll_sha256=entry["rhs_ir_sha256"],
                                   footprint="lhs-implied", bytes=16)).encode()
+        if access in ("bad_lhs", "bad_files_lhs"):
+            field = {"a_ll_sha256": "0" * 64} if access == "bad_lhs" else {"files": {"a.ll": "0" * 64}}
+            binding = json.dumps({**json.loads(binding), **field}).encode()
         (td / "manifest.json").write_bytes(binding)
         (td / "a.ll").write_text(lhs)
         entry.update(window_bytes=16, bundle_dir=str(td),
                      bundle_digest=hashlib.sha256(
-                         binding + lhs.encode() + rhs.read_bytes()
-                         + entry["lhs_ir_sha256"].encode("ascii") + entry["fn_name"].encode("utf-8")
+                         (f'm={hashlib.sha256(binding).hexdigest()}|a={hashlib.sha256(lhs.encode()).hexdigest()}'
+                          f'|b={hashlib.sha256(rhs.read_bytes()).hexdigest()}|lhs={entry["lhs_ir_sha256"]}'
+                          f'|fn={entry["fn_name"]}').encode("utf-8")
                      ).hexdigest())
         manifest = td / "memory.json"
         manifest.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
         result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
                                 env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
-        reason = {"cpu": "SIGILL guard", "prefix": "RHS function missing or invalid",
+        reason = {"bad_lhs": "invalid bundle binding", "bad_files_lhs": "invalid bundle binding",
+                  "cpu": "SIGILL guard", "prefix": "RHS function missing or invalid",
                   "prologue": "RHS function missing or invalid", "metadata": "unsupported ABI attributes",
                   "blockaddress": "address-taken block", "indirect": "non-intrinsic function",
                   "triple": "target triple", "features": "SIGILL guard"}.get(access, "incompatible memory effects")
@@ -709,6 +715,14 @@ def test_multiline_ir():
             path.write_text(t + "\ndefine ptr @f() {\n %p = alloca %T\n ret ptr %p\n}")
             return _extract_fn_ir_sha256(path, "f")
         assert digest(ty) != digest(ty.replace("32", "64"))
+        assert digest("%T =\ntype { i8 }") != digest("%T =\ntype { i32 }")
+        from unittest import TestCase
+        with TestCase().assertRaises(ValueError):
+            digest("")
+        path.write_text(body.replace("{ i32 }", "{\n i32\n}"))
+        before = _extract_fn_ir_sha256(path, "f")
+        path.write_text(path.read_text().replace("ret i32 1", "ret i32 2"))
+        assert before != _extract_fn_ir_sha256(path, "f")
         assert digest("%T = type\nopaque") != digest(ty)
 
 

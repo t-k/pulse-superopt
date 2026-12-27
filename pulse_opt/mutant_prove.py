@@ -216,6 +216,8 @@ def prove_mutant_pair(
         frozen = {}
         digests = {}
         overlay = tmp / "inputs.json"
+        mutant_overlay = tmp / "mutant.json"
+        in_place = orig_p.parent == mut_p.parent and orig_p.suffix == mut_p.suffix
 
         def freeze(paths):
             for path in paths:
@@ -229,25 +231,43 @@ def prove_mutant_pair(
                     os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
                     frozen[path] = copy
                     digests[path] = hashlib.sha256(data).digest()
-            overlay.write_text(json.dumps({
-                "version": 0, "use-external-names": False,
-                "roots": [{"type": "file", "name": str(path), "external-contents": str(copy)}
-                          for path, copy in frozen.items()],
-            }))
+            for dest in (overlay, mutant_overlay):
+                mapping = frozen.copy()
+                if dest == mutant_overlay and in_place:
+                    mapping[orig_p] = frozen[mut_p]
+                dest.write_text(json.dumps({
+                    "version": 0, "use-external-names": False,
+                    "roots": [{"type": "file", "name": str(path), "external-contents": str(copy)}
+                              for path, copy in mapping.items()],
+                }))
 
         freeze([orig_p, mut_p])
         checks.callback(verify_inputs, digests)
-        base = tc.clang_base_flags() + inc_flags + ["-Werror=date-time", "-ivfsoverlay", str(overlay)]
+        common = tc.clang_base_flags() + inc_flags + ["-Werror=date-time"]
+        if not in_place:
+            # Keep sibling lookup intact and reject filename macros, including token pastes.
+            guard = tmp / "filename-macros.h"
+            guard.write_text("#pragma GCC poison __FILE__ __BASE_FILE__ __FILE_NAME__\n")
+            common.extend(["-include", str(guard)])
+        common.append("-ivfsoverlay")
+
+        def compile_input(src):
+            if src == mut_p and in_place:
+                return common + [str(mutant_overlay)], str(orig_p)
+            return common + [str(overlay)], str(src)
+
         sources = [src for src in (orig_p, mut_p) if src.suffix != ".ll"]
         dependencies = {}
         for src in sources:
-            paths = set(_protect_dependencies(out_dir, base, [str(src)]))
+            base, logical = compile_input(src)
+            paths = set(_protect_dependencies(out_dir, base, [logical]))
             dependencies[src] = paths
             freeze(paths)
 
         def check_dependencies():
             for src, expected in dependencies.items():
-                if set(_protect_dependencies(out_dir, base, [str(src)])) != expected:
+                base, logical = compile_input(src)
+                if set(_protect_dependencies(out_dir, base, [logical])) != expected:
                     raise ValueError(f"dependency set changed for {src}")
             verify_inputs(digests)
 
@@ -257,8 +277,9 @@ def prove_mutant_pair(
             if src_p.suffix == ".ll":
                 ll_p.write_bytes(frozen[src_p].read_bytes())
             else:
+                base, logical = compile_input(src_p)
                 depfile = ll_p.with_suffix(".d")
-                r_cc = _run_bounded(base + ["-MD", "-MF", str(depfile), "-MT", "deps", "-S", "-emit-llvm", str(src_p), "-o", str(ll_p)], timeout=20)
+                r_cc = _run_bounded(base + ["-MD", "-MF", str(depfile), "-MT", "deps", "-S", "-emit-llvm", logical, "-o", str(ll_p)], timeout=20)
                 if r_cc.timed_out or r_cc.returncode != 0:
                     return {
                         "schema": MUTANT_SCHEMA,
@@ -270,7 +291,7 @@ def prove_mutant_pair(
 
                 if set(_parse_dependencies(depfile.read_text())) != dependencies[src_p]:
                     raise ValueError(f"dependency set changed during IR compilation for {src_p}")
-                ast = _run_bounded(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", str(src_p)], timeout=20)
+                ast = _run_bounded(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", logical], timeout=20)
                 if ast.timed_out or ast.returncode:
                     raise ValueError(f"cannot check C symbol {name}: {ast.stderr[:200]}")
                 definitions = []

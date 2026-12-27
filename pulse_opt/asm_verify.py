@@ -99,6 +99,8 @@ def _require_readonly_elf_section(objdump: Path, obj_path: Path, section: str) -
     if (result.returncode or result.stderr or len(fields) != 9 or fields[0] != "PROGBITS"
             or "A" not in fields[5] or not set(fields[5]) <= set("AMSGR")):
         raise UnsupportedAsmInsn(f"cannot verify read-only section {section!r}")
+    if not fields[8].isdecimal() or int(fields[8]) < 16:
+        raise UnsupportedAsmInsn("insufficient ELF constant section alignment")
     if "M" in fields[5]:
         if "S" in fields[5] or not re.fullmatch("[0-9a-fA-F]+", fields[4]) or int(fields[4], 16) < 16:
             raise UnsupportedAsmInsn("unsafe mergeable constant section")
@@ -111,7 +113,7 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
     """Resolve the relocation's actual symbol index, including unnamed ELF section symbols."""
     try:
         result = subprocess.run([str(objdump.with_name("llvm-readobj")), "--relocs", "--expand-relocs",
-                                 "--symbols", str(obj_path)], capture_output=True, text=True, check=False)
+                                 "--symbols", *([] if is_elf else ["--sections"]), str(obj_path)], capture_output=True, text=True, check=False)
     except (OSError, UnicodeError) as exc:
         raise UnsupportedAsmInsn("cannot inspect indexed relocations") from exc
     if result.returncode or result.stderr:
@@ -120,6 +122,13 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
     names = re.findall(r"^    Name: (.*) \(\d+\)$", result.stdout, re.M)
     if len(names) != len(symbols):
         raise UnsupportedAsmInsn("malformed symbol table")
+    if not is_elf:
+        with obj_path.open("rb") as stream:
+            header = stream.read(32)
+        if len(header) != 32:
+            raise UnsupportedAsmInsn("missing Mach-O flags")
+        subsections = int.from_bytes(header[24:28], "little") & 0x2000  # MH_SUBSECTIONS_VIA_SYMBOLS
+        sections = re.findall(r"^  Section \{\n(.*?)^  \}", result.stdout, re.M | re.S)
     section = (r"\(\d+\) \.rela" if is_elf else "") + re.escape(code)
     blocks = re.findall(rf"^  Section {section} \{{\n(.*?)^  \}}", result.stdout, re.M | re.S)
     if len(blocks) != 1:
@@ -157,6 +166,20 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
         else:
             if "Extern" in sym or "Type: Section (0xE)" not in sym:
                 raise UnsupportedAsmInsn("expected local Mach-O constant")
+            idx = int(rows[0])
+            metadata = sections[idx] if idx < len(sections) else ""
+            alignment = re.search(r"^    Alignment: (\d+)$", metadata, re.M)
+            if (not alignment or int(alignment[1]) < 4 or f"    Index: {idx}\n" not in metadata
+                    or "    Segment: __TEXT (" not in metadata or f"    Name: {sec[1]} (" not in metadata):
+                raise UnsupportedAsmInsn("unverified Mach-O constant section alignment")
+            if subsections and not (sec[1] == "__literal16" and "    Type: 16ByteLiterals (0xE)" in metadata):
+                for other in symbols:
+                    origin = re.search(r"^    Section: .* \((0x[\da-fA-F]+)\)$", other, re.M)
+                    address = re.search(r"^    Value: (0x[\da-fA-F]+)$", other, re.M)
+                    if not origin or not address:
+                        raise UnsupportedAsmInsn("cannot inspect Mach-O atom boundaries")
+                    if int(origin[1], 16) == idx + 1 and 0 < int(address[1], 16) - int(value[1], 16) < 16:
+                        raise UnsupportedAsmInsn("constant spans Mach-O atoms")
             section_name = "__TEXT," + sec[1]
         if ("+" in name or not _is_allowed_ro_section(section_name, is_elf)
                 or target != name + (f"+0x{addend:x}" if addend else "")):
@@ -403,6 +426,8 @@ def _extract_strict_aarch64_disasm(
                 sec_cache[t_sec] = _extract_section_bytes(objdump, obj_path, t_sec, is_elf)
             sec_start, sec_bytes = sec_cache[t_sec]
             off = t_sym_addr + addend - (0 if is_elf else sec_start)
+            if off % 16:
+                raise UnsupportedAsmInsn("misaligned constant target")
             stride = merge_sizes.get(t_sec, 0)
             if stride and (off % stride + 16 > stride or
                            (not section_symbol and (addend < 0 or t_sym_addr // stride != off // stride))):
@@ -735,8 +760,17 @@ def lift_aarch64_to_smt2(
         raise UnsupportedAsmInsn(f"unsupported condition code: {cond!r}")
 
     reloc_map = const_pool_relocs or {}
-    if any(not isinstance(key, tuple) or len(key) != 3 for _, key, _ in reloc_map.values()):
-        raise UnsupportedAsmInsn("expected structured constant relocation target")
+    constants = {}
+    for _, key, value in reloc_map.values():
+        if not isinstance(key, tuple) or len(key) != 3:
+            raise UnsupportedAsmInsn("expected structured constant relocation target")
+        if not isinstance(value, (bytes, bytearray)) or len(value) != 16:
+            raise UnsupportedAsmInsn("expected 16-byte constant")
+        try:
+            if constants.setdefault(key, bytes(value)) != bytes(value):
+                raise UnsupportedAsmInsn("inconsistent constant relocation value")
+        except TypeError as exc:
+            raise UnsupportedAsmInsn("invalid constant relocation key") from exc
     consumed_relocs: set[int] = set()
     saw_ret = False
     for insn_idx, raw_line in enumerate(disasm):
@@ -790,7 +824,7 @@ def lift_aarch64_to_smt2(
                     raise UnsupportedAsmInsn(
                         f"constant-pool ldr base {base_r} ({regs.get(base_r)!r}) does not match relocation target {rel_entry[1]!r}"
                     )
-                c16_val = int.from_bytes(rel_entry[2], "little")
+                c16_val = int.from_bytes(constants[rel_entry[1]], "little")
                 write_vreg(ops[0], _bv_const(c16_val, 128), 128)
                 consumed_relocs.add(insn_idx)
                 continue
@@ -1244,7 +1278,10 @@ def verify_asm_against_spec(
     smt_text = "\n".join(smt_lines) + "\n"
     smt_sha = hashlib.sha256(smt_text.encode("utf-8")).hexdigest()
 
-    res = subprocess.run([z3_bin, "-in"], input=smt_text, capture_output=True, text=True, timeout=30, check=False)
+    try:
+        res = subprocess.run([z3_bin, "-in"], input=smt_text, capture_output=True, text=True, timeout=30, check=False)
+    except subprocess.TimeoutExpired as exc:
+        res = subprocess.CompletedProcess(exc.cmd, 1, "", f"timeout after {exc.timeout}s")
     out = (res.stdout + "\n" + res.stderr).strip()
     answer = res.stdout.strip()
     if res.returncode == 0 and answer == "unsat":
@@ -1570,7 +1607,11 @@ os.execv(clang, [clang, *args])
         if ref_source_path is not None or ref_fn_name is not None:
             reference = prove(spec_src, spec_fn)
             if not reference.verified:
-                if not (reference.status == "UNSUPPORTED_ASM" and _prove_ref_ir_matches_spec()):
+                try:
+                    proved = reference.status == "UNSUPPORTED_ASM" and _prove_ref_ir_matches_spec()
+                except subprocess.TimeoutExpired as exc:
+                    return replace(reference, status="UNPROVED_REF", detail=f"PulseEquiv timeout after {exc.timeout}s")
+                if not proved:
                     return replace(reference, status="UNPROVED_REF", detail=f"reference {reference.status}: {reference.detail}")
         result = prove(source_path, fn_name)
         try:

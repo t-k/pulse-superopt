@@ -241,6 +241,14 @@ def test_side_output_collisions() -> None:
         for flag in ("-o", "-MF", "-MJ"):
             with TestCase().assertRaisesRegex(ValueError, "collision"):
                 run_build_driver(["clang", "-c", str(src), flag, str(root / "index.json")], None, cache_dir=root)
+        for dst in (header, root / "cache/index.json", src):
+            for flags in (["-o", str(dst)], ["-MF", str(dst)], ["-MJ", str(dst)],
+                          [f"-Wl,-Map,{dst}"], [f"-Wl,-Map={dst}"], ["-Xlinker", "-Map", "-Xlinker", str(dst)]):
+                with TestCase().assertRaisesRegex(ValueError, "collision"):
+                    _check_side_outputs([clang, str(src), *flags], None, None, cache_root=root / "cache", auxiliary=(header,))
+        with TestCase().assertRaisesRegex(ValueError, "collision"):
+            _check_side_outputs([clang, "-c", str(src), "-ftime-trace", "-o", str(root / "a.o")],
+                                None, None, cache_root=root / "cache", auxiliary=(root / "a.json",))
         link = root / "link.json"
         link.symlink_to(header)
         for args, path, options in [
@@ -302,6 +310,14 @@ def test_build_guards() -> None:
         parsed = bd._parse_compiler_argv_ex(["clang", "-O0", "-O2", "-I", str(include), str(probe)])
         assert parsed.pp_flags == ["-O0", "-O2"]
         assert bd._preprocessed_source_hash(probe, parsed.include_dirs, parsed.pp_flags, tc)
+        pp = ["-includeconfig.h", "-iquotealt", "-isysteminc", "-imacrosdefs.h", "-idirafterlast",
+              "-iprefix", "p", "-iwithprefix", "d", "-iwithprefixbefore", "b"]
+        assert bd._parse_compiler_argv_ex(["clang", *pp, str(probe)]).pp_flags == pp
+        stale = root / "old.o"
+        stale.write_text("stale")
+        rc, report = bd.run_build_driver([str(tc.clang), "-fsyntax-only", str(src), "-o", str(stale)],
+                                         tc, cache_dir=root / "cache")
+        assert rc == 0 and report["output_artifact"] is None and report["output_sha256"] is None
         broken = bd.ProofCache(root / "broken-cache")
         broken._ensure_dirs()
         broken.index_path.write_text(json.dumps({"schema": bd.CACHE_SCHEMA, "entries": {"bad": 5}}))

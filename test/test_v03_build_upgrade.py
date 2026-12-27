@@ -123,6 +123,12 @@ def main() -> int:
         from unittest.mock import patch
         from pulse_opt import build_driver as bd
 
+        with patch.object(bd, "patch_use_site_calls_ast", return_value=None) as ast:
+            rc, report = bd.run_build_driver(cc_cmd2, tc_m5, validate_tu=False,
+                                             target_specs=["first_non_ascii16:ne16"], cache_dir=cache_d)
+            ast.assert_called_once()
+            assert rc == 0 and report["decisions"][0]["status"] == "verified_not_patched", report
+
         index = cache_d / "index.json"
         data = json.loads(index.read_bytes())
         for entry in data["entries"].values():

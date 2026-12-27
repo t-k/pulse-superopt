@@ -65,6 +65,7 @@ REPORT_SCHEMA = "popt-build-report-v1"
 
 # Compiler flags that consume the next argv token (so a following `.c` filename is NOT a source input)
 _FLAGS_WITH_ARG = frozenset({
+    "-Xlinker", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
     "-o", "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros", "-ivfsoverlay",
     "-D", "-U", "-arch", "--target", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-x", "-Xclang", "-mllvm",
 })
@@ -1831,11 +1832,13 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             include_dirs.append(Path(tok[2:]).resolve())
             i += 1
             continue
-        if tok in ("-D", "-U", "-include", "-imacros", "-idirafter", "-isysroot", "-arch", "-target", "--target", "-mllvm") and i + 1 < len(compiler_cmd):
+        if tok in ("-D", "-U", "-include", "-imacros", "-idirafter", "-iprefix", "-iwithprefix",
+                   "-iwithprefixbefore", "-isysroot", "-arch", "-target", "--target", "-mllvm") and i + 1 < len(compiler_cmd):
             pp_flags.extend([tok, compiler_cmd[i + 1]])
             i += 2
             continue
-        if tok.startswith(("-D", "-U", "-isysroot", "--sysroot=")) and len(tok) > 2:
+        if tok.startswith(("-D", "-U", "-isysroot", "--sysroot=", "-include", "-imacros", "-iquote",
+                           "-isystem", "-idirafter", "-iprefix", "-iwithprefix")) and len(tok) > 2:
             pp_flags.append(tok)
             i += 1
             continue
@@ -1989,26 +1992,19 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
     if (report or cert) and "-" in args:
         raise ValueError("cannot exclude build output collision with standard input")
     forced = []
-    for token in args:
-        if token.startswith("-Wl,"):
-            for item in token[4:].split(","):
-                if item.startswith("@") and (report or cert):
-                    raise ValueError("cannot exclude build output collision with linker response file")
-                # Include positional paths, separate option values and joined spellings.
-                if "=" in item:
-                    item = item.partition("=")[2]
-                elif item.startswith(("-T", "-o")):
-                    item = item[2:]
-                elif item.startswith("-"):
-                    continue
-                if item:
-                    forced.append(Path(item))
     inputs, outputs, deps = [], [], []
+    linker_args = []
     scan = []
     auxiliary_flags = []
     library_dirs, libraries = [], []
     tokens = iter(args)
     for token in tokens:
+        if token.startswith("-Wl,"):
+            linker_args.extend(token[4:].split(","))
+            continue
+        if token == "-Xlinker":
+            linker_args.append(next(tokens, ""))
+            continue
         if token.startswith(("-L", "-l")):
             value = token[2:] or next(tokens, None)
             if value:
@@ -2046,6 +2042,28 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             forced.append(Path(token[8:]))
         elif not token.startswith("-"):
             inputs.append(Path(token))
+    linker = iter(linker_args)
+    for item in linker:
+        if item.startswith("@"):
+            raise ValueError("cannot exclude build output collision with linker response file")
+        if item in ("-Map", "--Map", "-map", "-o", "--output"):
+            value = next(linker, "")
+        elif item.startswith(("-Map=", "--Map=", "-map=", "--output=")):
+            value = item.partition("=")[2]
+        elif item.startswith("-o"):
+            value = item[2:]
+        else:
+            if "=" in item:
+                item = item.partition("=")[2]
+            elif item.startswith("-T"):
+                item = item[2:]
+            elif item.startswith("-"):
+                continue
+            if item:
+                forced.append(Path(item))
+            continue
+        if value and value != "-":
+            deps.append(Path(value))
     if not outputs and inputs:
         if "-c" in args or "-S" in args:
             suffix = _implicit_suffix(args)
@@ -2076,8 +2094,6 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         if (resolved == cache or cache in resolved.parents
                 or (cache.exists() and any(p.exists() and cache.samefile(p) for p in resolved.parents))):
             raise ValueError(f"compiler output collision with proof cache: {output}")
-    if report is None and cert is None and "-ivfsoverlay" not in args:
-        return []
     for library in libraries:
         names = ([library[1:]] if library.startswith(":") else
                  [f"lib{library}.{suffix}" for suffix in ("a", "so", "dylib", "tbd")])
@@ -2086,10 +2102,10 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
                 candidate = Path(directory) / name
                 if candidate.is_file():
                     forced.append(candidate)
-    protected = inputs + outputs + deps + forced + [p for p in auxiliary if p is not None] + [cache_root]
+    protected = inputs + forced + [p for p in auxiliary if p is not None] + [cache_root]
 
-    def check_collisions(protected: list[Path]) -> None:
-        for path in (report, cert):
+    def check_collisions(paths, protected: list[Path]) -> None:
+        for path in paths:
             if path is None:
                 continue
             resolved = path.resolve()
@@ -2104,9 +2120,13 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
                         or path.parent.resolve() / path.name == other.parent.resolve() / other.name
                         or (path.exists() and other.exists() and os.path.samefile(path, other))):
                     raise ValueError(f"build output collision: {path} and {other}")
-            protected.append(path)
 
-    check_collisions(protected)
+    check_collisions(outputs + deps, protected)
+    if report is None and cert is None and "-ivfsoverlay" not in args:
+        return []
+    side_inputs = protected + outputs + deps
+    check_collisions([report], side_inputs)
+    check_collisions([cert], side_inputs + ([report] if report else []))
     if inputs:
         # Ask the actual driver to resolve forced includes and transitive dependencies.
         prefix = cmd[:_compiler_driver_index(cmd) + 1]
@@ -2115,7 +2135,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         if result.returncode:
             raise ValueError(f"cannot exclude build output collision: {result.stderr[:240]}")
         deps_from_m = list(decode_make_dependencies(result.stdout))
-        check_collisions(list(deps_from_m))
+        check_collisions([report, cert], list(deps_from_m))
         return deps_from_m
     return []
 
@@ -2219,6 +2239,7 @@ def run_build_driver(
     decisions: list[BuildDecision] = []
     verified_pal_contracts: dict[tuple[str, str], PalContract] = {}
     tv_reports: list[dict] = []
+    pal_hashes: dict[int, str] = {}
     patched_cmd = list(compiler_cmd)
     found_explicit_targets: set[tuple[str, str]] = set()
 
@@ -2328,7 +2349,6 @@ def run_build_driver(
                 modified = False
                 patched_body_fns: list[str] = []
                 patched_caller_fns: list[str] = []
-                patched_use_site_unverified_callers: list[str] = []
                 tu_cache_keys: dict[str, str] = {}
                 pending_patches: list[tuple[str, str, str, str, int, Path]] = []
                 eff_includes = [src_path.parent] + include_dirs
@@ -2350,6 +2370,8 @@ def run_build_driver(
                                 expected_pp_sha256=pp_sha,
                             )
                             verified_pal_contracts[(str(src_path.resolve()), fn_name)] = contract
+                            # load_pal_contract verified this exact digest against the certificate.
+                            pal_hashes[arg_idx] = pp_sha
                         except PalContractError as exc:
                             decisions.append(
                                 BuildDecision(
@@ -2731,14 +2753,12 @@ def run_build_driver(
                             ast_res = patch_use_site_calls_ast(
                                 ast_src, cur_text, p_fn, p_us, p_code, eff_includes, pp_flags, tc
                             )
-                            if ast_res is not None:
-                                cur_text, callers = ast_res
-                                for cfn in callers:
-                                    if cfn not in patched_caller_fns:
-                                        patched_caller_fns.append(cfn)
-                            else:
-                                cur_text = _patch_use_site_calls(cur_text, p_fn, p_us, p_code)
-                                patched_use_site_unverified_callers.append(f"{p_fn}:{p_us}")
+                            if ast_res is None or not ast_res[1]:
+                                raise ValueError("use_site_tv_missing_ast_callers_fail_closed")
+                            cur_text, callers = ast_res
+                            for cfn in callers:
+                                if cfn not in patched_caller_fns:
+                                    patched_caller_fns.append(cfn)
                         modified = True
                         bundle = decisions[p_dec_idx].bundle_dir
                         if bundle:
@@ -2892,7 +2912,7 @@ def run_build_driver(
                             # `--cached-only` must remain 100% solver-free: it cannot run `prove-pair` TV.
                             # Require `require_proof=True`, AST-verified callers, AND an exact persisted
                             # TV-pass record matching full TU/PP/patch/flags/checker/context digests.
-                            if (not require_proof) or patched_use_site_unverified_callers or (not tv_targets):
+                            if (not require_proof) or (not tv_targets):
                                 tv_reason = (
                                     "cached_only_without_require_proof_refused"
                                     if not require_proof
@@ -2904,7 +2924,7 @@ def run_build_driver(
                                         "verified": False,
                                         "mode": "cached_only_solver_free",
                                         "error": tv_reason,
-                                        "patched_use_site_fns": list(patched_use_site_unverified_callers),
+                                        "patched_use_site_fns": [],
                                     }
                                 )
                                 tv_ok = False
@@ -2983,15 +3003,14 @@ def run_build_driver(
                             assert orig_pp_sha is not None and patched_pp_sha is not None
                             tv_relative = None
                             tv_kinds = None
-                            if patched_use_site_unverified_callers or not tv_targets:
-                                # Fail closed if lexical fallback ran without AST caller discovery
+                            if not tv_targets:
                                 tv_reason = "use_site_tv_missing_ast_callers_fail_closed"
                                 tv_reports.append(
                                     {
                                         "schema": "popt-tv-report-v1",
                                         "verified": False,
                                         "error": tv_reason,
-                                        "patched_use_site_fns": list(patched_use_site_unverified_callers),
+                                        "patched_use_site_fns": [],
                                     }
                                 )
                                 tv_ok = False
@@ -3254,6 +3273,11 @@ def run_build_driver(
 
         if patched_cmd != compiler_cmd:
             patched_dependencies = check_outputs(patched_cmd)
+            for idx, expected in pal_hashes.items():
+                source = compiler_cmd[idx]
+                if _preprocessed_source_hash(Path(source).resolve(), include_dirs, pp_flags, tc,
+                                             source_name=source) != expected:
+                    raise ValueError(f"PAL preprocessed_sha256 changed before apply: {source}")
 
         # Execute the wrapped user compiler command without arbitrary short timeout
         if passthrough_io:
@@ -3268,7 +3292,7 @@ def run_build_driver(
     # Record SHA-256 of the final compiled artifact if determinable and present
     output_artifact_path: Path | None = None
     output_sha256: str | None = None
-    if c_rc == 0:
+    if c_rc == 0 and "-fsyntax-only" not in compiler_cmd:
         for idx_tok, tok in enumerate(patched_cmd):
             if tok == "-o" and idx_tok + 1 < len(patched_cmd):
                 output_artifact_path = Path(patched_cmd[idx_tok + 1])

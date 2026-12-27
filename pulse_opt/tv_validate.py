@@ -171,7 +171,7 @@ def extract_ir_build_flags(compiler_cmd: list[str], source_paths: set[Path] | No
         if tok in _DROP_FOR_IR:
             i += 1
             continue
-        if tok in ("-o", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-serialize-diagnostics", "-x") and i + 1 < len(compiler_cmd):
+        if tok in ("-L", "-l", "-o", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-serialize-diagnostics", "-x") and i + 1 < len(compiler_cmd):
             i += 2
             continue
         if unsafe_output_flag(tok) or (tok.startswith(("-o", "-x")) and len(tok) > 2):
@@ -423,9 +423,9 @@ def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
         signature = _mask_c_comments_and_strings(data[start:brace].decode())
         if "{" in signature or "<%" in signature:
             raise ValueError("unsupported tag definition in target declaration")
-        masked = _mask_c_comments_and_strings(re.sub(r"\\\r?\n", "", data[brace:end].decode()))
+        masked = _mask_c_comments_and_strings(re.sub(r"\\\r?\n", "", data[start:end].decode()))
         if re.search(r"^\s*#|%:|\?\?=|\b_Pragma\b", masked, re.M):
-            raise ValueError("function body contains preprocessor directives")
+            raise ValueError("function definition contains preprocessor directives")
         storage = b"static " if node.get("storageClass") == "static" else b"extern "
         decl = storage + ret.encode() + b" " + data[name:brace] + b";"
         data = data[:start] + decl + b"\n" * (data[start:end].count(b"\n") - decl.count(b"\n")) + data[end:]
@@ -525,6 +525,38 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str]) -> bool:
     return False
 
 
+def _run_clang(cmd, *, timeout):
+    return _run_bounded(cmd, timeout=timeout, env={**os.environ, "SOURCE_DATE_EPOCH": "0"})
+
+
+def _reject_time_dependencies(raw):
+    if not re.search(rb"__TIMESTAMP__|__DATE__|__TIME__|date-time|\\", raw):
+        return
+    text = re.sub(r"\\\r?\n", "", raw.decode("utf-8", "replace"))
+    masked = _mask_c_comments_and_strings(text)
+    if (re.search(r"\b(?:__TIMESTAMP__|__DATE__|__TIME__)\b", masked)
+            or re.search(r"(?:pragma|_Pragma)[^\n]*diagnostic[^\n]*date-time", text)):
+        raise ValueError("unsupported date-time dependency")
+
+
+def _target_attributes(node, data):
+    attrs = []
+    for attr in node["inner"]:
+        if not attr["kind"].endswith("Attr"):
+            continue
+        begin, end = (attr["range"][key] for key in ("begin", "end"))
+        spelling = b""
+        if begin or end:
+            if "includedFrom" in begin or "includedFrom" in end:
+                raise ValueError("cannot bind external attribute spelling")
+            start, stop = begin["offset"], end["offset"] + end["tokLen"]
+            if not 0 <= start < stop <= len(data):
+                raise ValueError("invalid attribute range")
+            spelling = data[start:stop]
+        attrs.append((attr["kind"], spelling, attr.get("visibility"), attr.get("implicit")))
+    return tuple(attrs)
+
+
 def _emit_tu_ir(src_path, orig_dir, ir_flags, tc, out_ll, **kwargs):
     if any(arg == "-working-directory" or arg.startswith("-working-directory=") for arg in ir_flags):
         return False, "unsupported working directory"
@@ -554,19 +586,20 @@ def _emit_tu_ir_in(
     without altering their semantics, appends `noinline`/`used` thin forwarding wrappers
     `__popt_tv_entry_<fn>` when requested.
     """
-    if out_ll.resolve() == src_path.resolve():
-        return False, "output overlaps source"
+    source_name = source_name or str(src_path)
+    for source in (src_path, Path(source_name)):
+        if out_ll.resolve() == source.resolve() or (out_ll.exists() and source.exists() and out_ll.samefile(source)):
+            return False, "output overlaps source"
     src_text = src_path.read_bytes().decode("utf-8")
     cmd = [str(tc.clang)]
     if tc.sdk_path and "-isysroot" not in ir_flags:
         cmd.extend(["-isysroot", tc.sdk_path])
     # The overlay preserves the source path and Clang’s quote search order.
     cmd.extend(ir_flags)
-    source_name = source_name or str(src_path)
     wrappers: list[str] = []
     if force_keep_fns or stub_fns:
         overlay = _source_overlay(aux / "source.ast.yaml", source_name, src_path)
-        ast = _run_bounded([*cmd, *overlay, "-fsyntax-only", "-Xclang", "-ast-dump=json", source_name], timeout=timeout)
+        ast = _run_clang([*cmd, *overlay, "-fsyntax-only", "-Xclang", "-ast-dump=json", source_name], timeout=timeout)
         if ast.timed_out or ast.returncode:
             return False, f"ast_failed: {ast.stderr[:300]}"
         try:
@@ -594,9 +627,9 @@ def _emit_tu_ir_in(
                 node = matches[0]
                 if abi_out is not None:
                     # Internal functions may disappear entirely after inlining.
-                    attrs = tuple((c["kind"], c.get("visibility")) for c in node["inner"] if c["kind"] in
-                                  ("VisibilityAttr", "DLLImportAttr", "DLLExportAttr", "WeakAttr"))
-                    abi_out[fn] = (node.get("storageClass"), node["type"]["qualType"], attrs)
+                    attrs = _target_attributes(node, src_text.encode())
+                    abi_out[fn] = (node.get("storageClass"), node.get("inline"), node.get("isInlineSpecified"),
+                                   node["type"]["qualType"], attrs)
                 if stub_fns:
                     if "includedFrom" in node["loc"]:
                         return False, f"header_definition: {fn}"
@@ -636,7 +669,7 @@ def _emit_tu_ir_in(
         cmd.extend(["-Werror=date-time", "-MD", "-MT", "inputs", "-MF", str(aux / "inputs.d"),
                     "-Wno-unused-command-line-argument", "-S", "-emit-llvm", source_name, "-o", str(out_ll)])
 
-        res = _run_bounded(cmd, timeout=timeout)
+        res = _run_clang(cmd, timeout=timeout)
     if res.timed_out:
         return False, "ir_emit_timeout"
     if res.returncode != 0:
@@ -660,14 +693,15 @@ def _compare_pp(cmd, src, source_name, scratch, targets, timeout, trusted):
     pp = scratch / "source.i"
     try:
         overlay = _source_overlay(scratch / "source.pp.yaml", source_name, src)
-        res = _run_bounded([*cmd, *overlay, "-E", source_name, "-o", str(pp)], timeout=timeout)
+        res = _run_clang([*cmd, *overlay, "-E", source_name, "-o", str(pp)], timeout=timeout)
         if res.timed_out or res.returncode:
             return None
-        ast = _run_bounded([*cmd, "-x", "cpp-output", "-fsyntax-only", "-Xclang", "-ast-dump=json", str(pp)], timeout=timeout)
+        ast = _run_clang([*cmd, "-x", "cpp-output", "-fsyntax-only", "-Xclang", "-ast-dump=json", str(pp)], timeout=timeout)
         if ast.timed_out or ast.returncode:
             return None
         data = pp.read_bytes()
         ranges = {}
+        expanded_attrs = {}
         nodes = json.loads(ast.stdout)["inner"]
         tags = [n["range"]["begin"]["offset"] for n in nodes if n["kind"] in ("EnumDecl", "RecordDecl")
                 and "offset" in n.get("range", {}).get("begin", {})]
@@ -688,6 +722,7 @@ def _compare_pp(cmd, src, source_name, scratch, targets, timeout, trusted):
             # Parameter tags need not appear among the top-level AST siblings.
             if any(start <= offset < brace for offset in tags) or re.search(rb"\{|<%", data[start:brace]):
                 return None
+            expanded_attrs[name] = _target_attributes(node, data)
             ranges[name] = (start, end)
         if set(ranges) != set(targets):
             return None
@@ -695,7 +730,7 @@ def _compare_pp(cmd, src, source_name, scratch, targets, timeout, trusted):
         cursor = 0
         for start, end in sorted(ranges.values()):
             spliced = re.sub(rb"\\\r?\n", b"", data[start:end])
-            if start < cursor or re.search(rb"^\s*#\s*pragma\b|\b_Pragma\b", spliced, re.M):
+            if start < cursor or re.search(rb"^\s*#|%:|\?\?=|\b_Pragma\b", spliced, re.M):
                 return None
             parts.append(data[cursor:start])
             # Keep newline count of elided target definitions so subsequent line numbers stay aligned.
@@ -746,7 +781,7 @@ def _compare_pp(cmd, src, source_name, scratch, targets, timeout, trusted):
             if raw_line.strip():
                 pp_lines.append(((cur_file, in_sys, cur_line, raw_line), simd_stack[-1]))
             cur_line += 1
-        return pp_lines, files, sdk_files, simd_files, wrappers
+        return pp_lines, files, sdk_files, simd_files, wrappers, expanded_attrs
     except (OSError, KeyError, ValueError, TypeError, RecursionError):
         return None
 
@@ -900,8 +935,9 @@ def validate_tu_patch(
         snapshots = {}
         try:
             for snapshot in (original, patched):
+                _reject_time_dependencies(snapshot.read_bytes())
                 overlay = _source_overlay(snapshot.with_suffix(".deps.yaml"), source_name, snapshot)
-                deps = _run_bounded([str(tc.clang), *sdk, *ir_flags, *overlay, "-M", "-MT", "inputs",
+                deps = _run_clang([str(tc.clang), *sdk, *ir_flags, *overlay, "-M", "-MT", "inputs",
                                      "-MF", "-", source_name], timeout=timeout)
                 if deps.timed_out or deps.returncode or not deps.stdout.startswith("inputs:"):
                     raise ValueError(deps.stderr[:300] or "invalid dependency list")
@@ -914,6 +950,7 @@ def validate_tu_patch(
                     if identity not in snapshots:
                         copy = tmp / f"header-{len(snapshots)}"
                         raw = path.read_bytes()
+                        _reject_time_dependencies(raw)
                         copy.write_bytes(raw)
                         os.utime(copy, ns=(stat.st_atime_ns, stat.st_mtime_ns))
                         snapshots[identity] = (copy, _sha256_file(copy), bool(time_macro.search(raw)))
@@ -943,7 +980,7 @@ def validate_tu_patch(
                         quote = []
                         if snapshot == patched and inputs[1].parent != inputs[0].parent:
                             quote = ["-iquote", str(Path(source_name).parent)]
-                        deps = _run_bounded([str(tc.clang), *sdk, *quote, *ir_flags, "-x", "c", "-M", "-MT",
+                        deps = _run_clang([str(tc.clang), *sdk, *quote, *ir_flags, "-x", "c", "-M", "-MT",
                                              "inputs", "-MF", "-", main], timeout=timeout)
                         if deps.timed_out or deps.returncode:
                             return False
@@ -1145,7 +1182,7 @@ def validate_tu_patch(
             trusted = []
             if tc.sdk_path:
                 trusted.append(Path(tc.sdk_path).resolve())
-            resource = _run_bounded([str(tc.clang), "-print-resource-dir"], timeout=timeout)
+            resource = _run_clang([str(tc.clang), "-print-resource-dir"], timeout=timeout)
             if not resource.returncode and resource.stdout.strip():
                 trusted.append(Path(resource.stdout.strip()).resolve())
 
@@ -1178,7 +1215,7 @@ def validate_tu_patch(
                     return result
 
                 permitted = after[3] if needs_stubs else after[3] | after[4]
-                pp_ok = (not removed and all(path.resolve() in permitted for path in added)
+                pp_ok = (before[5] == after[5] and not removed and all(path.resolve() in permitted for path in added)
                          and (not needs_stubs or ordered(before[0]) == ordered(after[0])))
             if not pp_ok:
                 unchanged_preserved = False
@@ -1350,13 +1387,16 @@ def validate_tu_patch(
             pub_path: str | None = None
 
             if proved:
-                replayed = _replay_and_bind_bundle(
-                    staged, orig_ll, patched_ll, fp_mode, tc, width_bytes=width_bytes,
-                    fn_a=entry_sym, fn_b=entry_sym, timeout=timeout,
-                )
-                if replayed:
-                    manifest_sha = _sha256_file(staged / "manifest.json")
-                    staged_tv_bundles.append((len(results), bundle_id, staged))
+                try:
+                    replayed = _replay_and_bind_bundle(
+                        staged, orig_ll, patched_ll, fp_mode, tc, width_bytes=width_bytes,
+                        fn_a=entry_sym, fn_b=entry_sym, timeout=timeout,
+                    )
+                    if replayed:
+                        manifest_sha = _sha256_file(staged / "manifest.json")
+                        staged_tv_bundles.append((len(results), bundle_id, staged))
+                except (OSError, ValueError):
+                    replayed = False
 
             fn_ok = proved and replayed
             if not fn_ok:

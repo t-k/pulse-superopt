@@ -886,7 +886,12 @@ def test_build_streams():
         src = Path(directory) / "probe.c"
         src.write_text("int item;")
         base = ["build", "--cache-dir", str(src.parent / "cache")]
-        for flags in (["-E"], ["-M"], ["-MM"], ["-S", "-o", "-"], ["-MF", "-"], ["-MF-"], ["@args.rsp"]):
+        with patch.object(cli, "run_build_driver") as driver, redirect_stderr(io.StringIO()):
+            assert cli.main([*base, "--emit-pgs-derived-cert", "bad", "--", "clang", "--version"]) == 4
+            driver.assert_not_called()
+        queries = ("-dumpmachine", "-dumpversion", "-dumpfullversion", "--version", "-print-search-dirs",
+                   "-print-resource-dir", "-print-file-name=x", "-print-prog-name=ld")
+        for flags in (*([q] for q in queries), ["-E"], ["-M"], ["-MM"], ["-S", "-o", "-"], ["-MF", "-"], ["-MF-"], ["@args.rsp"]):
             cmd = ["--", "clang", *flags, str(src)]
             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 assert cli.main([*base, "--json", *cmd]) != 0
@@ -911,6 +916,14 @@ def test_mutant_inputs():
         b.write_text("typedef unsigned int R; R f(int x) { return x; }")
         tc = load_toolchain()
         assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
+        longer = root / "aa.c"
+        for macro in ("__FILE__", "__BASE_FILE__", "__FILE_NAME__"):
+            body = '#include "dep.h"\nR f(int x) { return sizeof(' + macro + ') - '
+            a.write_text(body + '0; }')
+            longer.write_text(body + '1; }')
+            result = mp.prove_mutant_pair(a, "f", longer, "f", tc)
+            assert result["classification"] == "non_equivalent", result
+        a.write_text('#include "dep.h"\nR f(int x) { return x; }')
         original = a.read_bytes()
         for src, value in ((a, "-1"), (b, "0xffffffffU")):
             src.write_text(f"enum E {{ V = {value} }}; enum E f(void) {{ return V; }}")
@@ -954,6 +967,10 @@ def test_mutant_inputs():
         higher = root / "higher"
         higher.mkdir()
         b = higher / "b.c"
+        for macro in ("__FILE_NAME__", "JOIN(__FI,LE__)"):
+            b.write_text("#define JOIN(a,b) a##b\nint f(int x) { return sizeof(" + macro + "); }")
+            with TestCase().assertRaisesRegex(ValueError, "poisoned identifier"):
+                mp.prove_mutant_pair(a, "f", b, "f", tc)
         b.write_bytes(original)
 
         def shadow_before_refutation(cmd, **kwargs):

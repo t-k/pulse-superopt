@@ -155,6 +155,7 @@ def prove_guarded_u32_pair(
     from .span_opt import _protect_dependencies
     from .cegis_plug import publish_bundle_dir
 
+    resolved_source = source_path.resolve(strict=True)
     validate_safe_out_dir(bundle_dir, [source_path])
     if bundle_dir.exists() and not force:
         raise ValueError(f"bundle output path already exists: {bundle_dir}")
@@ -183,7 +184,7 @@ def prove_guarded_u32_pair(
         ll_p = tmp / "guarded.ll"
         src_c.write_text(wrap_c, encoding="utf-8")
         base = tc.clang_base_flags() + [
-            f"-I{source_path.resolve().parent}", "-include", str(source_path.resolve()),
+            f"-I{resolved_source.parent}", "-include", str(resolved_source),
         ]
         overlay = tmp / "inputs.json"
         frozen = {}
@@ -207,7 +208,7 @@ def prove_guarded_u32_pair(
                           for path, copy in frozen.items()],
             }))
 
-        freeze([source_path.resolve(), src_c])
+        freeze([resolved_source, src_c])
         vfs = ["-ivfsoverlay", str(overlay)]
         real_base = base.copy()
         base.extend(vfs)
@@ -216,8 +217,8 @@ def prove_guarded_u32_pair(
             raise ValueError("dependency set changed during snapshot")
         verify_inputs(digests)
         if source_path.suffix.lower() == ".c":
-            path = str(source_path.resolve())
-            flags = tc.clang_base_flags() + vfs + [f"-I{source_path.resolve().parent}", "-x", "c"]
+            path = str(resolved_source)
+            flags = tc.clang_base_flags() + vfs + [f"-I{resolved_source.parent}", "-x", "c"]
             sensitive = re.compile(rb"\b(?:__INCLUDE_LEVEL__|__BASE_FILE__|__builtin_(?:LINE|COLUMN|FILE|FILE_NAME))\b")
 
             def preprocess(args):
@@ -240,9 +241,15 @@ def prove_guarded_u32_pair(
                 _, found, body = output.partition(marker)
                 if not found:
                     raise ValueError("cannot identify source in include context")
-                return re.sub(rb'\n# \d+ "<built-in>" 2\n# 1 "<stdin>" 2\n*\Z', b'', body).rstrip(b"\n")
+                if args != [path]:
+                    boundary = rb'(?m)^# \d+ "<built-in>" 2\n# 1 "' + re.escape(os.fsencode(src_c)) + rb'" 2\n'
+                    regions = re.split(boundary, body)
+                    if len(regions) != 2:
+                        raise ValueError("ambiguous guarded wrapper include context")
+                    body = regions[0]
+                return body.rstrip(b"\n")
 
-            if preprocess([path]) != preprocess(["-include", path, "-"]):
+            if preprocess([path]) != preprocess(["-include", path, str(src_c)]):
                 raise ValueError("source depends on include context")
         depfile = tmp / "guarded.d"
         track = ["-MD", "-MF", str(depfile), "-MT", "popt"]
@@ -316,6 +323,8 @@ def prove_guarded_u32_pair(
                     raise ValueError("dependency set changed before publication")
                 verify_inputs(digests)
                 validate_safe_out_dir(bundle_dir, list(digests))
+                if source_path.resolve(strict=True) != resolved_source:
+                    raise ValueError("source path changed before publication")
                 publish_bundle_dir(staged, bundle_dir, force=force)
                 return True, "Equal (checked+replayed)"
             return False, "replay failed"

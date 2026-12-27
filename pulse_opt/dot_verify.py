@@ -102,11 +102,12 @@ class Poly32:
         return self.terms == other.terms
 
     def diff_witness(self, other: "Poly32") -> str | None:
-        delta = self - other
-        if not delta.terms:
-            return None
-        k = sorted(delta.terms.keys())[0]
-        return f"monomial {k} differs by {delta.terms[k]} (mod 2^32)"
+        for terms in (self.terms, other.terms):
+            for k in terms:
+                delta = (self.terms.get(k, 0) - other.terms.get(k, 0)) & MASK32
+                if delta:
+                    return f"monomial {k} differs by {delta} (mod 2^32)"
+        return None
 
 
 def verify_i8_mul_widening_lemma(*, signed: bool = True) -> bool:
@@ -310,6 +311,8 @@ def _check_sdot_attrs(trailing: str, lines: list[str]) -> None:
 
 def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str, str, int, tuple[int, ...]]], list[str]] | None:
     """Extract (typed_params, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
+    if not isinstance(fn_name, str) or not re.fullmatch(r"[A-Za-z_.$][-A-Za-z0-9_.$]*", fn_name):
+        raise ValueError("Invalid LLVM function name")
     header_re = re.compile(rf"^\s*define\s+(?:dso_local\s+)?(?:noundef\s+)?i32\s+@{re.escape(fn_name)}\s*\(")
     if sum(_extract_define_symbol(line.lstrip()) == fn_name for line in lines) > 1:
         raise ValueError(f"Duplicate definition of @{fn_name}")
@@ -459,7 +462,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
 
     def eval_val(tok: str, lanes: int | None = None, width: int = 32) -> object:
         expected = ("i", width) if lanes is None else ("v", lanes, width)
-        if lanes is not None and lanes <= 0:
+        if lanes is not None and not 0 < lanes <= 1024:
             raise ValueError("Invalid vector length")
         tok = tok.strip()
         if tok == "zeroinitializer":
@@ -540,7 +543,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 if m_vload.group(3) is None:
                     raise ValueError("Vector loads require explicit alignment")
                 check_alignment(base_name, off, int(m_vload.group(3)))
-                if n_lanes <= 0 or off < 0 or off + n_lanes > n_elems:
+                if not 0 < n_lanes <= 1024 or off < 0 or off + n_lanes > n_elems:
                     raise ValueError(f"Out-of-bounds vector load [{off}..{off + n_lanes}) for N={n_elems}")
                 types[dst] = ("v", n_lanes, 8)
                 env[dst] = [Poly32.var(f"{base_name}{off + j}") for j in range(n_lanes)]

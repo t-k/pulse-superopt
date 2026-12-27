@@ -101,10 +101,27 @@ def test_store_transactions() -> None:
 
         bundles = root / "bundles"
 
+        checked, replayed = "verdict: Equal (checked)", "verdict: Equal (replayed)"
+        tc = mock.Mock(pulse_equiv_root=root)
+        tc.clang_base_flags.return_value = []
+        for stdout, replay, digest in (("", replayed, "a"*64), (checked+"\nverdict: NotEqual", replayed, "a"*64),
+                                       (checked, replayed+"\n"+replayed, "a"*64), (checked, replayed, None),
+                                       (checked, replayed, "z"*64), (checked, replayed, "a"*63)):
+            def run(cmd, **kwargs):
+                if "--emit-bundle" in cmd:
+                    stage = Path(cmd[-1])
+                    stage.mkdir()
+                    (stage / "manifest.json").write_text(json.dumps({"bundle_digest": digest}))
+                return mock.Mock(returncode=0, timed_out=False, stdout=replay if "replay-pair" in cmd else stdout, stderr=checked)
+
+            with mock.patch.object(store, "_run_bounded", run), check.assertRaises(ValueError):
+                store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, [], path, tc)
+            assert path.read_bytes() == before
+
         def prove(*args, bundle_out, **kwargs):
             if bundle_out is not None:
                 bundle_out.mkdir(parents=True, exist_ok=True)
-            return "equal", "digest"
+            return "equal", "a" * 64
 
         def register(destination=bundles):
             return store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, [], path, None, bundles_dir=destination)
@@ -123,17 +140,23 @@ def test_store_transactions() -> None:
                 os.chdir(cwd)
             assert old.is_absolute() and old.is_dir()
             assert store.load_rewrite_rules(path)[0].bundle_dir == str(old)
-            with mock.patch.object(store, "_prove_conditional_expr_pair", return_value=("equal", None)):
+            with mock.patch.object(store, "_prove_conditional_expr_pair", return_value=("equal", "a" * 64)):
                 assert register(None).bundle_dir == str(old)
-                assert store.load_rewrite_rules(path)[0].bundle_digest == "digest"
+                assert store.load_rewrite_rules(path)[0].bundle_digest == "a" * 64
                 guarded = root / "guarded"
-                with mock.patch.object(store, "_prove_conditional_expr_pair", side_effect=[("equal", None), ("not_equal", None)]):
+                with mock.patch.object(store, "_prove_conditional_expr_pair", side_effect=[("equal", "a" * 64), ("not_equal", None)]):
                     store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, ["x==0"], guarded, None, verify_precond_necessity=True)
                 assert store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, ["x==0"], guarded, None).preconds_necessary
             before = path.read_bytes()
             with mock.patch.object(store, "_save_k2_store_unlocked", side_effect=OSError), check.assertRaises(OSError):
                 register()
             assert path.read_bytes() == before and list(bundles.iterdir()) == [old]
+            collision = old.with_name(old.name[:-32] + "0" * 32)
+            collision.mkdir()
+            with mock.patch.object(store.uuid, "uuid4", return_value=mock.Mock(hex="0" * 32)), mock.patch.object(
+                    store, "_prove_conditional_expr_pair", side_effect=FileExistsError), check.assertRaises(FileExistsError):
+                register()
+            collision.rmdir()
             copy = root / "copy.json"
             copy.write_bytes(before)
             new = Path(register().bundle_dir)
@@ -246,7 +269,7 @@ def test_locked_target_and_inputs() -> None:
             link.symlink_to(b)
             a.rename(root / "original")
             a.symlink_to(b)
-            return "equal", "digest"
+            return "equal", "a" * 64
 
         with mock.patch.object(store, "_prove_conditional_expr_pair", prove):
             store.prove_and_store_rewrite_rule("x", "x", params, 32, guards, link / "store", None)

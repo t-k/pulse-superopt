@@ -143,20 +143,33 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     def normalize(line):
         return re.sub(rf'{quoted}|\s*(#\d+)\b', expand, strip_annotations(line))
 
-    fn_lines = [normalize(header)]
-    for ln in lines[start + 1:]:
-        stripped = ln.strip()
-        if _CONTEXT_INTRINSIC.search(_strip_llvm_comment(stripped)):
+    fn_lines = []
+    depth = 0
+    for index in range(start, len(lines)):
+        stripped = header if index == start else lines[index].strip()
+        code = _strip_llvm_comment(stripped)
+        if _CONTEXT_INTRINSIC.search(code):
             raise ValueError(f"context-sensitive intrinsic in @{fn_sym} in {ll_path}")
+        bare = re.sub(quoted, "", code)
+        if (index == start and "{" not in bare) or (index > start and re.match(r"define\b", bare)):
+            raise ValueError(f"missing or incomplete body of @{fn_sym}")
         fn_lines.append(normalize(stripped))
-        if stripped == "}":
+        for char in bare:
+            depth += (char == "{") - (char == "}")
+            if depth < 0:
+                raise ValueError(f"unbalanced definition of @{fn_sym}")
+        if not depth:
+            if not bare.rstrip().endswith("}"):
+                raise ValueError(f"invalid definition of @{fn_sym}")
             break
+    else:
+        raise ValueError(f"unterminated definition of @{fn_sym}")
 
     def references(text):
         names = (global_key(m[1]) for m in global_token.finditer(text) if m[1])
         return {name for name in names if not name.startswith("@llvm.")}
 
-    pending = references("\n".join(fn_lines[1:]))
+    pending = references("\n".join(fn_lines).replace("@target(", "(", 1))
     reachable = {}
     while pending:
         symbol = pending.pop()
@@ -177,7 +190,7 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     for index, line in enumerate(lines):
         line = _strip_llvm_comment(line).strip()
         match = type_ref.match(line)
-        if match and re.match(r"\s*=\s*type\b", line[match.end():]):
+        if match and re.match(r"\s*=\s*(?:type\b|$)", line[match.end():]):
             parts = _ir_definition(lines, index, named_type=True)
             key = type_key(match[0])
             if key in definitions:
@@ -185,13 +198,42 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
             definitions[key] = " ".join(parts)
         elif re.match(r"target\s+(?:datalayout|triple)\s*=", line):
             fn_lines.append(line)
-    pending = {type_key(t) for t in type_ref.findall("\n".join(fn_lines))}
+    # SSA values and block labels share the percent prefix with identified types.
+    token = re.compile(rf'{quoted}|({type_ref.pattern})')
+
+    def percent_names(text):
+        return {type_key(m[1]) for m in token.finditer(text) if m[1]}
+
+    params = fn_lines[0].split("@target(", 1)[1]
+    locals_ = {type_key(m[1]) for m in re.finditer(
+        rf'(?<=[^,( ])\s+({type_ref.pattern})(?=\s*[,)])', params)}
+    locals_.update(type_key(m[1]) for m in re.finditer(
+        rf'{quoted}|\{{\s*({type_ref.pattern})\s*=', params) if m[1])
+    # The unnamed entry block has no label definition in printed IR.
+    entry = str(sum(name.isdigit() for name in locals_))
+    if any(re.search(rf"\bphi\b.*[,]\s*%{entry}\s*\]", line) for line in fn_lines):
+        locals_.add(entry)
+    for line in fn_lines[1:]:
+        local = re.match(rf'({type_ref.pattern})\s*=', line)
+        label = re.match(rf'({quoted}|[-a-zA-Z$._0-9]+):', line)
+        if local:
+            locals_.add(type_key(local[1]))
+        if label:
+            locals_.add(type_key("%" + label[1]))
+    pending = percent_names("\n".join(fn_lines))
     selected = {}
     while pending:
         name = pending.pop()
-        if name in definitions and name not in selected:
+        if name not in definitions:
+            if name not in locals_:
+                raise ValueError(f"unresolved LLVM type or value: {name}")
+        elif name not in selected:
             selected[name] = definitions[name]
-            pending.update(type_key(t) for t in type_ref.findall(selected[name]))
+            refs = percent_names(selected[name])
+            if refs - definitions.keys():
+                raise ValueError(f"unresolved LLVM type in {name}")
+            pending.update(refs)
+
     def normalize_type(match):
         if not match[1]:
             return match[0]
@@ -499,8 +541,9 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
     rhs_bytes = b_ll.read_bytes()
     rhs_sha = hashlib.sha256(rhs_bytes).hexdigest()
     bundle_digest = hashlib.sha256(
-        manifest_p.read_bytes() + a_ll.read_bytes() + rhs_bytes
-        + lhs_meta["lhs_ir_sha256"].encode("ascii") + fn_name.encode("utf-8")
+        (f'm={hashlib.sha256(manifest_p.read_bytes()).hexdigest()}|a={hashlib.sha256(a_ll.read_bytes()).hexdigest()}'
+         f'|b={hashlib.sha256(rhs_bytes).hexdigest()}|lhs={lhs_meta["lhs_ir_sha256"]}'
+         f'|fn={fn_name}').encode("utf-8")
     ).hexdigest()
 
     entry = {

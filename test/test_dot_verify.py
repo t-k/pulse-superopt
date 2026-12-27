@@ -73,6 +73,13 @@ class DotVerifyTest(unittest.TestCase):
         self.assertEqual(result.status, "UNSUPPORTED_IR")
         self.assertIn("Non-multilinear", result.detail)
         self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 65537).status, "UNSUPPORTED_IR")
+        spaced = ir.replace("@dot(", "@dot (")
+        self.assertTrue(verify_sdot_llvm_ir(spaced, "dot", 1).verified)
+        self.assertEqual(verify_sdot_llvm_ir(spaced, "dot ", 1).status, "UNSUPPORTED_IR")
+        wide = ir.replace("ret i32 %r", "%z = add <1025 x i32> zeroinitializer, zeroinitializer\n  ret i32 %r")
+        self.assertEqual(verify_sdot_llvm_ir(wide, "dot", 1).status, "UNSUPPORTED_IR")
+        full = Poly32({(str(i),): 1 for i in range(65536)})
+        self.assertIsNotNone(full.diff_witness(Poly32.const(1)))
         x = Poly32.var("x")
         with self.assertRaises(ValueError):
             for _ in range(4):

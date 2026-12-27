@@ -360,7 +360,7 @@ def test_track4_integrations(tc) -> None:
             meta = json.loads(
                 [l for l in rd.stderr.splitlines() if l.startswith("PULSE_OPT_LHS_META ")][0][len("PULSE_OPT_LHS_META "):]
             )
-            binding = json.dumps(dict(fn_b="rhs_f", b_ll_sha256=rhs_sha, footprint="lhs-implied", bytes=16)).encode()
+            binding = json.dumps(dict(fn_b="rhs_f", b_ll_sha256=rhs_sha, footprint="lhs-implied", bytes=16)).encode() + b"\n"
             (td / "manifest.json").write_bytes(binding)
             lhs = subprocess.run(tc.clang_host_flags() + ["-O3", "-S", "-emit-llvm", str(app_c), "-o", "-"],
                                  capture_output=True, check=True).stdout
@@ -375,8 +375,9 @@ def test_track4_integrations(tc) -> None:
                                 **meta,
                                 "bundle_dir": str(td),
                                 "bundle_digest": hashlib.sha256(
-                                    binding + lhs + rhs_ll.read_bytes()
-                                    + meta["lhs_ir_sha256"].encode("ascii") + meta["fn_name"].encode("utf-8")
+                                    (f'm={hashlib.sha256(binding).hexdigest()}|a={hashlib.sha256(lhs).hexdigest()}'
+                                     f'|b={hashlib.sha256(rhs_ll.read_bytes()).hexdigest()}|lhs={meta["lhs_ir_sha256"]}'
+                                     f'|fn={meta["fn_name"]}').encode("utf-8")
                                 ).hexdigest(),
                                 "rhs_ll_path": str(rhs_ll),
                                 "rhs_fn_name": "rhs_f",
@@ -399,6 +400,14 @@ def test_track4_integrations(tc) -> None:
             assert "APPLIED verified replacement" in ro.stderr, ro.stderr
             out = subprocess.run([str(td / "opt")], capture_output=True, text=True, check=True).stdout.strip()
             assert out == "0 1", out
+            # Moving a newline across the file boundary preserves raw concatenation.
+            (td / "manifest.json").write_bytes(binding[:-1])
+            (td / "a.ll").write_bytes(binding[-1:] + lhs)
+            moved = subprocess.run(ro.args, env={**os.environ, "PULSE_OPT_MANIFEST": str(man)},
+                                   capture_output=True, text=True, check=True)
+            assert "APPLIED" not in moved.stderr and "invalid bundle binding" in moved.stderr, moved.stderr
+            (td / "manifest.json").write_bytes(binding)
+            (td / "a.ll").write_bytes(lhs)
             # Tamper RHS -> must reject
             rhs_ll.write_text(rhs_ll.read_text() + "\n; tamper\n")
             rt = subprocess.run(

@@ -334,8 +334,10 @@ static bool matchesBundle(ManifestEntry &E) {
   if (!file || !lhs)
     return false;
   std::string bytes = (*file)->getBuffer().str();
-  if (sha256Hex(bytes + (*lhs)->getBuffer().str() + E.rhs_bytes +
-                E.lhs_ir_sha256 + E.fn_name) != E.bundle_digest)
+  const auto lhsHash = sha256Hex((*lhs)->getBuffer());
+  if (sha256Hex("m=" + sha256Hex(bytes) + "|a=" + lhsHash +
+                "|b=" + sha256Hex(E.rhs_bytes) + "|lhs=" + E.lhs_ir_sha256 +
+                "|fn=" + E.fn_name) != E.bundle_digest)
     return false;
   auto parsed = json::parse(bytes);
   if (!parsed) {
@@ -346,6 +348,11 @@ static bool matchesBundle(ManifestEntry &E) {
   if (!obj || obj->getString("fn_b") != StringRef(E.rhs_fn_name) ||
       obj->getString("footprint") != StringRef(E.footprint))
     return false;
+  if (obj->get("a_ll_sha256") && obj->getString("a_ll_sha256") != StringRef(lhsHash))
+    return false;
+  if (auto *files = obj->getObject("files"))
+    if (files->get("a.ll") && files->getString("a.ll") != StringRef(lhsHash))
+      return false;
   auto hash = obj->getString("b_ll_sha256");
   if (!obj->get("b_ll_sha256"))
     if (auto *files = obj->getObject("files"))
@@ -610,6 +617,10 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
   const AttributeList savedAttrs = TargetF.getAttributes();
   const GlobalValue::LinkageTypes savedLinkage = TargetF.getLinkage();
   const GlobalValue::VisibilityTypes savedVis = TargetF.getVisibility();
+  const auto savedDLL = TargetF.getDLLStorageClass();
+  const auto savedAddr = TargetF.getUnnamedAddr();
+  const auto savedAlign = TargetF.getAlign();
+  auto *savedComdat = TargetF.getComdat();
   const bool savedDsoLocal = TargetF.isDSOLocal();
   const std::string savedSection = TargetF.getSection().str();
 
@@ -635,6 +646,10 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
   TargetF.setAttributes(savedAttrs);
   TargetF.setLinkage(savedLinkage);
   TargetF.setVisibility(savedVis);
+  TargetF.setDLLStorageClass(savedDLL);
+  TargetF.setUnnamedAddr(savedAddr);
+  TargetF.setAlignment(savedAlign);
+  TargetF.setComdat(savedComdat);
   TargetF.setDSOLocal(savedDsoLocal);
   TargetF.setSection(savedSection);
 

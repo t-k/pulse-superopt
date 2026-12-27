@@ -249,6 +249,14 @@ def main() -> int:
         assert unchecked_report["decisions"][0]["status"] == "cache_hit_applied", unchecked_report
         assert unchecked_report["pgs_derived_functions"] == 0
         assert json.loads(bridge_p.read_bytes())["derived_functions"] == []
+        from unittest import TestCase
+        from unittest.mock import patch
+        from pulse_opt import build_driver as bd
+        for validate in (True, False):
+            with patch.object(bd, "_preprocessed_source_hash", side_effect=[pal_pp_sha, "changed"]), \
+                    TestCase().assertRaisesRegex(ValueError, "preprocessed_sha256 changed"):
+                bd.run_build_driver(pal_cmd, tc_m5, evidence="pal-derived", pgs_cert=cert_p,
+                                    cache_dir=tmp / "c_br", validate_tu=validate)
         print("OK   pgs-bridge        : popt-pgs-bridge-v1 chained PGS v3 + F* LRAT bundle digest emitted")
 
         # 6. PMU-feedback K2 rule store

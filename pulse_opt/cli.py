@@ -1404,7 +1404,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         print("error: pulse-opt build requires a compiler command after '--'", file=sys.stderr)
         return 4
     try:
-        emits_stdout = any(t.startswith("@") or t in ("-E", "-M", "-MM", "-o-", "-MF-") or
+        if args.emit_pgs_derived_cert is not None and args.evidence != "pal-derived":
+            raise ValueError("--emit-pgs-derived-cert requires --evidence pal-derived")
+        queries = {"-dumpmachine", "-dumpversion", "-dumpfullversion", "--version", "-print-search-dirs",
+                   "-print-resource-dir"}
+        emits_stdout = any(t.startswith(("@", "-print-file-name=", "-print-prog-name=")) or t in queries
+                           or t in ("-E", "-M", "-MM", "-o-", "-MF-") or
                            (t in ("-o", "-MF") and cmd[i + 1:i + 2] == ["-"]) for i, t in enumerate(cmd))
         if args.json and emits_stdout:
             raise ValueError("--json conflicts with compiler stdout")

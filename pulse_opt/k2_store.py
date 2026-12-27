@@ -406,6 +406,10 @@ def _precond_to_c(cond: str, var_map: dict[str, str], width: int) -> str:
     return f"({lhs_c} {op} {rhs_c})"
 
 
+def _valid_bundle_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+
 def _prove_conditional_expr_pair(
     lhs: Expr,
     rhs: Expr,
@@ -465,8 +469,8 @@ def _prove_conditional_expr_pair(
         )
         if r_p.timed_out:
             return "error", None
-        out_txt = r_p.stdout + "\n" + r_p.stderr
-        if r_p.returncode == 0 and "verdict: Equal (checked)" in out_txt:
+        verdicts = [line.strip() for line in r_p.stdout.splitlines() if line.strip().startswith("verdict:")]
+        if r_p.returncode == 0 and verdicts == ["verdict: Equal (checked)"]:
             env_ns = dict(os.environ)
             env_ns["PATH"] = "/usr/bin:/bin"
             r_v = _run_bounded(
@@ -474,14 +478,20 @@ def _prove_conditional_expr_pair(
                 env=env_ns,
                 timeout=30,
             )
-            if r_v.timed_out or r_v.returncode != 0 or "verdict: Equal (replayed)" not in r_v.stdout:
+            replay = [line.strip() for line in r_v.stdout.splitlines() if line.strip().startswith("verdict:")]
+            if r_v.timed_out or r_v.returncode != 0 or replay != ["verdict: Equal (replayed)"]:
                 return "error", None
-            digest = json.loads((stage / "manifest.json").read_text(encoding="utf-8")).get("bundle_digest")
+            try:
+                manifest = json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return "error", None
+            digest = manifest.get("bundle_digest") if isinstance(manifest, dict) else None
+            if not _valid_bundle_digest(digest):
+                return "error", None
             if bundle_out is not None:
                 publish_bundle_dir(stage, bundle_out, force=force)
             return "equal", digest
         # PulseEquiv exits with 1 for a replayed counterexample.
-        verdicts = [line.strip() for line in r_p.stdout.splitlines() if line.strip().startswith("verdict:")]
         if r_p.returncode == 1 and verdicts in (["verdict: NotEqual"], ["verdict: NotEqual (replayed)"]):
             return "not_equal", None
         return "error", None
@@ -553,12 +563,21 @@ def prove_and_store_rewrite_rule(
             if any(_GENERATION.fullmatch(part) for part in bundles_dir.parts):
                 raise ValueError("cannot nest bundles inside a managed generation")
         b_out = bundles_dir / f"{prefix}{uuid.uuid4().hex}" if bundles_dir is not None else None
+        created_dir = False
         try:
             status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out, force=False)
             if status != "equal":
                 raise ValueError(f"rewrite rule could not be proved equal under F* LRAT ({status}): {lhs_str} => {rhs_str}")
 
+            # Equal with force=False means exclusive publication succeeded.
+            created_dir = b_out is not None
             previous = existing_rw.get(rid)
+            if not _valid_bundle_digest(digest):
+                raise ValueError("invalid proof bundle digest")
+            if b_out is None and previous and previous.bundle_dir is not None:
+                if not _valid_bundle_digest(previous.bundle_digest):
+                    raise ValueError("invalid stored bundle digest")
+                digest = previous.bundle_digest
             necessary = previous.preconds_necessary if previous else False
             if verify_precond_necessity and preconds:
                 necessary = True
@@ -577,7 +596,7 @@ def prove_and_store_rewrite_rule(
                 width=width,
                 preconds=list(preconds),
                 bundle_dir=str(b_out.resolve()) if b_out is not None else (previous.bundle_dir if previous else None),
-                bundle_digest=previous.bundle_digest if b_out is None and previous else digest,
+                bundle_digest=digest,
                 preconds_necessary=necessary,
             )
 
@@ -586,7 +605,7 @@ def prove_and_store_rewrite_rule(
             existing_rw[rid] = rule
             _save_k2_store_unlocked(store_path, existing_k2, list(existing_rw.values()), dir_fd=dir_fd)
         except BaseException:
-            if b_out is not None:
+            if created_dir and b_out is not None:
                 # A signal can arrive after replace committed but before save returned.
                 try:
                     published = load_rewrite_rules(store_path, require_exists=True, dir_fd=dir_fd)

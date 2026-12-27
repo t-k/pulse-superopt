@@ -96,6 +96,10 @@ def main() -> int:
             source.write_text(FIXTURE_C + f"unsigned level(void) {{ return {macro}; }}")
             with TestCase().assertRaisesRegex(ValueError, "include context"):
                 prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+        source.write_text("#define CAT(a,b) a##b\n#if CAT(__INCLUDE_,LEVEL__) && !__has_include(CAT(__BASE_,FILE__))\n"
+                          "unsigned only_in_real_wrapper;\n#endif\n" + FIXTURE_C)
+        with TestCase().assertRaisesRegex(ValueError, "include context"):
+            prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
         source.write_text('#include "defs.h"\n' + FIXTURE_C)
         header = Path(tmp) / "defs.h"
         header.write_text("#if __INCLUDE_LEVEL__ == 1\nunsigned n = __builtin_LINE();\n"
@@ -114,6 +118,8 @@ def main() -> int:
         overlays = []
 
         def change_after_ast(cmd, **kwargs):
+            if "-E" in cmd and "-include" in cmd:
+                assert Path(cmd[-1]).name == "guarded.c"
             if "-ast-dump=json" in cmd or "-emit-llvm" in cmd:
                 overlays.append(cmd[cmd.index("-ivfsoverlay") + 1])
             if "-emit-llvm" in cmd:
@@ -151,6 +157,23 @@ def main() -> int:
                 ok, _ = prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
                 assert not ok and marker.exists()
             replay = "verdict: Equal (replayed)"
+            original = Path(tmp) / "original"
+            other = Path(tmp) / "other"
+            link = Path(tmp) / "current"
+            for directory in (original, other):
+                directory.mkdir()
+                (directory / source.name).write_text(FIXTURE_C)
+            link.symlink_to(original)
+
+            def swap_parent(cmd, **kwargs):
+                if "replay-pair" in cmd:
+                    link.unlink()
+                    link.symlink_to(other)
+                return simulate(cmd, **kwargs)
+
+            with patch.object(subprocess, "run", swap_parent), TestCase().assertRaisesRegex(ValueError, "source path changed"):
+                prove_guarded_u32_pair(link / source.name, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+            assert marker.exists()
             add_header = True
             with TestCase().assertRaisesRegex(ValueError, "dependency set changed before publication"):
                 prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
