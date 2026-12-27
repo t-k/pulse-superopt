@@ -173,7 +173,12 @@ def strip_llvm_comments(ir_text: str) -> str:
         if chars[i] == '"':
             i += 1
             while i < len(chars) and chars[i] != '"':
-                i += 2 if chars[i] == "\\" else 1
+                if chars[i] in "\r\n":
+                    raise ValueError("Multiline LLVM string")
+                # LLVM encodes quotes as \22. A backslash never hides a quote.
+                i += 1
+            if i == len(chars):
+                raise ValueError("Unterminated LLVM string")
             i += 1
         elif chars[i] == ";":
             while i < len(chars) and chars[i] not in "\r\n":
@@ -514,11 +519,15 @@ def compile_kernel(
     wrapper_src = _generate_wrapper_c(fn_name, use_site, wrapper_sym, sig)
     out_dir.mkdir(parents=True, exist_ok=True)
     wrapper_c = out_dir / f"{wrapper_sym}.c"
-    wrapper_c.write_text(wrapper_src, encoding="utf-8")
 
     ll_path = out_dir / f"{wrapper_sym}.ll"
     asm_path = out_dir / f"{wrapper_sym}.s"
     obj_path = out_dir / f"{wrapper_sym}.o"
+
+    for output in (wrapper_c, ll_path, asm_path, obj_path):
+        if output.resolve() == src_resolved or (output.exists() and output.samefile(src_resolved)):
+            raise ValueError(f"kernel output overlaps source: {output}")
+    wrapper_c.write_text(wrapper_src, encoding="utf-8")
 
     inc_flags = [f"-I{src_resolved.parent}"]
     for d in include_dirs or []:

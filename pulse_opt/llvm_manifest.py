@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -23,6 +24,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .cegis_plug import _check_no_symlinks_in_path
 from .ir_pipeline import _extract_define_symbol, _strip_llvm_comment, compile_kernel, validate_c_identifier
 from .toolchain import Toolchain, prove_subprocess_env
 
@@ -34,7 +36,7 @@ _CONTEXT_INTRINSIC = re.compile(
 
 
 def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
-    """Hash the normalized LLVM IR definition block of `@fn_sym` only (ignoring unrelated TU symbols)."""
+    """Bind the normalized definition to its identified types and target layout."""
     lines = ll_path.read_text(encoding="utf-8", errors="replace").split("\n")
     matches = [
         i for i, line in enumerate(lines)
@@ -62,6 +64,23 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         fn_lines.append(re.sub(r"\s+#\d+\b", "", cleaned))
         if stripped == "}":
             break
+    type_ref = re.compile(r'%(?:"[^"]*"|[-a-zA-Z$._0-9]+)')
+    definitions = {}
+    for line in lines:
+        line = line.strip()
+        match = type_ref.match(line)
+        if match and re.match(r"\s*=\s*type\b", line[match.end():]):
+            definitions[match[0]] = line
+        elif re.match(r"target\s+datalayout\s*=", line):
+            fn_lines.append(line)
+    pending = set(type_ref.findall("\n".join(fn_lines)))
+    selected = {}
+    while pending:
+        name = pending.pop()
+        if name in definitions and name not in selected:
+            selected[name] = definitions[name]
+            pending.update(type_ref.findall(selected[name]))
+    fn_lines.extend(sorted(selected.values()))
     return hashlib.sha256("\n".join(fn_lines).encode("utf-8")).hexdigest()
 
 
@@ -106,6 +125,43 @@ def snapshot_pair(source: Path, dest: Path) -> None:
         os.close(directory)
 
 
+def _check_dependencies(cmd: list[str], output: Path) -> None:
+    deps = subprocess.run([*cmd, "-M", "-MT", "inputs", "-MF", "-"],
+                          capture_output=True, text=True, check=True).stdout
+    if not deps.startswith("inputs:"):
+        raise ValueError("cannot identify out_manifest dependencies")
+    paths = deps[7:].replace("\\\n", " ")
+    for token in re.findall(r"(?:\\.|[^\s\\])+", paths):
+        path = Path(re.sub(r"\\([ #\t])", r"\1", token).replace("$$", "$"))
+        if not path.is_file() or path.resolve() == output or (output.exists() and output.samefile(path)):
+            raise ValueError(f"out_manifest overlaps or cannot resolve dependency: {path}")
+
+
+def _publish_manifest(output: Path, doc: dict) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(output.anchor, flags)
+    try:
+        for part in output.parent.parts[1:]:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        tmp = ".manifest-" + secrets.token_hex(16)
+        raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(raw, "w", encoding="utf-8") as writer:
+                writer.write(json.dumps(doc, indent=2) + "\n")
+            os.replace(tmp, output.name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            os.unlink(tmp, dir_fd=fd)
+            raise
+    finally:
+        os.close(fd)
+
+
 def emit_llvm_manifest(
     *,
     bundle_dir: Path,
@@ -120,9 +176,14 @@ def emit_llvm_manifest(
     allow_window: bool = False,
 ) -> dict:
     """Verify bundle + LHS binding, capture early-pipeline metadata, and write PassPlugin manifest."""
-    if out_manifest.is_symlink():
-        raise ValueError("out_manifest must not be a symlink")
-    output = out_manifest.resolve()
+    try:
+        _check_no_symlinks_in_path(out_manifest)
+    except ValueError as exc:
+        raise ValueError("out_manifest must not traverse symlinks") from exc
+    # Keep the lexical components for O_NOFOLLOW even if a parent is swapped.
+    output = Path(os.path.abspath(out_manifest))
+    if sys.platform == "darwin" and output.parts[1:2] in (("tmp",), ("var",), ("etc",)):
+        output = Path("/private", *output.parts[1:])
     protected = (source_path.resolve(), plugin_path.resolve(), bundle_dir.resolve())
     if any(output == path or path in output.parents or output in path.parents for path in protected):
         raise ValueError("out_manifest overlaps a protected input")
@@ -150,10 +211,12 @@ def emit_llvm_manifest(
     if not plug_p.is_file():
         raise FileNotFoundError(f"LLVM PassPlugin not found: {plug_p}")
 
+    flags = [f"-I{src_p.parent}", *(f"-I{d.resolve()}" for d in include_dirs or []), *(extra_cflags or [])]
+    _check_dependencies([*tc.clang_host_flags(), "-O3", *flags, str(src_p)], output)
     with tempfile.TemporaryDirectory(prefix="popt-manifest-pair-") as directory:
         snap = Path(directory)
         snapshot_pair(bdir, snap)
-        return _emit_snapshot(snap, bdir, src_p, fn_name, plug_p, out_manifest, tc,
+        return _emit_snapshot(snap, bdir, src_p, fn_name, plug_p, output, tc,
                               include_dirs, extra_cflags, allow_window)
 
 
@@ -216,6 +279,10 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
             extra_flags=list(extra_cflags or []),
         )
         assert lhs_art.ll_path is not None
+        wrapper = Path(lhs_art.ll_path).with_suffix(".c")
+        _check_dependencies([*tc.clang_base_flags(), f"-I{src_p.parent}",
+                             *(f"-I{d.resolve()}" for d in include_dirs or []), *(extra_cflags or []),
+                             "-include", str(src_p), str(wrapper)], out_manifest)
         actual_a_sha = _extract_fn_ir_sha256(Path(lhs_art.ll_path), fn_a)
         if actual_a_sha != expected_a_sha:
             raise ValueError(
@@ -306,12 +373,5 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
         "bundle_digest": bundle_digest,
     }
     doc = {"schema_version": 1, "entries": [entry]}
-    out_manifest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_manifest.parent, delete=False)
-    try:
-        with tmp:
-            tmp.write(json.dumps(doc, indent=2) + "\n")
-        os.replace(tmp.name, out_manifest)
-    finally:
-        Path(tmp.name).unlink(missing_ok=True)
+    _publish_manifest(out_manifest, doc)
     return doc

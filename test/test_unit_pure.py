@@ -825,7 +825,23 @@ def test_compute_preservation() -> None:
         assert bundle.is_file()
 
 
+def test_publish_boundaries() -> None:
+    import tempfile
+    from unittest import TestCase
+    from pulse_opt.reprove import validate_safe_out_dir
+    from pulse_opt.cegis_plug import publish_bundle_dir
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        (root / "alias").symlink_to(root)
+        with TestCase().assertRaisesRegex(ValueError, "symlink"):
+            validate_safe_out_dir(root / "alias/sub/out", [])
+        with TestCase().assertRaisesRegex(ValueError, "working directory"):
+            publish_bundle_dir(root / "missing", Path.cwd(), True)
+
+
 def main() -> int:
+    test_publish_boundaries()
     test_compute_preservation()
     test_malformed_relocation_header()
     test_direct_target_timeout()

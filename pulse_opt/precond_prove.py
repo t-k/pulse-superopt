@@ -8,6 +8,7 @@ Given single-parameter uint32_t preconditions P(x), checks:
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -110,6 +111,33 @@ def check_preconds_satisfiable(preconds: list[ScalarPrecond]) -> int:
     return witness
 
 
+def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str) -> None:
+    decls = [n for n in nodes if n.get("kind") == "FunctionDecl" and n.get("name") == wrapper]
+    if (len(decls) != 1 or decls[0].get("previousDecl")
+            or decls[0].get("mangledName") not in (wrapper, "_" + wrapper)
+            or any(c["kind"] == "AsmLabelAttr" for c in decls[0]["inner"])):
+        raise ValueError(f"predeclared or renamed wrapper {wrapper}")
+    params = [c for c in decls[0]["inner"] if c["kind"] == "ParmVarDecl"]
+    calls = []
+    pending = [decls[0]]
+    while pending:
+        node = pending.pop()
+        pending.extend(node.get("inner", []))
+        if node.get("kind") == "CallExpr":
+            calls.append(node["inner"])
+
+    def reference(expr):
+        while expr.get("kind") == "ImplicitCastExpr" and expr.get("castKind") in (
+                "FunctionToPointerDecay", "LValueToRValue"):
+            expr = expr["inner"][0]
+        return expr.get("referencedDecl", {}) if expr.get("kind") == "DeclRefExpr" else {}
+
+    if (len(params) != 1 or params[0].get("name") != "x" or len(calls) != 1 or len(calls[0]) != 2
+            or reference(calls[0][0]).get("name") != fn
+            or reference(calls[0][1]).get("id") != params[0]["id"]):
+        raise ValueError(f"wrapper must directly call {fn}(x)")
+
+
 def prove_guarded_u32_pair(
     source_path: Path,
     lhs_fn: str,
@@ -143,7 +171,13 @@ def prove_guarded_u32_pair(
         base = tc.clang_base_flags() + [
             f"-I{source_path.resolve().parent}", "-include", str(source_path.resolve()),
         ]
+        ast = subprocess.run(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", str(src_c)],
+                             capture_output=True, text=True, timeout=30)
+        if ast.returncode:
+            raise ValueError(f"invalid guarded wrapper: {ast.stderr}")
+        nodes = json.loads(ast.stdout)["inner"]
         for wrapper, fn in targets:
+            _check_guarded_wrapper(nodes, wrapper, fn)
             check_direct_target(base, str(src_c), wrapper, fn)
         cmd = base + ["-S", "-emit-llvm", str(src_c), "-o", str(ll_p)]
         subprocess.run(cmd, check=True, timeout=30)

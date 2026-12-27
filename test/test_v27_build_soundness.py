@@ -2118,6 +2118,44 @@ def test_publication_and_outputs(tc, tmp):
 
 def test_p0_tv_ir(tc, tmp: Path) -> None:
     from pulse_opt.tv_validate import validate_tu_patch
+    from pulse_opt import tv_validate
+    from pulse_opt.ir_pipeline import compile_kernel
+    src, alt = tmp / "input3.c", tmp / "other3.c"
+    original = "unsigned f(unsigned x) { return x; }\n"
+    src.write_text(original)
+    alt.write_text(original)
+    for ext in ("c", "ll", "s", "o"):
+        directory = tmp / ext
+        directory.mkdir(exist_ok=True)
+        os.link(src, directory / f"pulse_opt_target.{ext}")
+        try:
+            compile_kernel(src, "f", "none", directory, tc)
+        except ValueError:
+            assert not (directory / "pulse_opt_target.c").exists() or ext == "c"
+            assert src.read_text() == original
+        else:
+            raise AssertionError(ext)
+    try:
+        validate_tu_patch(src, alt, ["f"], [str(tc.clang)], tc, out_dir=tmp,
+                          replay_dir=tmp / "tv_bundle_f", force=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("overlapping replay")
+    emit = tv_validate._emit_tu_ir
+
+    def mutate(*args, **kwargs):
+        alt.write_text(original + "// changed")
+        return emit(*args, **kwargs)
+
+    with patch.object(tv_validate, "_emit_tu_ir", side_effect=mutate):
+        report = validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3"], tc)
+        assert not report["verified"] and report["orig_src_sha256"] == report["patched_src_sha256"]
+    for decl in ('unsigned f(unsigned) __asm__("real_f");', 'unsigned g(unsigned) __asm__("f");'):
+        src.write_text(decl + original)
+        report = validate_tu_patch(src, alt, ["f"], [str(tc.clang)], tc)
+        assert "unsupported_asm_label" in report["error"], report
+    (tmp / "init.h").write_text("int new_data = 42;\n")
     from pulse_opt.tv_validate import _ast_has_inline_context_dep, _extract_module_globals
     ref = {"kind": "DeclRefExpr", "referencedDecl": {"kind": "VarDecl", "name": "op"}}
     body = {"kind": "CompoundStmt", "inner": [{"kind": "CallExpr", "inner": [ref]}]}
@@ -2134,6 +2172,12 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
         report = validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3"], tc)
         assert not report["unchanged_symbols_preserved"] and "unparsed_global" in report["unexpected_symbol_diffs"]
     cases = [
+        ("int f(int x) { return x; }\n#if __COUNTER__\n#include <init.h>\n#endif\n",
+         "return x;", "(void)__COUNTER__; return x;", "non_target_preprocessing"),
+        ("extern int ext(void); int f(int x) { return x; } int call(void) { return ext(); }",
+         "extern", "extern __attribute__((weak))", "declare"),
+        ('int f(int x) { static const int item __attribute__((used,section("__DATA,registry"))) = 1; return x; }',
+         "= 1", "= 2", "global:f.item"),
         ("int h(int x) { return __builtin_constant_p(x) ? 1 : x; }\n"
          "static int (*const op)(int) = h;\n"
          "static inline __attribute__((always_inline)) int f(int x) { return op(x); }\n"

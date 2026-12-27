@@ -94,6 +94,14 @@ FinishIndex ==
   /\ generation' = IF phase' = "crash" THEN generation ELSE generation \cap {index'}
   /\ UNCHANGED <<flag, proof, accepted>>
 
+\* A delayed failure must preserve a committed proof and its index.
+LateFailure ==
+  /\ phase = "commit"
+  /\ proof
+  /\ phase' = "late"
+  /\ generation' = IF OverwriteLive THEN {} ELSE generation
+  /\ UNCHANGED <<index, flag, proof, accepted>>
+
 TVStep ==
   /\ UNCHANGED <<generation, index, phase>>
   /\ \/ /\ proof' \in BOOLEAN
@@ -104,7 +112,7 @@ TVStep ==
      \/ /\ accepted' = (flag /\ (SkipReplay \/ proof))
         /\ UNCHANGED <<flag, proof>>
 
-IndexIntact == phase \in {"commit", "failure", "crash"} => index \in generation
+IndexIntact == phase \in {"commit", "failure", "crash", "late"} => index \in generation
 ReplayRequired == accepted => proof
 
 Init ==
@@ -422,7 +430,7 @@ Next ==
 Spec == (Init /\ FaultInit) /\ [][Next /\ UNCHANGED faultVars]_vars
 
 \* Check independent storage and replay faults without multiplying the reader state space.
-FaultSpec == (Init /\ FaultInit) /\ [][(PublishGeneration \/ FinishIndex \/ TVStep) /\ UNCHANGED protocol]_vars
+FaultSpec == (Init /\ FaultInit) /\ [][(PublishGeneration \/ FinishIndex \/ LateFailure \/ TVStep) /\ UNCHANGED protocol]_vars
 
 TypeOK ==
   /\ currentTvVersion \in Checkers

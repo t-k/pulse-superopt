@@ -120,9 +120,21 @@ def test_generation_binding() -> None:
             assert cache.lookup(invalid) == {"bundle_dir": ""}
 
 
+        context = dict(orig_tu_sha256="a", orig_pp_sha256="b", patched_tu_sha256="c", patched_pp_sha256="d",
+                       compiler_flags_hash="e", checker_digest="f", fp_mode="lhs-implied", evidence="lhs-implied",
+                       width_bytes=16, tv_targets=["f"])
+        tv_key = next(iter(json.loads(cache.index_path.read_text())["tv_records"]))
+        proof = f"tv_bundles/{tv_key}.gen-{'a' * 32}"
+        (cache.root / proof).mkdir(parents=True)
+        cache.record_tv_result(**context, tv_verified=True, cache_keys={key: new}, tv_bundle_dir=proof)
+        cache.record_tv_result(**context, tv_verified=False, cache_keys={key: old})
+        assert (cache.root / proof).is_dir()
+        assert json.loads(cache.index_path.read_text())["tv_records"][tv_key]["tv_verified"]
+
+
 def test_side_output_collisions() -> None:
     from unittest import TestCase
-    from pulse_opt.build_driver import run_build_driver
+    from pulse_opt.build_driver import _check_side_outputs, run_build_driver
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -132,7 +144,22 @@ def test_side_output_collisions() -> None:
         os.link(header, alias)
         rsp = root / "args.rsp"
         rsp.write_text(f"-c a.c -o {root / 'out'}")
+        clang = str(load_toolchain().clang)
+        src = root / "test.c"
+        src.touch()
+        (root / "outer.h").write_text('#include "forced.h"\n')
+        _check_side_outputs([clang, "-I", str(root), "-include", "outer.h", str(src)], root / "safe", None,
+                            cache_root=root / "cache", auxiliary=())
+        for mode in (["-c"], ["-S"], ["-S", "-emit-llvm"], ["-c", "-emit-llvm"]):
+            with TestCase().assertRaisesRegex(ValueError, "collision"):
+                run_build_driver(["clang", *mode, str(src)], None, cache_dir=Path.cwd())
+        for flag in ("-o", "-MF", "-MJ"):
+            with TestCase().assertRaisesRegex(ValueError, "collision"):
+                run_build_driver(["clang", "-c", str(src), flag, str(root / "index.json")], None, cache_dir=root)
         for args, path, options in [
+            (["-MJ", str(header), str(src)], header, {}),
+            ([], Path(str(header) + ".sig"), {"pgs_cert": header}),
+            *[(["-I", str(root), opt, "outer.h", str(src)], header, {}) for opt in ("-include", "-imacros")],
             (["-include", str(header)], alias, {}),
             (["-imacros", str(header)], header, {}),
             ([f"@{rsp}"], root / "out", {}),
@@ -146,7 +173,7 @@ def test_side_output_collisions() -> None:
         ]:
             for side in ("report_path", "emit_pgs_derived_cert_path"):
                 with TestCase().assertRaisesRegex(ValueError, "collision|response"):
-                    run_build_driver(["clang", *args], None, **options, **{side: path})
+                    run_build_driver([clang, *args], None, **options, **{side: path})
         assert header.read_text() == "keep"
 
 
@@ -185,6 +212,7 @@ def main() -> int:
         # 1. Execute EVERY row of build_avx512.pict!
         pict_rows = _ensure_pict_rows()
         assert len(pict_rows) >= 5
+        checked_apply = False
         for idx, row in enumerate(pict_rows):
             mode = row["Mode"]
             cache_cond = row["CacheCond"]
@@ -241,6 +269,26 @@ def main() -> int:
                 assert d["evidence"] == "user-asserted" and d["assumption_notice"]
                 if cache_cond == "valid_bundle":
                     assert all(x["status"] == "cache_hit_applied" for x in d["decisions"]), f"row {idx}: {d['decisions']}"
+                    if not checked_apply:
+                        from unittest.mock import patch
+                        from pulse_opt import build_driver
+
+                        fp = build_driver._toolchain_fingerprint(row_tc)
+                        for final_fp in (fp, "changed"):
+                            with patch.object(build_driver, "_toolchain_fingerprint", side_effect=[fp, final_fp]), patch(
+                                "subprocess.run", wraps=subprocess.run
+                            ) as calls:
+                                rc, report = build_driver.run_build_driver(
+                                    cc_row, row_tc, cached_only=True, evidence="user-asserted",
+                                    target_specs=tgt_args[1::2], objective=obj, cache_dir=row_cache, passthrough_io=False,
+                                )
+                            assert rc == 0
+                            final_cmd = calls.call_args.args[0]
+                            if fp == final_fp:
+                                assert "-ivfsoverlay" in final_cmd and not any(t.startswith("-iquote") for t in final_cmd)
+                            else:
+                                assert final_cmd == cc_row and "fingerprint" in report["decisions"][0]["reason"]
+                        checked_apply = True
                 else:
                     assert any(x["status"] == "cache_miss_skipped" for x in d["decisions"]), f"row {idx} tamper not caught: {d['decisions']}"
             elif mode == "zero_budget":

@@ -9,12 +9,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import TestCase, mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -165,6 +167,17 @@ def test_guarded_opt() -> None:
         assert (out1 / "div10_fast.h").is_file()
         assert (out1 / "bundle_div10_fast" / "manifest.json").is_file()
         assert "50%" in r1["cost_model"]["expected_insns_by_hit_rate"]
+
+        assert json.loads((out1 / "guarded_report.json").read_text()) == r1
+        marker = out1 / "bundle_div10_fast" / "previous"
+        marker.touch()
+        with mock.patch("pulse_opt.guarded_opt.json.dump", side_effect=OSError), TestCase().assertRaises(OSError):
+            synthesize_guarded_opt(divisor=10, max_val=65535, fn_name="div10_fast", tc=tc, out_dir=out1, force=True)
+        assert marker.exists() and (out1 / "div10_fast.h").read_text() == r1["header_c"]
+        replacement = synthesize_guarded_opt(divisor=10, max_val=65535, fn_name="div10_fast", tc=tc, out_dir=out1, force=True)
+        assert not marker.exists() and json.loads((out1 / "guarded_report.json").read_text()) == replacement
+        with TestCase().assertRaises(ValueError):
+            synthesize_guarded_opt(divisor=10, max_val=65535, tc=tc, out_dir=Path.cwd(), force=True)
 
         # Mode 2: K2 conditional bitvector rule with runtime guard
         out2 = tmp / "mask"
@@ -325,7 +338,8 @@ int main(void) {
         m1 = maintain_cache(cache_dir, tc)
         assert m1["summary"]["KEEP"] == 1, f"expected KEEP=1, got {m1}"
         key = m1["entries"][0]["cache_key"]
-        b_dir = cache_dir / "bundles" / key
+        cache = ProofCache(cache_dir)
+        b_dir = cache.bundle_for_entry(key, cache.lookup(key))
 
         # 2. Corrupt proof.lrat -> maintain --apply classifies REPROVE and heals it
         lrat_p = b_dir / "proof.lrat"
@@ -344,6 +358,7 @@ int main(void) {
         idx = json.loads((cache_dir / "index.json").read_text(encoding="utf-8"))
         retired_key = "000000000000000000000001"
         ret_b = cache.bundle_path_for_key(retired_key)
+        b_dir = cache.bundle_for_entry(key, cache.lookup(key))
         shutil.copytree(b_dir, ret_b)
         # Make a.ll identical to b.ll and re-prove so replay succeeds with identical machine code
         shutil.copyfile(ret_b / "b.ll", ret_b / "a.ll")
@@ -365,13 +380,49 @@ int main(void) {
         }
         (cache_dir / "index.json").write_text(json.dumps(idx, indent=2), encoding="utf-8")
 
+        previous = cache_dir / "retired" / retired_key
+        previous.mkdir(parents=True)
+        (previous / "marker").touch()
+        copytree = shutil.copytree
+
+        def fail_archive(src, dst, *args, **kwargs):
+            if previous.parent in Path(dst).parents:
+                raise OSError("archive failed")
+            return copytree(src, dst, *args, **kwargs)
+
+        with mock.patch("pulse_opt.maintain.shutil.copytree", fail_archive), TestCase().assertRaises(OSError):
+            maintain_cache(cache_dir, tc, prune_retired=True)
+        assert cache.lookup(retired_key) and ret_b.exists()
         m4 = maintain_cache(cache_dir, tc, prune_retired=True)
         assert m4["summary"]["KEEP"] == 1, f"unexpected summary: {m4}"
         assert m4["summary"]["RETIRE"] == 1, f"unexpected summary: {m4}"
         assert m4["summary"]["INVALID"] == 1, f"unexpected summary: {m4}"
-        assert (cache_dir / "retired" / retired_key).is_dir()
+        assert (previous / "marker").exists()
+        assert len(list(previous.parent.glob(retired_key + ".gen-*/manifest.json"))) == 1
         idx_after = json.loads((cache_dir / "index.json").read_text(encoding="utf-8"))
         assert retired_key not in idx_after["entries"]
+
+        # Simulate an older checker identity while retaining valid IR.
+        manifest = b_dir / "manifest.json"
+        data = json.loads(manifest.read_text())
+        data["checker_id"]["pair_checker_sha256"] = "0" * 64
+        data.pop("bundle_digest")
+        data["bundle_digest"] = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        manifest.write_text(json.dumps(data))
+        legacy = maintain_cache(cache_dir, tc, apply_reprove=True)
+        assert any(e.get("action_taken") == "needs_rebuild" for e in legacy["entries"]), legacy
+        assert cache.bundle_for_entry(key, cache.lookup(key)) == b_dir
+        entry = idx_after["entries"][key]
+        entry.update(pp_sha256="a" * 64, tv_verified=True, tv_reason="old", perf_verified=True)
+        cache.index_path.write_text(json.dumps(idx_after))
+        maintain_cache(cache_dir, tc, apply_reprove=True)
+        from pulse_opt.build_driver import _toolchain_fingerprint
+
+        new_key = cache.make_key(entry["pp_sha256"], entry["fn_name"], entry["use_site"], tc.cpu,
+                                 entry["objective"], entry["evidence"], _toolchain_fingerprint(tc), entry["width_bytes"])
+        fresh = cache.lookup(new_key)
+        assert cache.lookup(key) is None and fresh and not fresh["perf_verified"]
+        assert not fresh.get("tv_verified") and not fresh.get("tv_reason")
     print("OK   maintain          : KEEP -> REPROVE(--apply) -> KEEP, RETIRE(--prune-retired), INVALID all verified")
 
 

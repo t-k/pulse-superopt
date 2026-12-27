@@ -223,6 +223,13 @@ def _span_call_guard(fn_name: str) -> str:
     return _span_wrapper_guard() + target_call_guard(fn_name, check_return=False)
 
 
+def _span_size_guard(fn_name: str) -> str:
+    return _span_call_guard(fn_name) + (
+        f"_Static_assert(_Generic({fn_name}((const uint8_t *)0, (size_t)0), size_t: 1, default: 0), "
+        '"pulse-opt: expected size_t return type");\n'
+    )
+
+
 def extract_span_loop_truth_table(
     source_path: Path,
     fn_name: str,
@@ -571,7 +578,7 @@ def suggest_span_loop(
         raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
 
     if out_dir is not None:
-        out_dir = validate_safe_out_dir(out_dir, [source_path])
+        out_dir = validate_safe_out_dir(out_dir, [source_path, *(include_dirs or [])])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -924,13 +931,13 @@ def suggest_span_index(
     src_resolved = source_path.resolve()
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
-        out_dir = validate_safe_out_dir(out_dir, [source_path])
+        out_dir = validate_safe_out_dir(out_dir, [source_path, *(include_dirs or [])])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
     probe_c = (
         "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-        + _span_call_guard(fn_name)
+        + _span_size_guard(fn_name)
         + "int main(void) {\n"
         "  uint8_t b = 0;\n"
         f"  if ({fn_name}(&b, 0) != 0U) return 2;\n"
@@ -970,7 +977,7 @@ def suggest_span_index(
         hit_b = next(iter(sorted(hit_set)), safe_b)
         cons_c = (
             "#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n"
-            + _span_call_guard(fn_name)
+            + _span_size_guard(fn_name)
             + "int main(void) {\n"
             f"  size_t lens[] = {{0, 1, 2, 3, {width_bytes - 1}, {width_bytes}, {width_bytes + 1}, {2 * width_bytes + 1}}};\n"
             f"  uint8_t buf[{2 * width_bytes + 16}];\n"
@@ -1009,23 +1016,24 @@ def suggest_span_index(
         orig_blk_h = tmp / "orig_blk.h"
         orig_blk_h.write_text(
             "#include <stddef.h>\n#include <stdint.h>\n"
-            + _span_call_guard(fn_name)
+            + _span_size_guard(fn_name)
             + f"__attribute__((always_inline, flatten)) static inline size_t _popt_orig_span_idx_blk(const uint8_t *p) {{\n"
             f"  return (size_t){fn_name}(p, {width_bytes}U);\n"
             f"}}\n",
             encoding="utf-8",
         )
         lhs_blk = compile_kernel(
-            orig_blk_h,
+            src_resolved,
             "_popt_orig_span_idx_blk",
             "none",
             tmp / "lhs_blk",
             tc,
             wrapper_sym="pulse_opt_target",
             sig="ptr_size",
-            include_dirs=[src_resolved.parent, *(include_dirs or [])],
+            include_dirs=include_dirs,
             adapter_target=fn_name,
-            extra_flags=["-include", str(src_resolved), "-fno-vectorize", "-fno-slp-vectorize"],
+            # Clang appends cc1 options after the driver's original-source include.
+            extra_flags=["-Xclang", "-include", "-Xclang", str(orig_blk_h.resolve()), "-fno-vectorize", "-fno-slp-vectorize"],
         )
 
         raw_cands = synthesize_candidates("first_pos", hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu, width_bytes=width_bytes)
@@ -1201,7 +1209,7 @@ def suggest_span_transform(
     src_resolved = source_path.resolve()
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
-        out_dir = validate_safe_out_dir(out_dir, [source_path])
+        out_dir = validate_safe_out_dir(out_dir, [source_path, *(include_dirs or [])])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -1500,7 +1508,7 @@ def suggest_span_count(
     validate_c_identifier(fn_name, "fn_name")
     src_resolved = source_path.resolve()
     if out_dir is not None:
-        validate_safe_out_dir(out_dir, [source_path])
+        validate_safe_out_dir(out_dir, [source_path, *(include_dirs or [])])
     if not src_resolved.is_file():
         raise FileNotFoundError(f"source file not found: {src_resolved}")
     b_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -1514,7 +1522,7 @@ def suggest_span_count(
         # 1. Probe len=0 and all 256 1-byte inputs to extract hit_set
         probe_c = (
             "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-            + _span_call_guard(fn_name)
+            + _span_size_guard(fn_name)
             + "int main(void) {\n"
             "  uint8_t b = 0;\n"
             f"  printf(\"%zu\\n\", (size_t){fn_name}(&b, 0U));\n"
@@ -1565,12 +1573,12 @@ def suggest_span_count(
         lhs_w_ll = tmp / "lhs_w.ll"
         lhs_2w_ll = tmp / "lhs_2w.ll"
         lhs_w_c.write_text(
-            _span_call_guard(fn_name)
+            _span_size_guard(fn_name)
             + f"size_t pulse_opt_cnt(const uint8_t *p) {{ return {fn_name}(p, {width_bytes}U); }}\n",
             encoding="utf-8",
         )
         lhs_2w_c.write_text(
-            _span_call_guard(fn_name)
+            _span_size_guard(fn_name)
             + f"size_t pulse_opt_cnt2(const uint8_t *p) {{ return {fn_name}(p, {two_w}U); }}\n",
             encoding="utf-8",
         )
@@ -1659,7 +1667,7 @@ def suggest_span_count(
 
             span_c = (
                 "#include <stddef.h>\n#include <stdint.h>\n"
-                + _span_call_guard(fn_name)
+                + _span_size_guard(fn_name)
                 + f"{cand.c_code}\n"
                 f"/* Arbitrary-length SIMD count loop ({width_bytes}B blocks + scalar tail) */\n"
                 f"static inline size_t pulse_opt_span_count(const uint8_t *p, size_t len) {{\n"

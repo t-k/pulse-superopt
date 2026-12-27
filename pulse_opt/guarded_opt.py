@@ -23,6 +23,7 @@ Soundness guarantee:
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -32,9 +33,10 @@ import tempfile
 from pathlib import Path
 
 from .assurance import make_assurance
-from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir, validate_params
+from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, validate_params
 from .egraph import C_BV_HELPERS, expr_vars, parse_expr
 from .ir_pipeline import _extract_machine_fingerprint, validate_c_identifier
+from .reprove import validate_safe_out_dir
 from .ternlog_opt import synth_narrow_udiv_mul_shift
 from .toolchain import Toolchain
 
@@ -90,6 +92,33 @@ def _measure_fn_cost(c_src: str, fn_name: str, tc: Toolchain, tmp: Path, tag: st
     }
 
 
+def _publish_generation(stage: Path, out: Path, force: bool) -> None:
+    """Swap complete directories without a gap in which the old output is missing."""
+    _check_no_symlinks_in_path(out)
+    if not out.exists():
+        try:
+            os.rename(stage, out)
+            return
+        except OSError:
+            if not out.exists():
+                raise
+    if not force:
+        raise FileExistsError(f"output directory exists (use --force): {out}")
+    if not out.is_dir() or out.is_symlink():
+        raise ValueError(f"invalid output directory: {out}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(stage), os.fsencode(out)
+    if sys.platform == "darwin":
+        rc = libc.renamex_np(src, dst, 2)  # RENAME_SWAP
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        rc = libc.renameat2(-100, src, -100, dst, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    else:
+        raise OSError("atomic directory exchange unavailable")
+    if rc:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), out)
+
+
 def synthesize_guarded_opt(
     *,
     orig_expr: str | None = None,
@@ -116,6 +145,7 @@ def synthesize_guarded_opt(
         raise ValueError(f"width must be 32 or 64, got {width}")
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
+        out_dir = validate_safe_out_dir(out_dir, [tc.clang, tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"])
 
     mode = "expr"
     magic_meta: dict | None = None
@@ -204,7 +234,9 @@ def synthesize_guarded_opt(
     pub_bundle: str | None = None
     header_path: str | None = None
 
-    with tempfile.TemporaryDirectory(prefix="popt-guarded-") as tmp_str:
+    if out_dir is not None:
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="popt-guarded-", dir=out_dir.parent if out_dir else None) as tmp_str:
         tmp = Path(tmp_str)
         orig_c_path = tmp / "orig.c"
         guarded_c_path = tmp / "guarded.c"
@@ -222,7 +254,9 @@ def synthesize_guarded_opt(
         cost_fast = _measure_fn_cost(fast_fn_c, "popt_fast", tc, tmp, "cost_fast")
         cost_guarded = _measure_fn_cost(guarded_fn_c, "popt_guarded", tc, tmp, "cost_guarded")
 
-        staged = tmp / "bundle_guarded"
+        generation = tmp / "generation"
+        generation.mkdir()
+        staged = generation / f"bundle_{fn_name}"
         p_res = _run_bounded(
             [
                 sys.executable,
@@ -264,98 +298,72 @@ def synthesize_guarded_opt(
                 verified = True
                 verdict = "Equal (checked+replayed, unconditional)"
                 if out_dir is not None:
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    h_path = out_dir / f"{fn_name}.h"
-                    rep_p = out_dir / "guarded_report.json"
-                    for p_chk in (h_path, rep_p):
-                        _check_no_symlinks_in_path(p_chk)
-                        if p_chk.is_symlink():
-                            raise ValueError(f"refusing to overwrite symlink: {p_chk}")
-                        if p_chk.exists() and not force:
-                            raise FileExistsError(f"output file already exists (use --force): {p_chk}")
-                    published = publish_bundle_dir(staged, out_dir / f"bundle_{fn_name}", force=force)
-                    pub_bundle = str(published)
-                    fd_h, tmp_h = tempfile.mkstemp(prefix=f".{h_path.name}.", suffix=".tmp", dir=str(out_dir))
-                    try:
-                        with os.fdopen(fd_h, "w", encoding="utf-8") as fh:
-                            fh.write(public_header_c)
-                        os.replace(tmp_h, h_path)
-                    except BaseException:
-                        Path(tmp_h).unlink(missing_ok=True)
-                        raise
-                    header_path = str(h_path)
+                    header_path = str(out_dir / f"{fn_name}.h")
+                    pub_bundle = str(out_dir / staged.name)
             else:
                 verdict = "replay_failed"
         else:
             verdict = p_out.splitlines()[-1] if p_out else f"exit={p_res.returncode}"
 
-    # Expected cost model: C(p) = C_guard + p * C_fast + (1 - p) * C_orig + C_branch
-    c_orig = max(1, int(cost_orig["insn_count"]))
-    c_fast = max(1, int(cost_fast["insn_count"]))
-    c_guard = 2  # compare + branch
-    c_branch_pen = 1
-    expected_by_rate: dict[str, float] = {}
-    for pct in (0, 50, 90, 99, 100):
-        p = pct / 100.0
-        exp_c = c_guard + p * c_fast + (1.0 - p) * c_orig + (0.0 if pct in (0, 100) else c_branch_pen)
-        expected_by_rate[f"{pct}%"] = round(exp_c, 2)
+        # Expected cost model: C(p) = C_guard + p * C_fast + (1 - p) * C_orig + C_branch
+        c_orig = max(1, int(cost_orig["insn_count"]))
+        c_fast = max(1, int(cost_fast["insn_count"]))
+        c_guard = 2  # compare + branch
+        c_branch_pen = 1
+        expected_by_rate: dict[str, float] = {}
+        for pct in (0, 50, 90, 99, 100):
+            p = pct / 100.0
+            exp_c = c_guard + p * c_fast + (1.0 - p) * c_orig + (0.0 if pct in (0, 100) else c_branch_pen)
+            expected_by_rate[f"{pct}%"] = round(exp_c, 2)
 
-    saving = c_orig - c_fast
-    break_even: float | None = None
-    if saving > 0:
-        be = (c_guard + c_branch_pen) / saving
-        break_even = round(min(1.0, max(0.0, be)), 3)
+        saving = c_orig - c_fast
+        break_even: float | None = None
+        if saving > 0:
+            be = (c_guard + c_branch_pen) / saving
+            break_even = round(min(1.0, max(0.0, be)), 3)
 
-    result = {
-        "schema": GUARDED_SCHEMA,
-        "mode": mode,
-        "cpu": tc.cpu,
-        "arch": tc.arch,
-        "width": width,
-        "params": params,
-        "fn_name": fn_name,
-        "guard_expr": guard_expr,
-        "orig_expr": orig_expr,
-        "fast_expr": fast_expr,
-        "magic_meta": magic_meta,
-        "verified": verified,
-        "proof_scope": "unconditional_full_domain",
-        "assurance": (
-            make_assurance(
-                "certificate_checked",
-                f"unconditional_full_domain_i{width}",
-                ["pure_total_bitvector_semantics"],
-            )
-            if verified
-            else None
-        ),
-        "proof_verdict": verdict,
-        "cost_model": {
-            "orig_insns": cost_orig["insn_count"],
-            "fast_insns": cost_fast["insn_count"],
-            "guarded_insns": cost_guarded["insn_count"],
-            "orig_bytes": cost_orig["code_bytes"],
-            "fast_bytes": cost_fast["code_bytes"],
-            "guarded_bytes": cost_guarded["code_bytes"],
-            "backend_undo": cost_orig["fingerprint"] == cost_guarded["fingerprint"] and bool(cost_orig["fingerprint"]),
-            "expected_insns_by_hit_rate": expected_by_rate,
-            "break_even_hit_rate": break_even,
-        },
-        "header_c": public_header_c,
-        "header_path": header_path,
-        "bundle_dir": pub_bundle,
-    }
-    if out_dir is not None and verified:
-        rep_p = out_dir / "guarded_report.json"
-        _check_no_symlinks_in_path(rep_p)
-        if rep_p.is_symlink():
-            raise ValueError(f"refusing to overwrite symlink: {rep_p}")
-        fd_r, tmp_r = tempfile.mkstemp(prefix=".guarded_report.", suffix=".tmp", dir=str(out_dir))
-        try:
-            with os.fdopen(fd_r, "w", encoding="utf-8") as fh:
+        result = {
+            "schema": GUARDED_SCHEMA,
+            "mode": mode,
+            "cpu": tc.cpu,
+            "arch": tc.arch,
+            "width": width,
+            "params": params,
+            "fn_name": fn_name,
+            "guard_expr": guard_expr,
+            "orig_expr": orig_expr,
+            "fast_expr": fast_expr,
+            "magic_meta": magic_meta,
+            "verified": verified,
+            "proof_scope": "unconditional_full_domain",
+            "assurance": (
+                make_assurance(
+                    "certificate_checked",
+                    f"unconditional_full_domain_i{width}",
+                    ["pure_total_bitvector_semantics"],
+                )
+                if verified
+                else None
+            ),
+            "proof_verdict": verdict,
+            "cost_model": {
+                "orig_insns": cost_orig["insn_count"],
+                "fast_insns": cost_fast["insn_count"],
+                "guarded_insns": cost_guarded["insn_count"],
+                "orig_bytes": cost_orig["code_bytes"],
+                "fast_bytes": cost_fast["code_bytes"],
+                "guarded_bytes": cost_guarded["code_bytes"],
+                "backend_undo": cost_orig["fingerprint"] == cost_guarded["fingerprint"] and bool(cost_orig["fingerprint"]),
+                "expected_insns_by_hit_rate": expected_by_rate,
+                "break_even_hit_rate": break_even,
+            },
+            "header_c": public_header_c,
+            "header_path": header_path,
+            "bundle_dir": pub_bundle,
+        }
+        if out_dir is not None and verified:
+            (generation / f"{fn_name}.h").write_text(public_header_c, encoding="utf-8")
+            with (generation / "guarded_report.json").open("w", encoding="utf-8") as fh:
                 json.dump(result, fh, indent=2)
-            os.replace(tmp_r, rep_p)
-        except BaseException:
-            Path(tmp_r).unlink(missing_ok=True)
-            raise
-    return result
+            _publish_generation(generation, out_dir, force)
+        return result

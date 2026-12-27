@@ -17,12 +17,14 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
-from .build_driver import ProofCache, _canonical_ir_sha256, _open_nofollow
+from .build_driver import ProofCache, _canonical_ir_sha256, _open_nofollow, _toolchain_fingerprint
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded
 from .ir_pipeline import _extract_machine_fingerprint, compile_kernel
 from .reprove import reprove_bundle
@@ -78,6 +80,23 @@ def _load_compdb_files(compdb_path: Path) -> set[str]:
     return files
 
 
+def _reproved_key(cache: ProofCache, key: str, entry: dict, proof: dict, tc: Toolchain) -> str | None:
+    old = proof.get("old_checker_id")
+    if old and old == proof.get("new_checker_id"):
+        return key
+    # Legacy entries lack the preprocessed source digest needed to change keys.
+    pp = entry.get("pp_sha256")
+    if not isinstance(pp, str) or not re.fullmatch("[0-9a-f]{64}", pp):
+        return None
+    if not all(isinstance(entry.get(k), str) and entry[k] for k in ("fn_name", "use_site", "objective", "evidence")):
+        return None
+    if entry.get("cpu") != tc.cpu or type(entry.get("width_bytes")) is not int:
+        return None
+    fresh = cache.make_key(pp, entry["fn_name"], entry["use_site"], tc.cpu, entry["objective"],
+                           entry["evidence"], _toolchain_fingerprint(tc), entry["width_bytes"], entry.get("lang", "c"))
+    return fresh if fresh != key else None
+
+
 def maintain_cache(
     cache_dir: Path,
     tc: Toolchain,
@@ -117,7 +136,7 @@ def maintain_cache(
     entries_map = idx.get("entries", {})
     report_entries: list[dict] = []
     counts = {"KEEP": 0, "REPROVE": 0, "RETIRE": 0, "RESEARCH": 0, "INVALID": 0}
-    to_reprove_publish: list[tuple[str, Path, dict]] = []
+    to_reprove_publish: list[tuple[str, str, Path, dict, dict]] = []
     to_prune: list[tuple[str, dict]] = []
 
     with tempfile.TemporaryDirectory(prefix="popt-maintain-") as tmp_str:
@@ -279,8 +298,15 @@ def maintain_cache(
                         status = "REPROVE"
                         reason = f"replay_failed({replay_note})_but_reproved_cleanly"
                         if apply_reprove:
-                            to_reprove_publish.append((key, reproved_dir, dict(entry)))
-                            action_taken = "reproved_and_updated"
+                            new_key = _reproved_key(cache, key, entry, rp_res, tc)
+                            if new_key is None:
+                                action_taken = "needs_rebuild"
+                                reason = "checker_changed_without_reconstructible_key"
+                            else:
+                                updated = dict(entry, tv_verified=None, tv_reason="", perf_verified=False,
+                                               insn_delta=new_insn_delta, bytes_delta=new_bytes_delta)
+                                to_reprove_publish.append((key, new_key, reproved_dir, dict(entry), updated))
+                                action_taken = "reproved_and_updated"
                 except Exception as exc:
                     status = "INVALID"
                     reason = f"replay_and_reprove_failed: {exc}"
@@ -332,11 +358,18 @@ def maintain_cache(
                 try:
                     cur_idx = cache._read_index_unlocked()
                     replacements = []
-                    for key, staged_dir, snap_entry in to_reprove_publish:
-                        if cur_idx["entries"].get(key) != snap_entry:
+                    obsolete: list[Path] = []
+                    pending = set()
+                    for key, new_key, staged_dir, snap_entry, updated in to_reprove_publish:
+                        if cur_idx["entries"].get(key) != snap_entry or new_key in pending:
                             continue
-                        replacements.append((key, snap_entry, staged_dir))
-                    moved_bundles: list[tuple[Path, Path]] = []
+                        if new_key != key:
+                            if new_key in cur_idx["entries"]:
+                                continue
+                            obsolete.append(cache.bundle_for_entry(key, snap_entry))
+                            del cur_idx["entries"][key]
+                        replacements.append((new_key, updated, staged_dir))
+                        pending.add(new_key)
                     if to_prune:
                         retired_dir = cache.root / "retired"
                         if retired_dir.is_symlink():
@@ -345,15 +378,18 @@ def maintain_cache(
                         for key, snap_entry in to_prune:
                             if cur_idx["entries"].get(key) != snap_entry:
                                 continue
-                            cur_idx["entries"].pop(key, None)
-                            moved_bundles.append((cache.bundle_for_entry(key, snap_entry), retired_dir / key))
-                    # Atomically persist updated index FIRST so an index-write failure never leaves dangling references
+                            src = cache.bundle_for_entry(key, snap_entry)
+                            _check_no_symlinks_in_path(src)
+                            dst = retired_dir / f"{key}.gen-{uuid.uuid4().hex}"
+                            with tempfile.TemporaryDirectory(dir=retired_dir) as stage:
+                                archive = Path(stage) / "bundle"
+                                shutil.copytree(src, archive, symlinks=True)
+                                os.rename(archive, dst)
+                            obsolete.append(src)
+                            del cur_idx["entries"][key]
                     cache._publish_index_unlocked(cur_idx, replacements)
-                    for src_b, dst_b in moved_bundles:
-                        if src_b.is_dir() and not src_b.is_symlink():
-                            if dst_b.exists():
-                                shutil.rmtree(dst_b)
-                            shutil.move(str(src_b), str(dst_b))
+                    for src in obsolete:
+                        shutil.rmtree(src, ignore_errors=True)
                 finally:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 

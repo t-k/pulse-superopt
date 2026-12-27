@@ -14,7 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .ir_pipeline import compile_kernel, validate_c_identifier
@@ -34,7 +34,7 @@ class UnsupportedAsmInsn(ValueError):
 @dataclass(frozen=True)
 class AsmVerifyResult:
     schema: str
-    status: str  # "VERIFIED_ASM" | "REFUTED_ASM" | "UNSUPPORTED_ASM"
+    status: str  # "VERIFIED_ASM" | "REFUTED_ASM" | "UNSUPPORTED_ASM" | "UNPROVED_REF"
     arch: str
     symbol: str
     width_bytes: int
@@ -49,7 +49,11 @@ class AsmVerifyResult:
     disasm: list[str]
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return dict(asdict(self), verified=self.verified)
+
+    @property
+    def verified(self) -> bool:
+        return self.status == "VERIFIED_ASM"
 
 
 _ALLOWED_AARCH64_PAGE_RELOCS = frozenset({"ARM64_RELOC_PAGE21", "R_AARCH64_ADR_PREL_PG_HI21"})
@@ -138,7 +142,7 @@ def _extract_strict_aarch64_disasm(
         raise UnsupportedAsmInsn(f"symbol {target_sym!r} not found in {obj_path.name}")
     out_txt = res.stdout
 
-    sec_hdr_pat = re.compile(r"^Disassembly of section ([^:]+):")
+    sec_hdr_pat = re.compile(r"^Disassembly of section (.+):$")
     sym_hdr_pat = re.compile(rf"^([0-9a-fA-F]+)\s+<{re.escape(target_sym)}>:")
     any_sym_pat = re.compile(r"^[0-9a-fA-F]+\s+<[^>]+>:")
     insn_pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{8})\s+(.*)$")
@@ -155,7 +159,7 @@ def _extract_strict_aarch64_disasm(
     for line in out_txt.splitlines():
         m_sec = sec_hdr_pat.match(line)
         if m_sec:
-            cur_dis_sec = m_sec.group(1).strip()
+            cur_dis_sec = m_sec.group(1)
             continue
         m_hdr = sym_hdr_pat.match(line)
         if m_hdr:
@@ -204,6 +208,8 @@ def _extract_strict_aarch64_disasm(
             return sec_name
         return sec_name.split(",", 1)[-1]
 
+    if not target_sec:
+        raise UnsupportedAsmInsn("missing disassembly section")
     target_sec_norm = _norm_sec_name(target_sec)
 
     # 2. Inspect relocations scoped strictly to the target symbol's section and address range
@@ -215,13 +221,19 @@ def _extract_strict_aarch64_disasm(
     cur_sec = ""
     for rline in rel.stdout.splitlines():
         rs = rline.strip()
-        m_sec = re.match(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:", rs)
+        m_sec = re.fullmatch(r"RELOCATION RECORDS FOR \[(.+)\]:", rs)
         if m_sec:
             cur_sec = m_sec.group(1)
             continue
+        if rs.startswith("RELOCATION RECORDS"):
+            raise UnsupportedAsmInsn(f"malformed relocation header: {rs}")
         m_rel = re.match(r"^([0-9a-fA-F]+)\s+([A-Z0-9_]+)\s+(.+)$", rs)
         if not m_rel:
+            if cur_sec and rs and not rs.startswith("OFFSET"):
+                raise UnsupportedAsmInsn(f"malformed relocation record: {rs}")
             continue
+        if not cur_sec:
+            raise UnsupportedAsmInsn(f"relocation without section: {rs}")
         r_addr = int(m_rel.group(1), 16)
         r_type = m_rel.group(2)
         r_target = m_rel.group(3).strip()
@@ -229,12 +241,9 @@ def _extract_strict_aarch64_disasm(
         if _is_allowed_ro_section(cur_sec, is_elf) or cur_sec_norm in ("__literal16", "__const"):
             ro_relocs_by_sec.setdefault(cur_sec_norm, []).append(rs)
             continue
-        in_target_sec = (
-            cur_sec_norm == target_sec_norm
-            if target_sec_norm
-            else (cur_sec in ("__text", ".text") or cur_sec.startswith(".text."))
-        )
-        if in_target_sec and sym_start_addr <= r_addr < sym_end_addr:
+        if cur_sec_norm == target_sec_norm and sym_start_addr <= r_addr < sym_end_addr:
+            if r_addr not in insn_addrs:
+                raise UnsupportedAsmInsn(f"relocation outside instruction boundaries: {rs}")
             if r_type not in _ALLOWED_AARCH64_PAGE_RELOCS and r_type not in _ALLOWED_AARCH64_OFF_RELOCS:
                 raise UnsupportedAsmInsn(f"unresolved code relocation in {obj_path.name} (not supported by verify-asm): {rs}")
             if r_addr in code_relocs_by_addr:
@@ -646,7 +655,7 @@ def lift_aarch64_to_smt2(
             off = parse_addr(ops[2])
             i1 = _reg_info(ops[0])
             i2 = _reg_info(ops[1])
-            if i1 is None or i2 is None or i1[1] != i2[1]:
+            if i1 is None or i2 is None or i1[1] != i2[1] or i1[0] == i2[0]:
                 raise UnsupportedAsmInsn(f"unsupported ldp registers: {line}")
             nb = i1[1] // 8
             # Evaluate both loads before writing in case one destination is x0
@@ -1217,21 +1226,65 @@ def verify_asm_from_source(
         include_dirs=include_dirs,
         width_bytes=width_bytes,
     )
-    with tempfile.TemporaryDirectory(prefix="popt-vasm-") as tmp_str:
-        art = compile_kernel(
-            source_path=source_path,
-            fn_name=fn_name,
-            use_site=use_site,
-            out_dir=Path(tmp_str),
-            toolchain=tc,
-            include_dirs=include_dirs,
-            wrapper_sym="pulse_opt_target",
-        )
-        arch_norm = "x86_64" if tc.arch.lower() in ("x86_64", "x86-64", "amd64") else tc.arch.lower()
-        if arch_norm not in ("aarch64", "x86_64") or art.obj_path is None:
+
+    def prove(source_path: Path, fn_name: str) -> AsmVerifyResult:
+        with tempfile.TemporaryDirectory(prefix="popt-vasm-") as tmp_str:
+            art = compile_kernel(
+                source_path=source_path,
+                fn_name=fn_name,
+                use_site=use_site,
+                out_dir=Path(tmp_str),
+                toolchain=tc,
+                include_dirs=include_dirs,
+                wrapper_sym="pulse_opt_target",
+            )
+            arch_norm = "x86_64" if tc.arch.lower() in ("x86_64", "x86-64", "amd64") else tc.arch.lower()
+            if arch_norm not in ("aarch64", "x86_64"):
+                return verify_asm_against_spec(
+                    disasm=art.normalized_disasm,
+                    raw_code_sha256=art.machine_code_sha256,
+                    symbol=art.wrapper_symbol,
+                    arch=tc.arch,
+                    width_bytes=width_bytes,
+                    hit_set=hit_set,
+                    kind=kind,
+                    spec_origin=spec_origin,
+                    use_site=use_site,
+                )
+            const_relocs: dict[int, tuple[str, str, bytes]] | None = None
+            try:
+                if art.obj_path is None:
+                    raise UnsupportedAsmInsn("missing object for strict disassembly")
+                if arch_norm == "aarch64":
+                    strict_disasm, raw_sha, const_relocs = _extract_strict_aarch64_disasm(
+                        tc.objdump, Path(art.obj_path), art.wrapper_symbol
+                    )
+                else:
+                    from .asm_verify_x86 import extract_strict_x86_64_disasm
+
+                    strict_disasm, raw_sha = extract_strict_x86_64_disasm(
+                        tc.objdump, Path(art.obj_path), art.wrapper_symbol
+                    )
+            except UnsupportedAsmInsn as exc:
+                return AsmVerifyResult(
+                    schema=ASM_VERIFY_SCHEMA,
+                    status="UNSUPPORTED_ASM",
+                    arch=tc.arch,
+                    symbol=art.wrapper_symbol,
+                    width_bytes=width_bytes,
+                    insn_count=len(art.normalized_disasm),
+                    raw_code_sha256="",
+                    smt2_sha256=None,
+                    spec_origin=spec_origin,
+                    spec_kind=kind,
+                    hit_set_size=len(hit_set),
+                    use_site=use_site,
+                    detail=str(exc),
+                    disasm=[],
+                )
             return verify_asm_against_spec(
-                disasm=art.normalized_disasm,
-                raw_code_sha256=art.machine_code_sha256,
+                disasm=strict_disasm,
+                raw_code_sha256=raw_sha,
                 symbol=art.wrapper_symbol,
                 arch=tc.arch,
                 width_bytes=width_bytes,
@@ -1239,45 +1292,107 @@ def verify_asm_from_source(
                 kind=kind,
                 spec_origin=spec_origin,
                 use_site=use_site,
+                const_pool_relocs=const_relocs,
             )
-        const_relocs: dict[int, tuple[str, str, bytes]] | None = None
-        try:
-            if arch_norm == "aarch64":
-                strict_disasm, raw_sha, const_relocs = _extract_strict_aarch64_disasm(
-                    tc.objdump, Path(art.obj_path), art.wrapper_symbol
-                )
-            else:
-                from .asm_verify_x86 import extract_strict_x86_64_disasm
 
-                strict_disasm, raw_sha = extract_strict_x86_64_disasm(
-                    tc.objdump, Path(art.obj_path), art.wrapper_symbol
-                )
-        except UnsupportedAsmInsn as exc:
-            return AsmVerifyResult(
-                schema=ASM_VERIFY_SCHEMA,
-                status="UNSUPPORTED_ASM",
-                arch=tc.arch,
-                symbol=art.wrapper_symbol,
-                width_bytes=width_bytes,
-                insn_count=len(art.normalized_disasm),
-                raw_code_sha256="",
-                smt2_sha256=None,
-                spec_origin=spec_origin,
-                spec_kind=kind,
-                hit_set_size=len(hit_set),
-                use_site=use_site,
-                detail=str(exc),
-                disasm=[],
+    def _prove_ref_ir_matches_spec() -> bool:
+        """Prove reference C function IR equals the extracted byte-class spec via PulseEquiv F* LRAT."""
+        import sys
+        from .toolchain import prove_subprocess_env
+
+        bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+        if not bundle_tool.is_file():
+            return False
+        lut_vals = ", ".join("1U" if b in hit_set else "0U" for b in range(256))
+        if kind == "any_true":
+            body = (
+                f"  uint32_t hit = 0U;\n"
+                f"  for (int i = 0; i < {width_bytes}; i++) hit |= LUT[p[i]];\n"
+                f"  return hit ? 1U : 0U;\n"
             )
-        return verify_asm_against_spec(
-            disasm=strict_disasm,
-            raw_code_sha256=raw_sha,
-            symbol=art.wrapper_symbol,
-            arch=tc.arch,
-            width_bytes=width_bytes,
-            hit_set=hit_set,
-            kind=kind,
-            spec_origin=spec_origin,
-            use_site=use_site,
-            const_pool_relocs=const_relocs,
+        elif kind == "all_false":
+            body = (
+                f"  uint32_t hit = 0U;\n"
+                f"  for (int i = 0; i < {width_bytes}; i++) hit |= LUT[p[i]];\n"
+                f"  return hit ? 0U : 1U;\n"
+            )
+        elif kind == "first_pos":
+            body = (
+                f"  for (uint32_t i = 0U; i < {width_bytes}U; i++) if (LUT[p[i]]) return i;\n"
+                f"  return {width_bytes}U;\n"
+            )
+        elif kind == "count_match":
+            body = (
+                f"  uint32_t acc = 0U;\n"
+                f"  for (int i = 0; i < {width_bytes}; i++) acc += LUT[p[i]];\n"
+                f"  return acc;\n"
+            )
+        elif kind == "match_mask" and width_bytes <= 32:
+            body = (
+                f"  uint32_t m = 0U;\n"
+                f"  for (uint32_t i = 0U; i < {width_bytes}U; i++) m |= (LUT[p[i]] << i);\n"
+                f"  return m;\n"
+            )
+        else:
+            return False
+        spec_c = (
+            "#include <stdint.h>\n"
+            f"static const uint8_t LUT[256] = {{{lut_vals}}};\n"
+            "static inline uint32_t _popt_ref_spec(const uint8_t *p) {\n"
+            f"{body}"
+            "}\n"
         )
+        with tempfile.TemporaryDirectory(prefix="popt-vasm-ref-") as td_str:
+            td = Path(td_str)
+            spec_h = td / "spec.h"
+            spec_h.write_text(spec_c, encoding="utf-8")
+            ref_art = compile_kernel(
+                source_path=spec_src,
+                fn_name=spec_fn,
+                use_site=use_site,
+                out_dir=td / "ref",
+                toolchain=tc,
+                include_dirs=include_dirs,
+                wrapper_sym="pulse_opt_target",
+            )
+            spec_art = compile_kernel(
+                source_path=spec_h,
+                fn_name="_popt_ref_spec",
+                use_site="none",
+                out_dir=td / "spec",
+                toolchain=tc,
+                wrapper_sym="pulse_opt_target",
+            )
+            if ref_art.ll_path is None or spec_art.ll_path is None:
+                return False
+            bdir = td / "bundle"
+            p_res = subprocess.run(
+                [
+                    sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root),
+                    "prove-pair",
+                    "--a", str(ref_art.ll_path), "pulse_opt_target",
+                    "--b", str(spec_art.ll_path), "pulse_opt_target",
+                    "--bytes", str(width_bytes),
+                    "--fuel", str(max(256, width_bytes * 16)),
+                    "--footprint", "window",
+                    "--emit-bundle", str(bdir),
+                ],
+                capture_output=True, text=True, check=False, env=prove_subprocess_env(), timeout=60,
+            )
+            if p_res.returncode != 0 or "verdict: Equal (checked)" not in (p_res.stdout + p_res.stderr):
+                return False
+            r_res = subprocess.run(
+                [
+                    sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root),
+                    "replay-pair", "--bundle", str(bdir),
+                ],
+                capture_output=True, text=True, check=False, env={"PATH": "/usr/bin:/bin"}, timeout=30,
+            )
+            return r_res.returncode == 0 and "verdict: Equal (replayed)" in r_res.stdout
+
+    if ref_source_path is not None or ref_fn_name is not None:
+        reference = prove(spec_src, spec_fn)
+        if not reference.verified:
+            if not (reference.status == "UNSUPPORTED_ASM" and _prove_ref_ir_matches_spec()):
+                return replace(reference, status="UNPROVED_REF", detail=f"reference {reference.status}: {reference.detail}")
+    return prove(source_path, fn_name)

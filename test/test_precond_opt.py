@@ -32,6 +32,21 @@ static inline uint32_t dec_unguarded_rhs(uint32_t x) { return x - 1U; }
 
 
 def main() -> int:
+    from pulse_opt.precond_prove import _check_guarded_wrapper
+
+    param = {"kind": "ParmVarDecl", "id": "1", "name": "x"}
+    callee = {"kind": "DeclRefExpr", "referencedDecl": {"name": "f"}}
+    arg = {"kind": "DeclRefExpr", "referencedDecl": param}
+    call = {"kind": "CallExpr", "inner": [callee, arg]}
+    nodes = [{"kind": "FunctionDecl", "name": "w", "mangledName": "w", "inner": [param, call]}]
+    _check_guarded_wrapper(nodes, "w", "f")
+    call["inner"][1] = {"kind": "IntegerLiteral", "value": "0"}
+    try:
+        _check_guarded_wrapper(nodes, "w", "f")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("constant argument accepted")
     tc = load_toolchain()
 
     # Contradictory preconditions must be rejected before proving (prevents vacuous UNSAT).
@@ -103,6 +118,14 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="popt-precond-test-") as tmp_str:
         tmp = Path(tmp_str)
         hdr = tmp / "precond_kernels.h"
+        for decl in ("uint32_t guarded_lhs(uint32_t);", 'uint32_t guarded_rhs(uint32_t) __asm__("other");'):
+            hdr.write_text(FIXTURE_C + decl)
+            try:
+                prove_guarded_u32_pair(hdr, cases[0][1], cases[0][2], [], tmp / "bad", tc)
+            except ValueError as exc:
+                assert "wrapper" in str(exc)
+            else:
+                raise AssertionError(decl)
         for rewrite, error in [
             ("#define g(x) div10_lhs(x)", "defined as a macro"),
             ('uint32_t g(uint32_t) __asm__("other");', "directly call"),

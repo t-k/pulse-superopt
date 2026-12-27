@@ -271,7 +271,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 def _suggest_inputs(args: argparse.Namespace) -> list[Path]:
     return [Path(value) for attr in ("source", "k2_store", "pgs_cert", "pgs_key_file")
-            if (value := getattr(args, attr, None))]
+            if (value := getattr(args, attr, None))] + [Path(p) for p in getattr(args, "include", [])]
 
 
 def cmd_suggest(args: argparse.Namespace) -> int:
@@ -1200,6 +1200,8 @@ def cmd_egraph(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     try:
         out_raw = _precheck_bundle_out(args.out, args.force)
+        if out_raw is not None:
+            validate_safe_out_dir(out_raw, _suggest_inputs(args))
         expr = parse_expr(args.expr)
         params = sorted(expr_vars(expr))
         var_map = validate_params(params)
@@ -1433,6 +1435,8 @@ def cmd_refine(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     try:
         out_raw = _precheck_bundle_out(args.out, args.force)
+        if out_raw is not None:
+            validate_safe_out_dir(out_raw, [Path(args.a[0]), Path(args.b[0])])
         a_path = Path(args.a[0]).resolve()
         a_fn = validate_c_identifier(args.a[1], "lhs_fn")
         b_path = Path(args.b[0]).resolve()
@@ -2788,14 +2792,32 @@ def cmd_emit_llvm_manifest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_verified_c(path: Path, code: str, force: bool) -> None:
+    _check_no_symlinks_in_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not force:
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(code)
+        return
+    if path.exists() and not path.is_file():
+        raise ValueError(f"not a regular file: {path}")
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(code)
+            stream.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 def cmd_verify_crc32c_3way(args: argparse.Namespace) -> int:
     try:
         res = verify_crc32c_3way_gf2(nbytes=args.bytes, stripe_bytes=args.stripe)
         c_out = None
         if res.verified and args.emit_c:
             p = Path(args.emit_c)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(render_crc32c_3way_arm64_c(args.stripe), encoding="utf-8")
+            _emit_verified_c(p, render_crc32c_3way_arm64_c(args.stripe), args.force)
             c_out = str(p)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -2835,8 +2857,7 @@ def cmd_verify_dot_sdot(args: argparse.Namespace) -> int:
         if res.verified and args.emit_c:
             c_code = emit_q8_0_sdot_4way_c()
             out_p = Path(args.emit_c)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(c_code, encoding="utf-8")
+            _emit_verified_c(out_p, c_code, args.force)
             c_out = str(out_p)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -3487,6 +3508,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_gf2.add_argument("--bytes", type=int, default=1024, help="Message length in bytes to prove over all 2^(32+8*N) inputs")
     p_gf2.add_argument("--stripe", type=int, default=256, help="Per-stream stripe size in bytes")
+    p_gf2.add_argument("--force", action="store_true", help="Replace an existing regular C output file")
     p_gf2.add_argument("--emit-c", default=None, help="Optional path to write proved ARM64 3-way __crc32cd C kernel")
     p_gf2.add_argument("--json", action="store_true")
 
@@ -3498,6 +3520,7 @@ def main(argv: list[str] | None = None) -> int:
     p_dot.add_argument("--ways", type=int, default=4, choices=[1, 2, 4], help="Parallel vdotq_s32 accumulator ways")
     p_dot.add_argument("--ir", default=None, help="Optional LLVM IR file to symbolically verify directly")
     p_dot.add_argument("--fn", default="dot64_sdot4", help="Function name inside --ir")
+    p_dot.add_argument("--force", action="store_true", help="Replace an existing regular C output file")
     p_dot.add_argument("--emit-c", default=None, help="Optional path to write proved ARM64 4-way vdotq_s32 C kernel")
     p_dot.add_argument("--json", action="store_true")
 
@@ -3564,7 +3587,7 @@ def main(argv: list[str] | None = None) -> int:
         if handler is None:
             print(f"error: unknown command {eff_cmd!r}", file=sys.stderr)
             return 4
-        if eff_cmd.startswith("suggest") and args.out:
+        if (eff_cmd.startswith("suggest") or eff_cmd in ("prove-mutant", "fuse-scans")) and args.out:
             try:
                 validate_safe_out_dir(Path(args.out), _suggest_inputs(args))
             except (ValueError, OSError, RuntimeError) as exc:

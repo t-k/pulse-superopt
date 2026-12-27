@@ -173,8 +173,8 @@ def test_rust_signatures_and_e2e() -> None:
         "bool",
     )
     assert _detect_rust_sig("pub unsafe extern \"C\" fn f(p: *const u8) -> u32 { 0 }", "f") == ("ptr", "u32")
-    assert _rust_call_expr("f", "array_ref", "bool", 16) == "if f(&*(p as *const [u8; 16])) { 1u32 } else { 0u32 }"
-    assert _rust_call_expr("f", "ptr", "u32", 16) == "f(p)"
+    assert _rust_call_expr("f", "array_ref", "bool", 16) == "if super::f(&*(p as *const [::core::primitive::u8; 16])) { 1u32 } else { 0u32 }"
+    assert _rust_call_expr("f", "ptr", "u32", 16) == "super::f(p)"
 
     for src, fn, msg_hint in [
         ("pub fn f(s: &str) -> bool { false }", "f", "from_utf8_unchecked"),
@@ -506,10 +506,16 @@ def test_rust_proof_inputs() -> None:
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "f.rs"
         tc = load_toolchain(cpu_override="x86-64-v3")
-        for name in ("line", "column", "file", "module_path", "include", "include_str", "include_bytes"):
+        for name in ("line", "column", "file", "module_path", "include", "include_str", "include_bytes", "env", "option_env"):
             src.write_text(f"pub fn f(s: &[u8]) -> bool {{ let _ = {name} /* gap */ !(); true }}")
             with checks.assertRaisesRegex(ValueError, name):
                 rust.suggest_rust_kernel(src, "f", tc)
+        for token in ("std::panic::Location /* gap */ ::caller().file()", "track_caller", "CARGO_MANIFEST_DIR", "OUT_DIR"):
+            src.write_text(f"pub fn f(s: &[u8]) -> bool {{ let _ = {token}; true }}")
+            with checks.assertRaisesRegex(ValueError, "location-dependent"):
+                rust.suggest_rust_kernel(src, "f", tc)
+        expr = _rust_call_expr("f", "slice", "option_usize", 16)
+        assert "::core::option::Option::Some" in expr
         flags = rust._rust_target_flags("rustc", tc)
         assert flags[flags.index("--target") + 1].startswith("x86_64-")
         assert "target-cpu=x86-64-v3" in flags
@@ -521,16 +527,20 @@ def test_rust_proof_inputs() -> None:
                 rust._check_rust_triple(src, tc.arch)
         rust._check_rust_triple(src, "aarch64")
 
-        original = "pub fn f(s: &[u8]) -> bool { s.iter().any(|&b| b >= 128) }"
+        original = "mod core {} pub fn f(s: &[u8]) -> bool { s.iter().any(|&b| b >= 128) }"
         src.write_text(original)
         run = rust._run_bounded
         emitted = []
 
         def check_compile(cmd, **kwargs):
+            if "-o" in cmd:
+                source = Path(cmd[-3])
+                assert source.name == src.name
+                assert "super::f(::core::slice::from_raw_parts" in source.read_text()
             if "--emit=llvm-ir" in cmd:
                 emitted.append(Path(cmd[-3]).name)
                 assert cmd[1:1 + len(flags)] == flags
-                if emitted[-1] == "lhs.rs":
+                if emitted[-1] == src.name:
                     assert Path(cmd[-3]).read_text().startswith(original)
                     return subprocess.CompletedProcess(cmd, 1, "", "target unavailable")
             return run(cmd, **kwargs)
@@ -538,7 +548,7 @@ def test_rust_proof_inputs() -> None:
         with mock.patch.object(rust, "_run_bounded", side_effect=check_compile):
             with checks.assertRaisesRegex(RuntimeError, "target unavailable"):
                 rust.suggest_rust_kernel(src, "f", tc)
-        assert emitted == ["lhs.rs"]
+        assert emitted == [src.name]
 
 
 def main() -> int:

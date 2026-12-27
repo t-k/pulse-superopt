@@ -25,6 +25,17 @@ from pulse_opt.toolchain import load_toolchain
 
 
 class DotVerifyTest(unittest.TestCase):
+    def test_llvm_quoted_boundaries(self) -> None:
+        from pulse_opt.ir_pipeline import strip_llvm_comments
+
+        for value in ('"x"', '"xy"', r'"a\22;b"', r'"abc\"'):
+            self.assertEqual(strip_llvm_comments(value + ";z"), value + "  ")
+        for sep in ("\r", "\n", "\r\n"):
+            with self.assertRaisesRegex(ValueError, "Multiline LLVM string"):
+                strip_llvm_comments('"x' + sep + 'y"')
+        with self.assertRaisesRegex(ValueError, "Unterminated LLVM string"):
+            strip_llvm_comments('"xy')
+
     def test_nonpositive_ir_size(self) -> None:
         ir = "define i32 @dot(ptr %a, ptr %b) {\n  ret i32 0\n}"
         with tempfile.TemporaryDirectory() as td:
@@ -46,6 +57,8 @@ class DotVerifyTest(unittest.TestCase):
   ret i32 %r
 }"""
         self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 1).status, "VERIFIED_RING")
+        for bad in ('source_filename = "\n' + ir + '\n"', ir + '\n"open'):
+            self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         layout = 'target datalayout = "e-i8:32:32"\n'
         self.assertEqual(verify_sdot_llvm_ir(layout + ir, "dot", 1).status, "UNSUPPORTED_IR")
         self.assertTrue(verify_sdot_llvm_ir(layout + ir.replace("ptr %", "ptr align 4 %", 2), "dot", 1).verified)

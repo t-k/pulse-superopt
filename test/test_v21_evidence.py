@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -131,6 +132,19 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         build_cmd.extend(["-isystem", inc_dir, str(ROOT / "llvm_plugin" / "PulseSuperoptPass.cpp"), "-o", str(plugin)])
         subprocess.run(build_cmd, check=True)
 
+        numbered = td / "numbered.ll"
+        metadata = td / "numbered.json"
+        hashes = []
+        for ty in ("i8", "i8", "i64"):
+            numbered.write_text(f"%0 = type {{ {ty}, i32 }}\n"
+                                "define ptr @offset(ptr %p) noinline optnone {\n"
+                                "  %q = getelementptr %0, ptr %p, i32 0, i32 1\n  ret ptr %q\n}\n")
+            subprocess.run([str(tc.clang), "-O3", f"-fpass-plugin={plugin}", "-S", str(numbered),
+                            "-o", os.devnull], check=True,
+                           env=dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(metadata)))
+            hashes.append(json.loads(metadata.read_text())[0]["lhs_ir_sha256"])
+        assert hashes[0] == hashes[1] != hashes[2], hashes
+
         # Build a real F* LRAT proof bundle for `ascii16_fn`
         kern_h = td / "kernels.h"
         kern_h.write_text(
@@ -180,6 +194,29 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         cpu_flags = [f"-mcpu={tc.cpu}"] if tc.arch == "aarch64" else [f"-march={tc.cpu}"]
         man_p = td / "manifest.json"
         man_p.write_text("previous manifest")
+        link = td / "linked"
+        link.symlink_to(td)
+        forced = td / "forced header.h"
+        forced.write_text("// forced\n")
+        for output in (kern_h, forced, link / "out.json"):
+            try:
+                emit_llvm_manifest(bundle_dir=bdir, source_path=src_c, fn_name="ascii16_fn",
+                                   plugin_path=plugin, out_manifest=output, tc=tc, allow_window=True,
+                                   extra_cflags=[*cpu_flags, "-imacros", str(forced)])
+            except ValueError as exc:
+                assert "out_manifest" in str(exc), exc
+            else:
+                raise AssertionError(output)
+        dump = td / "dump.json"
+        os.link(forced, dump)
+        for same in (True, False):
+            env = dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(dump))
+            if same:
+                env["PULSE_OPT_MANIFEST"] = str(dump)
+            subprocess.run(tc.clang_host_flags() + ["-O3", f"-fpass-plugin={plugin}", "-S", str(src_c),
+                           "-o", os.devnull], env=env, check=not same)
+            assert forced.read_text() == "// forced\n"
+            assert dump.samefile(forced) == same
         previous = man_p.stat()
         doc = emit_llvm_manifest(
             bundle_dir=bdir,
@@ -192,6 +229,20 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
             extra_cflags=cpu_flags,
             allow_window=True,
         )
+        from pulse_opt.llvm_manifest import _publish_manifest
+        parent = td.resolve() / "parent"
+        saved = td / "saved"
+        replace = os.replace
+
+        def swap(src, dst, **kwargs):
+            parent.rename(saved)
+            parent.symlink_to(bdir)
+            return replace(src, dst, **kwargs)
+
+        with patch("pulse_opt.llvm_manifest.os.replace", side_effect=swap):
+            _publish_manifest(parent / "race.json", doc)
+        assert not (bdir / "race.json").exists()
+        assert json.loads((saved / "race.json").read_text()) == doc
         assert not os.path.samestat(previous, man_p.stat())
         assert json.loads(man_p.read_text()) == doc
         assert doc["schema_version"] == 1 and len(doc["entries"]) == 1
@@ -287,6 +338,13 @@ def test_manifest_symbol() -> None:
         path = Path(td) / "input.ll"
         target = 'define i8 @f() section "@f(" {\n  ret i8 1\n}\n'
         decoy = 'define i8 @other() section "@pulse_opt_target ( @f (" {\n  ret i8 0\n}\n'
+        layout = 'target datalayout = "e"\n%0 = type { %S }\n%S = type { i8 }\n'
+        body = target.replace("ret", "%p = alloca %0\n  ret")
+        path.write_text(layout + body)
+        digest = _extract_fn_ir_sha256(path, "f")
+        for changed in (layout.replace("i8", "i32"), layout.replace('"e"', '"E"')):
+            path.write_text(changed + body)
+            assert _extract_fn_ir_sha256(path, "f") != digest
         path.write_text(target)
         expected = _extract_fn_ir_sha256(path, "f")
         path.write_text(decoy + target)

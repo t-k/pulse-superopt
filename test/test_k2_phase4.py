@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,7 +48,68 @@ static inline uint32_t div10_narrow_rhs(uint32_t x) { return (x * 52429U) >> 19;
 """
 
 
+def test_store_transactions() -> None:
+    from unittest import TestCase, mock
+    from pulse_opt import k2_store as store
+
+    check = TestCase()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        path = root / "store.json"
+        source = root / "result.json"
+        store.save_k2_store(path, [])
+        before = path.read_bytes()
+        for field in ("fn", "template", "reduction"):
+            candidate = dict(template="t", reduction="r", comparison=dict(insn_delta=-1))
+            data = dict(schema="popt-result-v1", semantics_kind="any_true", fn="f", verified_candidates=[candidate])
+            (data if field == "fn" else candidate)[field] = ""
+            source.write_text(json.dumps(data))
+            with check.assertRaises(ValueError):
+                store.learn_rules_from_result(source, path)
+            assert path.read_bytes() == before
+
+        bundles = root / "bundles"
+
+        def prove(*args, bundle_out, **kwargs):
+            if bundle_out is not None:
+                bundle_out.mkdir(parents=True, exist_ok=True)
+            return "equal", "digest"
+
+        def register(destination=bundles):
+            return store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, [], path, None, bundles_dir=destination)
+
+        with mock.patch.object(store, "_prove_conditional_expr_pair", prove):
+            assert register(None).bundle_dir is None
+            with mock.patch.object(store, "save_k2_store", side_effect=OSError), mock.patch.object(store.shutil, "rmtree") as cleanup:
+                with check.assertRaises(OSError):
+                    register(None)
+                cleanup.assert_not_called()
+            old = Path(register().bundle_dir)
+            before = path.read_bytes()
+            with mock.patch.object(store, "save_k2_store", side_effect=OSError), check.assertRaises(OSError):
+                register()
+            assert path.read_bytes() == before and list(bundles.iterdir()) == [old]
+            new = Path(register().bundle_dir)
+            assert new.is_dir() and not old.exists() and store.load_rewrite_rules(path)[0].bundle_dir == str(new)
+
+            # A store path alone cannot authorize deletion outside the managed generations.
+            for unrelated in (root / new.name, bundles / "unrelated"):
+                unrelated.mkdir()
+                payload = json.loads(path.read_text())
+                payload["rewrite_rules"][0]["bundle_dir"] = str(unrelated)
+                path.write_text(json.dumps(payload))
+                register()
+                assert unrelated.is_dir()
+            with mock.patch.object(store.shutil, "rmtree", wraps=shutil.rmtree) as cleanup:
+                register()
+                assert cleanup.call_args.kwargs["ignore_errors"]
+                with mock.patch.object(store, "save_k2_store", side_effect=OSError), check.assertRaises(OSError):
+                    register()
+                assert cleanup.call_args.kwargs["ignore_errors"]
+
+
 def main() -> int:
+    test_store_transactions()
     # 1. Pareto frontier unit test
     pts = [
         ((5, 0, 20), "swar"),

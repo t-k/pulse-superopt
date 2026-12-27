@@ -110,14 +110,14 @@ def _rust_call_expr(fn_name: str, param_kind: str, ret_kind: str, width_bytes: i
     if param_kind == "ptr":
         arg = "p"
     elif param_kind == "array_ref":
-        arg = f"&*(p as *const [u8; {width_bytes}])"
+        arg = f"&*(p as *const [::core::primitive::u8; {width_bytes}])"
     else:
-        arg = f"core::slice::from_raw_parts(p, {width_bytes})"
-    call = f"{fn_name}({arg})"
+        arg = f"::core::slice::from_raw_parts(p, {width_bytes})"
+    call = f"super::{fn_name}({arg})"
     if ret_kind == "bool":
         return f"if {call} {{ 1u32 }} else {{ 0u32 }}"
     if ret_kind == "option_usize":
-        return f"match {call} {{ Some(i) if i < {width_bytes} => i as u32, _ => {width_bytes}u32 }}"
+        return f"match {call} {{ ::core::option::Option::Some(i) if i < {width_bytes} => i as ::core::primitive::u32, _ => {width_bytes}u32 }}"
     return call
 
 
@@ -578,11 +578,14 @@ def suggest_rust_kernel(
     src_text = src_resolved.read_text(encoding="utf-8")
     # Reject location-sensitive invocations even with comments between tokens.
     macro = re.search(
-        r"\b(line|column|file|module_path|include|include_str|include_bytes)\b"
+        r"\b(line|column|file|module_path|include|include_str|include_bytes|env|option_env)\b"
         r"(?=\s*(?:!|/\*|//|as\b))", src_text,
     )
     if macro:
         raise ValueError(f"unsupported location-dependent Rust macro: {macro.group(1)}!")
+    location = re.search(r"\b(Location|track_caller|CARGO_MANIFEST_DIR|OUT_DIR)\b", src_text)
+    if location:
+        raise ValueError(f"unsupported location-dependent Rust token: {location.group()}")
     param_kind, ret_kind = _detect_rust_sig(src_text, fn_name, width_bytes=width_bytes)
     proof_flags = _rust_target_flags(rustc, tc)
     call_expr = _rust_call_expr(fn_name, param_kind, ret_kind, width_bytes)
@@ -590,37 +593,38 @@ def suggest_rust_kernel(
     with tempfile.TemporaryDirectory(prefix="popt-rust-") as tmp_str:
         tmp = Path(tmp_str)
         # 1. Probe 256 uniform inputs + mixed-lane disambiguation
-        probe_rs = tmp / "probe.rs"
+        probe_rs = tmp / "probe_src" / src_resolved.name
+        probe_rs.parent.mkdir()
         probe_bin = tmp / "probe"
         probe_rs.write_text(
             src_text
             + "\n"
-            + "fn main() {\n"
+            + "fn main() { __popt_wrap::run() }\nmod __popt_wrap {\npub fn run() {\n"
             + f"    let mut buf = [0u8; {width_bytes}];\n"
             + "    let mut vals = [0u32; 256];\n"
             + "    for b in 0..256usize {\n"
-            + "        buf.fill(b as u8);\n"
+            + "        buf.fill(b as ::core::primitive::u8);\n"
             + f"        let v = unsafe {{ let p = buf.as_ptr(); {call_expr} }};\n"
             + "        vals[b] = v;\n"
-            + '        println!("{}", v);\n'
+            + '        ::std::println!("{}", v);\n'
             + "    }\n"
             + "    let b0 = 0usize;\n"
             + "    let mut b1 = 256usize;\n"
             + "    for b in 0..256usize { if vals[b] != vals[b0] { b1 = b; break; } }\n"
             + "    if b1 < 256 {\n"
-            + f"        let run_one = |bg: u8, fg: u8, pos: usize| -> u32 {{\n"
+            + f"        let run_one = |bg: ::core::primitive::u8, fg: ::core::primitive::u8, pos: ::core::primitive::usize| -> ::core::primitive::u32 {{\n"
             + f"            let mut a = [bg; {width_bytes}]; a[pos] = fg;\n"
             + f"            unsafe {{ let p = a.as_ptr(); {call_expr} }}\n"
             + "        };\n"
-            + f"        let run_two = |bg: u8, fg: u8| -> u32 {{\n"
+            + f"        let run_two = |bg: ::core::primitive::u8, fg: ::core::primitive::u8| -> ::core::primitive::u32 {{\n"
             + f"            let mut a = [bg; {width_bytes}]; a[0] = fg; a[2] = fg;\n"
             + f"            unsafe {{ let p = a.as_ptr(); {call_expr} }}\n"
             + "        };\n"
-            + '        println!("MIX {} {} {} {} {} {} {} {}", b0, b1, '
-            + "run_one(b0 as u8, b1 as u8, 0), run_one(b0 as u8, b1 as u8, 1), run_two(b0 as u8, b1 as u8), "
-            + "run_one(b1 as u8, b0 as u8, 0), run_one(b1 as u8, b0 as u8, 1), run_two(b1 as u8, b0 as u8));\n"
+            + '        ::std::println!("MIX {} {} {} {} {} {} {} {}", b0, b1, '
+            + "run_one(b0 as ::core::primitive::u8, b1 as ::core::primitive::u8, 0), run_one(b0 as ::core::primitive::u8, b1 as ::core::primitive::u8, 1), run_two(b0 as ::core::primitive::u8, b1 as ::core::primitive::u8), "
+            + "run_one(b1 as ::core::primitive::u8, b0 as ::core::primitive::u8, 0), run_one(b1 as ::core::primitive::u8, b0 as ::core::primitive::u8, 1), run_two(b1 as ::core::primitive::u8, b0 as ::core::primitive::u8));\n"
             + "    }\n"
-            + "}\n",
+            + "}\n}\n",
             encoding="utf-8",
         )
         c_probe = _run_bounded([rustc, "-A", "warnings", "--edition=2021", "-O", str(probe_rs), "-o", str(probe_bin)], timeout=30)
@@ -642,14 +646,15 @@ def suggest_rust_kernel(
         kind, hit_set = _classify_mixed_probe(vals, mix_info, width_bytes, reduction)
 
         # 2. Emit LHS LLVM IR via rustc --emit=llvm-ir
-        lhs_rs = tmp / "lhs.rs"
+        lhs_rs = tmp / "lhs_src" / src_resolved.name
+        lhs_rs.parent.mkdir()
         lhs_ll = tmp / "lhs.ll"
         lhs_rs.write_text(
             src_text
-            + "\n#[no_mangle]\n"
-            + "pub unsafe extern \"C\" fn pulse_opt_target(p: *const u8) -> u32 {\n"
+            + "\nmod __popt_wrap {\n#[no_mangle]\n"
+            + "pub unsafe extern \"C\" fn pulse_opt_target(p: *const ::core::primitive::u8) -> ::core::primitive::u32 {\n"
             + f"    {call_expr}\n"
-            + "}\n",
+            + "}\n}\n",
             encoding="utf-8",
         )
         # Use -C opt-level=3 -C llvm-args=-vectorize-loops=false to avoid LLVM poison shufflevectors in scalar LHS

@@ -24,13 +24,40 @@ from pulse_opt.domain_kernels import DOMAIN_BENCH_HEADER, render_swar_parse_8dig
 
 
 def main() -> int:
-    from pulse_opt.asm_verify import UnsupportedAsmInsn
+    from pulse_opt.asm_verify import UnsupportedAsmInsn, _extract_strict_aarch64_disasm, lift_aarch64_to_smt2
     from pulse_opt.asm_verify_x86 import extract_strict_x86_64_disasm
     from pulse_opt.toolchain import load_toolchain
 
     tc = load_toolchain()
     with tempfile.TemporaryDirectory() as td:
         obj = Path(td) / "custom.o"
+        from unittest import TestCase
+
+        check = TestCase()
+        ref = Path(td) / "ref.h"
+        ref.write_text("#include <stdint.h>\nstatic inline uint32_t ref(const uint8_t *p) { return p[0] != p[1]; }")
+        cand = Path(td) / "cand.h"
+        cand.write_text("#include <stdint.h>\nstatic inline uint32_t cand(const uint8_t *p) { return 0; }")
+        result = subprocess.run(
+            [sys.executable, str(BIN), "verify-asm", str(cand), "--fn", "cand",
+             "--ref-source", str(ref), "--ref-fn", "ref", "--json"],
+            capture_output=True, text=True,
+        )
+        assert result.returncode != 0 and json.loads(result.stdout)["status"] in ("REFUTED_ASM", "UNPROVED_REF"), result
+        assert json.loads(result.stdout)["verified"] is False
+        ref.write_text(cand.read_text().replace("cand(", "ref("))
+        positive = subprocess.run(result.args, capture_output=True, text=True, check=True)
+        assert json.loads(positive.stdout)["verified"] is True
+        with check.assertRaises(UnsupportedAsmInsn):
+            lift_aarch64_to_smt2(["ldp x1, x1, [x0]", "mov w0, w1", "ret"], 16)
+        subprocess.run(
+            [str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
+            input='.section ".text.foo]bar","ax"\n.globl kernel\nkernel:\n bl external\n ret\n',
+            text=True, check=True,
+        )
+        with check.assertRaisesRegex(UnsupportedAsmInsn, "unresolved"):
+            _extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")
+
         subprocess.run(
             [str(tc.clang), "-target", "x86_64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
             input='.section ".text.foo]bar","ax"\n.globl kernel\nkernel:\n mov $external, %eax\n ret\n',

@@ -154,6 +154,13 @@ def main() -> int:
         from unittest import TestCase
 
         tc = load_toolchain()
+        for kind in ("index", "count"):
+            for ret, value in (("unsigned __int128", "((unsigned __int128)1 << 96) + n"), ("double", "n")):
+                header = tmp / "wide.h"
+                header.write_text(CLEAN_SPAN_H + f"\n{ret} bad(const uint8_t *p, size_t n) {{ return {value}; }}\n")
+                result = _run_cli(["suggest-span-" + kind, str(header), "--fn", "bad", "--bytes", "16"])
+                assert result.returncode == 4 and "size_t return" in result.stderr, result
+
         for macro in (
             "pequiv_entry(P,N) replacement(P,N)", "p other", "n other", "bool int",
             "main fake", "pulse_opt_target fake", "in other", "out other", "len other",
@@ -167,7 +174,7 @@ def main() -> int:
 
         # 1. len==40 counterexample on suggest-span-index: MUST NOT print VERIFIED, MUST NOT exit 0
         f_idx40 = tmp / "idx40.h"
-        f_idx40.write_text(LEN40_INDEX_H, encoding="utf-8")
+        f_idx40.write_text("#if __has_include(<orig_blk.h>)\n#error leaked adapter\n#endif\n" + LEN40_INDEX_H, encoding="utf-8")
         r1 = _run_cli(["suggest-span-index", str(f_idx40), "--fn", "index_len40_bug", "--bytes", "16"])
         assert r1.returncode == EXIT_BLOCK_ONLY, f"expected rc={EXIT_BLOCK_ONLY}, got {r1.returncode}: {r1.stdout}{r1.stderr}"
         assert "VERIFIED" not in r1.stdout, f"false VERIFIED printed for len==40 index bug:\n{r1.stdout}"
@@ -188,6 +195,9 @@ def main() -> int:
         other = tmp / "other"
         other.mkdir()
         # Also collide with the temporary adapter name injected by compile_kernel.
+        f_xf40.write_text("#if __has_include(<blk_wrap.h>)\n#error leaked adapter\n#endif\n" + LEN40_TRANSFORM_H)
+        hidden = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "--bytes", "16"])
+        assert hidden.returncode == EXIT_BLOCK_ONLY, hidden
         (tmp / "config.h").write_text("#include <blk_wrap.h>\n")
         (tmp / "blk_wrap.h").write_text("/* Source directory wins. */\n")
         (other / "config.h").write_text("#error wrong include order\n")

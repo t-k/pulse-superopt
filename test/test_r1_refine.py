@@ -94,8 +94,10 @@ def main() -> int:
     from pulse_opt.ir_pipeline import strip_llvm_comments
     from pulse_opt.r1_refine import prove_r1_refinement
 
-    quoted = r'"a\";/*x*/"'
+    quoted = r'"a\22;/*x*/"'
     assert strip_llvm_comments(quoted + "/*x\r\ny*/;z\r") == quoted + "   \r\n     \r"
+    assert strip_llvm_comments(r'"a\";x') == r'"a\"  '
+    assert parse_llvm_scalar_fn(good.replace("()", "() noreturn!tag !0"), "f").ret_noreturn
     assert not parse_llvm_scalar_fn(good.replace("()", "() /* noreturn */"), "f").ret_noreturn
     assert parse_llvm_scalar_fn(good.replace("()", "() nounwind#0") + "attributes #0 = { noreturn }", "f").ret_noreturn
     assert parse_llvm_scalar_fn(good.replace("()", "() #0noreturn") + "attributes #0 = { nounwind }", "f").ret_noreturn
@@ -112,6 +114,9 @@ def main() -> int:
     for sep in ("\n", "\r", "\r\n"):
         parse_llvm_scalar_fn("; comment" + sep + good.replace("\n", sep), "f")
     for bad_ir in [
+        'source_filename = "\n' + good + '"',
+        good + '"open',
+        good.replace("()", "() unknownattr"),
         good + good,
         "/*\n" + good + "*/",
         good + "/*",

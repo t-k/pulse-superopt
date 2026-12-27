@@ -81,12 +81,47 @@ def _make_pgs_param_cert(src_path: Path, fn_name: str, len_param: int) -> dict:
     }
 
 
+def test_include_dirs(tmp: Path) -> None:
+    from unittest import TestCase
+
+    sys.path.insert(0, str(REPO))
+    from pulse_opt.mutant_prove import prove_mutant_pair
+    from pulse_opt.span_opt import suggest_span_loop, suggest_span_count, suggest_span_index, suggest_span_transform
+    from pulse_opt.toolchain import load_toolchain
+
+    tc = load_toolchain()
+    inc = tmp / "shared"
+    inc.mkdir()
+    (inc / "config.h").write_text("#error local header must win\n")
+    sources = []
+    for value in (1, 2):
+        directory = tmp / str(value)
+        directory.mkdir()
+        (directory / "config.h").write_text(f"#define VALUE {value}\n")
+        src = directory / "input.c"
+        src.write_text("#include <config.h>\nunsigned f(unsigned x) { return x + VALUE; }\n")
+        sources.append(src)
+    args = (sources[0], "f", sources[1], "f", tc)
+    for fn, params in (
+        (prove_mutant_pair, args),
+        (suggest_span_loop, (src, "f", tc)),
+        (suggest_span_index, (src, "f", tc)),
+        (suggest_span_transform, (src, "f", tc)),
+        (suggest_span_count, (src, "f", 16, tc)),
+    ):
+        with TestCase().assertRaisesRegex(ValueError, "overlap"):
+            fn(*params, include_dirs=[inc], out_dir=inc, force=True)
+    result = prove_mutant_pair(*args, include_dirs=[inc])
+    assert result["classification"] == "non_equivalent", result
+
+
 def main() -> int:
     env_nosolver = dict(os.environ)
     env_nosolver["PATH"] = "/usr/bin:/bin"
 
     with tempfile.TemporaryDirectory(prefix="popt-v03-e3-") as tmp_str:
         tmp = Path(tmp_str)
+        test_include_dirs(tmp.resolve())
         hdr = tmp / "span_gen.h"
         hdr.write_text(SPAN_FIXTURE_H, encoding="utf-8")
 

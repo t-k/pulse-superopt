@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .cegis_plug import _run_bounded, publish_bundle_dir
+from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .toolchain import Toolchain
 
 
@@ -22,6 +22,7 @@ def validate_safe_out_dir(out_dir: Path, input_paths: list[Path]) -> Path:
     """Reject replacements that could remove inputs or the working directory."""
     if out_dir.is_symlink():
         raise ValueError(f"refusing symlink out_dir: {out_dir}")
+    _check_no_symlinks_in_path(out_dir)
     out = out_dir.resolve()
 
     def contains(parent: Path, child: Path) -> bool:

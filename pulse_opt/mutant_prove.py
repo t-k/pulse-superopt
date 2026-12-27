@@ -66,7 +66,7 @@ def prove_mutant_pair(
         raise FileNotFoundError("orig or mutant source file not found")
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
-        out_dir = validate_safe_out_dir(out_dir, [orig_source, mutant_source])
+        out_dir = validate_safe_out_dir(out_dir, [orig_source, mutant_source, *(include_dirs or [])])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -74,18 +74,18 @@ def prove_mutant_pair(
     if not bundle_tool.is_file():
         raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
 
-    inc_flags = [f"-I{orig_p.parent}", f"-I{mut_p.parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+    inc_flags = [f"-I{d.resolve()}" for d in (include_dirs or [])]
     fuel = max(64, width_bytes * 4) if width_bytes > 0 else 64
 
     with tempfile.TemporaryDirectory(prefix="popt-mutant-") as tmp_str:
         tmp = Path(tmp_str)
         a_ll = tmp / "orig.ll"
         b_ll = tmp / "mutant.ll"
-        base = tc.clang_base_flags() + inc_flags
         for src_p, ll_p in ((orig_p, a_ll), (mut_p, b_ll)):
             if src_p.suffix == ".ll":
                 ll_p.write_bytes(src_p.read_bytes())
             else:
+                base = tc.clang_base_flags() + [f"-I{src_p.parent}", *inc_flags]
                 r_cc = _run_bounded(base + ["-S", "-emit-llvm", str(src_p), "-o", str(ll_p)], timeout=20)
                 if r_cc.timed_out or r_cc.returncode != 0:
                     return {

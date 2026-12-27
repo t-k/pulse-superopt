@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import re
 import shutil
 import tarfile
 import tempfile
@@ -135,6 +136,16 @@ def inspect_checker_root(root: Path) -> dict:
     }
 
 
+def _managed_files(root: Path) -> list[str]:
+    files = []
+    for path in root.rglob("*"):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise FileExistsError(f"unmanaged checker path: {path}")
+        if path.is_file() and path != root / ".install_meta.json":
+            files.append(path.relative_to(root).as_posix())
+    return sorted(files)
+
+
 def setup_checkers(
     dest_dir: Path | None = None,
     archive_path: Path | None = None,
@@ -175,13 +186,18 @@ def setup_checkers(
                 meta = json.loads(meta_p.read_text(encoding="utf-8"))
             except Exception:
                 meta = {}
-            if not isinstance(meta, dict) or not isinstance(meta.get("archive_sha256"), str) or not meta.get("version"):
+            if not (isinstance(meta, dict)
+                    and meta.get("schema") == "popt-checker-install-v1"
+                    and isinstance(meta.get("version"), str) and meta["version"].strip()
+                    and isinstance(meta.get("archive_sha256"), str)
+                    and re.fullmatch(r"[0-9a-fA-F]{64}", meta["archive_sha256"])
+                    and meta.get("managed_files")
+                    and meta["managed_files"] == _managed_files(target_dir)):
                 raise FileExistsError(f"invalid checker installation metadata: {target_dir}")
             info = inspect_checker_root(target_dir)
-            if (
-                meta.get("archive_sha256", "").lower() == want_sha.lower()
-                and not info["missing_checkers"]
-            ):
+            if info["missing_checkers"]:
+                raise FileExistsError(f"incomplete checker installation: {target_dir}")
+            if meta["archive_sha256"].lower() == want_sha.lower():
                 info["status"] = "already_installed" if info["replay_ready"] else "incomplete_missing_checkers"
                 info["version"] = PINNED_PULSE_EQUIV_VERSION
                 info["archive_sha256"] = meta["archive_sha256"]
@@ -226,7 +242,8 @@ def setup_checkers(
         if staged_info["missing_checkers"]:
             raise ValueError("PulseEquiv archive missing required files: " + ", ".join(staged_info["missing_checkers"]))
         (inner / ".install_meta.json").write_text(
-            json.dumps({"version": PINNED_PULSE_EQUIV_VERSION, "archive_sha256": actual_sha}, indent=2) + "\n",
+            json.dumps({"schema": "popt-checker-install-v1", "managed_files": _managed_files(inner),
+                        "version": PINNED_PULSE_EQUIV_VERSION, "archive_sha256": actual_sha}, indent=2) + "\n",
             encoding="utf-8",
         )
 

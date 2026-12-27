@@ -489,16 +489,6 @@ def _summarize_verifier_output(out_txt: str, returncode: int, timed_out: bool) -
     return lines[-1][:200]
 
 
-@dataclass(frozen=True)
-class _TransformToolchain(Toolchain):
-    # compile_kernel adds the generated header directory before its include_dirs.
-    # Keep the original search path ahead of that directory on both proof sides.
-    source_dirs: tuple[Path, ...]
-
-    def clang_base_flags(self) -> list[str]:
-        return [*super().clang_base_flags(), *(f"-I{d}" for d in self.source_dirs)]
-
-
 def suggest_transform(
     source_path: Path,
     fn_name: str,
@@ -531,24 +521,20 @@ def suggest_transform(
     env_nosolver = dict(os.environ)
     env_nosolver["PATH"] = "/usr/bin:/bin"
 
-    proof_tc = tc
-    if original_source is not None:
-        dirs = (original_source.resolve().parent, *(d.resolve() for d in include_dirs or []))
-        proof_tc = _TransformToolchain(**vars(tc), source_dirs=dirs)
-
     verified = []
     verifier_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="popt-xform-") as tmp_str:
         tmp = Path(tmp_str)
         lhs_art = compile_kernel(
-            source_path=source_path,
+            source_path=original_source or source_path,
             adapter_target=adapter_target,
-            extra_flags=["-include", str(original_source.resolve())] if original_source else None,
+            # Append the adapter after the driver's source include without adding its directory to -I.
+            extra_flags=["-Xclang", "-include", "-Xclang", str(source_path.resolve())] if original_source else None,
             fn_name=fn_name,
             use_site="none",
             out_dir=tmp / "lhs",
-            toolchain=proof_tc,
-            include_dirs=None if original_source else include_dirs,
+            toolchain=tc,
+            include_dirs=include_dirs,
             sig="outbuf",
             wrapper_sym="pulse_opt_target",
         )
@@ -560,7 +546,7 @@ def suggest_transform(
                 fn_name="pulse_opt_cand",
                 use_site="none",
                 out_dir=tmp / f"rhs_{idx}",
-                toolchain=proof_tc,
+                toolchain=tc,
                 sig="outbuf",
                 wrapper_sym="pulse_opt_target",
             )

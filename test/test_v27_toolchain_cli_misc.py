@@ -629,7 +629,14 @@ def test_force_inputs() -> None:
         src.touch()
         other = work / "b.c"
         other.touch()
-        for flag in ("--k2-store", "--pgs-cert"):
+        with TestCase().assertRaisesRegex(ValueError, "overlap"):
+            synthesize_multiversion(src, "f", ["znver5"], include_dirs=[work], out_dir=work, force=True)
+        for handler, kwargs in [(cli.cmd_egraph, dict(k2_store=str(other))),
+                                (cli.cmd_refine, dict(a=[str(src), "f"], b=[str(other), "f"]))]:
+            with redirect_stderr(io.StringIO()) as err:
+                assert handler(argparse.Namespace(cpu=None, out=str(work), force=True, **kwargs)) == 4
+                assert "overlap" in err.getvalue()
+        for flag in ("--k2-store", "--pgs-cert", "-I"):
             with redirect_stderr(io.StringIO()) as err:
                 assert cli.main(["suggest", str(src), "--fn", "f", flag, str(other), "--out", str(work), "--force"]) == 4
                 assert "overlap" in err.getvalue(), err.getvalue()
@@ -685,7 +692,31 @@ def test_checker_preservation() -> None:
             assert result["status"] == status and not result["missing_checkers"]
 
 
+        meta = empty / ".install_meta.json"
+        data = json.loads(meta.read_text())
+        assert data["schema"] == "popt-checker-install-v1" and data["managed_files"]
+        for change in ({"schema": "bad"}, {"archive_sha256": "x" * 64}, {"managed_files": ["../keep"]}):
+            meta.write_text(json.dumps({**data, **change}))
+            with TestCase().assertRaises(FileExistsError):
+                setup_checkers(empty, archive, expected_sha256=sha256_file(archive))
+
+
+def test_emit_overwrite() -> None:
+    with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+        path = Path(tmp) / "kernel.c"
+        for cmd in ("verify-dot-sdot", "verify-crc32c-3way"):
+            path.write_text("keep")
+            args = [cmd, "--emit-c", str(path)]
+            assert cli.main(args) == 4 and path.read_text() == "keep"
+            assert cli.main([*args, "--force"]) == 0 and path.read_text() != "keep"
+            path.unlink()
+            path.symlink_to("missing")
+            assert cli.main([*args, "--force"]) == 4
+            path.unlink()
+
+
 def main() -> int:
+    test_emit_overwrite()
     test_force_inputs()
     test_checker_preservation()
     test_span_cpu_flags()

@@ -236,6 +236,25 @@ def _extract_module_globals(ll_text: str) -> dict[str, str]:
     return out
 
 
+def _extract_ir_declares(ll_text: str) -> list[str]:
+    groups = dict(re.findall(r"^attributes (#\d+) = (.*)$", ll_text, re.M))
+    return sorted(
+        re.sub(r"#\d+", lambda m: groups.get(m.group(0), m.group(0)), line)
+        for line in ll_text.splitlines()
+        if line.startswith("declare ") and not re.match(r'^declare [^@]*@"?llvm\.', line)
+    )
+
+
+def _observable_globals(ir: str) -> set[str]:
+    result = set()
+    for match in re.finditer(r'^@("[^"]*"|[-\w.$]+) = (.*)$', ir, re.M):
+        name, body = match[1].strip('"'), match[2]
+        if (name in ("llvm.used", "llvm.compiler.used") or 'section "' in body
+                or not body.startswith(("internal ", "private "))):
+            result.add(name)
+    return result
+
+
 def _extract_attr_groups(ll_text: str) -> dict[str, str]:
     """Extract `{#id: line_sha256}` for module-level `attributes #N = { ... }`."""
     out: dict[str, str] = {}
@@ -456,6 +475,17 @@ def _emit_tu_ir(
             return False, f"ast_failed: {ast.stderr[:300]}"
         try:
             nodes = json.loads(ast.stdout)["inner"]
+            targets = set(stub_fns or force_keep_fns or [])
+            pending = list(nodes)
+            while pending:
+                decl = pending.pop()
+                children = decl.get("inner", [])
+                pending.extend(children)
+                if decl.get("kind") == "FunctionDecl" and any(c.get("kind") == "AsmLabelAttr" for c in children):
+                    label = decl.get("mangledName", "").lstrip("\x01")
+                    if (decl.get("name") in targets or not label or label in targets
+                            or label in {"_" + name for name in targets} or label.startswith(("__popt_tv_entry_", "___popt_tv_entry_"))):
+                        return False, "unsupported_asm_label"
             definitions = []
             for fn in (stub_fns or force_keep_fns or []):
                 validate_c_identifier(fn, "tv_fn")
@@ -595,6 +625,7 @@ def validate_tu_patch(
        proof bundle manifests, and (if provided) the final compiled object/binary.
     """
     source_name = source_name or str(orig_src)
+    inputs = (orig_src.absolute(), patched_src.absolute())
     orig_src = orig_src.resolve()
     patched_src = patched_src.resolve()
     if not orig_src.is_file():
@@ -607,6 +638,23 @@ def validate_tu_patch(
         validate_c_identifier(fn, "tv_fn")
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
+
+    def check_destination(name):
+        dest = (out_dir / f"tv_bundle_{name}").resolve()
+        for path in (*inputs, output_artifact, replay_dir):
+            if path is None:
+                continue
+            protected = path.resolve()
+            if (dest == protected or dest in protected.parents or protected in dest.parents
+                    or (dest.exists() and any(p.exists() and dest.samefile(p)
+                                              for p in (protected, *protected.parents)))):
+                raise ValueError(f"TV bundle overlaps protected input: {path}")
+
+    if out_dir is not None:
+        for name in fn_names:
+            check_destination(name)
+    data = tuple(path.read_bytes() for path in inputs)
+    hashes = tuple(hashlib.sha256(raw).hexdigest() for raw in data)
 
     # Mixed-language builds select the C invocation before entering standalone TV.
     force_c = False
@@ -639,10 +687,13 @@ def validate_tu_patch(
 
     with tempfile.TemporaryDirectory(prefix="popt-tv-") as tmp_str:
         tmp = Path(tmp_str)
+        original, patched = tmp / "before.c", tmp / "after.c"
+        original.write_bytes(data[0])
+        patched.write_bytes(data[1])
         orig_ll = tmp / "orig.ll"
         patched_ll = tmp / "patched.ll"
 
-        ok_o, note_o = _emit_tu_ir(orig_src, orig_src.parent, ir_flags, tc, orig_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
+        ok_o, note_o = _emit_tu_ir(original, orig_src.parent, ir_flags, tc, orig_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
         if not ok_o:
             return {
                 "schema": TV_REPORT_SCHEMA,
@@ -653,7 +704,7 @@ def validate_tu_patch(
                 "functions": [],
             }
 
-        ok_p, note_p = _emit_tu_ir(patched_src, orig_src.parent, ir_flags, tc, patched_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
+        ok_p, note_p = _emit_tu_ir(patched, orig_src.parent, ir_flags, tc, patched_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
         if not ok_p:
             return {
                 "schema": TV_REPORT_SCHEMA,
@@ -707,6 +758,9 @@ def validate_tu_patch(
 
         def check_named_types(before: str, after: str) -> None:
             nonlocal unchanged_preserved
+            if _extract_ir_declares(before) != _extract_ir_declares(after):
+                unchanged_preserved = False
+                unexpected_diffs.append("declare")
             left, right = _extract_named_types(before), _extract_named_types(after)
             for name in sorted(left.keys() | right.keys()):
                 if left.get(name) != right.get(name):
@@ -773,6 +827,11 @@ def validate_tu_patch(
             if sym not in orig_globals:
                 raw_global_diffs.append(f"added_global:{sym}")
 
+        for sym in sorted(_observable_globals(orig_ll_text) | _observable_globals(patched_ll_text)):
+            if orig_globals.get(sym) != patched_globals.get(sym):
+                unchanged_preserved = False
+                unexpected_diffs.append(("global:" if sym in orig_globals else "added_global:") + sym)
+
         # Modular congruence check: if non-target callers or module globals drifted only because
         # `-O3` inlined/specialized a `static` target function or because target-local constants
         # (e.g. LUT tables / local string literals) changed inside `fn_names`, re-emit both TUs
@@ -784,8 +843,8 @@ def validate_tu_patch(
             def outside_targets(src, ll):
                 return _non_target_pp(src, source_name, orig_src.parent, ir_flags, tc, ll.with_suffix(".c"), fn_names, timeout)
 
-            before = outside_targets(orig_src, orig_ll)
-            after = outside_targets(patched_src, patched_ll) if before is not None else None
+            before = outside_targets(original, orig_ll)
+            after = outside_targets(patched, patched_ll) if before is not None else None
             pp_ok = False
             if before is not None and after is not None:
                 before_user = [(f, ln_no, raw) for f, is_sys, ln_no, raw in before if not is_sys]
@@ -795,8 +854,18 @@ def validate_tu_patch(
                     if is_sys:
                         before_sys.setdefault(f, []).append((ln_no, raw))
                 after_sys: dict[bytes, list[tuple[int, bytes]]] = {}
+                trusted = [Path("/usr/include")]
+                if tc.sdk_path:
+                    trusted.append(Path(tc.sdk_path).resolve())
+                resource = _run_bounded([str(tc.clang), "-print-resource-dir"], timeout=timeout)
+                if not resource.returncode and resource.stdout.strip():
+                    trusted.append(Path(resource.stdout.strip()).resolve())
                 for f, is_sys, ln_no, raw in after:
-                    if is_sys and f in before_sys:
+                    if is_sys and f not in before_sys:
+                        header = Path(os.fsdecode(f[1:-1])).resolve()
+                        if any(root in header.parents for root in trusted):
+                            continue
+                    if is_sys:
                         after_sys.setdefault(f, []).append((ln_no, raw))
                 pp_ok = (before_user == after_user) and (before_sys == after_sys)
             if not pp_ok:
@@ -806,12 +875,12 @@ def validate_tu_patch(
                 orig_st_ll = tmp / "orig_stub.ll"
                 patched_st_ll = tmp / "patched_stub.ll"
                 ok_ost, _ = _emit_tu_ir(
-                    orig_src, orig_src.parent, ir_flags, tc, orig_st_ll,
+                    original, orig_src.parent, ir_flags, tc, orig_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
                     context_dep_out=inline_context_dep,
                 )
                 ok_pst, _ = _emit_tu_ir(
-                    patched_src, orig_src.parent, ir_flags, tc, patched_st_ll,
+                    patched, orig_src.parent, ir_flags, tc, patched_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
                     context_dep_out=inline_context_dep,
                 )
@@ -1000,8 +1069,17 @@ def validate_tu_patch(
                 }
             )
 
+        def sources_match():
+            try:
+                return tuple(_sha256_file(path) for path in inputs) == hashes
+            except OSError:
+                return False
+
+        all_ok = all_ok and sources_match()
         # Publish TV bundles ONLY when every function and unchanged-symbol check passes
         if out_dir is not None and all_ok and unchanged_preserved:
+            for _, name, _ in staged_tv_bundles:
+                check_destination(name)
             out_dir.mkdir(parents=True, exist_ok=True)
             for res_idx, fn, staged in staged_tv_bundles:
                 published = publish_bundle_dir(staged, out_dir / f"tv_bundle_{fn}", force=force)
@@ -1021,14 +1099,17 @@ def validate_tu_patch(
     if output_artifact is not None and output_artifact.is_file():
         artifact_sha = _sha256_file(output_artifact)
 
+    if not sources_match():
+        all_ok = False
+        unexpected_diffs.append("source_changed")
     report = {
         "schema": TV_REPORT_SCHEMA,
         "cpu": tc.cpu,
         "arch": tc.arch,
         "orig_src": str(orig_src),
-        "orig_src_sha256": _sha256_file(orig_src),
+        "orig_src_sha256": hashes[0],
         "patched_src": str(patched_src),
-        "patched_src_sha256": _sha256_file(patched_src),
+        "patched_src_sha256": hashes[1],
         "ir_flags": ir_flags,
         "ir_flags_sha256": flags_sha,
         "footprint_mode": fp_mode,

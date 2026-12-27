@@ -113,16 +113,17 @@ def _check_no_symlinks_in_path(raw_out: Path) -> None:
         acc = acc / part
         if acc.is_symlink():
             # Allow macOS system /var, /tmp, /etc symlinks only when they are strict ancestors, never the leaf
-            if acc != cur and str(acc) in ("/var", "/tmp", "/etc"):
+            if (sys.platform == "darwin" and acc != cur and str(acc) in ("/var", "/tmp", "/etc")
+                    and acc.resolve() == Path("/private") / acc.name):
                 continue
             raise ValueError(f"refusing to write bundle through symlink: {acc}")
 
 
 def publish_bundle_dir(staged_bundle: Path, raw_out: Path, force: bool) -> Path:
     """Atomically publish a verified staged bundle directory to raw_out."""
-    _check_no_symlinks_in_path(raw_out)
-    if raw_out.is_symlink():
-        raise ValueError(f"refusing to write bundle to symlink: {raw_out}")
+    from .reprove import validate_safe_out_dir
+
+    validate_safe_out_dir(raw_out, [])
     parent = raw_out.parent
     parent.mkdir(parents=True, exist_ok=True)
     _check_no_symlinks_in_path(raw_out)

@@ -13,10 +13,12 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -209,6 +211,8 @@ def save_k2_store(
         "schema": K2_SCHEMA,
         "rules": [r.to_dict() for r in sorted(rules, key=lambda x: x.rule_id)],
     }
+    for item in payload["rules"]:
+        _validate_rule_dict(item)
     if rewrite_rules:
         payload["rewrite_rules"] = [r.to_dict() for r in sorted(rewrite_rules, key=lambda x: x.rule_id)]
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-k2-", dir=str(parent))
@@ -386,33 +390,6 @@ def prove_and_store_rewrite_rule(
 
     rid_raw = f"{width}|{','.join(params)}|{';'.join(preconds)}|{lhs_str}=>{rhs_str}"
     rid = "rw_" + hashlib.sha256(rid_raw.encode("utf-8")).hexdigest()[:16]
-    b_out = (bundles_dir / rid) if bundles_dir is not None else None
-    status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out, force=True)
-    if status != "equal":
-        raise ValueError(f"rewrite rule could not be proved equal under F* LRAT ({status}): {lhs_str} => {rhs_str}")
-
-    necessary = False
-    if verify_precond_necessity and preconds:
-        necessary = True
-        for i in range(len(preconds)):
-            dropped = preconds[:i] + preconds[i + 1 :]
-            drop_status, _ = _prove_conditional_expr_pair(lhs, rhs, params, width, dropped, tc, bundle_out=None)
-            if drop_status != "not_equal":
-                necessary = False
-                break
-
-    rule = ProvedRewriteRule(
-        rule_id=rid,
-        lhs_expr=lhs_str,
-        rhs_expr=rhs_str,
-        params=list(params),
-        width=width,
-        preconds=list(preconds),
-        bundle_dir=str(b_out) if b_out is not None else None,
-        bundle_digest=digest,
-        preconds_necessary=necessary,
-    )
-
     if store_path.is_symlink():
         raise ValueError(f"refusing symlink K2 store: {store_path}")
     store_path.parent.mkdir(parents=True, exist_ok=True)
@@ -422,8 +399,46 @@ def prove_and_store_rewrite_rule(
         try:
             existing_k2 = load_k2_store(store_path, require_exists=False)
             existing_rw = {r.rule_id: r for r in load_rewrite_rules(store_path, require_exists=False)}
-            existing_rw[rid] = rule
-            save_k2_store(store_path, existing_k2, list(existing_rw.values()))
+            previous = existing_rw.get(rid)
+            b_out = bundles_dir / f"{rid}.gen-{uuid.uuid4().hex}" if bundles_dir is not None else None
+            try:
+                status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out, force=False)
+                if status != "equal":
+                    raise ValueError(f"rewrite rule could not be proved equal under F* LRAT ({status}): {lhs_str} => {rhs_str}")
+
+                necessary = False
+                if verify_precond_necessity and preconds:
+                    necessary = True
+                    for i in range(len(preconds)):
+                        dropped = preconds[:i] + preconds[i + 1 :]
+                        drop_status, _ = _prove_conditional_expr_pair(lhs, rhs, params, width, dropped, tc, bundle_out=None)
+                        if drop_status != "not_equal":
+                            necessary = False
+                            break
+
+                rule = ProvedRewriteRule(
+                    rule_id=rid,
+                    lhs_expr=lhs_str,
+                    rhs_expr=rhs_str,
+                    params=list(params),
+                    width=width,
+                    preconds=list(preconds),
+                    bundle_dir=str(b_out) if b_out is not None else None,
+                    bundle_digest=digest,
+                    preconds_necessary=necessary,
+                )
+
+                existing_rw[rid] = rule
+                save_k2_store(store_path, existing_k2, list(existing_rw.values()))
+            except BaseException:
+                if b_out is not None:
+                    shutil.rmtree(b_out, ignore_errors=True)
+                raise
+            # Never delete arbitrary paths supplied by the store.
+            if previous and isinstance(previous.bundle_dir, str) and bundles_dir is not None:
+                old = Path(previous.bundle_dir)
+                if old.parent == bundles_dir and re.fullmatch(rf"{rid}(?:[.]gen-[0-9a-f]{{32}})?", old.name):
+                    shutil.rmtree(old, ignore_errors=True)
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
     return rule
@@ -447,7 +462,7 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
     if (
         not isinstance(cpu, str)
         or sem_kind not in VALID_SEM_KINDS
-        or not isinstance(origin_fn, str)
+        or not isinstance(origin_fn, str) or not origin_fn
         or not isinstance(verified, list)
     ):
         raise ValueError("malformed popt-result-v1 fields")

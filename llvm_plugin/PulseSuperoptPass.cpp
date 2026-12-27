@@ -104,12 +104,14 @@ static std::string serializeFunctionIR(const Function &F) {
   }
 
   SmallPtrSet<Type *, 32> seenTypes;
+  bool needsModuleSlots = false;
   std::set<std::string> definitions;
   while (!types.empty()) {
     Type *T = types.pop_back_val();
     if (!seenTypes.insert(T).second)
       continue;
-    if (auto *ST = dyn_cast<StructType>(T); ST && ST->hasName()) {
+    if (auto *ST = dyn_cast<StructType>(T); ST && !ST->isLiteral()) {
+      needsModuleSlots |= ST->getName().empty();
       std::string definition;
       raw_string_ostream stream(definition);
       ST->print(stream);
@@ -117,6 +119,21 @@ static std::string serializeFunctionIR(const Function &F) {
     }
     for (Type *child : T->subtypes())
       types.push_back(child);
+  }
+  if (needsModuleSlots) {
+    // Standalone Type::print can use pointer addresses for unnamed types.
+    // Module printing assigns the same stable slots as the function printer.
+    std::string moduleText;
+    raw_string_ostream stream(moduleText);
+    F.getParent()->print(stream, nullptr);
+    definitions.clear();
+    StringRef rest(moduleText);
+    while (!rest.empty()) {
+      auto [line, tail] = rest.split('\n');
+      if (line.starts_with("%") && line.contains(" = type "))
+        definitions.insert(line.str());
+      rest = tail;
+    }
   }
   for (const auto &definition : definitions)
     os << definition << '\n';
@@ -517,6 +534,12 @@ public:
     // Dedicated file output for early-pipeline LHS metadata (immune to `#line` stderr spoofing)
     if (const char *dumpFile = std::getenv("PULSE_OPT_DUMP_LHS_FILE")) {
       if (dumpFile[0] != '\0') {
+        if (const char *manifest = std::getenv("PULSE_OPT_MANIFEST")) {
+          if (StringRef(manifest) == dumpFile || sys::fs::equivalent(manifest, dumpFile)) {
+            errs() << "pulse-opt: metadata path overlaps manifest\n";
+            return PreservedAnalyses::all();
+          }
+        }
         const char *filterFn = std::getenv("PULSE_OPT_DUMP_LHS_HASH");
         StringRef target = (filterFn && filterFn[0] != '\0') ? StringRef(filterFn) : StringRef("*");
         json::Array arr;
@@ -535,11 +558,20 @@ public:
             arr.push_back(std::move(info));
           }
         }
-        std::error_code EC;
-        raw_fd_ostream out(dumpFile, EC, sys::fs::OF_Text);
-        if (!EC) {
-          out << json::Value(std::move(arr)) << "\n";
-          out.flush();
+        SmallString<256> temp;
+        int fd;
+        if (auto EC = sys::fs::createUniqueFile(Twine(dumpFile) + ".%%%%%%", fd, temp)) {
+          errs() << "pulse-opt: metadata creation failed: " << EC.message() << "\n";
+          return PreservedAnalyses::all();
+        }
+        raw_fd_ostream out(fd, true);
+        out << json::Value(std::move(arr)) << "\n";
+        out.close();
+        if (out.has_error() || sys::fs::rename(temp, dumpFile)) {
+          out.clear_error();
+          sys::fs::remove(temp);
+          errs() << "pulse-opt: metadata publication failed\n";
+          return PreservedAnalyses::all();
         }
       }
     } else if (const char *dumpFn = std::getenv("PULSE_OPT_DUMP_LHS_HASH")) {

@@ -115,25 +115,36 @@ def _check_fn_trailing_attrs(trailing: str, attr_groups: dict[str, str], fn_name
     def tokens(text: str) -> list[str]:
         # Keep only top-level tokens. Quoted values and nested arguments
         # (including COMDAT names) cannot supply attributes or group refs.
-        text = re.sub(r'"[^"]*"', " ", text)
+        text = re.sub(r'"[^"]*"(?:\s*=\s*"[^"]*")?', " ", text)
+        text = re.sub(r"![-a-zA-Z0-9_.$]+", " ", text)
         while "(" in text:
             text, count = re.subn(r"\([^()]*\)", " ", text)
             if not count:
                 raise UnsupportedIR(f"malformed attributes on @{fn_name}")
         return re.sub(r"#\d+", r" \g<0> ", text).split()
 
+    allowed = set("""
+        noreturn nounwind nofree nosync willreturn memory mustprogress
+        local_unnamed_addr unnamed_addr alwaysinline noinline inlinehint
+        optnone optsize minsize cold hot uwtable ssp sspstrong sspreq
+        noundef norecurse readnone readonly writeonly speculatable
+        nocallback nobuiltin builtin noimplicitfloat nonlazybind
+        noredzone noinlinehint convergent noduplicate sanitize_address
+        sanitize_thread sanitize_memory comdat section align gc
+    """.split())
     attrs = tokens(trailing)
-    noreturn = False
-    for ref in re.findall(r"#\d+", " ".join(attrs)):
-        if ref not in attr_groups:
-            raise UnsupportedIR(f"unresolved attribute group {ref} on @{fn_name}")
-        noreturn |= "noreturn" in tokens(attr_groups[ref])
+    expanded = []
     for token in attrs:
-        if token in ("prefix", "prologue", "personality"):
-            break
-        if token == "noreturn":
-            noreturn = True
-    return noreturn
+        if re.fullmatch(r"#\d+", token):
+            if token not in attr_groups:
+                raise UnsupportedIR(f"unresolved attribute group {token} on @{fn_name}")
+            expanded.extend(tokens(attr_groups[token]))
+        else:
+            expanded.append(token)
+    for i, token in enumerate(expanded):
+        if token not in allowed and not (i and expanded[i-1] == "align" and token.isdecimal()):
+            raise UnsupportedIR(f"unsupported attribute {token} on @{fn_name}")
+    return "noreturn" in expanded
 
 
 def _abi_extension(tokens: list[str]) -> str | None:
