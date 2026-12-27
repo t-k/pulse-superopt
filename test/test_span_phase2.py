@@ -224,12 +224,15 @@ def main() -> int:
             "}\n",
             encoding="utf-8",
         )
+        from pulse_opt.toolchain import load_toolchain
+        tc = load_toolchain()
         out3 = tmp / "out_one_loop"
         r3 = subprocess.run(
             [
                 sys.executable, str(BIN), "suggest-span", str(one_loop_hdr),
                 "--fn", "femu_bytes_has_control", "--bytes", "16", "--max-verify", "1", "--out", str(out3), "--json",
             ],
+            env={**os.environ, "PEQUIV_CC": str(tc.clang)},
             capture_output=True,
             text=True,
             check=True,
