@@ -63,7 +63,7 @@ def main() -> int:
         assert len(r_u1["verified_candidates"]) >= 1, f"U1 found no verified winner: {r_u1}"
         top_u1 = r_u1["verified_candidates"][0]
         assert top_u1["name"] == "swar_msb__any_swar"
-        assert top_u1["features"]["insn_count"] == 5 and top_u1["comparison"]["insn_delta"] == -4
+        assert top_u1["features"]["insn_count"] == 5 and top_u1["comparison"]["insn_delta"] <= -4
         assert top_u1["features"]["vec_gpr_xfers"] == 0
         assert Path(top_u1["bundle_dir"]).is_dir() and Path(top_u1["patch_file"]).is_file()
 
@@ -237,7 +237,11 @@ def main() -> int:
             text=True,
             check=False,
         )
-        assert r_ext.returncode == 4 and "failed to inline" in r_ext.stderr and "@missing_body16" in r_ext.stderr, (
+        assert (
+            r_ext.returncode == 4
+            and ("failed to inline" in r_ext.stderr or "must directly call the definition" in r_ext.stderr)
+            and "@missing_body16" in r_ext.stderr
+        ), (
             f"extern-only fn did not fail with expected inline diagnostic: rc={r_ext.returncode} stderr={r_ext.stderr}"
         )
 

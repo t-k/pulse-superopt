@@ -452,8 +452,28 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
             if start < cursor:
                 return None
             parts.append(data[cursor:start])
+            # Keep newline count of elided target definitions so subsequent line numbers stay aligned.
+            parts.append(b"\n" * data[start:end].count(b"\n"))
             cursor = end
-        return (*parts, data[cursor:])
+        parts.append(data[cursor:])
+        joined = b"".join(parts)
+        marker_re = re.compile(rb'^# (\d+) ("(?:[^"\\]|\\.)*")((?: [1234])*)\r?$')
+        cur_file = b""
+        cur_line = 0
+        in_sys = False
+        user_lines: list[tuple[bytes, int, bytes]] = []
+        for raw_line in joined.splitlines():
+            m = marker_re.match(raw_line)
+            if m:
+                cur_line = int(m.group(1))
+                cur_file = m.group(2)
+                flags_toks = m.group(3).split()
+                in_sys = (b"3" in flags_toks) or cur_file.startswith(b'"<')
+                continue
+            if not in_sys and raw_line.strip():
+                user_lines.append((cur_file, cur_line, raw_line))
+            cur_line += 1
+        return tuple(user_lines)
     except (OSError, KeyError, ValueError, TypeError, RecursionError):
         return None
 

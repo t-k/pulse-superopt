@@ -643,7 +643,7 @@ def test_action_scripts() -> None:
     import textwrap
 
     action = (REPO / "action.yml").read_text()
-    scan = subprocess.run([sys.executable, str(REPO / "bin/pulse-opt"), "scan", str(REPO / "benchmarks/spike"),
+    scan = subprocess.run([sys.executable, str(REPO / "bin/pulse-opt"), "scan", str(REPO / "test/fixtures/portable_scalar16.h"),
                            "--json"], capture_output=True, text=True, check=True)
     finding = json.loads(scan.stdout)["findings"][0]
     import pulse_opt
