@@ -172,12 +172,14 @@ def test_proof_inputs() -> None:
         with TestCase().assertRaises(ValueError):
             check()
 
-    def signature(field):
+    def signature(field, param="struct P *p"):
         tree = json.loads(subprocess.check_output(
             [*load_toolchain().clang_host_flags(), "-x", "c", "-Xclang", "-ast-dump=json", "-fsyntax-only", "-"],
-            input=f"typedef struct {{ {field} x; }} P; int f(P *p) {{ return 0; }}", text=True))
+            input=f"typedef int *T; struct P {{ {field} x; }}; int f({param}) {{ return 0; }}", text=True))
         return _signature(tree, tree["inner"][-1])
 
+    assert signature("int", "const T *p") is None
+    assert signature("const T *") is None
     assert signature("int") is not None
     assert signature("int") != signature("long")
 

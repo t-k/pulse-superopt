@@ -13,6 +13,7 @@
 //   and FunctionType, and rejects `sret`/`byval` ABI attributes.
 // - On any mismatch or I/O error, leaves the module untouched (fail-safe).
 
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -65,6 +66,7 @@ struct ManifestEntry {
   std::string bundle_digest;
   std::string rhs_fn_name;
   std::string rhs_ir_sha256;
+  std::string lhs_bytes, lhs_fn_name;
   std::string rhs_bytes;
   std::string target_triple;
   std::string data_layout;
@@ -334,6 +336,36 @@ static SmallVector<StringRef, 32> targetFeatures(const Function &F) {
 static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
   auto lhs = targetFeatures(LhsF);
   auto rhs = targetFeatures(RhsF);
+  const auto &triple = LhsF.getParent()->getTargetTriple();
+  for (const Instruction &I : instructions(RhsF)) {
+    const auto *call = dyn_cast<CallBase>(&I);
+    if (!call)
+      continue;
+    const auto *fn = dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts());
+    if (!fn)
+      continue;
+    StringRef name = fn->getName();
+    if (!name.starts_with("llvm.x86.") && !name.starts_with("llvm.aarch64."))
+      continue;
+    if (name.starts_with("llvm.x86.") ? !triple.isX86() : !triple.isAArch64())
+      return false;
+    StringRef required = StringSwitch<StringRef>(name)
+        .StartsWith("llvm.x86.sse42.", "sse4.2")
+        .StartsWith("llvm.x86.sse41.", "sse4.1")
+        .StartsWith("llvm.x86.ssse3.", "ssse3")
+        .StartsWith("llvm.x86.avx2.", "avx2")
+        .StartsWith("llvm.x86.avx512.", "avx512f")
+        .StartsWith("llvm.x86.avx.", "avx")
+        .StartsWith("llvm.aarch64.crc32", "crc")
+        .StartsWith("llvm.aarch64.neon.", "neon")
+        .Default("");
+    if (required.empty() || llvm::is_contained(lhs, ("-" + required).str()) ||
+        (required != "neon" && !llvm::is_contained(lhs, ("+" + required).str())))
+      return false;
+    if ((name.starts_with("llvm.aarch64.neon.sdot.") || name.starts_with("llvm.aarch64.neon.udot.")) &&
+        (!llvm::is_contained(lhs, "+dotprod") || llvm::is_contained(lhs, "-dotprod")))
+      return false;
+  }
   // Feature implications make disables order-sensitive, even across different keys.
   auto disabled = [](StringRef part) { return part.starts_with("-"); };
   if (llvm::any_of(lhs, disabled) || llvm::any_of(rhs, disabled))
@@ -360,7 +392,8 @@ static bool matchesBundle(ManifestEntry &E) {
   if (!file || !lhs)
     return false;
   std::string bytes = (*file)->getBuffer().str();
-  const auto lhsHash = sha256Hex((*lhs)->getBuffer());
+  E.lhs_bytes = (*lhs)->getBuffer().str();
+  const auto lhsHash = sha256Hex(E.lhs_bytes);
   if (sha256Hex("m=" + sha256Hex(bytes) + "|a=" + lhsHash +
                 "|b=" + sha256Hex(E.rhs_bytes) + "|lhs=" + E.lhs_ir_sha256 +
                 "|fn=" + E.fn_name) != E.bundle_digest)
@@ -376,6 +409,9 @@ static bool matchesBundle(ManifestEntry &E) {
       (obj->get("use_site") && obj->getString("use_site") != StringRef("none")) ||
       obj->getString("fn_b") != StringRef(E.rhs_fn_name) ||
       obj->getString("footprint") != StringRef(E.footprint))
+    return false;
+  E.lhs_fn_name = obj->getString("fn_a").value_or("").str();
+  if (E.lhs_fn_name.empty())
     return false;
   if (obj->get("a_ll_sha256") && obj->getString("a_ll_sha256") != StringRef(lhsHash))
     return false;
@@ -434,7 +470,7 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
     auto dl = obj->getString("data_layout");
     auto cc = obj->getInteger("calling_conv");
     auto fp = obj->getString("footprint");
-    if (!fn || !lhs_sha || !rhs_path || !rhs_fn || !rhs_sha || !triple || !dl ||
+    if (!fn || !lhs_sha || !rhs_path || !rhs_fn || !rhs_sha || !triple || triple->empty() || !dl || dl->empty() ||
         !cc || *cc < 0 || *cc > UINT32_MAX || !fp) {
       errs() << "[pulse-superopt-pass] skipping incomplete manifest entry (missing required fields or footprint)\n";
       hadInvalidEntry = true;
@@ -539,9 +575,16 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
   LLVMContext &Ctx = M.getContext();
   const bool prevDiscard = Ctx.shouldDiscardValueNames();
   Ctx.setDiscardValueNames(false);
+  auto LhsMod = parseIR(MemoryBufferRef(E.lhs_bytes, "pulse_opt_lhs.ll"), Err, Ctx);
   std::unique_ptr<Module> RhsMod =
       parseIR(MemoryBufferRef(E.rhs_bytes, "pulse_opt_rhs.ll"), Err, Ctx);
   Ctx.setDiscardValueNames(prevDiscard);
+  Function *AF = LhsMod ? LhsMod->getFunction(E.lhs_fn_name) : nullptr;
+  if (!AF || AF->isDeclaration() || AF->getFunctionType() != TargetF.getFunctionType() ||
+      AF->getCallingConv() != TargetF.getCallingConv() || !abiSignZeroExtMatch(TargetF, *AF)) {
+    errs() << "[pulse-superopt-pass] reject " << E.fn_name << ": incompatible bundle LHS\n";
+    return false;
+  }
   if (!RhsMod) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
            << ": failed to parse RHS IR: ";
@@ -571,6 +614,20 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
            << ": RHS FunctionType/CallingConv/ABI ext attribute mismatch\n";
     return false;
+  }
+  for (unsigned i = 0; i < TargetF.arg_size(); ++i) {
+    auto L = TargetF.getAttributes().getParamAttrs(i);
+    auto R = RhsF->getAttributes().getParamAttrs(i);
+    auto stronger = [&](Attribute::AttrKind K) { return R.hasAttribute(K) && !L.hasAttribute(K); };
+    uint64_t bytes = R.getDereferenceableBytes();
+    bool covered = i == 0 && E.footprint == "window" && bytes <= uint64_t(E.window_bytes);
+    if (stronger(Attribute::NonNull) || stronger(Attribute::NoUndef) || stronger(Attribute::NoAlias) ||
+        (R.getAlignment() && (!L.getAlignment() || *L.getAlignment() < *R.getAlignment())) ||
+        (bytes > L.getDereferenceableBytes() && !covered) ||
+        (R.hasAttribute(Attribute::Range) && R.getAttribute(Attribute::Range) != L.getAttribute(Attribute::Range))) {
+      errs() << "[pulse-superopt-pass] reject " << E.fn_name << ": stronger RHS argument precondition\n";
+      return false;
+    }
   }
   if (TargetF.hasFnAttribute(Attribute::NullPointerIsValid) != RhsF->hasFnAttribute(Attribute::NullPointerIsValid) ||
       TargetF.hasFnAttribute(Attribute::StrictFP) != RhsF->hasFnAttribute(Attribute::StrictFP) ||

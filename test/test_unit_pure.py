@@ -402,6 +402,17 @@ def test_v10_p0_p1_negative_guards() -> None:
     from pulse_opt.repo_scan import scan_repository
     from pulse_opt.rust_frontend import _detect_rust_sig, _sanitize_rustc_ll
 
+    from pulse_opt.asm_verify import _parse_imm
+    from unittest import TestCase
+    with TestCase().assertRaises(UnsupportedAsmInsn):
+        _parse_imm("#0xZZ")
+    result = verify_asm_against_spec(
+        disasm=["xor eax, eax", "ret"], raw_code_sha256="synthetic", symbol="f",
+        arch="x86_64", width_bytes=1, hit_set=set(), kind="any_true",
+        const_pool_relocs={0: ("PAGE", ("ro", "c", 0), bytes(16))},
+    )
+    assert result.status == "UNSUPPORTED_ASM" and "relocation" in result.detail, result
+
     returned = ["mov w0, #0", "ret"]
     padded = returned + ["nop", "udf #0", "brk #0x1", "hint #0"]
     assert lift_aarch64_to_smt2(padded, 16) == lift_aarch64_to_smt2(returned, 16)

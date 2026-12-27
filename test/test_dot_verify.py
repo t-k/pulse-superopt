@@ -68,7 +68,10 @@ class DotVerifyTest(unittest.TestCase):
             attached = ir.replace("ptr %a\n", f"ptr %a, !{tag} !999\n")
             self.assertEqual(verify_sdot_llvm_ir(attached, "dot", 1).status, "UNSUPPORTED_IR")
             result = verify_sdot_llvm_ir(attached + "\n!999 = !{}", "dot", 1)
-            self.assertEqual(result.verified, tag in ("dbg", "tbaa", "prof", "loop", "llvm.loop"), tag)
+            self.assertEqual(result.verified, tag in ("dbg", "loop"), tag)
+        tbaa = ir.replace("ptr %a\n", "ptr %a, !tbaa !0\n")
+        tbaa += '\n!0 = !{!1, !1, i64 0}\n!1 = !{!"char", !2, i64 0}\n!2 = !{!"root"}'
+        self.assertTrue(verify_sdot_llvm_ir(tbaa, "dot", 1).verified)
         for bad in (ir.replace("{", "{\nentry:").replace("%x", "%entry"),
                     ir.replace("{", "{\na:"), ir.replace("%x", "%0"),
                     ir.replace("%a", "%0").replace("%b", "%1").replace("%x", "%2")):
@@ -76,6 +79,15 @@ class DotVerifyTest(unittest.TestCase):
         debug = ir.replace("ret i32", "call void @llvm.dbg.label(metadata !0)\n  ret i32")
         debug += "\ndeclare void @llvm.dbg.label(metadata)\n!0 = !{}"
         self.assertTrue(verify_sdot_llvm_ir(debug, "dot", 1).verified)
+        with patch("pulse_opt.dot_verify._llvm_as", return_value="llvm-as"), \
+                patch("pulse_opt.dot_verify.subprocess.run", return_value=subprocess.CompletedProcess([], 1, stderr=b"invalid")):
+            self.assertIn("llvm_as_rejected", verify_sdot_llvm_ir(ir, "dot", 1).detail)
+        with patch("pulse_opt.dot_verify._llvm_as", return_value=None):
+            for malformed in (debug.replace("metadata !0", "i32 %missing"),
+                              debug.replace("metadata !0", "metadata i32 %missing"),
+                              ir.replace("ptr %a,", "ptr captures(bogus) %a,"),
+                              ir.replace("ptr %a\n", "ptr %a, !tbaa !0\n") + "\n!0 = !{}"):
+                self.assertEqual(verify_sdot_llvm_ir(malformed, "dot", 1).status, "UNSUPPORTED_IR")
         square = ir.replace("mul nsw i16 %u, %v", "mul nsw i16 %u, %u")
         self.assertEqual(verify_sdot_llvm_ir(square, "dot", 1).status, "UNSUPPORTED_IR")
         # r*(r+1) is even for every input, despite its nonzero formal coefficients.

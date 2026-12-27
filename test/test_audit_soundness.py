@@ -94,6 +94,10 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         "volatile_cmp": "%v = cmpxchg volatile ptr %p, i8 0, i8 1 monotonic monotonic",
         "volatile_set": "call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 1, i1 true)",
     }
+    preconditions = ("nonnull", "noalias", "noundef", "align 4", "dereferenceable(4)")
+    empty_fields = ("target_triple", "data_layout")
+    layout = 'target datalayout = "e-p:64:64"\n'
+    target = 'target triple = "x86_64-unknown-linux-gnu"\n'
     for idx, (param, effect, access) in enumerate((
         ("", "memory(none)", "load"), ("", "memory(read)", "store"), ("", "memory(write)", "load"),
         ("readnone", "", "load"), ("readonly", "", "store"), ("writeonly", "", "load"),
@@ -101,6 +105,8 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         *(("", "nosync", key) for key in volatile_ops), ("", "nosync", "fence"), ("", "nosync", "acquire"), ("", "", "disabled"),
         ("", "", "intrinsic_collision"), ("", "", "local"), ("", "", "metadata_global"),
         ("", "", "indirect"), ("", "", "triple"), ("", "", "features"), ("", "", "blockaddress"),
+        *(("", "", attr) for attr in preconditions), ("", "", "missing_a"), ("", "", "crc"),
+        *(("", "", field) for field in empty_fields), ("", "", "range"), ("", "", "wrong_cc"),
         ("", "", "cpu"), ("", "", "prefix"), ("", "", "prologue"), ("", "", "metadata"),
         ("", "", "bad_lhs"), ("", "", "bad_files_lhs"), ("", "", "bad_files_rhs"),
         *(("", "", attr) for attr in semantic), ("", "", "ordered"),
@@ -122,8 +128,9 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
             lhs = lhs.replace(")  {", ") !type !0 {") + '!0 = !{i64 0, !"tag"}\n'
         if access == "blockaddress":
             lhs += "@addr = global ptr blockaddress(@f, %exit)\n"
-        if access == "triple":
-            lhs = 'target triple = "x86_64-unknown-linux-gnu"\n' + lhs
+        if access == "range":
+            lhs = lhs.replace("%p)", "%p, i32 %n)")
+        lhs = layout + target + lhs
         if access == "features":
             lhs = lhs.replace(")  {", ') "target-features"="+avx2,-avx2" {')
         dump = td / f"mem_{idx}.json"
@@ -161,9 +168,20 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
             rhs.write_text('target triple = "x86_64-unknown-linux-musl"\n' + rhs.read_text())
         if access == "features":
             rhs.write_text(rhs.read_text().replace(") {", ') "target-features"="+avx2" {'))
+        if access in preconditions:
+            rhs.write_text(rhs.read_text().replace("@g(ptr %p)", f"@g(ptr {access} %p)"))
+        if access == "range":
+            rhs.write_text(rhs.read_text().replace("%p)", "%p, i32 range(i32 0, 16) %n)"))
+        if access == "crc":
+            rhs.write_text("declare i32 @llvm.x86.sse42.crc32.32.8(i32, i8)\n" +
+                           rhs.read_text().replace(op, "%v = call i32 @llvm.x86.sse42.crc32.32.8(i32 0, i8 1)"))
+        rhs.write_text(layout + ("" if access == "triple" else target) + rhs.read_text())
         entry = dict(json.loads(dump.read_text())[0], rhs_ll_path=str(rhs), rhs_fn_name="g",
                      rhs_ir_sha256=hashlib.sha256(rhs.read_bytes()).hexdigest(), footprint="lhs-implied")
-        binding = json.dumps(dict(schema="pequiv-bundle-v1", fn_b="g", b_ll_sha256=entry["rhs_ir_sha256"],
+        if access in empty_fields:
+            entry[access] = ""
+        fn_a = "absent" if access == "missing_a" else "f"
+        binding = json.dumps(dict(schema="pequiv-bundle-v1", fn_a=fn_a, fn_b="g", b_ll_sha256=entry["rhs_ir_sha256"],
                                   footprint="lhs-implied", bytes=16)).encode()
         if access in ("bad_lhs", "bad_files_lhs"):
             field = {"a_ll_sha256": "0" * 64} if access == "bad_lhs" else {"files": {"a.ll": "0" * 64}}
@@ -171,10 +189,11 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         if access == "bad_files_rhs":
             binding = json.dumps({**json.loads(binding), "files": {"b.ll": "0" * 64}}).encode()
         (td / "manifest.json").write_bytes(binding)
-        (td / "a.ll").write_text(lhs)
+        bundle_lhs = lhs.replace("define void", "define fastcc void") if access == "wrong_cc" else lhs
+        (td / "a.ll").write_text(bundle_lhs)
         entry.update(use_site="none", window_bytes=16, bundle_dir=str(td),
                      bundle_digest=hashlib.sha256(
-                         (f'm={hashlib.sha256(binding).hexdigest()}|a={hashlib.sha256(lhs.encode()).hexdigest()}'
+                         (f'm={hashlib.sha256(binding).hexdigest()}|a={hashlib.sha256(bundle_lhs.encode()).hexdigest()}'
                           f'|b={hashlib.sha256(rhs.read_bytes()).hexdigest()}|lhs={entry["lhs_ir_sha256"]}'
                           f'|fn={entry["fn_name"]}').encode("utf-8")
                      ).hexdigest())
@@ -182,7 +201,10 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         manifest.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
         result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
                                 env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
-        reason = {**dict.fromkeys(semantic, "semantic attribute mismatch"), "ordered": "SIGILL guard",
+        reason = {"missing_a": "bundle LHS", "wrong_cc": "bundle LHS", "crc": "SIGILL guard",
+                  **dict.fromkeys(empty_fields, "incomplete manifest entry"),
+                  **dict.fromkeys((*preconditions, "range"), "argument precondition"),
+                  **dict.fromkeys(semantic, "semantic attribute mismatch"), "ordered": "SIGILL guard",
                   **dict.fromkeys(volatile_ops, "nosync"), "disabled": "SIGILL guard", "acquire": "nosync", "fence": "nosync",
                   "intrinsic_collision": "intrinsic declaration mismatch", "bad_lhs": "invalid bundle binding", "bad_files_lhs": "invalid bundle binding",
                   "bad_files_rhs": "invalid bundle binding", "vscale": "context-sensitive intrinsic",

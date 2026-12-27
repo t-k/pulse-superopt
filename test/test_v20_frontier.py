@@ -360,7 +360,7 @@ def test_track4_integrations(tc) -> None:
             meta = json.loads(
                 [l for l in rd.stderr.splitlines() if l.startswith("PULSE_OPT_LHS_META ")][0][len("PULSE_OPT_LHS_META "):]
             )
-            binding = json.dumps(dict(schema="pequiv-bundle-v1", fn_b="rhs_f", b_ll_sha256=rhs_sha, footprint="lhs-implied", bytes=16)).encode() + b"\n"
+            binding = json.dumps(dict(schema="pequiv-bundle-v1", fn_a="f", fn_b="rhs_f", b_ll_sha256=rhs_sha, footprint="lhs-implied", bytes=16)).encode() + b"\n"
             (td / "manifest.json").write_bytes(binding)
             lhs = subprocess.run(tc.clang_host_flags() + ["-O3", "-S", "-emit-llvm", str(app_c), "-o", "-"],
                                  capture_output=True, check=True).stdout

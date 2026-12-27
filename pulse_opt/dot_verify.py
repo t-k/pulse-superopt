@@ -23,6 +23,8 @@ This module provides:
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 
 from .ir_pipeline import _extract_define_symbol, strip_llvm_comments, validate_c_identifier
@@ -417,9 +419,10 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
             if name[1:].isdigit():
                 slot = int(name[1:]) + 1
             decl = part[:pm.start()] if pm else part
+            capture = r"(?:ret:\s*)?(?:address|read_provenance|provenance|address_is_null)"
             if not re.fullmatch(
                 r"ptr(?:\s+(?:noundef|readonly|nocapture|noalias|nonnull|align\s+\d+"
-                r"|dereferenceable(?:_or_null)?\(\d+\)|captures\([a-z_,:\s]+\)))*", decl
+                rf"|dereferenceable(?:_or_null)?\(\d+\)|captures\((?:none|{capture}(?:,\s*{capture})*)\)))*", decl
             ):
                 raise ValueError(f"Unsupported pointer parameter: {part}")
             aligns = re.findall(r"(?:^|\s)align\s+([0-9]+)(?=\s|$)", part)
@@ -458,6 +461,19 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
     return params, body
 
 
+def _llvm_as():
+    from .toolchain import ToolchainError, load_toolchain
+
+    binary = shutil.which("llvm-as")
+    if binary:
+        return binary
+    try:
+        sibling = load_toolchain().clang.with_name("llvm-as")
+    except ToolchainError:
+        return None
+    return str(sibling) if sibling.is_file() else None
+
+
 def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyResult:
     """Directly verify a straight-line (unrolled) LLVM IR `sdot` function via Z/2^32Z symbolic execution.
 
@@ -470,6 +486,14 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
     try:
         if n_elems > _MAX_TERMS:
             raise ValueError("reference polynomial term limit exceeded")
+        if assembler := _llvm_as():
+            try:
+                result = subprocess.run([assembler, "-o", "/dev/null", "-"], input=ir_text.encode(),
+                                        stderr=subprocess.PIPE, timeout=15)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ValueError(f"llvm_as_rejected: {exc}") from exc
+            if result.returncode:
+                raise ValueError("llvm_as_rejected: " + result.stderr[:300].decode(errors="replace"))
         clean = strip_llvm_comments(ir_text)
         lines = re.split(r"\r\n|\n|\r", clean)
         idx_bits = 64
@@ -495,7 +519,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
         from .llvm_manifest import _module_records
         records = list(_module_records(lines))
         _check_intrinsic_declarations(records, body)
-        metadata = {m[1] for line in records if (m := re.match(r"^!(\d+)\s*=\s*\S", line))}
+        metadata = {m[1]: m[2] for line in records if (m := re.match(r"^!(\d+)\s*=\s*(\S.*)", line))}
         if any(not 0 < size <= n_elems for _, _, _, sizes in params for size in sizes):
             raise ValueError("Invalid dereferenceable byte count for i8 input")
         if [ty for ty, _, _, _ in params] != ["ptr", "ptr"] or params[0][1] == params[1][1]:
@@ -555,6 +579,12 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             while match := attachment.search(stmt):
                 if match[1] not in metadata:
                     raise ValueError(f"Undefined metadata: !{match[1]}")
+                if re.search(r"!(?:prof|llvm\.loop)\b", match[0]) and re.fullmatch(r"!\{\s*\}", metadata[match[1]]):
+                    raise ValueError("Empty profiling or loop metadata")
+                if "!tbaa" in match[0]:
+                    tag = re.fullmatch(r"!\{\s*!(\d+),\s*!(\d+),\s*i64 \d+(?:,\s*i64 \d+){0,2}\s*\}", metadata[match[1]])
+                    if not tag or any(ref not in metadata for ref in tag.groups()):
+                        raise ValueError("Invalid TBAA tag")
                 stmt = stmt[:match.start()].strip()
             if re.search(r",\s*![A-Za-z_]", stmt):
                 raise ValueError(f"Unsupported metadata: {stmt}")
@@ -564,7 +594,17 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 stmt = stmt[:group.start()]
 
             # Ignore only debug calls
-            if re.fullmatch(r"call void @llvm\.dbg\.(?:value|declare|addr|assign|label)\([^()]*\)", stmt):
+            if debug := re.fullmatch(r"call void @llvm\.dbg\.(value|declare|addr|assign|label)\(([^()]*)\)", stmt):
+                args = debug[2].split(",")
+                if len(args) != {"label": 1, "assign": 6}.get(debug[1], 3):
+                    raise ValueError("Invalid debug argument count")
+                for arg in args:
+                    ref = re.fullmatch(r"metadata\s+!(\d+)", arg.strip())
+                    if ref and ref[1] in metadata:
+                        continue
+                    value = re.fullmatch(r"metadata\s+(ptr|i\d+)\s+(%[\w.$]+)", arg.strip())
+                    if not value or types.get(value[2]) != (("ptr",) if value[1] == "ptr" else ("i", int(value[1][1:]))):
+                        raise ValueError("Invalid debug operand")
                 continue
 
             # ret i32 %val

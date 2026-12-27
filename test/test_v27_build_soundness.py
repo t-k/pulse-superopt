@@ -2078,6 +2078,19 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     run = subprocess.run
     final_calls = []
 
+    def fail_after_output(command, *args, **kwargs):
+        proc = run(command, *args, **kwargs)
+        if str(app) in command and "-o" in command:
+            final_calls.append(command)
+            if "-ivfsoverlay" in command:
+                proc.returncode = 1
+        return proc
+
+    with patch.object(subprocess, "run", fail_after_output):
+        assert build(cached_only=True) == "compile_fallback_reverted"
+    assert len(final_calls) == 2 and final_calls[-1] == cmd
+    final_calls.clear()
+
     def transient_compile(command, *args, **kwargs):
         if "-o" in command and str(app) in command and "-M" not in command:
             final_calls.append(command)
@@ -2292,10 +2305,10 @@ def test_publication_and_outputs(tc, tmp):
     inner = tmp / "inner.h"
     inner.write_text("#define X 1\n")
     base = [str(tc.clang), str(nested)]
-    for flags in (["-S", "-o", "-"], ["-o-"], ["-S", "-"], ["-E"]):
+    for flags in (["-S", "-o", "-"], ["-o-"], ["-S", "-"], ["-E"], ["-foptimization-record-file=-"]):
         assert _parse_compiler_argv_ex(base + flags).passthrough_only
     for flags in (["-o", str(inner)], ["-MD", "-MF", str(inner)], ["-MJ", str(inner)],
-                  [f"-ftime-trace={inner}"], [f"-Wl,-Map,{inner}"]):
+                  [f"-ftime-trace={inner}"], [f"-foptimization-record-file={inner}"], [f"-Wl,-Map,{inner}"]):
         with TestCase().assertRaisesRegex(ValueError, "build output collision"):
             run_build_driver(base + flags, tc, cache_dir=tmp / "nested-cache")
         assert inner.read_text() == "#define X 1\n"
@@ -2308,6 +2321,24 @@ def test_publication_and_outputs(tc, tmp):
     obj.write_text("keep")
     dep = tmp / "dep"
     cmd = [str(tc.clang), str(src), "-c"]
+    from pulse_opt.build_driver import _OutputCollision, _check_side_outputs, _without_auxiliary_outputs
+    options = dict(cache_root=tmp / "cache", auxiliary=())
+    for flags, record in ((["-fsave-optimization-record"], obj.with_suffix(".opt.yaml")),
+                          (["-fsave-optimization-record=bitstream"], Path("protected.opt.bitstream")),
+                          (["-fsave-optimization-record", f"-foptimization-record-file={dep}"], dep)):
+        assert _without_auxiliary_outputs(cmd + flags + ["-foptimization-record-passes=inline"]) == cmd
+        with TestCase().assertRaises(_OutputCollision):
+            _check_side_outputs(cmd + flags + ["-o", str(obj)], None, record, **options)
+        with TestCase().assertRaises(_OutputCollision):
+            _check_side_outputs(cmd + flags + ["-o", str(obj)], record, None, **options)
+    with TestCase().assertRaisesRegex(ValueError, "compiler output collision with proof cache"):
+        _check_side_outputs(cmd + [f"-foptimization-record-file={tmp / 'cache' / 'opt.yaml'}"],
+                            None, None, **options)
+    link = [str(tc.clang), "-Werror=unused-command-line-argument", str(tmp / "main.o"), "-o", str(obj)]
+    with patch("subprocess.run", side_effect=AssertionError("unexpected link scan")):
+        assert _check_side_outputs(link, None, None, **options) == []
+        with TestCase().assertRaises(_OutputCollision):
+            _check_side_outputs(link, tmp / "main.o", None, **options)
     for name in ("report_path", "emit_pgs_derived_cert_path"):
         for path, flags in [(src, []), (alias, []), (obj, ["-o", str(obj)]),
                             (dep, ["-MF" + str(dep)]), (Path("protected.o"), []),
@@ -2501,7 +2532,41 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
         ok, note = tv_validate._emit_tu_ir(unit, tmp, [], tc, header, stub_fns=["f"])
         assert not ok and header.read_text() == "#define K 1\n", note
     unit.write_text('#include "r14 header.h"\nint f(void) { return K; }\n')
+    calls = "%q = getelementptr %A, ptr %p, i64 1\ncall void @sink(ptr %q)"
+    def context(body):
+        return tv_validate._external_calls(body, set(), {}, {"A", "B"})
+    assert context(calls) != context(calls.replace("%A", "%B"))
+    assert context(calls) == context(calls.replace("%q", "%renamed"))
+    for mode in ("g++", "cl", "unknown"):
+        report = validate_tu_patch(unit, unit, ["f"], [str(tc.clang), "--driver-mode=" + mode, "-c", str(unit)], tc)
+        assert "driver-mode" in report["error"], report
+    for macro in ("__COUNTER__", '_Pragma("pack(1)") 0'):
+        unit.write_text(f"#define NEXT {macro}\nint f(void) {{ return NEXT; }}\nint g(void) {{ return __COUNTER__; }}\n")
+        ok, note = tv_validate._emit_tu_ir(unit, tmp, [], tc, tmp / "macro.ll", stub_fns=["f"])
+        assert not ok, note
+    unit.write_text('#include "r14 header.h"\nint f(void) { return K; }\n')
     real_clang = tv_validate._run_clang
+
+    late = tmp / "late.ll"
+
+    def link_after_verify(cmd, **kwargs):
+        result = real_clang(cmd, **kwargs)
+        if "-disable-output" in cmd:
+            os.link(unit, late)
+        return result
+
+    original = unit.read_bytes()
+    with patch.object(tv_validate, "_run_clang", side_effect=link_after_verify):
+        ok, note = tv_validate._emit_tu_ir(unit, tmp, [], tc, late)
+        assert not ok and unit.read_bytes() == original and late.samefile(unit), note
+    unit.write_text("int h(void);\nint f(void) { return h(); }\n")
+    ok, note = tv_validate._emit_tu_ir(unit, tmp, [], tc, tmp / "direct.ll", stub_fns=["f"], context_dep_out=[])
+    assert ok, note
+    unit.write_text('int f(void) { asm goto ("" : : : : done); return 0; done: return 1; }\n')
+    report = validate_tu_patch(unit, unit, ["f"], [str(tc.clang), "-O3", str(unit)], tc,
+                               replay_dir=tmp, replay_kinds={"f": "identical_ir"})
+    assert any(row["bundle_id"] == "f" and row["bundle_dir"] for row in report["functions"]), report
+    unit.write_bytes(original)
 
     def swap_before_ast(cmd, **kwargs):
         if "-ast-dump=json" in cmd:

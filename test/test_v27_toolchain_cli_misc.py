@@ -937,8 +937,12 @@ def test_mutant_inputs():
             longer.write_text(body + '1; }')
             result = mp.prove_mutant_pair(a, "f", longer, "f", tc)
             assert result["classification"] == "unknown" and macro in result["reason"], result
-        a.write_text('#include "dep.h"\nR f(int x) { return x; }')
+        a.write_text('#include "dep.h"\nint f(int x) { return x; }')
         original = a.read_bytes()
+        a.write_text("typedef int *P; int f(const P *p) { return 0; }")
+        b.write_text("typedef const int *P; int f(P *p) { return 0; }")
+        result = mp.prove_mutant_pair(a, "f", b, "f", tc)
+        assert result["classification"] == "unknown" and "mismatched" in result["reason"], result
         for src, value in ((a, "-1"), (b, "0xffffffffU")):
             src.write_text(f"enum E {{ V = {value} }}; enum E f(void) {{ return V; }}")
         assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
@@ -951,7 +955,7 @@ def test_mutant_inputs():
         for variant in ("unsigned a:4;", "signed a:3;", "unsigned a:3;"):
             for src, fields in ((a, "unsigned a:3;"), (b, variant)):
                 attr = "__attribute__((packed))" if src == b and fields == "unsigned a:3;" else ""
-                src.write_text(f"typedef struct R R; struct {attr} R {{ {fields} }}; R f(R x) {{ return x; }}")
+                src.write_text(f"struct {attr} R {{ {fields} }}; struct R f(struct R x) {{ return x; }}")
             assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
         ir = root / "mixed.ll"
         ir.touch()

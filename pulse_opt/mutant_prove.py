@@ -69,14 +69,6 @@ def _enum_representation(ast: dict, tag: str) -> tuple | None:
 
 
 def _signature(ast: dict, node: dict) -> tuple | None:
-    def spelling(decl):
-        ty = decl["type"]
-        return ty.get("desugaredQualType") or ty["qualType"]
-
-    # Clang often leaves the return typedef in FunctionDecl.qualType.
-    aliases = {d["name"]: spelling(d) for d in ast.get("inner", [])
-               if d.get("kind") == "TypedefDecl" and d.get("name")}
-
     # Clang may spell an anonymous record as its own typedef even after desugaring.
     anonymous = {d["id"]: d for d in ast.get("inner", [])
                  if d.get("kind") == "RecordDecl" and not d.get("name")}
@@ -93,7 +85,6 @@ def _signature(ast: dict, node: dict) -> tuple | None:
                 name = typedef["name"]
                 kind = record["tagUsed"]
                 anonymous_tags[kind, name] = record
-                aliases[name] = f"{kind} {name}"
                 break
             children = child.get("inner", [])
 
@@ -101,14 +92,12 @@ def _signature(ast: dict, node: dict) -> tuple | None:
     identifier = re.compile(r"(?<!struct )(?<!union )(?<!enum )\b[A-Za-z_]\w*\b")
 
     def canonical(decl):
-        value = spelling(decl)
-        expanded = set()
-        while True:
-            names = set(identifier.findall(value)) & aliases.keys() - expanded
-            if not names:
-                return " ".join(value.split())
-            expanded.update(names)
-            value = identifier.sub(lambda m: aliases[m[0]] if m[0] in names else m[0], value)
+        ty = decl["type"]
+        value = ty.get("desugaredQualType") or ty["qualType"]
+        # Only Clang can place qualifiers on the correct pointer level.
+        if any(name in by_name for name in identifier.findall(value)):
+            return None
+        return " ".join(value.split())
 
     # Function return types and pointer types may only expose aliases by name.
     # Reject any attributed hop since Clang can omit the attribute payload.
@@ -135,6 +124,8 @@ def _signature(ast: dict, node: dict) -> tuple | None:
     if any(has_attributes(d) for d in signature):
         return None
     types = tuple(map(canonical, signature))
+    if None in types:
+        return None
     pending = list(types)
     records = {}
     while pending:
@@ -178,6 +169,8 @@ def _signature(ast: dict, node: dict) -> tuple | None:
                 elif children:
                     return None
                 field_type = canonical(field)
+                if field_type is None:
+                    return None
                 fields.append((field["name"], field_type, width))
                 pending.append(field_type)
             records[kind, tag] = tuple(fields)

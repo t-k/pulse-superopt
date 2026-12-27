@@ -106,20 +106,35 @@ def test_1_verify_asm_const_pool(tc) -> None:
         fallback.mkdir()
         dep.rename(fallback / dep.name)
         real_run = subprocess.run
+        (fallback / "stdint.h").write_text('#include_next <stdint.h>\n')
+        real_compile = asm_verify.compile_kernel
+
+        def record_compile(**kwargs):
+            art = real_compile(**kwargs)
+            if kwargs["source_path"] == ref.resolve():
+                reference_paths.append(Path(art.ll_path))
+            if kwargs["source_path"].name == "spec.h":
+                assert kwargs["include_dirs"] == []
+                assert str(fallback.resolve()) not in (kwargs["out_dir"] / "ir.d").read_text()
+            return art
+
         for phase in ("prove-pair", "replay-pair"):
+            reference_paths = []
+
             def timeout(cmd, *args, **kwargs):
+                if "prove-pair" in cmd:
+                    assert reference_paths == [Path(cmd[cmd.index("--a") + 1])]
+                    assert reference_paths[0].is_file()
                 if phase in cmd:
                     raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
                 if "prove-pair" in cmd:
                     return subprocess.CompletedProcess(cmd, 0, "verdict: Equal (checked)", "")
                 return real_run(cmd, *args, **kwargs)
 
-            with patch.object(subprocess, "run", timeout):
+            with patch.object(subprocess, "run", timeout), patch.object(asm_verify, "compile_kernel", record_compile):
                 result = verify_asm_from_source(source_path=td / "lut.h", fn_name="lut_b64_16", tc=tc,
                                                 ref_source_path=ref, ref_fn_name="ref_b64_16", include_dirs=[fallback])
                 assert result.status == "UNPROVED_REF" and "PulseEquiv timeout" in result.detail, result
-
-        real_compile = asm_verify.compile_kernel
 
         def change_spec_deps(**kwargs):
             art = real_compile(**kwargs)
@@ -571,7 +586,7 @@ def test_object_constants(tc) -> None:
         with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "unresolved code"):
             asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
 
-        source = (".text\n.globl f\nf:\nadrp x8, c+16\nldr q0, [x8, :lo12:c+16]\nret\n"
+        source = (".text\n.globl f\nf:\nadrp x8, c+16\nldr q0, [x8, :lo12:c+16]\nret\n.size f, .-f\n"
                   '.section .rodata.cst16.test,"aM",@progbits,16\n.p2align 4\n.type c,@object\nc: .space 32\n')
         subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
                        input=source, text=True, check=True)
@@ -579,7 +594,7 @@ def test_object_constants(tc) -> None:
             asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
 
         for alignment, offset in ((0, 0), (4, 1)):
-            source = (".text\n.globl f\nf:\nadrp x8, c\nldr q0, [x8, :lo12:c]\nret\n"
+            source = (".text\n.globl f\nf:\nadrp x8, c\nldr q0, [x8, :lo12:c]\nret\n.size f, .-f\n"
                       f".section .rodata\n.p2align {alignment}\n.space {offset}\nc: .space 16\n")
             subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
                            input=source, text=True, check=True)
@@ -645,7 +660,7 @@ def test_object_constants(tc) -> None:
                     asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
 
         # Both targets used to serialize as ".rodata.cst16.a:b:c+16".
-        source = ('.text\n.globl f\nf:\nadrp x8, "b:c"+16\nldr q0, [x8, :lo12:c+16]\nmov w0, #0\nret\n'
+        source = ('.text\n.globl f\nf:\nadrp x8, "b:c"+16\nldr q0, [x8, :lo12:c+16]\nmov w0, #0\nret\n.size f, .-f\n'
                   '.section .rodata.cst16.a,"aM",@progbits,32\n.p2align 4\n"b:c": .space 32\n'
                   '.section ".rodata.cst16.a:b","aM",@progbits,32\n.p2align 4\nc: .space 32\n')
         subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
@@ -659,7 +674,7 @@ def test_object_constants(tc) -> None:
             ("aMS", 16, 0, False, False), ("aM", 16, 8, False, False),
             ("aM", 16, 0, True, False),
         ):
-            source = (".text\n.globl f\nf:\nadrp x8, c\nldr q0, [x8, :lo12:c]\nret\n"
+            source = (".text\n.globl f\nf:\nadrp x8, c\nldr q0, [x8, :lo12:c]\nret\n.size f, .-f\n"
                       f'.section .rodata.cst16.test,"{flags}",@progbits,{stride}\n.p2align 4\n'
                       + (".globl c\n" if global_symbol else "") + f".space {offset}\nc: .space 32\n")
             subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
@@ -667,6 +682,8 @@ def test_object_constants(tc) -> None:
             if accepted:
                 reloc = asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")[2][1]
                 assert isinstance(reloc[1], tuple) and reloc[2] == bytes(16)
+                with patch.object(asm, "_extract_section_bytes", return_value=(0, bytes(49))), check.assertRaisesRegex(asm.UnsupportedAsmInsn, "mergeable"):
+                    asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
             else:
                 with check.assertRaises(asm.UnsupportedAsmInsn):
                     asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
@@ -678,14 +695,26 @@ def test_relocation_overlap() -> None:
 
     dis = "Disassembly of section .text:\n4 <f>:\n4: d65f03c0 ret"
     sections = "  Section {\n    Name: .text (1)\n    Type: SHT_PROGBITS (0x1)\n    Flags [ (0x6)\n    ]\n    AddressAlignment: 4\n  }"
+    sections += "\n  Symbol {\n    Name: f (1)\n    Section: .text (0x1)\n    Value: 0x4\n    Size: 4\n  }"
+    for tail in ("", "\n\n8: d503201f nop", "\n\n..."):
+        outputs = (dis + tail, "", "1 .text c 0 TEXT", sections.replace("Size: 4", "Size: 8"), "Relocations [\n]")
+        responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
+        with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses):
+            if "nop" in tail:
+                assert asm._extract_strict_aarch64_disasm(Path("objdump"), Path("f.o"), "f")[0] == ["ret", "nop"]
+            else:
+                with TestCase().assertRaises(asm.UnsupportedAsmInsn):
+                    asm._extract_strict_aarch64_disasm(Path("objdump"), Path("f.o"), "f")
     with TestCase().assertRaisesRegex(ValueError, "ref_fn_name"):
         verify_asm_from_source(source_path=Path("f.c"), fn_name="f", ref_fn_name="", tc=None)
 
     from itertools import product
+    macho_symbol = "\n  Symbol {\n    Name: _f (1)\n    Section: __text (0x1)\n    Value: 0x4\n  }"
     for segment, typ, attrs in product(("__TEXT", "__DATA"), (0, 3), (0, 4, 0x800000)):
         metadata = ("  Section {\n"
             f"    Name: __text (1)\n    RelocationCount: 0\n    Segment: {segment} (2)\n    Alignment: 2\n"
             f"    Type: {'Regular' if not typ else '4ByteLiterals'} (0x{typ:x})\n    Attributes [ (0x{attrs:x})\n    ]\n  }}")
+        metadata += macho_symbol
         outputs = (dis.replace(".text", "__TEXT,__text").replace("<f>", "<_f>"), "", "1 __text 8 0 TEXT", metadata, "Relocations [\n]")
         responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
         with patch.object(asm, "_validate_object_header", return_value=False), patch.object(subprocess, "run", side_effect=responses):
@@ -706,6 +735,18 @@ def test_relocation_overlap() -> None:
             "    Size: 24\n    EntrySize: 24\n  }")
     macho = ("  Section {\n    Name: __text (1)\n    Segment: __TEXT (2)\n    Alignment: 2\n"
              "    Type: Regular (0x0)\n    Attributes [ (0x4)\n    ]\n  }")
+    macho += macho_symbol
+    next_symbol = macho_symbol.replace("_f", "_g").replace("0x4", "0x8")
+    for suffix in ("", next_symbol):
+        outputs = (dis.replace(".text", "__TEXT,__text").replace("<f>", "<_f>"), "", "1 __text c 0 TEXT", macho.replace("    Segment:", "    RelocationCount: 0\n    Segment:") + suffix, "Relocations [\n]")
+        responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
+        with patch.object(asm, "_validate_object_header", return_value=False), patch.object(subprocess, "run", side_effect=responses):
+            if suffix:
+                asm._extract_strict_aarch64_disasm(*args)
+            else:
+                with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "symbol span"):
+                    asm._extract_strict_aarch64_disasm(*args)
+
     for kind, base_word, mnemonic, bits in (
         ("ARM64_RELOC_PAGE21", 0x90000008, "adrp x8, 0", [*range(5, 24), 29, 30]),
         ("ARM64_RELOC_PAGEOFF12", 0x3DC00101, "ldr q1, [x8]", range(10, 22)),
@@ -798,7 +839,7 @@ def test_relocation_overlap() -> None:
         (dis + "\n\n8 <f>:", "", "duplicate symbol"),
         (dis.replace("4", "40"), "RELOCATION RECORDS FOR [.text]:\n0 R_AARCH64_ABS64 external", "unresolved code"),
     ):
-        responses = [subprocess.CompletedProcess([], 0, out) for out in (body, records, "1 .text 00000008 00000040 TEXT", sections)]
+        responses = [subprocess.CompletedProcess([], 0, out) for out in (body, records, "1 .text 00000008 00000040 TEXT", sections.replace("0x4", "0x40"))]
         with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses), TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, reason):
             asm._extract_strict_aarch64_disasm(Path("objdump"), Path("f.o"), "f")
     for kind, offset, rejected in (

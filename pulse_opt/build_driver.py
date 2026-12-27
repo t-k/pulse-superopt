@@ -1790,7 +1790,8 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             has_compile_only = True
             i += 1
             continue
-        if tok in ("-MF-", "-MJ-") or (tok in ("-MF", "-MJ") and compiler_cmd[i + 1:i + 2] == ["-"]):
+        if (tok in ("-MF-", "-MJ-", "-foptimization-record-file=-")
+                or (tok in ("-MF", "-MJ") and compiler_cmd[i + 1:i + 2] == ["-"])):
             passthrough_only = True
         if tok == "-o":
             passthrough_only |= compiler_cmd[i + 1:i + 2] == ["-"]
@@ -1933,7 +1934,7 @@ def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags
 
 def _auxiliary_flag(token: str) -> bool:
     return token in ("-ftime-trace", "-fstack-usage", "-save-temps", "--save-temps") or token.startswith(
-        ("-ftime-trace=", "-save-temps=", "--save-temps=")
+        ("-ftime-trace=", "-save-temps=", "--save-temps=", "-fsave-optimization-record", "-foptimization-record-")
     )
 
 
@@ -2116,9 +2117,18 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         deps.extend(out.with_suffix(".d") for out in bases)
     if any(flag in modes for flag in ("--coverage", "-ftest-coverage", "-fprofile-arcs")):
         deps.extend(out.with_suffix(".gcno") for out in outputs)
+    record_files = [Path(f.partition("=")[2]) for f in auxiliary_flags
+                    if f.startswith("-foptimization-record-file=")]
+    deps.extend(path for path in record_files if path != Path("-"))
     for flag in auxiliary_flags:
         bases = [*outputs, *(Path(src.name) for src in inputs)]
-        if flag.startswith("-ftime-trace="):
+        if flag.startswith("-fsave-optimization-record"):
+            if not record_files:
+                fmt = flag.partition("=")[2] or "yaml"
+                deps.extend(base.with_suffix(f".opt.{fmt}") for base in bases)
+        elif flag.startswith("-foptimization-record-"):
+            continue
+        elif flag.startswith("-ftime-trace="):
             trace = Path(flag.partition("=")[2])
             if trace.is_dir():
                 deps.extend(trace / base.with_suffix(".json").name for base in bases)
@@ -2169,7 +2179,9 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
     side_inputs = protected + outputs + deps
     check_collisions([report], side_inputs)
     check_collisions([cert], side_inputs + ([report] if report else []))
-    if inputs and not reads_stdin:
+    link_only = (all(src.suffix.lower() in _OBJECT_OR_LIB_EXTENSIONS for src in inputs)
+                 and not any(arg.startswith("-x") for arg in scan))
+    if inputs and not reads_stdin and not link_only:
         # Ask the actual driver to resolve forced includes and transitive dependencies.
         # Keep launcher options and the driver together.
         pos = scan.index("--") if "--" in scan else len(scan)
@@ -3400,6 +3412,9 @@ def run_build_driver(
                         )
                     )
 
+    class PatchedCompileFailed(ValueError):
+        """The final compiler rejected a patched command."""
+
     def fallback(exc):
         nonlocal patched_cmd, decisions
         if isinstance(exc, _OutputCollision):
@@ -3408,8 +3423,15 @@ def run_build_driver(
         reason = f"optimization skipped: {exc}"
         print(f"pulse-opt: warning: {reason}", file=sys.stderr)
         patched_cmd = list(compiler_cmd)
-        decisions = [BuildDecision("<build>", "none", "optimization_skipped", None, 0, 0, None,
-                                   source_path=None, reason=reason)]
+        if isinstance(exc, PatchedCompileFailed):
+            decisions = [
+                replace(d, status="compile_fallback_reverted", reason=reason)
+                if d.status in ("cache_hit_applied", "synthesized_applied") else d
+                for d in decisions
+            ]
+        else:
+            decisions = [BuildDecision("<build>", "none", "optimization_skipped", None, 0, 0, None,
+                                       source_path=None, reason=reason)]
         tv_reports.clear()
         verified_pal_contracts.clear()
 
@@ -3481,6 +3503,8 @@ def run_build_driver(
                         c_rc, c_stderr = compile_command(command, stream)
                 else:
                     c_rc, c_stderr = compile_command(command)
+                if c_rc != 0 and not passthrough_only:
+                    raise PatchedCompileFailed(c_stderr or f"patched compiler exited with {c_rc}")
                 if previous is not None and previous.st_mtime_ns == depfile.stat().st_mtime_ns:
                     raise ValueError("final compilation did not refresh dependency file")
                 rules = depfile.read_text().replace("\\\n", " ").splitlines()

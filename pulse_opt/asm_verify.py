@@ -20,7 +20,7 @@ import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from .ir_pipeline import compile_kernel, validate_c_identifier
+from .ir_pipeline import KernelArtifact, compile_kernel, validate_c_identifier
 from .toolchain import Toolchain
 
 _RelocTarget = tuple[str, str, int]
@@ -370,8 +370,6 @@ def _extract_strict_aarch64_disasm(
             continue
         stripped = line.strip()
         if not stripped:
-            if disasm:
-                in_sym = False
             continue
         m = insn_pat.match(line)
         if not m:
@@ -414,16 +412,16 @@ def _extract_strict_aarch64_disasm(
     if rel.returncode != 0 or rel.stderr:
         raise UnsupportedAsmInsn(f"failed to inspect relocations in {obj_path}: {rel.stderr.strip()[:200]}")
     headers = subprocess.run([str(objdump), "--section-headers", str(obj_path)], capture_output=True, text=True, check=False)
-    bases = re.findall(rf"^\s*\d+\s+{re.escape(target_sec_norm)}\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\b", headers.stdout, re.M)
+    bases = re.findall(rf"^\s*\d+\s+{re.escape(target_sec_norm)}\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\b", headers.stdout, re.M)
     if headers.returncode or headers.stderr or len(bases) != 1:
         raise UnsupportedAsmInsn("missing or ambiguous code section VMA")
-    code_base = int(bases[0], 16)
+    code_size, code_base = (int(value, 16) for value in bases[0])
     if sym_start_addr < code_base:
         raise UnsupportedAsmInsn("symbol precedes code section")
     if sym_start_addr % 4 or (sym_start_addr - code_base) % 4:
         raise UnsupportedAsmInsn("misaligned AArch64 function start")
     try:
-        info = subprocess.run([str(objdump.with_name("llvm-readobj")), "--sections", str(obj_path)],
+        info = subprocess.run([str(objdump.with_name("llvm-readobj")), "--sections", "--symbols", str(obj_path)],
                               capture_output=True, text=True, check=False)
     except (OSError, UnicodeError) as exc:
         raise UnsupportedAsmInsn("cannot inspect code section alignment") from exc
@@ -451,6 +449,31 @@ def _extract_strict_aarch64_disasm(
                 or re.findall(r"^    Type: (.*)$", matches[0], re.M) != ["Regular (0x0)"]
                 or len(attrs) != 1 or not int(attrs[0], 16) & 0x800004):
             raise UnsupportedAsmInsn("unsafe Mach-O code section segment, type or attributes")
+    section_end = code_base + code_size
+    expected_end = section_end
+    found = False
+    for sym in re.findall(r"^  Symbol \{\n(.*?)^  \}", info.stdout, re.M | re.S):
+        if not re.search(rf"^    Section: {re.escape(target_sec_norm)} \(", sym, re.M):
+            continue
+        values = re.findall(r"^    Value: (0x[\da-fA-F]+)$", sym, re.M)
+        if len(values) != 1:
+            raise UnsupportedAsmInsn("invalid code symbol value")
+        addr = int(values[0], 16)
+        if not is_elf and addr > sym_start_addr:
+            expected_end = min(expected_end, addr)
+        if not re.search(rf"^    Name: {re.escape(target_sym)} \(\d+\)$", sym, re.M):
+            continue
+        if found or addr != sym_start_addr:
+            raise UnsupportedAsmInsn("ambiguous or inconsistent code symbol")
+        found = True
+        if is_elf:
+            sizes = re.findall(r"^    Size: (\d+)$", sym, re.M)
+            if len(sizes) != 1:
+                raise UnsupportedAsmInsn("missing ELF symbol size")
+            expected_end = addr + int(sizes[0])
+    if not found or sym_end_addr != expected_end or sym_end_addr > section_end:
+        raise UnsupportedAsmInsn("disassembly does not cover the exact symbol span")
+
     code_relocs_by_addr: dict[int, tuple[str, str]] = {}
     ro_relocs_by_sec: dict[str, list[str]] = {}
     cur_sec = ""
@@ -523,7 +546,7 @@ def _extract_strict_aarch64_disasm(
             if off % 16:
                 raise UnsupportedAsmInsn("misaligned constant target")
             stride = merge_sizes.get(t_sec, 0)
-            if stride and (off % stride + 16 > stride or
+            if stride and (len(sec_bytes) % stride or off % stride + 16 > stride or
                            (not section_symbol and (addend < 0 or t_sym_addr // stride != off // stride))):
                 raise UnsupportedAsmInsn("constant load crosses mergeable entries")
             if off < 0 or off + 16 > len(sec_bytes):
@@ -563,7 +586,10 @@ def _parse_imm(tok: str) -> int:
     s = tok.strip()
     if s.startswith("#"):
         s = s[1:]
-    return int(s, 0)
+    try:
+        return int(s, 0)
+    except ValueError as exc:
+        raise UnsupportedAsmInsn(f"invalid immediate {tok!r}") from exc
 
 
 def _bv_const(val: int, width: int) -> str:
@@ -1338,6 +1364,8 @@ def verify_asm_against_spec(
         if arch_norm == "aarch64":
             defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes, const_pool_relocs=const_pool_relocs, is_darwin=is_darwin)
         else:
+            if const_pool_relocs:
+                raise UnsupportedAsmInsn("unsupported x86_64 constant-pool relocations")
             from .asm_verify_x86 import lift_x86_64_to_smt2
 
             x86_out = lift_x86_64_to_smt2(disasm, width_bytes)
@@ -1474,11 +1502,11 @@ def verify_asm_from_source(
     )
     from .reprove import decode_make_dependencies, snapshot_inputs
 
-    def scan(src: Path, host: bool) -> set[Path]:
+    def scan(src: Path, host: bool, *, generated: bool = False) -> set[Path]:
         # Include the headers added by the generated probe or kernel wrapper.
         headers = ("stdint.h", "stdio.h", "string.h") if host else ("stddef.h", "stdint.h")
         flags = tc.clang_host_flags() if host else tc.clang_base_flags()
-        includes = [f"-I{src.parent}", *(f"-I{d.resolve()}" for d in include_dirs or [])]
+        includes = [] if generated else [f"-I{src.parent}", *(f"-I{d.resolve()}" for d in include_dirs or [])]
         cmd = [*flags, *includes, "-M", "-MT", "popt", "-MF", "-", "-include", str(src), "-x", "c", "-"]
         result = subprocess.run(cmd, input="".join(f"#include <{h}>\n" for h in headers), capture_output=True, text=True)
         deps = set(decode_make_dependencies(result.stdout))
@@ -1498,7 +1526,7 @@ def verify_asm_from_source(
                 or set(paths[1:]) != dependencies[src, host]):
             raise ValueError(f"compilation dependencies changed for {src} ({depfile.name})")
 
-    def checked_kernel(src: Path, name: str, out: Path, site: str = use_site):
+    def checked_kernel(src: Path, name: str, out: Path, site: str = use_site, *, generated: bool = False):
         # compile_kernel reuses its compiler command for four frontend invocations.
         # Give each one its own depfile so the assembly pass cannot hide an IR change.
         driver = """
@@ -1518,63 +1546,18 @@ os.execv(clang, [clang, *args])
                 return [sys.executable, "-I", "-S", "-c", driver, str(out), *tc.clang_base_flags()]
 
         art = compile_kernel(source_path=src, fn_name=name, use_site=site, out_dir=out,
-                             toolchain=RecordingToolchain(), include_dirs=include_dirs,
+                             toolchain=RecordingToolchain(), include_dirs=[] if generated else include_dirs,
                              extra_flags=overlay, wrapper_sym="pulse_opt_target")
         for stage in ("direct", "ast", "ir", "asm"):
             check_dependencies(out / f"{stage}.d", src, False, out / "pulse_opt_target.c")
         return art
 
-    def prove(source_path: Path, fn_name: str) -> AsmVerifyResult:
-        with tempfile.TemporaryDirectory(prefix="popt-vasm-") as tmp_str:
-            art = checked_kernel(source_path, fn_name, Path(tmp_str))
-            arch_norm = "x86_64" if tc.arch.lower() in ("x86_64", "x86-64", "amd64") else tc.arch.lower()
-            if arch_norm not in ("aarch64", "x86_64"):
-                return verify_asm_against_spec(
-                    disasm=art.normalized_disasm,
-                    raw_code_sha256=art.machine_code_sha256,
-                    symbol=art.wrapper_symbol,
-                    arch=tc.arch,
-                    width_bytes=width_bytes,
-                    hit_set=hit_set,
-                    kind=kind,
-                    spec_origin=spec_origin,
-                    use_site=use_site,
-                )
-            const_relocs: _Relocations | None = None
-            try:
-                if art.obj_path is None:
-                    raise UnsupportedAsmInsn("missing object for strict disassembly")
-                if arch_norm == "aarch64":
-                    strict_disasm, raw_sha, const_relocs = _extract_strict_aarch64_disasm(
-                        tc.objdump, Path(art.obj_path), art.wrapper_symbol
-                    )
-                else:
-                    from .asm_verify_x86 import extract_strict_x86_64_disasm
-
-                    _validate_object_header(Path(art.obj_path), 62)
-                    strict_disasm, raw_sha = extract_strict_x86_64_disasm(
-                        tc.objdump, Path(art.obj_path), art.wrapper_symbol
-                    )
-            except UnsupportedAsmInsn as exc:
-                return AsmVerifyResult(
-                    schema=ASM_VERIFY_SCHEMA,
-                    status="UNSUPPORTED_ASM",
-                    arch=tc.arch,
-                    symbol=art.wrapper_symbol,
-                    width_bytes=width_bytes,
-                    insn_count=len(art.normalized_disasm),
-                    raw_code_sha256="",
-                    smt2_sha256=None,
-                    spec_origin=spec_origin,
-                    spec_kind=kind,
-                    hit_set_size=len(hit_set),
-                    use_site=use_site,
-                    detail=str(exc),
-                    disasm=[],
-                )
+    def prove(art: KernelArtifact) -> AsmVerifyResult:
+        arch_norm = "x86_64" if tc.arch.lower() in ("x86_64", "x86-64", "amd64") else tc.arch.lower()
+        if arch_norm not in ("aarch64", "x86_64"):
             return verify_asm_against_spec(
-                disasm=strict_disasm,
-                raw_code_sha256=raw_sha,
+                disasm=art.normalized_disasm,
+                raw_code_sha256=art.machine_code_sha256,
                 symbol=art.wrapper_symbol,
                 arch=tc.arch,
                 width_bytes=width_bytes,
@@ -1582,10 +1565,51 @@ os.execv(clang, [clang, *args])
                 kind=kind,
                 spec_origin=spec_origin,
                 use_site=use_site,
-                const_pool_relocs=const_relocs,
             )
-
-    def _prove_ref_ir_matches_spec() -> bool:
+        const_relocs: _Relocations | None = None
+        try:
+            if art.obj_path is None:
+                raise UnsupportedAsmInsn("missing object for strict disassembly")
+            if arch_norm == "aarch64":
+                strict_disasm, raw_sha, const_relocs = _extract_strict_aarch64_disasm(
+                    tc.objdump, Path(art.obj_path), art.wrapper_symbol
+                )
+            else:
+                from .asm_verify_x86 import extract_strict_x86_64_disasm
+                _validate_object_header(Path(art.obj_path), 62)
+                strict_disasm, raw_sha = extract_strict_x86_64_disasm(
+                    tc.objdump, Path(art.obj_path), art.wrapper_symbol
+                )
+        except UnsupportedAsmInsn as exc:
+            return AsmVerifyResult(
+                schema=ASM_VERIFY_SCHEMA,
+                status="UNSUPPORTED_ASM",
+                arch=tc.arch,
+                symbol=art.wrapper_symbol,
+                width_bytes=width_bytes,
+                insn_count=len(art.normalized_disasm),
+                raw_code_sha256="",
+                smt2_sha256=None,
+                spec_origin=spec_origin,
+                spec_kind=kind,
+                hit_set_size=len(hit_set),
+                use_site=use_site,
+                detail=str(exc),
+                disasm=[],
+            )
+        return verify_asm_against_spec(
+            disasm=strict_disasm,
+            raw_code_sha256=raw_sha,
+            symbol=art.wrapper_symbol,
+            arch=tc.arch,
+            width_bytes=width_bytes,
+            hit_set=hit_set,
+            kind=kind,
+            spec_origin=spec_origin,
+            use_site=use_site,
+            const_pool_relocs=const_relocs,
+        )
+    def _prove_ref_ir_matches_spec(ref_ll: str | None) -> bool:
         """Prove reference C function IR equals the extracted byte-class spec via PulseEquiv F* LRAT."""
         from .toolchain import prove_subprocess_env
 
@@ -1635,8 +1659,10 @@ os.execv(clang, [clang, *args])
             td = Path(td_str)
             spec_h = td.resolve() / "spec.h"
             spec_h.write_text(spec_c, encoding="utf-8")
-            ref_art = checked_kernel(spec_src, spec_fn, td / "ref")
-            spec_deps = scan(spec_h, False)
+            spec_deps = scan(spec_h, False, generated=True)
+            for path in spec_deps - {spec_h}:
+                if any(path.resolve().is_relative_to(root.resolve()) for root in include_dirs or []):
+                    raise ValueError("user include path in generated spec dependencies")
             before = snapshot_inputs(list(spec_deps))
             if (before[spec_h] != hashlib.sha256(spec_c.encode()).digest()
                     or any(initial.get(path) != before[path] for path in spec_deps - {spec_h})):
@@ -1646,18 +1672,18 @@ os.execv(clang, [clang, *args])
             roots.append({"type": "file", "name": str(spec_h), "external-contents": str(pinned)})
             manifest.write_text(json.dumps({"version": 0, "use-external-names": False, "roots": roots}), encoding="utf-8")
             dependencies[spec_h, False] = spec_deps
-            spec_art = checked_kernel(spec_h, "_popt_ref_spec", td / "spec", "none")
+            spec_art = checked_kernel(spec_h, "_popt_ref_spec", td / "spec", "none", generated=True)
             del dependencies[spec_h, False]
-            if scan(spec_h, False) != spec_deps or snapshot_inputs(list(spec_deps)) != before:
+            if scan(spec_h, False, generated=True) != spec_deps or snapshot_inputs(list(spec_deps)) != before:
                 raise ValueError("generated spec dependencies changed")
-            if ref_art.ll_path is None or spec_art.ll_path is None:
+            if ref_ll is None or spec_art.ll_path is None:
                 return False
             bdir = td / "bundle"
             p_res = subprocess.run(
                 [
                     sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root),
                     "prove-pair",
-                    "--a", str(ref_art.ll_path), "pulse_opt_target",
+                    "--a", ref_ll, "pulse_opt_target",
                     "--b", str(spec_art.ll_path), "pulse_opt_target",
                     "--bytes", str(width_bytes),
                     "--fuel", str(max(256, width_bytes * 16)),
@@ -1708,15 +1734,16 @@ os.execv(clang, [clang, *args])
         check_dependencies(probe_deps, spec_src, True)
 
         if ref_source_path is not None or ref_fn_name is not None:
-            reference = prove(spec_src, spec_fn)
+            ref_art = checked_kernel(spec_src, spec_fn, Path(directory) / "ref")
+            reference = prove(ref_art)
             if not reference.verified:
                 try:
-                    proved = reference.status == "UNSUPPORTED_ASM" and _prove_ref_ir_matches_spec()
+                    proved = reference.status == "UNSUPPORTED_ASM" and _prove_ref_ir_matches_spec(ref_art.ll_path)
                 except subprocess.TimeoutExpired as exc:
                     return replace(reference, status="UNPROVED_REF", detail=f"PulseEquiv timeout after {exc.timeout}s")
                 if not proved:
                     return replace(reference, status="UNPROVED_REF", detail=f"reference {reference.status}: {reference.detail}")
-        result = prove(source_path, fn_name)
+        result = prove(checked_kernel(source_path, fn_name, Path(directory) / "candidate"))
         try:
             if snapshot() != (dependencies, initial):
                 return replace(result, status="UNPROVED_REF", detail="source or dependencies changed during verification")

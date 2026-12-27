@@ -160,6 +160,9 @@ def extract_ir_build_flags(compiler_cmd: list[str], source_paths: set[Path] | No
     while stripping `-c`, `-o <file>`, `-x <lang>`, `-std=c++*`/`-std=gnu++*`,
     dependency-generation flags (`-MF`/`-MT`/`-MQ`), and input source/object filenames.
     """
+    if any(arg.startswith("--driver-mode=") and arg not in ("--driver-mode=gcc", "--driver-mode=cc")
+           for arg in compiler_cmd):
+        raise ValueError("unsupported --driver-mode")
     if any(arg.startswith("@") for arg in compiler_cmd):
         raise ValueError("response file unsupported")
     flags: list[str] = []
@@ -461,6 +464,26 @@ def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
     return data.decode()
 
 
+def _outside_stub_lines(output, source_name, excluded):
+    """Keep file and line identity even when Clang compresses blank lines."""
+    result = []
+    filename = ""
+    number = 0
+    for line in output.split("\n"):
+        marker = re.fullmatch(r'# (\d+) ("(?:[^"\\]|\\.)*")(?: [1234])*', line)
+        if marker:
+            filename = json.loads(marker[2])
+            number = int(marker[1])
+            continue
+        if filename == source_name and number in excluded:
+            if line.lstrip().startswith("#"):
+                raise ValueError("directive expanded inside stub")
+        elif line.strip():
+            result.append((filename, number, line))
+        number += 1
+    return result
+
+
 def _source_overlay(path: Path, source_name: str, contents: Path) -> list[str]:
     """Keep the same file identity for the main input and recursive includes."""
     path.write_text(json.dumps({
@@ -585,8 +608,8 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str], data: by
                               or (kind == "MemberExpr" and node.get("isArrow"))):
                 return True
             if reachable and kind == "CallExpr":
-                children = node.get("inner") or [{}]
-                callee = children[0]
+                call_children = node.get("inner") or [{}]
+                callee = call_children[0]
                 while callee.get("kind") in ("ImplicitCastExpr", "ParenExpr"):
                     callee = (callee.get("inner") or [{}])[0]
                 if (callee.get("kind") != "DeclRefExpr" or
@@ -663,7 +686,7 @@ def _direct_callees(body):
             and callee.startswith("@")}
 
 
-def _external_calls(body, defined, attrs):
+def _external_calls(body, defined, attrs, named_types=()):
     """Compare external calls with their SSA definitions and control flow."""
     body = strip_llvm_comments(body)
     # Anchor branch destinations to block order, not first use in a branch.
@@ -673,7 +696,7 @@ def _external_calls(body, defined, attrs):
 
     def rename(match):
         token = match[0]
-        if not token.startswith("%") or (not has_header and token[1:].isdigit()):
+        if not token.startswith("%") or token[1:] in named_types or (not has_header and token[1:].isdigit()):
             return token
         return names.setdefault(token, f"%v{len(names)}")
 
@@ -821,7 +844,27 @@ def _emit_tu_ir_in(
             if stub_fns:
                 if context_dep_out is not None and _ast_has_inline_context_dep(nodes, stub_fns, src_text.encode()):
                     context_dep_out.append(True)
+                data = src_text.encode()
+                excluded = set()
+                def _logical_line_at(buf: bytes, offset: int) -> int:
+                    ln = 1
+                    prefix_end = buf.rfind(b"\n", 0, offset) + 1
+                    for raw in buf[:prefix_end].splitlines():
+                        m_ln = re.match(rb"^\s*#\s*(?:line\s+)?(\d+)\b", raw)
+                        ln = int(m_ln.group(1)) if m_ln else ln + 1
+                    return ln
+
+                for node in definitions:
+                    start = node["range"]["begin"]["offset"]
+                    end = node["range"]["end"]["offset"]
+                    if data[data.rfind(b"\n", 0, start) + 1:start].strip():
+                        raise ValueError("tokens before stub on the same line")
+                    excluded.update(range(_logical_line_at(data, start), _logical_line_at(data, end) + 1))
                 src_text = _stub_functions_in_c(src_text, definitions)
+                original = _run_clang([*cmd, *overlay, "-E", "-x", "c", source_name], timeout=timeout)
+                if original.timed_out or original.returncode:
+                    return False, "original preprocessing failed"
+                outside = _outside_stub_lines(original.stdout, source_name, excluded)
         except (KeyError, ValueError, TypeError, RecursionError) as exc:
             return False, f"unsupported_ast: {exc}"
 
@@ -841,6 +884,12 @@ def _emit_tu_ir_in(
         for result in (first, second):
             if result.timed_out or result.returncode:
                 return False, f"preprocessing failed: {result.stderr.strip()[:300]}"
+        if stub_fns:
+            try:
+                if outside != _outside_stub_lines(first.stdout, source_name, excluded):
+                    return False, "stubbing changed non-target preprocessing"
+            except ValueError as exc:
+                return False, f"unsupported preprocessing: {exc}"
         if first.stdout != second.stdout or re.search(r"^\s*#\s*pragma\b.*diagnostic.*date-time", first.stdout, re.M):
             return False, "unsupported date-time dependency"
         cmd.extend(["-Werror=date-time", "-MD", "-MT", "inputs", "-MF", str(aux / "inputs.d"),
@@ -860,10 +909,18 @@ def _emit_tu_ir_in(
         if check.timed_out or check.returncode:
             return False, f"ir_emit_failed: invalid LLVM IR: {check.stderr[:300]}"
         depfile = (aux / "inputs.d").read_text()
-        for path in pre_deps | _dependency_paths(depfile, source_name):
-            if out_ll.resolve() == path.resolve() or (out_ll.exists() and out_ll.samefile(path)):
-                return False, "output overlaps dependency"
-        out_ll.write_text(fresh, encoding="utf-8")
+        protected = pre_deps | _dependency_paths(depfile, source_name) | {src_path, Path(source_name)}
+        stream = tempfile.NamedTemporaryFile(dir=out_ll.parent, delete=False)
+        staged = Path(stream.name)
+        try:
+            with stream:
+                stream.write(fresh.encode())
+            for path in protected:
+                if out_ll.resolve() == path.resolve() or (out_ll.exists() and path.exists() and out_ll.samefile(path)):
+                    return False, "output overlaps dependency"
+            os.replace(staged, out_ll)
+        finally:
+            staged.unlink(missing_ok=True)
     except (ValueError, OSError) as exc:
         return False, f"ir_emit_failed: {exc}"
     if depfile_out is not None:
@@ -1010,6 +1067,9 @@ def validate_tu_patch(
         reason = "unsupported_non_clang_driver"
         if len(compiler_cmd) > 1 and Path(compiler_cmd[1]).name.startswith("clang"):
             reason = f"unsupported_wrapper_or_driver:{driver}"
+    if any(arg.startswith("--driver-mode=") and arg not in ("--driver-mode=gcc", "--driver-mode=cc")
+           for arg in compiler_cmd):
+        reason = "unsupported --driver-mode"
     if any(arg.startswith("@") for arg in compiler_cmd):
         reason = "response file unsupported"
     if any(arg.startswith(("-Xclang", "-Xpreprocessor", "-Wp,", "-mllvm", "--config",
@@ -1458,8 +1518,8 @@ def validate_tu_patch(
                             continue
                         # The target may be inlined away in both real builds.
                         if _direct_callees(o_st[1]).intersection(fn_names) and sym in patched_defs:
-                            before = _external_calls(orig_defs[sym][1], orig_defs.keys() | set(fn_names), orig_attrs)
-                            after = _external_calls(patched_defs[sym][1], patched_defs.keys() | set(fn_names), patched_attrs)
+                            before = _external_calls(orig_defs[sym][1], orig_defs.keys() | set(fn_names), orig_attrs, orig_info[2])
+                            after = _external_calls(patched_defs[sym][1], patched_defs.keys() | set(fn_names), patched_attrs, patched_info[2])
                             if before and before == after:
                                 exempt_callers.add(sym)
                     for sym, o_ghash in ost_globals.items():
@@ -1517,9 +1577,7 @@ def validate_tu_patch(
             # (so an identical forwarding wrapper calling a modified callee or reading a changed global never bypasses proof).
             o_hash, o_body = orig_defs[entry_sym]
             p_hash, p_body = patched_defs[entry_sym]
-            has_call = bool(re.search(r"\bcall\b|\btail\s+call\b|\bmusttail\s+call\b", o_body)) or bool(
-                re.search(r"\bcall\b|\btail\s+call\b|\bmusttail\s+call\b", p_body)
-            )
+            has_call = any(re.search(r"\b(?:call|invoke|callbr|asm)\b", body) for body in (o_body, p_body))
             # Check for any `@symbol` reference inside body lines (after the `define` header line)
             body_lines_o = "\n".join(o_body.splitlines()[1:])
             body_lines_p = "\n".join(p_body.splitlines()[1:])
