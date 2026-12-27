@@ -580,7 +580,40 @@ def validate_tu_patch(
             if len(re.findall(r"^define\b", ir, re.M)) != len(defs):
                 unchanged_preserved = False
                 unexpected_diffs.append("unparsed_define")
-        if re.findall(r"^module asm\b.*", orig_ll_text, re.M) != re.findall(r"^module asm\b.*", patched_ll_text, re.M):
+        def _extract_module_asm(ir_text: str) -> list[str]:
+            """Extract top-level module asm directives (single-line, indented continuation, or braced blocks)."""
+            out_asm: list[str] = []
+            ir_lines = ir_text.splitlines()
+            idx = 0
+            in_define = False
+            while idx < len(ir_lines):
+                ln = ir_lines[idx]
+                if ln.startswith("define "):
+                    in_define = True
+                if in_define:
+                    if ln.strip() == "}":
+                        in_define = False
+                    idx += 1
+                    continue
+                if re.match(r"^\s*module\s+asm\b", ln):
+                    blk = [ln]
+                    idx += 1
+                    while idx < len(ir_lines) and (
+                        ir_lines[idx].startswith((" ", "\t")) or ir_lines[idx].strip() == "}"
+                    ):
+                        blk.append(ir_lines[idx])
+                        if ir_lines[idx].strip() == "}":
+                            idx += 1
+                            break
+                        idx += 1
+                    out_asm.append("\n".join(blk))
+                    continue
+                if re.search(r"\basm\b", ln) and not ln.lstrip().startswith(";"):
+                    out_asm.append(ln)
+                idx += 1
+            return out_asm
+
+        if _extract_module_asm(orig_ll_text) != _extract_module_asm(patched_ll_text):
             unchanged_preserved = False
             unexpected_diffs.append("module asm")
         orig_globals = _extract_module_globals(orig_ll_text)
