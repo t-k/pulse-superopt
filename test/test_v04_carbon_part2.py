@@ -194,8 +194,13 @@ def main() -> int:
         print(f"OK   narrow-div        : x / 10 => {d_nd['c_expr']} (x <= 65535) [Equal (replayed)]")
 
         # 5. PGS x PulseSuperopt chained certificate (`--emit-pgs-derived-cert`)
+        from pulse_opt.build_driver import _parse_compiler_argv_ex, _preprocessed_source_hash
         pal_c = tmp / "pal.c"
         pal_c.write_text(PAL_C, encoding="utf-8")
+        pal_cmd = [*tc_m5.clang_base_flags(), "-c", str(pal_c), "-o", str(tmp / "pal.o")]
+        pal_parsed = _parse_compiler_argv_ex(pal_cmd)
+        pal_pp_sha = _preprocessed_source_hash(pal_c, pal_parsed.include_dirs, pal_parsed.pp_flags, tc_m5, source_name=str(pal_c))
+        assert pal_pp_sha is not None
         cert_p = tmp / "pal.cert.json"
         cert_p.write_text(
             json.dumps(
@@ -204,6 +209,8 @@ def main() -> int:
                     "files": {
                         str(pal_c.resolve()): {
                             "sha256": hashlib.sha256(pal_c.read_bytes()).hexdigest(),
+                            "abi_flags": pal_parsed.pp_flags,
+                            "preprocessed_sha256": pal_pp_sha,
                             "functions": {
                                 "certified_ascii16": {
                                     "status": "verified",

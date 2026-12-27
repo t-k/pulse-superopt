@@ -464,7 +464,29 @@ def test_manifest_symbol() -> None:
             raise AssertionError(invalid)
 
 
+def test_relocation_overlap() -> None:
+    from unittest import TestCase
+    from pulse_opt import asm_verify as asm
+
+    dis = "Disassembly of section .text:\n4 <f>:\n4: d65f03c0 ret"
+    for kind, offset, rejected in (
+        ("R_AARCH64_ABS64", 0, True), ("R_AARCH64_ABS32", 0, False),
+        ("R_AARCH64_ABS16", 2, False), ("R_AARCH64_ABS16", 3, True),
+        ("R_AARCH64_UNKNOWN32", 0, True), ("R_AARCH64_UNKNOWN32", 8, False),
+    ):
+        rel = f"RELOCATION RECORDS FOR [.text]:\n{offset:x} {kind} external"
+        responses = [subprocess.CompletedProcess([], 0, out) for out in (dis, rel)]
+        with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses):
+            args = (Path("objdump"), Path("f.o"), "f")
+            if rejected:
+                with TestCase().assertRaises(asm.UnsupportedAsmInsn):
+                    asm._extract_strict_aarch64_disasm(*args)
+            else:
+                asm._extract_strict_aarch64_disasm(*args)
+
+
 def main() -> int:
+    test_relocation_overlap()
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
         bundle = base / "proof"

@@ -56,6 +56,10 @@ class DotVerifyTest(unittest.TestCase):
   %r = sext i16 %p to i32
   ret i32 %r
 }"""
+        bad = ir[:ir.index("  %u =")] + "  %r = mul i32 %x, %y\n  ret i32 %r\n}"
+        self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
+        unknown = ir.replace("ret i32 %r", "ret i32 %missing")
+        self.assertEqual(verify_sdot_llvm_ir(unknown, "dot", 1).status, "UNSUPPORTED_IR")
         for attr in ("dereferenceable", "dereferenceable_or_null"):
             for size in (0, 1, 2):
                 annotated = ir.replace("ptr %a,", f"ptr noundef {attr}({size}) %a,", 1)
@@ -146,6 +150,9 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
   ret i32 %6
 }
 """
+        for bad in (ir_good.replace("<4 x i32> %5", "<8 x i32> %5"),
+                    ir_good.replace("v4i32(<4 x i32> %5", "v8i32(<8 x i32> %5")):
+            self.assertEqual(verify_sdot_llvm_ir(bad, "dot16", 16).status, "UNSUPPORTED_IR")
         res = verify_sdot_llvm_ir(ir_good, "dot16", 16)
         self.assertTrue(res.verified)
         self.assertEqual(res.status, "VERIFIED_RING")

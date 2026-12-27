@@ -1966,8 +1966,14 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
     inputs, outputs, deps = [], [], []
     scan = []
     auxiliary_flags = []
+    library_dirs, libraries = [], []
     tokens = iter(args)
     for token in tokens:
+        if token.startswith(("-L", "-l")):
+            value = token[2:] or next(tokens, None)
+            if value:
+                (library_dirs if token.startswith("-L") else libraries).append(value)
+            continue
         if _auxiliary_flag(token):
             auxiliary_flags.append(token)
             continue
@@ -2032,6 +2038,14 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             raise ValueError(f"compiler output collision with proof cache: {output}")
     if report is None and cert is None and "-ivfsoverlay" not in args:
         return []
+    for library in libraries:
+        names = ([library[1:]] if library.startswith(":") else
+                 [f"lib{library}.{suffix}" for suffix in ("a", "so", "dylib", "tbd")])
+        for directory in library_dirs:
+            for name in names:
+                candidate = Path(directory) / name
+                if candidate.is_file():
+                    forced.append(candidate)
     protected = inputs + outputs + deps + forced + [p for p in auxiliary if p is not None] + [cache_root]
 
     def check_collisions(protected: list[Path]) -> None:
@@ -2054,16 +2068,15 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
 
     check_collisions(protected)
     if inputs:
-        protected = []
         # Ask the actual driver to resolve forced includes and transitive dependencies.
         prefix = cmd[:_compiler_driver_index(cmd) + 1]
         result = subprocess.run([*prefix, "-M", "-MT", "popt", "-MF", "-", *scan],
                                 capture_output=True, text=True, check=False)
         if result.returncode:
             raise ValueError(f"cannot exclude build output collision: {result.stderr[:240]}")
-        protected.extend(decode_make_dependencies(result.stdout))
-        check_collisions(protected)
-        return protected
+        deps_from_m = list(decode_make_dependencies(result.stdout))
+        check_collisions(list(deps_from_m))
+        return deps_from_m
     return []
 
 
@@ -2288,6 +2301,8 @@ def run_build_driver(
                                 fn_name=fn_name,
                                 required_window_bytes=width_bytes,
                                 key_file=pgs_key_file,
+                                expected_abi_flags=pp_flags,
+                                expected_pp_sha256=pp_sha,
                             )
                             verified_pal_contracts[(str(src_path.resolve()), fn_name)] = contract
                         except PalContractError as exc:

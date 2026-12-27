@@ -288,8 +288,12 @@ def test_tv_validate_pure_helpers() -> None:
     fns = _extract_defined_ir_functions(ll)
     assert set(fns.keys()) == {"ok"} and fns["ok"][1].endswith("}")
     ll_unclosed = "define i32 @unclosed() {\n  ret i32 0"
-    fns_u = _extract_defined_ir_functions(ll_unclosed)
-    assert set(fns_u.keys()) == {"unclosed"} and "ret i32 0" in fns_u["unclosed"][1]
+    try:
+        _extract_defined_ir_functions(ll_unclosed)
+    except ValueError as exc:
+        assert "unterminated define" in str(exc)
+    else:
+        raise AssertionError("unterminated define must raise ValueError")
     ll_one = "; header\ndefine i32 @lastline() { ret i32 0 }"
     fns_o = _extract_defined_ir_functions(ll_one)
     assert set(fns_o.keys()) == {"lastline"}
@@ -746,7 +750,7 @@ def test_r4_bundle_binding() -> None:
             snap = Path(cmd[-1])
             assert snap == checked.pop(0)
             assert (snap / "a.ll").read_text() != "replaced"
-            return SimpleNamespace(returncode=0)
+            return SimpleNamespace(returncode=0, stdout="verdict: Equal (replayed, len < 2^63)\n", stderr="")
 
         with patch.object(cli, "resolve_pulse_equiv_root", return_value=root), patch.object(
                 cli, "verify_span_bridge_binding", side_effect=bind), patch.object(cli.subprocess, "run", side_effect=replay_span) as calls:

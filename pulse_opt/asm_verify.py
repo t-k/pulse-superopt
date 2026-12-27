@@ -58,6 +58,20 @@ class AsmVerifyResult:
 
 _ALLOWED_AARCH64_PAGE_RELOCS = frozenset({"ARM64_RELOC_PAGE21", "R_AARCH64_ADR_PREL_PG_HI21"})
 _ALLOWED_AARCH64_OFF_RELOCS = frozenset({"ARM64_RELOC_PAGEOFF12", "R_AARCH64_LDST128_ABS_LO12_NC"})
+# Instruction relocations patch a whole instruction regardless of immediate size.
+_RELOC_WIDTHS = {
+    **dict.fromkeys(("R_AARCH64_ABS64", "R_AARCH64_PREL64", "ARM64_RELOC_UNSIGNED",
+                     "IMAGE_REL_ARM64_ADDR64", "IMAGE_REL_BASED_DIR64", "DIR64"), 8),
+    **dict.fromkeys((*_ALLOWED_AARCH64_PAGE_RELOCS, *_ALLOWED_AARCH64_OFF_RELOCS,
+                     "R_AARCH64_ABS32", "R_AARCH64_PREL32", "R_AARCH64_CALL26", "R_AARCH64_JUMP26",
+                     "R_AARCH64_CONDBR19", "R_AARCH64_TSTBR14", "R_AARCH64_LD_PREL_LO19",
+                     "R_AARCH64_ADR_PREL_LO21", "R_AARCH64_ADR_PREL_PG_HI21_NC", "R_AARCH64_ADD_ABS_LO12_NC",
+                     "R_AARCH64_LDST8_ABS_LO12_NC", "R_AARCH64_LDST16_ABS_LO12_NC",
+                     "R_AARCH64_LDST32_ABS_LO12_NC", "R_AARCH64_LDST64_ABS_LO12_NC",
+                     "ARM64_RELOC_BRANCH26", "IMAGE_REL_ARM64_ADDR32"), 4),
+    "R_AARCH64_ABS16": 2, "R_AARCH64_PREL16": 2,
+    "R_AARCH64_ABS8": 1, "R_AARCH64_PREL8": 1,
+}
 _ALLOWED_AARCH64_RO_SECTIONS_MACHO = frozenset({"__TEXT,__literal16", "__TEXT,__const"})
 
 
@@ -266,7 +280,10 @@ def _extract_strict_aarch64_disasm(
         r_type = m_rel.group(2)
         r_target = m_rel.group(3).strip()
         cur_sec_norm = _norm_sec_name(cur_sec)
-        if cur_sec_norm == target_sec_norm and sym_start_addr <= r_addr < sym_end_addr:
+        if cur_sec_norm == target_sec_norm and r_addr < sym_end_addr:
+            width = _RELOC_WIDTHS.get(r_type)
+            if width is not None and r_addr + width <= sym_start_addr:
+                continue
             if r_addr not in insn_addrs:
                 raise UnsupportedAsmInsn(f"relocation outside instruction boundaries: {rs}")
             if r_type not in _ALLOWED_AARCH64_PAGE_RELOCS and r_type not in _ALLOWED_AARCH64_OFF_RELOCS:

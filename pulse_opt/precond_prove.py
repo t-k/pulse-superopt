@@ -27,7 +27,7 @@ UINT32_MAX = 0xFFFFFFFF
 
 
 def _is_u32(v: object) -> TypeGuard[int]:
-    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= UINT32_MAX
+    return type(v) is int and 0 <= v <= UINT32_MAX
 
 
 def _min_ge_with_mask(min_val: int, zmask: int, omask: int) -> int | None:
@@ -84,7 +84,7 @@ def normalize_and_check_u32_preconds(preconds: list[ScalarPrecond]) -> tuple[int
                 raise ValueError(f"invalid uint32 range: [{p.lo!r}, {p.hi!r}]")
             lo = max(lo, p.lo)  # type: ignore[arg-type]
             hi = min(hi, p.hi)  # type: ignore[arg-type]
-            exprs.append(f"(x >= {p.lo}U && x <= {p.hi}U)")
+            exprs.append(f"(x >= {int(p.lo)}U && x <= {int(p.hi)}U)")
         elif p.kind == "known_bits":
             if not _is_u32(p.zero_mask) or not _is_u32(p.one_mask):
                 raise ValueError(f"invalid uint32 known_bits masks: zero={p.zero_mask!r}, one={p.one_mask!r}")
@@ -93,7 +93,7 @@ def normalize_and_check_u32_preconds(preconds: list[ScalarPrecond]) -> tuple[int
             zmask |= p.zero_mask  # type: ignore[operator]
             omask |= p.one_mask  # type: ignore[operator]
             mask = p.zero_mask | p.one_mask  # type: ignore[operator]
-            exprs.append(f"((x & {mask}U) == {p.one_mask}U)")
+            exprs.append(f"((x & {int(mask)}U) == {int(p.one_mask)}U)")
         else:
             raise ValueError(f"unsupported precondition kind: {p.kind!r}")
 

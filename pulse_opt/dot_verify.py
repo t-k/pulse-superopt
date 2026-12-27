@@ -442,15 +442,22 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
     widened_i8: set[str] = set()
     exact_i16_products: set[str] = set()
 
-    def eval_val(tok: str, lanes: int = 1) -> object:
+    types = {name: ("ptr",) for name in env}
+
+    def eval_val(tok: str, lanes: int | None = None, width: int = 32) -> object:
+        expected = ("i", width) if lanes is None else ("v", lanes, width)
+        if lanes is not None and lanes <= 0:
+            raise ValueError("Invalid vector length")
         tok = tok.strip()
         if tok == "zeroinitializer":
-            return [Poly32.const(0) for _ in range(lanes)] if lanes > 1 else Poly32.const(0)
+            return [Poly32.const(0) for _ in range(lanes)] if lanes is not None else Poly32.const(0)
         if re.fullmatch(r"-?\d+", tok):
             return Poly32.const(int(tok))
-        if tok in env:
-            return env[tok]
-        raise ValueError(f"Unknown operand: {tok}")
+        if tok not in env:
+            raise ValueError(f"Unknown operand: {tok}")
+        if types[tok] != expected:
+            raise ValueError(f"Expected {expected} for {tok}, got {types[tok]}")
+        return env[tok]
 
     sdot_count = 0
     ret_poly: Poly32 | None = None
@@ -505,6 +512,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                     raise ValueError(f"Out-of-bounds intermediate GEP: {stmt}")
                 if m_gep.group(2) and delta < 0:
                     raise ValueError(f"Unsupported negative nuw GEP: {stmt}")
+                types[dst] = ("ptr",)
                 env[dst] = ("ptr", base_val[1], offset)
                 continue
 
@@ -519,8 +527,9 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 if m_vload.group(3) is None:
                     raise ValueError("Vector loads require explicit alignment")
                 check_alignment(base_name, off, int(m_vload.group(3)))
-                if off < 0 or off + n_lanes > n_elems:
+                if n_lanes <= 0 or off < 0 or off + n_lanes > n_elems:
                     raise ValueError(f"Out-of-bounds vector load [{off}..{off + n_lanes}) for N={n_elems}")
+                types[dst] = ("v", n_lanes, 8)
                 env[dst] = [Poly32.var(f"{base_name}{off + j}") for j in range(n_lanes)]
                 continue
 
@@ -534,6 +543,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 if off < 0 or off >= n_elems:
                     raise ValueError(f"Out-of-bounds scalar load {off} for N={n_elems}")
                 loaded_i8.add(dst)
+                types[dst] = ("i", 8)
                 env[dst] = Poly32.var(f"{base_name}{off}")
                 continue
 
@@ -548,7 +558,8 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                         widened_i8.add(dst)
                 elif target != "32" or (src not in widened_i8 and src not in exact_i16_products):
                     raise ValueError(f"Unproven sext i16: {stmt}")
-                env[dst] = eval_val(src)
+                types[dst] = ("i", int(target))
+                env[dst] = eval_val(src, width=int(width))
                 continue
 
             # call [tail] <4 x i32> @llvm.aarch64.neon.sdot.v4i32.v16i8(<4 x i32> %acc, <16 x i8> %a, <16 x i8> %b)
@@ -561,10 +572,11 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             )
             if m_sdot4:
                 acc_v = eval_val(m_sdot4.group(1), lanes=4)
-                va_v = eval_val(m_sdot4.group(2), lanes=16)
-                vb_v = eval_val(m_sdot4.group(3), lanes=16)
+                va_v = eval_val(m_sdot4.group(2), lanes=16, width=8)
+                vb_v = eval_val(m_sdot4.group(3), lanes=16, width=8)
                 if not (isinstance(acc_v, list) and isinstance(va_v, list) and isinstance(vb_v, list)):
                     raise ValueError(f"Type mismatch in sdot.v4i32: {stmt}")
+                types[dst] = ("v", 4, 32)
                 env[dst] = _sdot_v4i32(acc_v, va_v, vb_v)
                 sdot_count += 1
                 continue
@@ -579,10 +591,11 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             )
             if m_sdot2:
                 acc_v = eval_val(m_sdot2.group(1), lanes=2)
-                va_v = eval_val(m_sdot2.group(2), lanes=8)
-                vb_v = eval_val(m_sdot2.group(3), lanes=8)
+                va_v = eval_val(m_sdot2.group(2), lanes=8, width=8)
+                vb_v = eval_val(m_sdot2.group(3), lanes=8, width=8)
                 if not (isinstance(acc_v, list) and isinstance(va_v, list) and isinstance(vb_v, list)):
                     raise ValueError(f"Type mismatch in sdot.v2i32: {stmt}")
+                types[dst] = ("v", 2, 32)
                 env[dst] = _sdot_v2i32(acc_v, va_v, vb_v)
                 sdot_count += 1
                 continue
@@ -598,6 +611,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 vy = eval_val(m_vadd.group(3), lanes=lanes)
                 if not (isinstance(vx, list) and isinstance(vy, list)):
                     raise ValueError(f"Type mismatch in vector add: {stmt}")
+                types[dst] = ("v", lanes, 32)
                 env[dst] = _vaddq_s32(vx, vy)
                 continue
 
@@ -608,6 +622,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 vy = eval_val(m_sadd.group(2))
                 if not (isinstance(vx, Poly32) and isinstance(vy, Poly32)):
                     raise ValueError(f"Type mismatch in scalar add: {stmt}")
+                types[dst] = ("i", 32)
                 env[dst] = vx + vy
                 continue
 
@@ -622,10 +637,11 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                     if x.strip() not in widened_i8 or y.strip() not in widened_i8:
                         raise ValueError(f"Potentially wrapping mul i16: {stmt}")
                     exact_i16_products.add(dst)
-                vx = eval_val(x)
-                vy = eval_val(y)
+                vx = eval_val(x, width=int(width))
+                vy = eval_val(y, width=int(width))
                 if not (isinstance(vx, Poly32) and isinstance(vy, Poly32)):
                     raise ValueError(f"Type mismatch in scalar mul: {stmt}")
+                types[dst] = ("i", int(width))
                 env[dst] = vx * vy
                 continue
 
@@ -633,27 +649,31 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             m_red = re.match(
                 r"^(?:tail\s+)?call\s+(?:noundef\s+)?i32\s+"
                 r"@llvm\.(?:vector\.reduce\.add\.v(\d+)i32|aarch64\.neon\.s?addv\.i32\.v(\d+)i32)\("
-                r"<\d+\s*x\s*i32>\s+(?:noundef\s+)?([^)]+)\)$",
+                r"<(\d+)\s*x\s*i32>\s+(?:noundef\s+)?([^)]+)\)$",
                 rhs,
             )
             if m_red:
                 lanes = int(m_red.group(1) or m_red.group(2))
-                vx = eval_val(m_red.group(3), lanes=lanes)
+                if int(m_red.group(3)) != lanes:
+                    raise ValueError(f"Reduction lane mismatch: {stmt}")
+                vx = eval_val(m_red.group(4), lanes=lanes)
                 if not isinstance(vx, list):
                     raise ValueError(f"Type mismatch in reduce.add: {stmt}")
+                types[dst] = ("i", 32)
                 env[dst] = _vaddvq_s32(vx)
                 continue
 
             # extractelement <4 x i32> %v, i64 <idx>
             m_ext = re.match(
-                r"^extractelement\s+<\d+\s*x\s*i32>\s+([^,]+),\s*i(?:32|64)\s+(\d+)\s*$",
+                r"^extractelement\s+<(\d+)\s*x\s*i32>\s+([^,]+),\s*i(?:32|64)\s+(\d+)\s*$",
                 rhs,
             )
             if m_ext:
-                vx = eval_val(m_ext.group(1))
-                idx = int(m_ext.group(2))
+                vx = eval_val(m_ext.group(2), lanes=int(m_ext.group(1)))
+                idx = int(m_ext.group(3))
                 if not isinstance(vx, list) or idx >= len(vx):
                     raise ValueError(f"Bad extractelement: {stmt}")
+                types[dst] = ("i", 32)
                 env[dst] = vx[idx]
                 continue
 

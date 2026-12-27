@@ -52,12 +52,16 @@ static inline bool scalar_is_pure_ascii32(const uint8_t *p, size_t len) {
 
 
 def _make_pgs_param_cert(src_path: Path, fn_name: str, len_param: int) -> dict:
+    from pulse_opt.build_driver import _preprocessed_source_hash
+    from pulse_opt.toolchain import load_toolchain
     sha = hashlib.sha256(src_path.read_bytes()).hexdigest()
     return {
         "schema_version": 3,
         "files": {
             str(src_path.resolve()): {
                 "sha256": sha,
+                "abi_flags": [],
+                "preprocessed_sha256": _preprocessed_source_hash(src_path.resolve(), [], [], load_toolchain()),
                 "functions": {
                     fn_name: {
                         "status": "verified",
@@ -175,11 +179,18 @@ def main() -> int:
         tmp = Path(tmp_str)
         test_include_dirs(tmp.resolve())
         hdr = tmp / "span_gen.h"
-        hdr.write_text(SPAN_FIXTURE_H, encoding="utf-8")
+        config = tmp / "settings.h"
+        config.write_text("enum { setting = 1 };")
+        hdr.write_text('#include "settings.h"\n' + SPAN_FIXTURE_H, encoding="utf-8")
 
         # 1. PGS v3 len_kind='param' certificate verification (valid & invalid)
         good_cert = tmp / "good_pgs.cert.json"
         good_cert.write_text(json.dumps(_make_pgs_param_cert(hdr, "scalar_is_pure_ascii16", len_param=1)), encoding="utf-8")
+        config.write_text("enum { setting = 2 };")
+        stale = subprocess.run([sys.executable, str(BIN), "suggest-span", str(hdr), "--fn", "scalar_is_pure_ascii16",
+                                "--pgs-cert", str(good_cert)], capture_output=True, text=True)
+        assert stale.returncode == 4 and "preprocessed_sha256 mismatch" in stale.stderr, stale
+        config.write_text("enum { setting = 1 };")
         bad_cert = tmp / "bad_pgs.cert.json"
         bad_cert.write_text(json.dumps(_make_pgs_param_cert(hdr, "scalar_is_pure_ascii16", len_param=0)), encoding="utf-8")
 

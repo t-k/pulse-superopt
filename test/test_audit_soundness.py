@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -50,7 +51,46 @@ def _build_pass_plugin(tc, out_dir: Path) -> Path:
 
 
 def test_must_fix_1_manifest(tc, td: Path) -> None:
+    from pulse_opt.llvm_manifest import _extract_fn_ir_sha256
+
+    def digest(ir):
+        path = td / "context.ll"
+        path.write_text(ir)
+        return _extract_fn_ir_sha256(path, "f")
+
+    ir = '%S = type {\n i8, i32\n}\n@0 = global i32 1\n@"0" = global i32 2\ndefine ptr @f() {\n %p = getelementptr %S, ptr @0, i32 0\n ret ptr %p\n}\n'
+    assert digest(ir) != digest(ir.replace("i8,", "i16,"))
+    assert digest(ir) != digest(ir.replace("i32 1", "i32 3"))
+    for bad in (ir + '@0 = global i32 3\n', ir.replace(" ret ptr", " call i1 @llvm.type.test(ptr %p, metadata !0)\n ret ptr")):
+        try:
+            digest(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
     plugin = _build_pass_plugin(tc, td)
+    opt = [str(tc.clang.parent / "opt"), f"-load-pass-plugin={plugin}", "-passes=pulse-superopt", "-disable-output", "-"]
+    for idx, (param, effect, access) in enumerate((
+        ("", "memory(none)", "load"), ("", "memory(read)", "store"), ("", "memory(write)", "load"),
+        ("readnone", "", "load"), ("readonly", "", "store"), ("writeonly", "", "load"),
+        ("", "", "blockaddress"),
+    )):
+        lhs = f"define void @f(ptr {param} %p) {effect} {{\n br label %exit\nexit:\n ret void\n}}\n"
+        if access == "blockaddress":
+            lhs += "@addr = global ptr blockaddress(@f, %exit)\n"
+        dump = td / f"mem_{idx}.json"
+        subprocess.run(opt, input=lhs, text=True, check=True,
+                       env={**os.environ, "PULSE_OPT_DUMP_LHS_FILE": str(dump), "PULSE_OPT_DUMP_LHS_HASH": "f"})
+        rhs = td / "memory.ll"
+        op = "store i8 1, ptr %p" if access == "store" else "%v = load i8, ptr %p"
+        rhs.write_text(f"define void @g(ptr %p) {{\n {op}\n ret void\n}}\n")
+        entry = dict(json.loads(dump.read_text())[0], rhs_ll_path=str(rhs), rhs_fn_name="g",
+                     rhs_ir_sha256=hashlib.sha256(rhs.read_bytes()).hexdigest(), footprint="lhs-implied")
+        manifest = td / "memory.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
+        result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
+                                env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
+        reason = "address-taken block" if access == "blockaddress" else "incompatible memory effects"
+        assert reason in result.stderr, result.stderr
     hashes = []
     for idx, size in enumerate((1, 2, 1)):
         dump = td / f"lhs_{idx}.json"
@@ -198,7 +238,6 @@ define ptr @field(ptr %p) {{
     #     when PULSE_OPT_ALLOW_WINDOW is unset, and accept when PULSE_OPT_ALLOW_WINDOW=1
     man_ok = td / "m_ok.json"
     from unittest.mock import patch
-    import hashlib
     run = subprocess.run
     rhs = bdir_128 / "b.ll"
     saved = rhs.read_bytes()
@@ -247,6 +286,14 @@ define ptr @field(ptr %p) {{
         env=env_win, capture_output=True, text=True, check=True,
     )
     assert "APPLIED verified replacement for lim_scan" in r_allow.stderr, r_allow.stderr
+
+    for key, value in (("use_site", "ne16"), ("rhs_fn_name", "other"), ("window_bytes", 17),
+                       ("footprint", "lhs-implied"), ("rhs_ir_sha256", "0" * 64)):
+        invalid = td / "invalid.json"
+        invalid.write_text(json.dumps({**doc, "entries": [{**doc["entries"][0], key: value}]}))
+        denied = subprocess.run(r_allow.args, env={**env_win, "PULSE_OPT_MANIFEST": str(invalid)},
+                                capture_output=True, text=True)
+        assert denied.returncode and "invalid bundle binding" in denied.stderr, denied.stderr
 
     # 1e. Missing schema_version, footprint='none', or mixed valid+invalid entries MUST be rejected under STRICT
     bad_man = td / "m_no_sv.json"
@@ -555,8 +602,14 @@ def test_must_fix_3_4_and_should_fix_8_9(tc, td: Path) -> None:
 
 def test_pict_table_executed() -> None:
     tsv = ROOT / "build" / "pict" / "audit_soundness.tsv"
-    assert tsv.is_file(), f"PICT table missing (run `make verify-formal`): {tsv}"
-    lines = [ln.split("\t") for ln in tsv.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    with tempfile.TemporaryDirectory() as tmp:
+        model = ROOT / "verification/pict/audit_soundness.pict"
+        seeds = model.with_suffix(".seed.tsv")
+        if not tsv.is_file():
+            tsv = Path(tmp) / tsv.name
+            tsv.write_bytes(subprocess.check_output(["pict", model, f"/e:{seeds}"]))
+        subprocess.run(["pict-check", model, seeds, tsv], check=True)
+        lines = [ln.split("\t") for ln in tsv.read_text(encoding="utf-8").splitlines() if ln.strip()]
     header = lines[0]
     rows = [dict(zip(header, row)) for row in lines[1:]]
     assert len(rows) >= 5, f"unexpected PICT row count: {len(rows)}"

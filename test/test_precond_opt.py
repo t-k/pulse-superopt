@@ -32,6 +32,18 @@ static inline uint32_t dec_unguarded_rhs(uint32_t x) { return x - 1U; }
 
 
 def main() -> int:
+    class Octal(int):
+        def __format__(self, spec):
+            return "010"
+
+    for cond in (ScalarPrecond(kind="range", param=0, lo=Octal(10), hi=11),
+                 ScalarPrecond(kind="known_bits", param=0, zero_mask=0, one_mask=Octal(10))):
+        try:
+            check_preconds_satisfiable([cond])
+        except ValueError:
+            continue
+        raise AssertionError("accepted int subclass")
+
     from pulse_opt.precond_prove import _check_guarded_wrapper
 
     param = {"kind": "ParmVarDecl", "id": "1", "name": "x"}

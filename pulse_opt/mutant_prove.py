@@ -78,22 +78,67 @@ def _signature(ast: dict, node: dict) -> tuple | None:
     aliases = {d["name"]: spelling(d) for d in ast.get("inner", [])
                if d.get("kind") == "TypedefDecl" and d.get("name")}
 
+    # Tags and typedefs occupy separate namespaces, even in "typedef struct R R".
+    identifier = re.compile(r"(?<!struct )(?<!union )(?<!enum )\b[A-Za-z_]\w*\b")
+
     def canonical(decl):
         value = spelling(decl)
         expanded = set()
         while True:
-            names = set(re.findall(r"\b[A-Za-z_]\w*\b", value)) & aliases.keys() - expanded
+            names = set(identifier.findall(value)) & aliases.keys() - expanded
             if not names:
                 return " ".join(value.split())
             expanded.update(names)
-            value = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: aliases[m[0]] if m[0] in names else m[0], value)
+            value = identifier.sub(lambda m: aliases[m[0]] if m[0] in names else m[0], value)
 
     types = (canonical(node), *(canonical(c) for c in node.get("inner", []) if c.get("kind") == "ParmVarDecl"))
-    tags = re.findall(r"\benum\s+(\w+)", " ".join(types))
+    # Follow named record references, including cycles through pointers. Clang's
+    # JSON omits some layout attribute payloads, so refuse attributed layouts.
+    attributed = {d["id"] for d in ast.get("inner", []) if d.get("kind") == "TypedefDecl"
+                  and any(c["kind"].endswith("Attr") for c in d.get("inner", []))}
+    pending = list(types)
+    records = {}
+    while pending:
+        value = pending.pop()
+        if re.search(r"\b(?:typeof|__typeof__|__typeof)\b", value):
+            return None
+        refs = re.findall(r"\b(struct|union)\s+(\w+)", value)
+        if len(refs) != len(re.findall(r"\b(?:struct|union)\b", value)):
+            return None
+        for kind, tag in refs:
+            if (kind, tag) in records:
+                continue
+            declarations = [d for d in ast.get("inner", []) if d.get("kind") == "RecordDecl"
+                            and d.get("tagUsed") == kind and d.get("name") == tag]
+            definitions = [d for d in declarations if d.get("completeDefinition")]
+            if len(definitions) != 1 or any(c["kind"].endswith("Attr") for d in declarations for c in d.get("inner", [])):
+                return None
+            fields = []
+            for field in definitions[0].get("inner", []):
+                if field["kind"] != "FieldDecl" or not field.get("name"):
+                    return None
+                if field["type"].get("typeAliasDeclId") in attributed:
+                    return None
+                children = field.get("inner", [])
+                width = None
+                if field.get("isBitfield"):
+                    if len(children) != 1 or children[0]["kind"] != "ConstantExpr":
+                        return None
+                    width = children[0].get("value", "")
+                    if not width.isdigit():
+                        return None
+                elif children:
+                    return None
+                field_type = canonical(field)
+                fields.append((field["name"], field_type, width))
+                pending.append(field_type)
+            records[kind, tag] = tuple(fields)
+    all_types = " ".join([*types, *(ty for fields in records.values() for _, ty, _ in fields)])
+    tags = re.findall(r"\benum\s+(\w+)", all_types)
     representations = tuple(_enum_representation(ast, tag) for tag in tags)
-    if None in representations or len(tags) != len(re.findall(r"\benum\b", " ".join(types))):
+    if None in representations or len(tags) != len(re.findall(r"\benum\b", all_types)):
         return None
-    return types, bool(node.get("variadic")), representations
+    return types, bool(node.get("variadic")), representations, records
 
 
 def prove_mutant_pair(

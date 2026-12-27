@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -200,21 +201,37 @@ def _extract_defined_ir_functions(ll_text: str) -> dict[str, tuple[str, str]]:
     out: dict[str, tuple[str, str]] = {}
     lines = ll_text.splitlines()
     i = 0
-    def_re = re.compile(r'^define\b.*?@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*\(')
+    def_re = re.compile(r'^\s*define\b(?:[^"@]|"(?:\\.|[^"\\])*")*@(?:"((?:\\.|[^"\\])+)"|([-A-Za-z0-9_.$]+))\s*\(')
     while i < len(lines):
         m = def_re.match(lines[i])
         if m:
             sym = m.group(1) or m.group(2)
+            stripped_line = lines[i].rstrip()
+            if sym in out:
+                raise ValueError(f"invalid or duplicate define: {sym}")
+            if "{" in stripped_line and stripped_line.endswith("}"):
+                body_text = lines[i]
+                out[sym] = (hashlib.sha256(body_text.encode("utf-8")).hexdigest(), body_text)
+                i += 1
+                continue
+            if not stripped_line.endswith("{"):
+                raise ValueError(f"invalid or duplicate define: {sym}")
             body_lines = [lines[i]]
             i += 1
             while i < len(lines):
+                if re.match(r"^\s*define\b", lines[i]):
+                    raise ValueError(f"unterminated define: {sym}")
                 body_lines.append(lines[i])
                 if lines[i].strip() == "}":
                     i += 1
                     break
                 i += 1
+            else:
+                raise ValueError(f"unterminated define: {sym}")
             body_text = "\n".join(body_lines)
             out[sym] = (hashlib.sha256(body_text.encode("utf-8")).hexdigest(), body_text)
+        elif re.match(r"^\s*define\b", lines[i]):
+            raise ValueError(f"unparsed define: {lines[i]}")
         else:
             i += 1
     return out
@@ -225,16 +242,21 @@ def _extract_named_types(ll_text: str) -> dict[str, str]:
     return dict(re.findall(r'^%("[^"\n]*"|[-\w.$]+)\s*=\s*type\s+(.+)$', ll_text, re.M))
 
 
+def _expand_attrs(text, attrs):
+    return re.sub(r'"(?:\\.|[^"\\])*"|#\d+\b', lambda m: attrs.get(m[0], m[0]), text)
+
+
 def _extract_module_globals(ll_text: str) -> dict[str, str]:
     """Extract `{symbol: line_sha256}` for ALL module-level global definitions/aliases (`@sym = ...`),
     including private string literals (`@.str*`) and constant pools (`@__const.*`)."""
     out: dict[str, str] = {}
+    attrs = _extract_attr_groups(ll_text)
     glob_re = re.compile(r'^[ \t]*@(?:"((?:\\.|[^"\\])*)"|([-A-Za-z0-9_.$]+))\s*=')
     for line in ll_text.splitlines():
         m = glob_re.match(line)
         if m:
             sym = m.group(1) if m.group(1) is not None else m.group(2)
-            out[sym] = hashlib.sha256(line.encode("utf-8")).hexdigest()
+            out[sym] = hashlib.sha256(_expand_attrs(line, attrs).encode("utf-8")).hexdigest()
     return out
 
 
@@ -370,7 +392,7 @@ def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
         if not name < brace < end or data[brace:brace+1] != b"{":
             raise ValueError("unsupported stub body")
         masked = _mask_c_comments_and_strings(data[brace:end].decode())
-        if re.search(r"^\s*#|%:|\?\?=", masked, re.M):
+        if re.search(r"^\s*#|%:|\?\?=|\b_Pragma\b", masked, re.M):
             raise ValueError("function body contains preprocessor directives")
         decl = b"extern " + ret.encode() + b" " + data[name:brace] + b";"
         data = data[:start] + decl + b"\n" * (data[start:end].count(b"\n") - decl.count(b"\n")) + data[end:]
@@ -487,7 +509,8 @@ def _emit_tu_ir(
     without altering their semantics, appends `noinline`/`used` thin forwarding wrappers
     `__popt_tv_entry_<fn>` when requested.
     """
-    tmp_src = out_ll.with_suffix(".c")
+    if out_ll.resolve() == src_path.resolve():
+        return False, "output overlaps source"
     src_text = src_path.read_bytes().decode("utf-8")
     cmd = [str(tc.clang)]
     if tc.sdk_path and "-isysroot" not in ir_flags:
@@ -552,12 +575,18 @@ def _emit_tu_ir(
     if wrappers:
         src_text += "\n#if __INCLUDE_LEVEL__ == 0\n" + "".join(wrappers) + "#endif\n"
     source_stat = src_path.stat()
-    tmp_src.write_text(src_text, encoding="utf-8")
-    os.utime(tmp_src, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
-    cmd.extend(_source_overlay(out_ll.with_suffix(".yaml"), source_name, tmp_src))
-    cmd.extend(["-Wno-unused-command-line-argument", "-S", "-emit-llvm", source_name, "-o", str(out_ll)])
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".c", dir=out_ll.parent) as stream:
+        tmp_src = Path(stream.name)
+        if tmp_src.resolve() == src_path.resolve():
+            return False, "temporary file overlaps source"
+        stream.write(src_text)
+        stream.flush()
+        os.utime(tmp_src, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+        cmd.extend(_source_overlay(out_ll.with_suffix(".yaml"), source_name, tmp_src))
+        cmd.extend(["-Werror=date-time", "-MD", "-MT", "inputs", "-MF", str(out_ll.with_suffix(".d")),
+                    "-Wno-unused-command-line-argument", "-S", "-emit-llvm", source_name, "-o", str(out_ll)])
 
-    res = _run_bounded(cmd, timeout=timeout)
+        res = _run_bounded(cmd, timeout=timeout)
     if res.timed_out:
         return False, "ir_emit_timeout"
     if res.returncode != 0:
@@ -600,7 +629,7 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
         parts = []
         cursor = 0
         for start, end in sorted(ranges.values()):
-            if start < cursor:
+            if start < cursor or re.search(rb"^\s*#\s*pragma\b|\b_Pragma\b", data[start:end], re.M):
                 return None
             parts.append(data[cursor:start])
             # Keep newline count of elided target definitions so subsequent line numbers stay aligned.
@@ -615,6 +644,8 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
         pp_lines = []
         files = set()
         sdk_files = set()
+        simd_files = set()
+        wrappers = set()
         simd_stack = [False]
         # Match the build driver's generated includes, including memcpy-based vector loads.
         simd_headers = {"arm_neon.h", "immintrin.h", "emmintrin.h", "string.h"}
@@ -622,7 +653,7 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
             m = marker_re.match(raw_line)
             if m:
                 cur_line = int(m.group(1))
-                cur_file = m.group(2)
+                parent_file, cur_file = cur_file, m.group(2)
                 markers = m.group(3).split()
                 in_sys = b"3" in markers
                 if in_sys and cur_file not in files:
@@ -631,15 +662,25 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
                         sdk_files.add(cur_file)
                 files.add(cur_file)
                 if b"1" in markers:
-                    allowed = cur_file in sdk_files and Path(os.fsdecode(cur_file[1:-1])).name in simd_headers
+                    path = Path(os.fsdecode(cur_file[1:-1]))
+                    allowed = cur_file in sdk_files and path.name in simd_headers
+                    # A direct intrinsic wrapper can forward to the same SDK
+                    # header via include_next. Never treat its rows as trusted.
+                    if allowed and len(simd_stack) == 2 and path.name != "string.h":
+                        parent = Path(os.fsdecode(parent_file[1:-1]))
+                        if parent.name == path.name:
+                            wrappers.add(parent.resolve())
                     simd_stack.append(simd_stack[-1] or allowed)
+                    # Macro-only headers contribute entry markers but no tokens.
+                    if simd_stack[-1] and cur_file in sdk_files:
+                        simd_files.add(path.resolve())
                 elif b"2" in markers and len(simd_stack) > 1:
                     simd_stack.pop()
                 continue
             if raw_line.strip():
                 pp_lines.append(((cur_file, in_sys, cur_line, raw_line), simd_stack[-1]))
             cur_line += 1
-        return pp_lines, files, sdk_files
+        return pp_lines, files, sdk_files, simd_files, wrappers
     except (OSError, KeyError, ValueError, TypeError, RecursionError):
         return None
 
@@ -683,7 +724,11 @@ def validate_tu_patch(
         reason = "unsupported compiler forwarding or output flag"
     if reason:
         return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": reason, "functions": []}
-    source_name = source_name or str(orig_src)
+    executable = compiler_cmd[_compiler_driver_index(compiler_cmd)]
+    resolved = shutil.which(executable)
+    if not resolved or not tc.clang.samefile(resolved):
+        return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": "compiler identity mismatch", "functions": []}
+    default_name = str(orig_src)
     inputs = (orig_src.absolute(), patched_src.absolute())
     orig_src = orig_src.resolve()
     patched_src = patched_src.resolve()
@@ -724,6 +769,8 @@ def validate_tu_patch(
     i = _compiler_driver_index(compiler_cmd) + 1
     while i < len(compiler_cmd):
         tok = compiler_cmd[i]
+        if source_name is None and not tok.startswith("-") and Path(tok).resolve() == orig_src:
+            source_name = tok
         if tok.startswith("-x"):
             force_c = True
             lang = tok[2:]
@@ -735,6 +782,7 @@ def validate_tu_patch(
             raise ValueError(f"unsupported C TV flag: {tok}")
         i += 2 if tok in _FLAGS_WITH_ARG else 1
 
+    source_name = source_name or default_name
     norm_cmd = normalize_single_c_compiler_cmd(compiler_cmd, {orig_src, patched_src})
     ir_flags = extract_ir_build_flags(norm_cmd, {orig_src, patched_src})
     if force_c:
@@ -757,6 +805,19 @@ def validate_tu_patch(
         orig_ll = tmp / "orig.ll"
         patched_ll = tmp / "patched.ll"
 
+        def dependency_paths(contents):
+            if not contents.startswith("inputs:"):
+                raise ValueError("invalid depfile")
+            paths_seen = set()
+            paths = contents[7:].replace("\\\n", " ")
+            for token in re.findall(r"(?:\\.|[^\s\\])+", paths):
+                path = Path(re.sub(r"\\([ #\t])", r"\1", token).replace("$$", "$"))
+                paths_seen.add(path)
+            if Path(source_name) not in paths_seen:
+                raise ValueError("missing main input in depfile")
+            return paths_seen - {Path(source_name)}
+
+        scanned = {}
         header_roots = []
         snapshots = {}
         sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path and "-isysroot" not in ir_flags else []
@@ -767,10 +828,9 @@ def validate_tu_patch(
                                      "-MF", "-", source_name], timeout=timeout)
                 if deps.timed_out or deps.returncode or not deps.stdout.startswith("inputs:"):
                     raise ValueError(deps.stderr[:300] or "invalid dependency list")
-                paths = deps.stdout[7:].replace("\\\n", " ")
-                for token in re.findall(r"(?:\\.|[^\s\\])+", paths):
-                    path = Path(re.sub(r"\\([ #\t])", r"\1", token).replace("$$", "$"))
-                    if path in dependencies or os.path.abspath(path) == os.path.abspath(source_name):
+                scanned[snapshot] = dependency_paths(deps.stdout)
+                for path in scanned[snapshot]:
+                    if path in dependencies:
                         continue
                     stat = path.stat()
                     identity = (stat.st_dev, stat.st_ino)
@@ -796,27 +856,44 @@ def validate_tu_patch(
             for name in fn_names:
                 check_destination(name)
 
-        ok_o, note_o = _emit_tu_ir(original, orig_src.parent, build_flags, tc, orig_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
-        if not ok_o:
-            return {
-                "schema": TV_REPORT_SCHEMA,
-                "verified": False,
-                "error": f"orig_{note_o}",
-                "ir_flags": ir_flags,
-                "ir_flags_sha256": flags_sha,
-                "functions": [],
-            }
+        def sources_match():
+            try:
+                return (tuple(_sha256_file(path) for path in inputs) == hashes
+                        and all(_sha256_file(path) == digest for path, digest in dependencies.items())
+                        and all(path.stat().st_mtime_ns == stamp for path, stamp in mtimes.items()))
+            except OSError:
+                return False
 
-        ok_p, note_p = _emit_tu_ir(patched, orig_src.parent, build_flags, tc, patched_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
-        if not ok_p:
-            return {
-                "schema": TV_REPORT_SCHEMA,
-                "verified": False,
-                "error": f"patched_{note_p}",
-                "ir_flags": ir_flags,
-                "ir_flags_sha256": flags_sha,
-                "functions": [],
-            }
+        def compile_checked(snapshot, ll):
+            if not sources_match():
+                return False, "source_changed"
+            ok, note = _emit_tu_ir(snapshot, orig_src.parent, build_flags, tc, ll,
+                                   force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
+            if not ok:
+                return ok, note
+            try:
+                if dependency_paths(ll.with_suffix(".d").read_text()) != scanned[snapshot]:
+                    return False, "dependency set changed"
+            except (OSError, ValueError) as exc:
+                return False, f"invalid depfile: {exc}"
+            return (True, note) if sources_match() else (False, "source_changed")
+
+        for label, snapshot, ll in (("orig", original, orig_ll), ("patched", patched, patched_ll)):
+            ok, note = compile_checked(snapshot, ll)
+            if not ok:
+                diffs = {"source_changed": ["source_changed"],
+                         "dependency set changed": ["non_target_preprocessing"]}
+                return {
+                    "schema": TV_REPORT_SCHEMA,
+                    "verified": False,
+                    "error": f"{label}_{note}",
+                    "orig_src_sha256": hashes[0], "patched_src_sha256": hashes[1],
+                    "unchanged_symbols_preserved": False,
+                    "unexpected_symbol_diffs": diffs.get(note, []),
+                    "ir_flags": ir_flags,
+                    "ir_flags_sha256": flags_sha,
+                    "functions": [],
+                }
 
         orig_ll_text = orig_ll.read_text(encoding="utf-8")
         patched_ll_text = patched_ll.read_text(encoding="utf-8")
@@ -901,7 +978,7 @@ def validate_tu_patch(
             if fn not in defs:
                 return None
             header = defs[fn][1].split("\n", 1)[0]
-            return re.sub(r'"(?:\\.|[^"\\])*"|#\d+\b', lambda m: attrs.get(m[0], m[0]), header)
+            return _expand_attrs(header, attrs)
 
         for fn in fn_names:
             if target_signature(orig_defs, fn, orig_attrs) != target_signature(patched_defs, fn, patched_attrs):
@@ -949,7 +1026,12 @@ def validate_tu_patch(
         # function and every non-target global is byte-identical under abstraction, the drift is
         # proved to come solely from the verified target functions.
         inline_context_dep: list[bool] = []
-        if non_target_fn_diffs or raw_global_diffs:
+        # Generated SIMD includes may add trusted SDK dependencies. Require the
+        # exact scan for each compile and check any delta against the PP trace.
+        added = scanned[patched] - scanned[original]
+        removed = scanned[original] - scanned[patched]
+        needs_stubs = bool(non_target_fn_diffs or raw_global_diffs)
+        if needs_stubs or added or removed:
             trusted = []
             if tc.sdk_path:
                 trusted.append(Path(tc.sdk_path).resolve())
@@ -985,11 +1067,13 @@ def validate_tu_patch(
                         result.append(group)
                     return result
 
-                pp_ok = ordered(before[0]) == ordered(after[0])
+                permitted = after[3] if needs_stubs else after[3] | after[4]
+                pp_ok = (not removed and all(path.resolve() in permitted for path in added)
+                         and (not needs_stubs or ordered(before[0]) == ordered(after[0])))
             if not pp_ok:
                 unchanged_preserved = False
                 unexpected_diffs.extend([*non_target_fn_diffs.values(), *raw_global_diffs, "non_target_preprocessing"])
-            else:
+            elif needs_stubs:
                 orig_st_ll = tmp / "orig_stub.ll"
                 patched_st_ll = tmp / "patched_stub.ll"
                 ok_ost, _ = _emit_tu_ir(
@@ -1081,7 +1165,8 @@ def validate_tu_patch(
             body_lines_o = "\n".join(o_body.splitlines()[1:])
             body_lines_p = "\n".join(p_body.splitlines()[1:])
             has_global_ref = ("@" in body_lines_o) or ("@" in body_lines_p)
-            identical_ir = (not caller) and o_hash == p_hash and not has_call and not has_global_ref
+            identical_ir = (not caller and not has_call and not has_global_ref
+                            and _expand_attrs(o_body, orig_attrs) == _expand_attrs(p_body, patched_attrs))
             if replay_dir is not None:
                 from .build_driver import _replay_and_bind_bundle
 
@@ -1186,14 +1271,6 @@ def validate_tu_patch(
                     "bundle_manifest_sha256": manifest_sha,
                 }
             )
-
-        def sources_match():
-            try:
-                return (tuple(_sha256_file(path) for path in inputs) == hashes
-                        and all(_sha256_file(path) == digest for path, digest in dependencies.items())
-                        and all(path.stat().st_mtime_ns == stamp for path, stamp in mtimes.items()))
-            except OSError:
-                return False
 
         all_ok = all_ok and sources_match()
         # Publish TV bundles ONLY when every function and unchanged-symbol check passes

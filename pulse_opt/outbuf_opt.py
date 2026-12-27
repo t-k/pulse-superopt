@@ -512,11 +512,13 @@ def suggest_transform(
     with tempfile.TemporaryDirectory(prefix="popt-xform-input-") as directory:
         snapshot = _CSource(original_source or source_path, Path(directory), tc, include_dirs, out_dir,
                             adapter=source_path if original_source else None)
-        return _suggest_transform(
+        result = _suggest_transform(
             source_path if original_source else snapshot.path, fn_name, width_bytes, tc,
             snapshot=snapshot, include_dirs=include_dirs, out_dir=out_dir, force=force,
             adapter_target=adapter_target, original_source=snapshot.path if original_source else None,
         )
+        snapshot.check()
+        return result
 
 
 def _suggest_transform(

@@ -837,6 +837,39 @@ def test_output_inputs() -> None:
             assert call.call_args.kwargs["out_dir"] == link
 
 
+def test_replay_guards():
+    with tempfile.TemporaryDirectory() as directory, redirect_stderr(io.StringIO()) as errors, \
+            redirect_stdout(io.StringIO()), patch.object(cli, "resolve_pulse_equiv_root") as resolve:
+        root = Path(directory)
+        resolve.return_value = root
+        (root / "tools").mkdir()
+        (root / "tools" / "pequiv-bundle.py").touch()
+        for source in (None, "", "  ", directory):
+            for fn, drift in (("f", False), (None, True), ("f", True), (None, False), ("", False)):
+                if source is None and fn is None and not drift:
+                    continue
+                args = argparse.Namespace(bundle=directory, source=source, fn=fn, prove_drift=drift)
+                assert cli.cmd_replay(args) == 4
+        with patch.object(Path, "is_file", return_value=True):
+            assert cli.cmd_replay(argparse.Namespace(source="  ", bundle=directory)) == 4
+        assert "requires --source" in errors.getvalue()
+        resolve.assert_not_called()
+        missing = str(root / "missing")
+        assert cli.cmd_replay(argparse.Namespace(bundle=missing)) == 2
+        assert cli.cmd_replay(argparse.Namespace(bundle=missing, source=__file__, fn="f")) == 2
+        args = argparse.Namespace(bundle=str(root / "span"))
+        ok = subprocess.CompletedProcess([], 0, "verdict: Equal (replayed, len < 2^63)")
+        bad = subprocess.CompletedProcess([], 0, "no verdict")
+        with patch.object(cli, "_snapshot_span"), patch.object(cli, "verify_span_bridge_binding"), \
+                patch.object(cli, "find_span_bridge", return_value=(Path("lhs"), {})):
+            failed = subprocess.CompletedProcess([], 7, ok.stdout)
+            for results, expected in (([bad], 2), ([ok, bad], 2), ([ok, failed], 7), ([ok, ok], 0)):
+                with patch.object(subprocess, "run", side_effect=results) as run:
+                    assert cli.cmd_replay_span(args) == expected
+                    assert run.call_count == len(results)
+            assert "did not confirm Equal" in errors.getvalue()
+
+
 def test_mutant_inputs():
     from unittest import TestCase
     from pulse_opt import mutant_prove as mp
@@ -853,6 +886,17 @@ def test_mutant_inputs():
         for src, value in ((a, "-1"), (b, "0xffffffffU")):
             src.write_text(f"enum E {{ V = {value} }}; enum E f(void) {{ return V; }}")
         assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
+        for kind in ("struct", "union"):
+            for src, fields in ((a, "a, b"), (b, "b, a")):
+                src.write_text(f"{kind} R {{ unsigned {fields}; }}; struct S {{ {kind} R r; }};"
+                               "struct S f(struct S x) { return x; }")
+            result = mp.prove_mutant_pair(a, "f", b, "f", tc)
+            assert result["classification"] == "unknown" and "mismatched" in result["reason"]
+        for variant in ("unsigned a:4;", "signed a:3;", "unsigned a:3;"):
+            for src, fields in ((a, "unsigned a:3;"), (b, variant)):
+                attr = "__attribute__((packed))" if src == b and fields == "unsigned a:3;" else ""
+                src.write_text(f"typedef struct R R; struct {attr} R {{ {fields} }}; R f(R x) {{ return x; }}")
+            assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
         a.write_bytes(original)
         b.write_bytes(original)
         dep.write_text("typedef int R; const char *stamp = __TIMESTAMP__;")
@@ -917,6 +961,7 @@ def test_directory_publication():
 
 
 def main() -> int:
+    test_replay_guards()
     test_mutant_inputs()
     test_directory_publication()
     test_output_inputs()

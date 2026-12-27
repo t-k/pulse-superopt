@@ -169,12 +169,20 @@ def main() -> int:
             with TestCase().assertRaisesRegex(ValueError, macro):
                 _CSource(src, work, tc, None, None)
         dep.write_text("#define N 1")
-        header.write_text(f'#include "dep.h"\n_Static_assert(sizeof(__FILE__) == {len(bytes(header))+1}, "wrong path");')
+        for i, macro in enumerate(("__FILE__", "__BASE_FILE__", "CAT(__BASE_,FILE__)", "CAT(__FI,LE__)")):
+            work = root / f"macro{i}"
+            work.mkdir()
+            header.write_text(f"#define CAT(a,b) a##b\nconst char *path = {macro};")
+            with TestCase().assertRaisesRegex(ValueError, "macro|context"):
+                _CSource(header, work, tc, None, None)
+        header.write_text('#include "dep.h"\n_Static_assert(N == 1, "wrong snapshot");')
         import os
         os.utime(header, (1000000000, 1000000000))
         snap = _CSource(header, root, tc, None, root / "pub")
         assert snap.frozen.stat().st_mtime_ns == header.stat().st_mtime_ns
+        dep.write_text("#define N 2")
         subprocess.run(tc.clang_host_flags() + snap.flags + ["-include", str(snap.path), "-x", "c", "-fsyntax-only", "/dev/null"], check=True)
+        dep.write_text("#define N 1")
         snap.check()
         dep.write_text("#define N 2")
         with TestCase().assertRaisesRegex(RuntimeError, "changed"):

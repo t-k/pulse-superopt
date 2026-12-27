@@ -15,7 +15,9 @@ BIN = REPO / "bin" / "pulse-opt"
 SPIKE_H = REPO / "benchmarks" / "spike" / "spike_kernels.h"
 
 sys.path.insert(0, str(REPO))
+from pulse_opt.build_driver import _preprocessed_source_hash
 from pulse_opt.pal_contract import PalContractError, load_pal_contract
+from pulse_opt.toolchain import load_toolchain
 
 
 def make_cert(
@@ -26,6 +28,7 @@ def make_cert(
     status: str = "verified",
     window_bytes: int = 16,
     source_sha256: str | None = None,
+    preprocessed_sha256: str | None = None,
     scalar_preconds: list | None = None,
 ) -> dict:
     fentry: dict = {
@@ -57,6 +60,8 @@ def make_cert(
         fentry["sha256"] = source_sha256
     else:
         fentry["sha256"] = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    if preprocessed_sha256 is not None:
+        fentry["preprocessed_sha256"] = preprocessed_sha256
     return {"schema_version": schema_version, "files": {str(source_path.resolve()): fentry}}
 
 
@@ -93,6 +98,8 @@ def main() -> int:
         load_pal_contract(conditional, SPIKE_H, "fn", expected_abi_flags=flags, expected_pp_sha256="a" * 64)
 
         # 2. Valid PGS v3 cert enables `pulse-opt suggest --evidence pal-derived` on Class S1 scalar loop!
+        spike_pp_sha = _preprocessed_source_hash(SPIKE_H.resolve(), [], [], load_toolchain())
+        assert spike_pp_sha is not None
         cert_ok = tmp / "ok.cert.json"
         cert_ok.write_text(
             json.dumps(
@@ -101,6 +108,7 @@ def main() -> int:
                     "lhs_scalar_any_non_ascii16",
                     window_bytes=16,
                     source_sha256=src_sha,
+                    preprocessed_sha256=spike_pp_sha,
                     scalar_preconds=[{"lhs_param": 1, "op": "ne", "rhs_kind": "const", "rhs_const": 0, "text": "n != 0"}],
                 )
             ),
@@ -153,7 +161,13 @@ def main() -> int:
         key_file.write_bytes(b"test-secret-key\n")
         sig_file = Path(str(cert_ok) + ".sig")
         sig_file.write_text(_hmac.new(b"test-secret-key", cert_ok.read_bytes(), hashlib.sha256).hexdigest() + "\n")
-        c_hmac = load_pal_contract(cert_ok, SPIKE_H, "lhs_scalar_any_non_ascii16", key_file=key_file)
+        c_hmac = load_pal_contract(
+            cert_ok,
+            SPIKE_H,
+            "lhs_scalar_any_non_ascii16",
+            key_file=key_file,
+            expected_pp_sha256=spike_pp_sha,
+        )
         assert c_hmac.hmac_verified is True
         bad_key = tmp / "bad.key"
         bad_key.write_bytes(b"wrong-key\n")

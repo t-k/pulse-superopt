@@ -101,7 +101,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="popt-span-test-") as tmp_str:
         tmp = Path(tmp_str)
         hdr = tmp / "scalar_loops.h"
-        hdr.write_text('_Static_assert(sizeof(__BASE_FILE__) > sizeof("<stdin>"), "wrong main file");\n' + SCALAR_LOOPS_H, encoding="utf-8")
+        hdr.write_text(SCALAR_LOOPS_H, encoding="utf-8")
 
         # 2. Loop 1: scalar_is_pure_ascii -> auto SWAR 16B+1B + F* Span proof (< 2^63) + solver-free replay
         out1 = tmp / "out_ascii"

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -104,12 +105,12 @@ def classify_hit_set(hit_set: set[int]) -> str:
     return "general"
 
 
-def _read_regular_nofollow_path(path: Path) -> bytes:
-    if path.is_symlink():
+def _read_regular_nofollow_path(path: Path, *, dir_fd: int | None = None) -> bytes:
+    if dir_fd is None and path.is_symlink():
         raise ValueError(f"refusing symlink K2 file: {path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(str(path), flags)
+        fd = os.open(path if dir_fd is None else path.name, flags, dir_fd=dir_fd)
     except OSError as exc:
         raise ValueError(f"cannot open regular file {path}: {exc}") from exc
     try:
@@ -178,14 +179,22 @@ def _validate_rule_dict(item: object) -> K2Rule:
     )
 
 
-def load_k2_store(store_path: Path, require_exists: bool = True) -> list[K2Rule]:
-    if store_path.is_symlink():
-        raise ValueError(f"refusing symlink K2 store: {store_path}")
-    if not store_path.exists():
+def _store_bytes(store_path: Path, require_exists: bool, dir_fd: int | None) -> bytes | None:
+    try:
+        info = os.stat(store_path if dir_fd is None else store_path.name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
         if require_exists:
             raise ValueError(f"K2 store not found: {store_path}")
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"refusing symlink K2 store: {store_path}")
+    return _read_regular_nofollow_path(store_path, dir_fd=dir_fd)
+
+
+def load_k2_store(store_path: Path, require_exists: bool = True, *, dir_fd: int | None = None) -> list[K2Rule]:
+    raw = _store_bytes(store_path, require_exists, dir_fd)
+    if raw is None:
         return []
-    raw = _read_regular_nofollow_path(store_path)
     try:
         data = json.loads(raw.decode("utf-8"))
     except Exception as exc:
@@ -215,38 +224,44 @@ def _bundle_path(value: str | None) -> str | None:
     return str(Path(value).resolve())
 
 
+@contextmanager
+def _locked_store(path: Path):
+    # Resolve only the parent. A symlink at the store itself must still be rejected.
+    target = path.parent.resolve() / path.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+        with os.fdopen(os.open(f".{target.name}.lock", flags, 0o600, dir_fd=dir_fd), "r+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield target, dir_fd
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    finally:
+        os.close(dir_fd)
+
+
 def save_k2_store(
     store_path: Path,
     rules: list[K2Rule],
     rewrite_rules: list[ProvedRewriteRule] | None = None,
 ) -> None:
-    store_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = store_path.parent.resolve() / f".{store_path.name}.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            _save_k2_store_unlocked(store_path, rules, rewrite_rules)
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    with _locked_store(store_path) as (store_path, dir_fd):
+        _save_k2_store_unlocked(store_path, rules, rewrite_rules, dir_fd=dir_fd)
 
 
 def _save_k2_store_unlocked(
     store_path: Path,
     rules: list[K2Rule],
     rewrite_rules: list[ProvedRewriteRule] | None = None,
+    *,
+    dir_fd: int,
 ) -> None:
-    if store_path.is_symlink():
-        raise ValueError(f"refusing to write K2 store to symlink: {store_path}")
-    parent = store_path.parent.resolve()
-    parent.mkdir(parents=True, exist_ok=True)
-    target = parent / store_path.name
-    if target.is_symlink():
-        raise ValueError(f"refusing to write K2 store to symlink: {target}")
-    if target.exists():
-        load_k2_store(target, require_exists=True)
-        stored = load_rewrite_rules(target, require_exists=True)
-        if rewrite_rules is None:
-            rewrite_rules = stored
+    load_k2_store(store_path, require_exists=False, dir_fd=dir_fd)
+    stored = load_rewrite_rules(store_path, require_exists=False, dir_fd=dir_fd)
+    if rewrite_rules is None:
+        rewrite_rules = stored
     if not isinstance(rules, list) or not all(isinstance(r, K2Rule) for r in rules):
         raise ValueError("invalid K2 rules")
     if rewrite_rules is not None and (not isinstance(rewrite_rules, list)
@@ -258,25 +273,25 @@ def _save_k2_store_unlocked(
     if rewrite_rules:
         validated = _validate_rewrite_rules([r.to_dict() for r in rewrite_rules])
         payload["rewrite_rules"] = [r.to_dict() for r in sorted(validated, key=lambda r: r.rule_id)]
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-k2-", dir=str(parent))
+    tmp_name = f".tmp-k2-{uuid.uuid4().hex}"
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(payload, indent=2) + "\n")
-        os.replace(tmp_name, target)
-    except Exception:
-        Path(tmp_name).unlink(missing_ok=True)
+        os.replace(tmp_name, store_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
         raise
 
 
-def load_rewrite_rules(store_path: Path, require_exists: bool = False) -> list[ProvedRewriteRule]:
+def load_rewrite_rules(store_path: Path, require_exists: bool = False, *, dir_fd: int | None = None) -> list[ProvedRewriteRule]:
     """Load proved algebraic/conditional rewrite rules from a K2 store JSON."""
-    if store_path.is_symlink():
-        raise ValueError(f"refusing symlink K2 store: {store_path}")
-    if not store_path.exists():
-        if require_exists:
-            raise ValueError(f"K2 store not found: {store_path}")
+    raw = _store_bytes(store_path, require_exists, dir_fd)
+    if raw is None:
         return []
-    raw = _read_regular_nofollow_path(store_path)
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict) or data.get("schema") != K2_SCHEMA:
         raise ValueError(f"unsupported K2 store schema in {store_path}")
@@ -458,6 +473,8 @@ def prove_and_store_rewrite_rule(
     verify_precond_necessity: bool = False,
 ) -> ProvedRewriteRule:
     """Prove a (possibly conditional) bitvector rewrite rule via F* LRAT and store in K2 store."""
+    params = list(params)
+    preconds = list(preconds)
     if width not in (32, 64):
         raise ValueError(f"width must be 32 or 64, got {width}")
     validate_params(params)
@@ -473,65 +490,57 @@ def prove_and_store_rewrite_rule(
 
     rid_raw = f"{width}|{','.join(params)}|{';'.join(preconds)}|{lhs_str}=>{rhs_str}"
     rid = "rw_" + hashlib.sha256(rid_raw.encode("utf-8")).hexdigest()[:16]
-    if store_path.is_symlink():
-        raise ValueError(f"refusing symlink K2 store: {store_path}")
-    store_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = store_path.parent.resolve() / f".{store_path.name}.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+    with _locked_store(store_path) as (store_path, dir_fd):
+        existing_k2 = load_k2_store(store_path, require_exists=False, dir_fd=dir_fd)
+        existing_rw = {r.rule_id: r for r in load_rewrite_rules(store_path, require_exists=False, dir_fd=dir_fd)}
+        owner = hashlib.sha256(os.fsencode(store_path)).hexdigest()[:32]
+        prefix = f"{rid}.{owner}.gen-"
+        if bundles_dir is not None:
+            _check_no_symlinks_in_path(bundles_dir)
+            bundles_dir = bundles_dir.resolve()
+            if any(_GENERATION.fullmatch(part) for part in bundles_dir.parts):
+                raise ValueError("cannot nest bundles inside a managed generation")
+        b_out = bundles_dir / f"{prefix}{uuid.uuid4().hex}" if bundles_dir is not None else None
         try:
-            existing_k2 = load_k2_store(store_path, require_exists=False)
-            existing_rw = {r.rule_id: r for r in load_rewrite_rules(store_path, require_exists=False)}
-            owner = hashlib.sha256(os.fsencode(store_path.resolve())).hexdigest()[:32]
-            prefix = f"{rid}.{owner}.gen-"
-            if bundles_dir is not None:
-                _check_no_symlinks_in_path(bundles_dir)
-                bundles_dir = bundles_dir.resolve()
-                if any(_GENERATION.fullmatch(part) for part in bundles_dir.parts):
-                    raise ValueError("cannot nest bundles inside a managed generation")
-            b_out = bundles_dir / f"{prefix}{uuid.uuid4().hex}" if bundles_dir is not None else None
-            try:
-                status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out, force=False)
-                if status != "equal":
-                    raise ValueError(f"rewrite rule could not be proved equal under F* LRAT ({status}): {lhs_str} => {rhs_str}")
+            status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out, force=False)
+            if status != "equal":
+                raise ValueError(f"rewrite rule could not be proved equal under F* LRAT ({status}): {lhs_str} => {rhs_str}")
 
-                necessary = False
-                if verify_precond_necessity and preconds:
-                    necessary = True
-                    for i in range(len(preconds)):
-                        dropped = preconds[:i] + preconds[i + 1 :]
-                        drop_status, _ = _prove_conditional_expr_pair(lhs, rhs, params, width, dropped, tc, bundle_out=None)
-                        if drop_status != "not_equal":
-                            necessary = False
-                            break
+            necessary = False
+            if verify_precond_necessity and preconds:
+                necessary = True
+                for i in range(len(preconds)):
+                    dropped = preconds[:i] + preconds[i + 1 :]
+                    drop_status, _ = _prove_conditional_expr_pair(lhs, rhs, params, width, dropped, tc, bundle_out=None)
+                    if drop_status != "not_equal":
+                        necessary = False
+                        break
 
-                rule = ProvedRewriteRule(
-                    rule_id=rid,
-                    lhs_expr=lhs_str,
-                    rhs_expr=rhs_str,
-                    params=list(params),
-                    width=width,
-                    preconds=list(preconds),
-                    bundle_dir=str(b_out.resolve()) if b_out is not None else None,
-                    bundle_digest=digest,
-                    preconds_necessary=necessary,
-                )
+            rule = ProvedRewriteRule(
+                rule_id=rid,
+                lhs_expr=lhs_str,
+                rhs_expr=rhs_str,
+                params=list(params),
+                width=width,
+                preconds=list(preconds),
+                bundle_dir=str(b_out.resolve()) if b_out is not None else None,
+                bundle_digest=digest,
+                preconds_necessary=necessary,
+            )
 
-                existing_rw[rid] = rule
-                _save_k2_store_unlocked(store_path, existing_k2, list(existing_rw.values()))
-            except BaseException:
-                if b_out is not None:
-                    # A signal can arrive after replace committed but before save returned.
-                    try:
-                        published = load_rewrite_rules(store_path, require_exists=True)
-                        _remove_unused_generation(b_out, [*existing_k2, *published])
-                    except Exception:
-                        pass
-                raise
-            # Published generations may still be referenced by other stores.
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-    return rule
+            existing_rw[rid] = rule
+            _save_k2_store_unlocked(store_path, existing_k2, list(existing_rw.values()), dir_fd=dir_fd)
+        except BaseException:
+            if b_out is not None:
+                # A signal can arrive after replace committed but before save returned.
+                try:
+                    published = load_rewrite_rules(store_path, require_exists=True, dir_fd=dir_fd)
+                    _remove_unused_generation(b_out, [*existing_k2, *published])
+                except Exception:
+                    pass
+            raise
+        # Published generations may still be referenced by other stores.
+        return rule
 
 
 def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2Rule]:
@@ -616,65 +625,61 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
         except Exception:
             pass
 
-    if store_path.is_symlink():
-        raise ValueError(f"refusing symlink K2 store: {store_path}")
-    store_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = store_path.parent.resolve() / f".{store_path.name}.lock"
-
-    with lock_path.open("a+", encoding="utf-8") as lock_f:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        try:
-            existing = {r.rule_id: r for r in load_k2_store(store_path, require_exists=False)}
-            added: list[K2Rule] = []
-            for w in verified:
-                if not isinstance(w, dict) or not isinstance(w.get("comparison"), dict):
-                    raise ValueError("malformed verified_candidates entry")
-                tmpl = w.get("template")
-                red = w.get("reduction")
-                delta = w["comparison"].get("insn_delta")
-                if not isinstance(tmpl, str) or not isinstance(red, str) or not isinstance(delta, int) or isinstance(delta, bool):
-                    raise ValueError("malformed candidate template/reduction/insn_delta")
-                rid = f"{arch}:{sem_kind}:{hclass}:{tmpl}:{red}"
-                prev = existing.get(rid)
-                if prev is not None:
-                    new_samples = prev.samples + 1
-                    prev_total = prev.total_insn_delta if prev.total_insn_delta is not None else prev.avg_insn_delta * prev.samples
-                    new_total = prev_total + delta
-                    avg_delta = round(new_total / new_samples)
-                else:
-                    new_samples = 1
-                    new_total = delta
-                    avg_delta = delta
-                cand_name = w.get("name")
-                spd, ipc, pstat = perf_by_name.get(cand_name, (None, None, None)) if isinstance(cand_name, str) else (None, None, None)
-                if prev is not None:
-                    if spd is None:
-                        spd = prev.confirmed_speedup_pct
-                    if ipc is None:
-                        ipc = prev.rhs_ipc
-                    if pstat is None:
-                        pstat = prev.perf_status
-                rule = K2Rule(
-                    rule_id=rid,
-                    arch=arch,
-                    semantics_kind=sem_kind,
-                    template=tmpl,
-                    reduction=red,
-                    hit_set_class=hclass,
-                    origin_fn=origin_fn,
-                    avg_insn_delta=avg_delta,
-                    samples=new_samples,
-                    total_insn_delta=new_total,
-                    confirmed_speedup_pct=spd,
-                    rhs_ipc=ipc,
-                    perf_status=pstat,
-                    bundle_dir=prev.bundle_dir if prev else None,
-                )
-                existing[rid] = rule
-                added.append(rule)
-            _save_k2_store_unlocked(store_path, list(existing.values()))
-        finally:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    with _locked_store(store_path) as (store_path, dir_fd):
+        existing = {r.rule_id: r for r in load_k2_store(store_path, require_exists=False, dir_fd=dir_fd)}
+        added: list[K2Rule] = []
+        for w in verified:
+            if not isinstance(w, dict) or not isinstance(w.get("comparison"), dict):
+                raise ValueError("malformed verified_candidates entry")
+            tmpl = w.get("template")
+            red = w.get("reduction")
+            delta = w["comparison"].get("insn_delta")
+            if not isinstance(tmpl, str) or not isinstance(red, str) or not isinstance(delta, int) or isinstance(delta, bool):
+                raise ValueError("malformed candidate template/reduction/insn_delta")
+            key = (arch, sem_kind, hclass, tmpl, red)
+            rid = json.dumps(key, separators=(",", ":"))
+            prev = existing.get(rid)
+            if prev is None:
+                legacy = existing.get(":".join(key))
+                if legacy and (legacy.arch, legacy.semantics_kind, legacy.hit_set_class, legacy.template, legacy.reduction) == key:
+                    rid, prev = legacy.rule_id, legacy
+            if prev is not None:
+                new_samples = prev.samples + 1
+                prev_total = prev.total_insn_delta if prev.total_insn_delta is not None else prev.avg_insn_delta * prev.samples
+                new_total = prev_total + delta
+                avg_delta = round(new_total / new_samples)
+            else:
+                new_samples = 1
+                new_total = delta
+                avg_delta = delta
+            cand_name = w.get("name")
+            spd, ipc, pstat = perf_by_name.get(cand_name, (None, None, None)) if isinstance(cand_name, str) else (None, None, None)
+            if prev is not None:
+                if spd is None:
+                    spd = prev.confirmed_speedup_pct
+                if ipc is None:
+                    ipc = prev.rhs_ipc
+                if pstat is None:
+                    pstat = prev.perf_status
+            rule = K2Rule(
+                rule_id=rid,
+                arch=arch,
+                semantics_kind=sem_kind,
+                template=tmpl,
+                reduction=red,
+                hit_set_class=hclass,
+                origin_fn=origin_fn,
+                avg_insn_delta=avg_delta,
+                samples=new_samples,
+                total_insn_delta=new_total,
+                confirmed_speedup_pct=spd,
+                rhs_ipc=ipc,
+                perf_status=pstat,
+                bundle_dir=prev.bundle_dir if prev else None,
+            )
+            existing[rid] = rule
+            added.append(rule)
+        _save_k2_store_unlocked(store_path, list(existing.values()), dir_fd=dir_fd)
     return added
 
 

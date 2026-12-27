@@ -13,6 +13,7 @@ Executes all rows of build/pict/build_avx512.tsv and additionally verifies:
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -183,6 +184,13 @@ def test_side_output_collisions() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        for suffix in ("a", "so", "dylib", "tbd"):
+            library = root / f"libfoo.{suffix}"
+            library.write_text("keep")
+            for flags in ([f"-L{root}", "-lfoo"], ["-l", "foo", "-L", str(root)],
+                          ["-L", str(root), f"-l:{library.name}"]):
+                with TestCase().assertRaisesRegex(ValueError, "collision"):
+                    _check_side_outputs(["clang", *flags], library, None, cache_root=root / "cache", auxiliary=())
         for flag in ("-", "-Wl,-Map,file", "-Wl,-Map=file", "-Wl,-T,file", "-Wl,-Tfile",
                      "-Wl,-o,file", "-Wl,--version-script=file"):
             with TestCase().assertRaisesRegex(ValueError, "collision"):
@@ -283,6 +291,21 @@ def test_build_guards() -> None:
         if insensitive:
             with TestCase().assertRaisesRegex(ValueError, "collision"):
                 bd._check_side_outputs(cmd, alias, None, cache_root=root / "cache", auxiliary=())
+        pal_src = root / "pal.c"
+        pal_src.write_text("int f(const unsigned char *p) { return p[SIZE-1]; }")
+        cert = root / "pal.json"
+        flags = ["-DSIZE=16"]
+        entry = {"sha256": hashlib.sha256(pal_src.read_bytes()).hexdigest(), "abi_flags": flags,
+                 "preprocessed_sha256": bd._preprocessed_source_hash(pal_src, [], flags, tc)}
+        for actual, mismatch in ((["-DSIZE=8"], "abi_flags"), (flags, "preprocessed_sha256")):
+            if actual == flags:
+                del entry["preprocessed_sha256"]
+            cert.write_text(json.dumps({"schema_version": 3, "files": {str(pal_src): entry}}))
+            rc, report = bd.run_build_driver(
+                [str(tc.clang), *actual, "-c", str(pal_src), "-o", str(root / "pal.o")], tc,
+                evidence="pal-derived", pgs_cert=cert, target_specs=["f"], cache_dir=root / "cache")
+            decision = report["decisions"][0]
+            assert rc == 0 and decision["status"] == "pal_contract_rejected" and mismatch in decision["reason"], decision
         report_file = root / "report"
         run = subprocess.run
 

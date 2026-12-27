@@ -80,10 +80,12 @@ def _check_time_macros(data: bytes) -> None:
 def _check_span_context(path: Path, data: bytes, *, dependency=False) -> None:
     _check_time_macros(data)
     # Headers are intentionally compiled at include depth one.
+    forbidden = rb"__BASE_FILE__|__FILE__"
     if dependency or path.suffix.lower() != ".h":
-        macro = re.search(rb"\b(__INCLUDE_LEVEL__|__BASE_FILE__|__FILE__)\b", re.sub(rb"\\\r?\n", b"", data))
-        if macro:
-            raise ValueError(f"unsupported translation-unit macro: {macro[0].decode()}")
+        forbidden += rb"|__INCLUDE_LEVEL__"
+    macro = re.search(rb"\b(" + forbidden + rb")\b", re.sub(rb"\\\r?\n", b"", data))
+    if macro:
+        raise ValueError(f"unsupported translation-unit macro: {macro[0].decode()}")
 
 
 class _CSource:
@@ -100,12 +102,10 @@ class _CSource:
         st = self.original.stat()
         self.frozen.write_bytes(data)
         os.utime(self.frozen, ns=(st.st_atime_ns, st.st_mtime_ns))
-        overlay = tmp / "source.json"
-        overlay.write_text(json.dumps({
-            "version": 0, "use-external-names": False,
-            "roots": [{"type": "file", "name": str(self.original), "external-contents": str(self.frozen)}],
-        }))
-        self.overlay = ["-ivfsoverlay", str(overlay)]
+        self.overlay_path = tmp / "source.json"
+        self.copies = {self.original: self.frozen}
+        self.write_overlay()
+        self.overlay = ["-ivfsoverlay", str(self.overlay_path)]
         # compile_kernel adds its input directory to -I. Keep that directory isolated
         # and force-include the logical source first, at depth one.
         kernel_dir = tmp / "kernel-input"
@@ -118,20 +118,40 @@ class _CSource:
         if adapter:
             inputs.extend(["-include", str(adapter.resolve())])
         self.dependencies = {}
+        self.scans = []
         for base in compilers or [tc.clang_host_flags(), tc.clang_base_flags()]:
-            paths = _protect_dependencies(out_dir, base + self.flags, [*inputs, "-x", "c", "/dev/null"])
-            self.record_headers(paths, Path("/dev/null"))
+            self.capture(out_dir, base + self.flags, [*inputs, "-x", "c", "/dev/null"], Path("/dev/null"))
             self.check_context(base + self.flags)
+        self.check()
+
+    def write_overlay(self) -> None:
+        self.overlay_path.write_text(json.dumps({
+            "version": 0, "use-external-names": False,
+            "roots": [{"type": "file", "name": str(path.absolute()), "external-contents": str(copy)}
+                      for path, copy in self.copies.items()],
+        }))
+
+    def capture(self, out_dir, flags, inputs, wrapper):
+        paths = _protect_dependencies(out_dir, flags, inputs)
+        self.record_headers(paths, wrapper)
+        if set(_protect_dependencies(None, flags, inputs)) != set(paths):
+            raise ValueError("dependency set changed during snapshot")
+        self.scans.append((list(flags), inputs, set(paths)))
 
     def check_context(self, flags: list[str]) -> None:
+        cmd = [*flags, "-E", "-P", "-x", "c"]
+        inputs = ["-include", str(self.original), "/dev/null"]
+        included = subprocess.run(cmd + inputs, capture_output=True, timeout=30)
+        # Perturb builtin expansions too, including identifiers formed by token pasting.
+        alternate = subprocess.run(cmd + ["-Wno-builtin-macro-redefined", '-D__FILE__="popt-file"',
+                                           '-D__BASE_FILE__="popt-base"', *inputs], capture_output=True, timeout=30)
+        if included.returncode or alternate.returncode or included.stdout != alternate.stdout:
+            raise ValueError(f"unsupported translation-unit macro context for {self.original}")
         if self.original.suffix.lower() != ".c":
             return
-        cmd = [*flags, "-E", "-P", "-x", "c"]
         standalone = subprocess.run([*cmd, str(self.original)], capture_output=True, timeout=30)
-        included = subprocess.run([*cmd, "-include", str(self.original), "/dev/null"],
-                                  capture_output=True, timeout=30)
         # Clang emits an extra newline for the empty main file.
-        if standalone.returncode or included.returncode or standalone.stdout.rstrip(b"\n") != included.stdout.rstrip(b"\n"):
+        if standalone.returncode or standalone.stdout.rstrip(b"\n") != included.stdout.rstrip(b"\n"):
             raise ValueError(f"cannot establish identical preprocessing context for {self.original}")
 
     def record_headers(self, paths: list[Path], wrapper: Path) -> None:
@@ -143,7 +163,14 @@ class _CSource:
                 if not (resolved.is_relative_to("/usr/include") or "MacOSX.sdk" in dep.parts
                         or re.search(r"/MacOSX[0-9.]*[.]sdk/|/lib/clang/", str(resolved))):
                     _check_span_context(dep, data, dependency=True)
+                copy = self.frozen.parent / f"dep-{len(self.dependencies)}.snapshot"
+                st = dep.stat()
+                copy.write_bytes(data)
+                os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
+                self.copies[dep] = copy
                 self.dependencies[dep] = hashlib.sha256(data).digest()
+
+        self.write_overlay()
 
     def check(self) -> None:
         if hashlib.sha256(self.original.read_bytes()).hexdigest() != self.digest:
@@ -151,6 +178,9 @@ class _CSource:
         for dep, digest in self.dependencies.items():
             if not dep.is_file() or hashlib.sha256(dep.read_bytes()).digest() != digest:
                 raise RuntimeError(f"dependency changed during proof: {dep}")
+        for flags, inputs, paths in self.scans:
+            if set(_protect_dependencies(None, flags, inputs)) != paths:
+                raise RuntimeError("dependency set changed during proof")
 
 
 def _span_compiler(tc: Toolchain) -> str:
@@ -704,11 +734,12 @@ def _emit_span_ll(
         with tempfile.TemporaryDirectory(prefix="popt-span-ir-") as directory:
             wrapper = main_file or Path(directory) / "probe.c"
             wrapper.write_text(wrapper_src, encoding="utf-8")
-            if out_dir is not None or snapshot is not None:
-                paths = _protect_dependencies(out_dir, cmd, [str(wrapper)])
-                if snapshot is not None:
-                    snapshot.record_headers(paths, wrapper)
-                    snapshot.check_context(cmd[:-2])
+            if snapshot is not None:
+                snapshot.capture(out_dir, cmd, [str(wrapper)], wrapper)
+                snapshot.check_context(cmd[:-2])
+                snapshot.check()
+            elif out_dir is not None:
+                _protect_dependencies(out_dir, cmd, [str(wrapper)])
             check_direct_target(cmd, str(wrapper), "pequiv_entry", fn_name)
             cmd.extend(["-S", "-emit-llvm", "-o", str(out_ll), str(wrapper)])
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)

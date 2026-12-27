@@ -943,7 +943,7 @@ def test_pict_dogfood_v27(tmp: Path) -> None:
     model = REPO / "verification/pict/dogfood_v27.pict"
     seeds = model.with_suffix(".seed.tsv")
     if not pict_path.is_file():
-        pict_path.parent.mkdir(parents=True, exist_ok=True)
+        pict_path = tmp / pict_path.name
         pict_path.write_bytes(subprocess.check_output(["pict", model, f"/e:{seeds}"]))
     subprocess.run(["pict-check", model, seeds, pict_path], check=True)
     with pict_path.open("r", encoding="utf-8", newline="") as fh:
@@ -2199,7 +2199,11 @@ def test_round6(tc, tmp):
         assert not result["verified"] and "unsupported" in result["error"], result
 
     src.write_text('#include "six.h"\nunsigned f(unsigned x) { return x; }\n')
-    header.write_text('static const char stamp[] = __TIMESTAMP__;\n')
+    for macro in ("__TIMESTAMP__", "__TIME__", "__DATE__"):
+        header.write_text(f'static const char stamp[] = {macro};\n')
+        rep = tv.validate_tu_patch(src, src, ["f"], cmd, tc)
+        assert not rep["verified"] and "date-time" in rep["error"], rep
+    header.write_text("/* __TIMESTAMP__ */\n")
     stamp = 1600000000123456789
     for path in (src, header):
         os.utime(path, ns=(stamp, stamp))
@@ -2207,7 +2211,7 @@ def test_round6(tc, tmp):
 
     def observe(snapshot, directory, flags, tools, ll, **kwargs):
         result = emit(snapshot, directory, flags, tools, ll, **kwargs)
-        for path in (snapshot, ll.with_suffix(".c"), snapshot.parent / "header-0"):
+        for path in (snapshot, snapshot.parent / "header-0"):
             assert path.stat().st_mtime_ns == stamp, path
         header.touch()
         return result
@@ -2294,10 +2298,54 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     from pulse_opt.tv_validate import validate_tu_patch
     from pulse_opt import tv_validate
     from pulse_opt.ir_pipeline import compile_kernel
+    src = tmp / "spelling.c"
+    src.write_text('#if __has_include("late.h")\n#include "late.h"\n#endif\nint f(void) { return sizeof(__FILE__); }\n')
+    spelling = os.path.relpath(src)
+    cmd = [str(tc.clang), "-O3", "-c", spelling]
+    emit = tv_validate._emit_tu_ir
+
+    def late_header(*args, **kwargs):
+        assert kwargs["source_name"] == spelling
+        if args[4].stem == "patched":
+            (tmp / "late.h").write_text("/* new dependency */\n")
+        return emit(*args, **kwargs)
+
+    with patch.object(tv_validate, "_emit_tu_ir", side_effect=late_header):
+        report = validate_tu_patch(src, src, ["f"], cmd, tc)
+        assert not report["verified"] and "dependency set changed" in report["error"], report
+    other = tmp / "clang"
+    other.symlink_to("/usr/bin/true")
+    assert "identity" in validate_tu_patch(src, src, ["f"], [str(other)], tc)["error"]
+    parse = tv_validate._extract_defined_ir_functions
+    assert "helper-fast" in parse("define void @helper-fast() {\n ret void\n}")
+    for bad in ("define ???", "define void @f() {\n ret void"):
+        try:
+            parse(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    glob = '@x = global i32 0 #1\nattributes #1 = { "data-section"=".a" }'
+    assert tv_validate._extract_module_globals(glob) != tv_validate._extract_module_globals(glob.replace(".a", ".b"))
     src, alt = tmp / "input3.c", tmp / "other3.c"
     original = "unsigned f(unsigned x) { return x; }\n"
     src.write_text(original)
     alt.write_text(original)
+    def wrapper_attribute(*args, **kwargs):
+        import re
+        result = emit(*args, **kwargs)
+        ll = args[4]
+        text, count = re.subn(r"(?m)^(define .*@__popt_tv_entry_f\(.*\) )#\d+", r"\g<1>#999", ll.read_text())
+        assert count == 1
+        ll.write_text(text + f'\nattributes #999 = {{ "data-section"=".{ll.stem}" }}\n')
+        return result
+
+    with patch.object(tv_validate, "_emit_tu_ir", side_effect=wrapper_attribute):
+        report = validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3"], tc,
+                                   replay_dir=tmp, replay_kinds={"f": "identical_ir"})
+        assert not report["verified"] and report["functions"][0]["verdict"] == "cached_tv_replay_failed", report
+    for mode in ("force_keep_fns", "stub_fns"):
+        assert tv_validate._emit_tu_ir(src, tmp, [], tc, src.with_suffix(".ll"), **{mode: ["f"]})[0]
+        assert src.read_text() == original
     for ext in ("c", "ll", "s", "o"):
         directory = tmp / ext
         directory.mkdir(exist_ok=True)
@@ -2346,6 +2394,8 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
         report = validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3"], tc)
         assert not report["unchanged_symbols_preserved"] and "unparsed_global" in report["unexpected_symbol_diffs"]
     cases = [
+        ('#define PACK _Pragma("pack(1)")\nint f(int x) { return x; }\nstruct S { char a; int b; };\nint g(void) { return sizeof(struct S); }\n',
+         "return x;", "PACK return x;", "non_target_preprocessing"),
         ("int f(int x) { return x; }\n#if __COUNTER__\n#include <init.h>\n#endif\n",
          "return x;", "(void)__COUNTER__; return x;", "non_target_preprocessing"),
         ("extern int ext(void); int f(int x) { return x; } int call(void) { return ext(); }",

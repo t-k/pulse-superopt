@@ -17,7 +17,7 @@ from . import __version__
 from .asm_verify import verify_asm_from_source
 from .assurance import EXIT_ERROR, EXIT_UNPROVED, make_assurance
 from .bench import confirm_bench_dir
-from .build_driver import _canonical_ir_sha256, discover_ptr16_functions, parse_duration, run_build_driver
+from .build_driver import _canonical_ir_sha256, _preprocessed_source_hash, discover_ptr16_functions, parse_duration, run_build_driver
 from .caller_harness import build_caller_checklist, render_caller_cbmc_harness
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
 from .checker_setup import inspect_checker_root, setup_checkers
@@ -354,12 +354,17 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             print("error: --evidence pal-derived requires --pgs-cert <path>", file=sys.stderr)
             return 4
         try:
+            pp_sha = _preprocessed_source_hash(Path(args.source).resolve(), inc_dirs, [], tc)
+            if pp_sha is None:
+                raise PalContractError("cannot preprocess certified source")
             pal_contract = load_pal_contract(
                 cert_path=Path(args.pgs_cert),
                 source_path=src_path,
                 fn_name=args.fn,
                 required_window_bytes=args.bytes,
                 key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
+                expected_abi_flags=[],
+                expected_pp_sha256=pp_sha,
             )
         except PalContractError as exc:
             print(f"verdict: Refused (pal-derived contract failed: {exc})", file=sys.stderr)
@@ -1065,12 +1070,17 @@ def cmd_suggest_span(args: argparse.Namespace) -> int:
     pal_meta: dict | None = None
     if args.pgs_cert:
         try:
+            pp_sha = _preprocessed_source_hash(Path(args.source).resolve(), inc_dirs, [], tc)
+            if pp_sha is None:
+                raise PalContractError("cannot preprocess certified source")
             contract = load_pal_contract(
                 cert_path=Path(args.pgs_cert),
                 source_path=Path(args.source),
                 fn_name=args.fn,
                 required_window_bytes=0,
                 key_file=Path(args.pgs_key_file) if args.pgs_key_file else None,
+                expected_abi_flags=[],
+                expected_pp_sha256=pp_sha,
             )
             if not contract.has_param_len_read(ptr_param=0, len_param=1, elem_size=1):
                 raise PalContractError(
@@ -1167,11 +1177,14 @@ def cmd_replay_span(args: argparse.Namespace) -> int:
             for bundle in bundles:
                 res = subprocess.run(
                     [sys.executable, str(tool), "--root", str(pe_root), "replay-span", "--bundle", str(bundle)],
-                    env=env_ns,
-                    check=False,
+                    env=env_ns, stdout=subprocess.PIPE, text=True, check=False,
                 )
+                print(res.stdout, end="")
                 if res.returncode:
                     return res.returncode
+                if "verdict: Equal (replayed, len < 2^63)" not in res.stdout:
+                    print("error: span replay did not confirm Equal", file=sys.stderr)
+                    return 2
     except (OSError, ValueError, TypeError, ToolchainError) as exc:
         print(f"error: span replay failed: {exc}", file=sys.stderr)
         return 4
@@ -1991,6 +2004,12 @@ def cmd_replay(args: argparse.Namespace) -> int:
     import hashlib
     import re as _re
 
+    source = getattr(args, "source", None)
+    if source is not None or getattr(args, "fn", None) is not None or getattr(args, "prove_drift", False):
+        if source is None or not str(source).strip() or not Path(source).is_file():
+            print("error: source verification requires --source <existing file>", file=sys.stderr)
+            return 4
+
     # Pure bundle replay does NOT need Clang or llvm-objdump; resolve PulseEquiv root directly.
     pe_root = resolve_pulse_equiv_root()
     tool = pe_root / "tools" / "pequiv-bundle.py"
@@ -2103,7 +2122,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
     source_bound: bool | None = None
     source_bound_mode: str | None = None
     perf_drift: dict | None = None
-    if getattr(args, "source", None):
+    if source is not None:
         if not getattr(args, "fn", None):
             print("error: --source requires --fn <function_name>", file=sys.stderr)
             return 4

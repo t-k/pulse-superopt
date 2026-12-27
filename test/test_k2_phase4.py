@@ -119,8 +119,8 @@ def test_store_transactions() -> None:
 
             replace = os.replace
 
-            def interrupt(src, dst):
-                replace(src, dst)
+            def interrupt(src, dst, **kwargs):
+                replace(src, dst, **kwargs)
                 raise KeyboardInterrupt
 
             with mock.patch.object(os, "replace", interrupt), check.assertRaises(KeyboardInterrupt):
@@ -204,7 +204,54 @@ def test_store_transactions() -> None:
                 assert cleanup.call_args.kwargs["ignore_errors"]
 
 
+def test_locked_target_and_inputs() -> None:
+    from unittest import mock
+    from pulse_opt import k2_store as store
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        a, b, link = root / "a", root / "b", root / "current"
+        a.mkdir()
+        b.mkdir()
+        link.symlink_to(a)
+        params, guards = ["x"], ["x != 0"]
+
+        def prove(*args, **kwargs):
+            params.append("y")
+            guards.clear()
+            link.unlink()
+            link.symlink_to(b)
+            a.rename(root / "original")
+            a.symlink_to(b)
+            return "equal", "digest"
+
+        with mock.patch.object(store, "_prove_conditional_expr_pair", prove):
+            store.prove_and_store_rewrite_rule("x", "x", params, 32, guards, link / "store", None)
+        assert not (b / "store").exists()
+        saved, = store.load_rewrite_rules(root / "original" / "store")
+        assert saved.params == ["x"] and saved.preconds == ["x != 0"]
+
+
+def test_structured_rule_ids() -> None:
+    from pulse_opt import k2_store as store
+
+    with tempfile.TemporaryDirectory() as td:
+        path, source = Path(td) / "store", Path(td) / "result"
+        candidates = [dict(template=t, reduction=r, comparison=dict(insn_delta=d))
+                      for t, r, d in (("a", "b:c", -2), ("a:b", "c", -1))]
+        source.write_text(json.dumps(dict(schema="popt-result-v1", semantics_kind="any_true",
+                                          fn="f", verified_candidates=candidates)))
+        legacy = "aarch64:any_true:interval_le_3:a:b:c"
+        store.save_k2_store(path, [store.K2Rule(legacy, "aarch64", "any_true", "a:b", "c", "interval_le_3", "f", -1)])
+        for n in (1, 2):
+            store.learn_rules_from_result(source, path)
+            rules = store.load_k2_store(path)
+            assert {(r.template, r.reduction): r.samples for r in rules} == {("a", "b:c"): n, ("a:b", "c"): n + 1}
+
+
 def main() -> int:
+    test_locked_target_and_inputs()
+    test_structured_rule_ids()
     test_store_transactions()
     # 1. Pareto frontier unit test
     pts = [

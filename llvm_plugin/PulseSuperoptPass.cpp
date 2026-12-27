@@ -255,7 +255,8 @@ static bool hasContextIntrinsic(const Function &F) {
     for (StringRef Prefix : {"llvm.objectsize", "llvm.is.constant", "llvm.returnaddress",
                              "llvm.frameaddress", "llvm.stacksave", "llvm.stackrestore",
                              "llvm.eh.", "llvm.addressofreturnaddress", "llvm.localescape",
-                             "llvm.localrecover", "llvm.preserve.", "llvm.bpf."})
+                             "llvm.localrecover", "llvm.preserve.", "llvm.bpf.",
+                             "llvm.type.", "llvm.public.type."})
       if (Name.starts_with(Prefix))
         return true;
   }
@@ -297,6 +298,30 @@ static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
       return false;
   }
   return true;
+}
+
+static bool matchesBundle(const ManifestEntry &E) {
+  if (E.bundle_dir.empty())
+    return true;
+  auto file = MemoryBuffer::getFile(E.bundle_dir + "/manifest.json", false, false, true);
+  if (!file)
+    return false;
+  std::string bytes = (*file)->getBuffer().str();
+  auto parsed = json::parse(bytes);
+  if (!parsed) {
+    consumeError(parsed.takeError());
+    return false;
+  }
+  auto *obj = parsed->getAsObject();
+  if (!obj || obj->getString("fn_b") != StringRef(E.rhs_fn_name) ||
+      obj->getString("footprint") != StringRef(E.footprint))
+    return false;
+  auto hash = obj->getString("b_ll_sha256");
+  if (!obj->get("b_ll_sha256"))
+    if (auto *files = obj->getObject("files"))
+      hash = files->getString("b.ll");
+  return hash == StringRef(E.rhs_ir_sha256) &&
+         (E.footprint != "window" || obj->getInteger("bytes").value_or(0) >= E.window_bytes);
 }
 
 static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
@@ -378,6 +403,12 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
     e.calling_conv = static_cast<unsigned>(*cc);
     e.footprint = fp->str();
     e.window_bytes = wb;
+    if ((obj->get("use_site") && obj->getString("use_site") != StringRef("none")) ||
+        (obj->get("bundle_dir") && !obj->getString("bundle_dir")) || !matchesBundle(e)) {
+      errs() << "[pulse-superopt-pass] invalid bundle binding for " << e.fn_name << "\n";
+      hadInvalidEntry = true;
+      continue;
+    }
     entries.push_back(std::move(e));
   }
   return true;
@@ -499,6 +530,26 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
            << ": RHS function failed pre-clone IR verification\n";
     return false;
   }
+
+  for (const BasicBlock &BB : TargetF)
+    if (BB.hasAddressTaken()) {
+      errs() << "[pulse-superopt-pass] reject address-taken block in " << E.fn_name << "\n";
+      return false;
+    }
+
+  // Without pointer provenance, conservatively treat every access as potentially
+  // through each restricted argument, including accesses via calls or casts.
+  bool forbidRead = TargetF.doesNotAccessMemory() || TargetF.onlyWritesMemory();
+  bool forbidWrite = TargetF.doesNotAccessMemory() || TargetF.onlyReadsMemory();
+  for (const Argument &A : TargetF.args()) {
+    forbidRead |= A.hasAttribute(Attribute::ReadNone) || A.hasAttribute(Attribute::WriteOnly);
+    forbidWrite |= A.hasAttribute(Attribute::ReadNone) || A.hasAttribute(Attribute::ReadOnly);
+  }
+  for (const Instruction &I : instructions(*RhsF))
+    if ((forbidRead && I.mayReadFromMemory()) || (forbidWrite && I.mayWriteToMemory())) {
+      errs() << "[pulse-superopt-pass] reject incompatible memory effects for " << E.fn_name << "\n";
+      return false;
+    }
 
   // 4. Stage clone into an ISOLATED temporary Module BEFORE touching M at all,
   // so M (including its intrinsic declarations) remains 100% untouched on failure.

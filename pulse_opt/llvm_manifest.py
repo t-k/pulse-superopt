@@ -32,7 +32,7 @@ from .toolchain import Toolchain, prove_subprocess_env
 
 _CONTEXT_INTRINSIC = re.compile(
     r'@"?llvm\.(?:objectsize|is\.constant|returnaddress|frameaddress|stacksave|stackrestore|'
-    r'eh\.|addressofreturnaddress|localescape|localrecover|preserve\.|bpf\.)'
+    r'eh\.|addressofreturnaddress|localescape|localrecover|preserve\.|bpf\.|type\.|public\.type\.)'
 )
 
 
@@ -68,7 +68,7 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     def global_key(token):
         if token.startswith('@"'):
             return "@" + re.sub(r'\\([0-9a-fA-F]{2})', lambda m: chr(int(m[1], 16)), token[2:-1])
-        return token
+        return token[1:] if token[1:].isdigit() else token
 
     for index, raw in enumerate(lines):
         line = _strip_llvm_comment(raw).strip()
@@ -80,7 +80,10 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
                 r'"min-legal-vector-width"="\d+"', t))
         definition = re.match(rf'({global_name})\s*=', line)
         if definition:
-            globals_by_name[global_key(definition[1])] = index
+            key = global_key(definition[1])
+            if key in globals_by_name:
+                raise ValueError(f"duplicate global definition: {definition[1]}")
+            globals_by_name[key] = index
 
     def expand(match):
         ref = match[1]
@@ -127,11 +130,23 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     fn_lines = canonical_metadata(fn_lines, lines)
     type_ref = re.compile(r'%(?:"[^"]*"|[-a-zA-Z$._0-9]+)')
     definitions = {}
-    for line in lines:
-        line = line.strip()
+    stream = iter(lines)
+    for line in stream:
+        line = _strip_llvm_comment(line).strip()
         match = type_ref.match(line)
         if match and re.match(r"\s*=\s*type\b", line[match.end():]):
-            definitions[match[0]] = line
+            parts = []
+            depth = 0
+            while True:
+                parts.append(line)
+                bare = re.sub(quoted, "", line)
+                depth += bare.count("{") - bare.count("}")
+                if depth == 0:
+                    break
+                if depth < 0 or (raw := next(stream, None)) is None:
+                    raise ValueError(f"unbalanced type definition: {match[0]}")
+                line = _strip_llvm_comment(raw).strip()
+            definitions[match[0]] = " ".join(parts)
         elif re.match(r"target\s+datalayout\s*=", line):
             fn_lines.append(line)
     pending = set(type_ref.findall("\n".join(fn_lines)))
