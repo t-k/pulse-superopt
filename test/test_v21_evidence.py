@@ -256,7 +256,30 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
     print("OK   v21/llvm_manifest : chain-of-evidence manifest + PassPlugin strict/attr-preserved E2E passed")
 
 
+def test_manifest_symbol() -> None:
+    from pulse_opt.llvm_manifest import _extract_fn_ir_sha256
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "input.ll"
+        target = 'define i8 @f() section "@f(" {\n  ret i8 1\n}\n'
+        decoy = 'define i8 @other() section "@pulse_opt_target ( @f (" {\n  ret i8 0\n}\n'
+        path.write_text(target)
+        expected = _extract_fn_ir_sha256(path, "f")
+        path.write_text(decoy + target)
+        assert _extract_fn_ir_sha256(path, "f") == expected
+        path.write_text(target.replace("@f(", '@"g"(', 1))
+        assert _extract_fn_ir_sha256(path, "g") == expected
+        for invalid in (decoy, target + target):
+            path.write_text(invalid)
+            try:
+                _extract_fn_ir_sha256(path, "f")
+            except ValueError:
+                continue
+            raise AssertionError(invalid)
+
+
 def main() -> int:
+    test_manifest_symbol()
     tc = load_toolchain()
     test_1_verify_asm_const_pool(tc)
     test_2_gf2_crc32c()

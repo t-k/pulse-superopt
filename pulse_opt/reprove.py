@@ -18,6 +18,28 @@ def _run_subprocess_bounded(cmd: list[str], env: dict[str, str] | None = None, t
     return _run_bounded(cmd, env=env, timeout=timeout)
 
 
+def validate_safe_out_dir(out_dir: Path, input_paths: list[Path]) -> Path:
+    """Reject replacements that could remove inputs or the working directory."""
+    if out_dir.is_symlink():
+        raise ValueError(f"refusing symlink out_dir: {out_dir}")
+    out = out_dir.resolve()
+
+    def contains(parent: Path, child: Path) -> bool:
+        if parent == child or parent in child.parents:
+            return True
+        # Case-insensitive filesystems can expose the same directory under different names.
+        return parent.exists() and any(p.exists() and parent.samefile(p) for p in (child, *child.parents))
+
+    if contains(out, Path.cwd().resolve()):
+        raise ValueError(f"out_dir must not replace the working directory or its ancestors: {out}")
+    for path in input_paths:
+        # Protect both the input directory entry and its symlink target.
+        for src in (path.absolute(), path.parent.resolve() / path.name, path.resolve()):
+            if contains(out, src) or contains(src, out):
+                raise ValueError(f"out_dir must not overlap with input: {path}")
+    return out
+
+
 def reprove_bundle(
     bundle_dir: Path,
     out_dir: Path,
@@ -32,11 +54,7 @@ def reprove_bundle(
     if not manifest_p.is_file() or manifest_p.is_symlink():
         raise ValueError(f"manifest.json not found in bundle: {b_resolved}")
 
-    if out_dir.is_symlink():
-        raise ValueError(f"refusing symlink out_dir: {out_dir}")
-    out_resolved = out_dir.parent.resolve() / out_dir.name
-    if out_resolved == b_resolved or out_resolved in b_resolved.parents or b_resolved in out_resolved.parents:
-        raise ValueError("out_dir must not overlap with input bundle_dir (same, ancestor, or descendant)")
+    out_resolved = validate_safe_out_dir(out_dir, [bundle_dir])
     if out_resolved.exists() and not force:
         raise FileExistsError(f"output directory already exists (use --force): {out_resolved}")
 

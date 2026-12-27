@@ -16,6 +16,7 @@ from .build_driver import _mask_c_comments_and_strings
 from .g1_synth import CandidateSpec, synthesize_candidates
 from .ir_pipeline import check_direct_target, missing_target_headers, normalize_ir_source, target_call_guard, validate_c_identifier
 from .repo_scan import _extract_feature_test_macros, _strip_if0_lines
+from .reprove import validate_safe_out_dir
 from .toolchain import Toolchain, prove_subprocess_env
 
 SPAN_RESULT_SCHEMA = "popt-span-result-v1"
@@ -463,16 +464,18 @@ def _emit_span_ll(
     cc = _span_compiler(tc)
     triple = _span_target_triple(tc)
     arch_flags: list[str] = []
-    if tc.arch == "x86_64":
-        # Check if chosen clang supports -march=<cpu> (Apple Clang may lack znver5; fall back to x86-64-v3)
-        chk = subprocess.run(
-            [cc, "-target", triple, f"-march={tc.cpu}", "-x", "c", "-fsyntax-only", "-"],
-            input="int x;\n",
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        arch_flags.append(f"-march={tc.cpu}" if chk.returncode == 0 else "-march=x86-64-v3")
+    if tc.cpu:
+        flag = f"-march={tc.cpu}" if tc.arch == "x86_64" else f"-mcpu={tc.cpu}"
+        try:
+            chk = subprocess.run(
+                [cc, "-target", triple, flag, "-x", "c", "-fsyntax-only", "-"],
+                input="int x;\n", capture_output=True, text=True, check=False, timeout=30,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise ValueError(f"failed to check {flag} for {triple}: {exc}") from exc
+        if chk.returncode:
+            raise ValueError(f"{cc} rejected {flag} for {triple}: {chk.stderr.strip()}")
+        arch_flags.append(flag)
     if tc.sdk_path:
         arch_flags.extend(["-isysroot", tc.sdk_path])
 
@@ -546,9 +549,7 @@ def suggest_span_loop(
         raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
 
     if out_dir is not None:
-        if out_dir.is_symlink():
-            raise RuntimeError(f"refusing symlink out_dir: {out_dir}")
-        out_dir = out_dir.parent.resolve() / out_dir.name
+        out_dir = validate_safe_out_dir(out_dir, [source_path])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -901,7 +902,7 @@ def suggest_span_index(
     src_resolved = source_path.resolve()
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
-        out_dir = out_dir.parent.resolve() / out_dir.name
+        out_dir = validate_safe_out_dir(out_dir, [source_path])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -1176,7 +1177,7 @@ def suggest_span_transform(
     src_resolved = source_path.resolve()
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
-        out_dir = out_dir.parent.resolve() / out_dir.name
+        out_dir = validate_safe_out_dir(out_dir, [source_path])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -1473,6 +1474,8 @@ def suggest_span_count(
         raise ValueError(f"suggest-span-count supports width_bytes 16 or 32, got {width_bytes}")
     validate_c_identifier(fn_name, "fn_name")
     src_resolved = source_path.resolve()
+    if out_dir is not None:
+        validate_safe_out_dir(out_dir, [source_path])
     if not src_resolved.is_file():
         raise FileNotFoundError(f"source file not found: {src_resolved}")
     b_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"

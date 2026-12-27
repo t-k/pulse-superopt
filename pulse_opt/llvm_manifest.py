@@ -23,33 +23,37 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .ir_pipeline import compile_kernel, validate_c_identifier
+from .ir_pipeline import _extract_define_symbol, _strip_llvm_comment, compile_kernel, validate_c_identifier
 from .toolchain import Toolchain, prove_subprocess_env
 
 
 def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     """Hash the normalized LLVM IR definition block of `@fn_sym` only (ignoring unrelated TU symbols)."""
-    lines = ll_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    in_fn = False
-    fn_lines: list[str] = []
-    pat = re.compile(rf"^define\b.*@{re.escape(fn_sym)}\s*\(")
-    for ln in lines:
-        if not in_fn:
-            if pat.match(ln):
-                in_fn = True
-                # Strip trailing `#N` attribute group IDs which vary with module-global numbering
-                header = ln.strip().replace(f"@{fn_sym}(", "@target(", 1)
-                fn_lines.append(re.sub(r"\s+#\d+\s*\{$", " {", header))
-        else:
-            stripped = ln.strip()
-            # Strip module-global metadata IDs (!dbg !N, !tbaa !N) while keeping all opcodes/types/operands
-            cleaned = re.sub(r",\s*![a-zA-Z0-9_.]+\s+!\d+", "", stripped)
-            cleaned = re.sub(r"\s+#\d+\b", "", cleaned)
-            fn_lines.append(cleaned)
-            if stripped == "}":
-                break
-    if not fn_lines:
+    lines = ll_path.read_text(encoding="utf-8", errors="replace").split("\n")
+    matches = [
+        i for i, line in enumerate(lines)
+        if _extract_define_symbol(_strip_llvm_comment(line).lstrip()) == fn_sym
+    ]
+    if not matches:
         raise ValueError(f"function @{fn_sym} definition not found in {ll_path}")
+    if len(matches) != 1:
+        raise ValueError(f"duplicate definition of @{fn_sym} in {ll_path}")
+    start = matches[0]
+    header = lines[start].strip()
+    # Skip quoted strings and normalize only the defined function symbol.
+    name = re.escape(fn_sym)
+    symbol = re.match(rf'^(?:[^"@]|"(?:\\.|[^"\\])*")*(@(?:{name}|"{name}"))\s*\(', header)
+    if not symbol:
+        raise ValueError(f"cannot normalize definition of @{fn_sym}")
+    header = header[:symbol.start(1)] + "@target(" + header[symbol.end():]
+    fn_lines = [re.sub(r"\s+#\d+\s*\{$", " {", header)]
+    for ln in lines[start + 1:]:
+        stripped = ln.strip()
+        # Strip module-global metadata IDs while keeping all opcodes/types/operands.
+        cleaned = re.sub(r",\s*![a-zA-Z0-9_.]+\s+!\d+", "", stripped)
+        fn_lines.append(re.sub(r"\s+#\d+\b", "", cleaned))
+        if stripped == "}":
+            break
     return hashlib.sha256("\n".join(fn_lines).encode("utf-8")).hexdigest()
 
 

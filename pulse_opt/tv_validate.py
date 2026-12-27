@@ -218,6 +218,11 @@ def _extract_defined_ir_functions(ll_text: str) -> dict[str, tuple[str, str]]:
     return out
 
 
+def _extract_named_types(ll_text: str) -> dict[str, str]:
+    """Extract module-level named LLVM type definitions (`%name = type ...`)."""
+    return dict(re.findall(r'^%("[^"\n]*"|[-\w.$]+)\s*=\s*type\s+(.+)$', ll_text, re.M))
+
+
 def _extract_module_globals(ll_text: str) -> dict[str, str]:
     """Extract `{symbol: line_sha256}` for ALL module-level global definitions/aliases (`@sym = ...`),
     including private string literals (`@.str*`) and constant pools (`@__const.*`)."""
@@ -333,6 +338,76 @@ def _source_overlay(path: Path, source_name: str, contents: Path) -> list[str]:
     return ["-ivfsoverlay", str(path)]
 
 
+_CONTEXT_DEP_AST_KINDS = frozenset({
+    "SourceLocExpr",
+    "ChooseExpr",
+    "VAArgExpr",
+    "GCCAsmStmt",
+    "EnableIfAttr",
+    "DiagnoseIfAttr",
+    "OverloadableAttr",
+    "ExpressionTraitExpr",
+})
+_CONTEXT_DEP_BUILTINS = frozenset({
+    "__builtin_constant_p",
+    "__builtin_object_size",
+    "__builtin_dynamic_object_size",
+    "__builtin_return_address",
+    "__builtin_frame_address",
+    "__builtin_alloca",
+    "__builtin_alloca_with_align",
+    "__builtin_classify_type",
+    "__builtin_types_compatible_p",
+    "__builtin_choose_expr",
+    "__builtin_LINE",
+    "__builtin_COLUMN",
+    "__builtin_FILE",
+    "__builtin_FILE_NAME",
+    "__builtin_FUNCTION",
+    "__builtin_FUNCSIG",
+    "__builtin_va_start",
+    "__builtin_va_arg",
+})
+
+
+def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str]) -> bool:
+    """Return True if any target function (or transitive TU callee) uses inline-context-dependent constructs."""
+    fn_defs: dict[str, list[dict]] = {}
+    for n in nodes:
+        if n.get("kind") == "FunctionDecl" and n.get("name") and any(
+            c.get("kind") == "CompoundStmt" for c in n.get("inner", [])
+        ):
+            fn_defs.setdefault(n["name"], []).append(n)
+
+    visited: set[str] = set()
+    queue = list(fn_names)
+    while queue:
+        cur = queue.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        defs = fn_defs.get(cur)
+        if not defs:
+            continue
+        stack: list[dict] = list(defs)
+        while stack:
+            node = stack.pop()
+            kind = node.get("kind")
+            if kind in _CONTEXT_DEP_AST_KINDS:
+                return True
+            if kind == "DeclRefExpr":
+                ref = node.get("referencedDecl") or {}
+                rname = ref.get("name")
+                if rname in _CONTEXT_DEP_BUILTINS:
+                    return True
+                if isinstance(rname, str) and rname in fn_defs and rname not in visited:
+                    queue.append(rname)
+            for child in node.get("inner", []):
+                if isinstance(child, dict):
+                    stack.append(child)
+    return False
+
+
 def _emit_tu_ir(
     src_path: Path,
     orig_dir: Path,
@@ -344,6 +419,7 @@ def _emit_tu_ir(
     timeout: int = 20,
     stub_fns: list[str] | None = None,
     source_name: str | None = None,
+    context_dep_out: list[bool] | None = None,
 ) -> tuple[bool, str]:
     """Compile a translation unit to LLVM IR using exact normalized flags.
 
@@ -396,6 +472,8 @@ def _emit_tu_ir(
                     f"{{ {keyword}{fn}({', '.join(names)}); }}\n"
                 )
             if stub_fns:
+                if context_dep_out is not None and _ast_has_inline_context_dep(nodes, stub_fns):
+                    context_dep_out.append(True)
                 src_text = _stub_functions_in_c(src_text, definitions)
         except (KeyError, ValueError, TypeError, RecursionError) as exc:
             return False, f"unsupported_ast: {exc}"
@@ -468,7 +546,7 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
                 cur_line = int(m.group(1))
                 cur_file = m.group(2)
                 flags_toks = m.group(3).split()
-                in_sys = (b"3" in flags_toks) or cur_file.startswith(b'"<')
+                in_sys = b"3" in flags_toks
                 continue
             if not in_sys and raw_line.strip():
                 user_lines.append((cur_file, cur_line, raw_line))
@@ -489,6 +567,8 @@ def validate_tu_patch(
     width_bytes: int = 16,
     fp_mode: str = "lhs-implied",
     out_dir: Path | None = None,
+    replay_dir: Path | None = None,
+    replay_kinds: dict[str, str] | None = None,
     output_artifact: Path | None = None,
     force: bool = False,
     timeout: int = 20,
@@ -613,6 +693,16 @@ def validate_tu_patch(
                 idx += 1
             return out_asm
 
+        def check_named_types(before: str, after: str) -> None:
+            nonlocal unchanged_preserved
+            left, right = _extract_named_types(before), _extract_named_types(after)
+            for name in sorted(left.keys() | right.keys()):
+                if left.get(name) != right.get(name):
+                    unchanged_preserved = False
+                    if f"type:{name}" not in unexpected_diffs:
+                        unexpected_diffs.append(f"type:{name}")
+
+        check_named_types(orig_ll_text, patched_ll_text)
         if _extract_module_asm(orig_ll_text) != _extract_module_asm(patched_ll_text):
             unchanged_preserved = False
             unexpected_diffs.append("module asm")
@@ -635,19 +725,20 @@ def validate_tu_patch(
             if target_signature(orig_defs, fn) != target_signature(patched_defs, fn):
                 unchanged_preserved = False
                 unexpected_diffs.append(f"target_abi:{fn}")
-        non_target_fn_diffs: list[str] = []
+        non_target_fn_diffs: dict[str, str] = {}
         raw_global_diffs: list[str] = []
         for sym, (o_hash, o_body) in orig_defs.items():
             if sym in allowed_changed:
                 continue
             p_entry = patched_defs.get(sym)
             if p_entry is None or p_entry[0] != o_hash:
-                non_target_fn_diffs.append(sym)
+                non_target_fn_diffs[sym] = sym
                 continue
             # Also verify any `#N` attribute group referenced by this non-target function is unchanged
             for ref in set(re.findall(r"#\d+", o_body)):
                 if orig_attrs.get(ref) != patched_attrs.get(ref):
-                    non_target_fn_diffs.append(f"attr:{sym}:{ref}")
+                    non_target_fn_diffs[sym] = f"attr:{sym}:{ref}"
+                    break
         for sym in patched_defs:
             if sym in orig_defs or sym in allowed_changed:
                 continue
@@ -666,6 +757,7 @@ def validate_tu_patch(
         # with `fn_names` abstracted as external declarations (no bodies). If every non-target
         # function and every non-target global is byte-identical under abstraction, the drift is
         # proved to come solely from the verified target functions.
+        inline_context_dep: list[bool] = []
         if non_target_fn_diffs or raw_global_diffs:
             def outside_targets(src, ll):
                 return _non_target_pp(src, source_name, orig_src.parent, ir_flags, tc, ll.with_suffix(".c"), fn_names, timeout)
@@ -673,21 +765,24 @@ def validate_tu_patch(
             before = outside_targets(orig_src, orig_ll)
             if before is None or before != outside_targets(patched_src, patched_ll):
                 unchanged_preserved = False
-                unexpected_diffs.extend([*non_target_fn_diffs, *raw_global_diffs, "non_target_preprocessing"])
+                unexpected_diffs.extend([*non_target_fn_diffs.values(), *raw_global_diffs, "non_target_preprocessing"])
             else:
                 orig_st_ll = tmp / "orig_stub.ll"
                 patched_st_ll = tmp / "patched_stub.ll"
                 ok_ost, _ = _emit_tu_ir(
                     orig_src, orig_src.parent, ir_flags, tc, orig_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
+                    context_dep_out=inline_context_dep,
                 )
                 ok_pst, _ = _emit_tu_ir(
                     patched_src, orig_src.parent, ir_flags, tc, patched_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
+                    context_dep_out=inline_context_dep,
                 )
                 if ok_ost and ok_pst:
                     ost_text = orig_st_ll.read_text(encoding="utf-8")
                     pst_text = patched_st_ll.read_text(encoding="utf-8")
+                    check_named_types(ost_text, pst_text)
                     ost_defs = _extract_defined_ir_functions(ost_text)
                     pst_defs = _extract_defined_ir_functions(pst_text)
                     if any(len(re.findall(r"^define\b", ir, re.M)) != len(defs)
@@ -698,8 +793,7 @@ def validate_tu_patch(
                     pst_attrs = _extract_attr_groups(pst_text)
                     ost_globals = _extract_module_globals(ost_text)
                     pst_globals = _extract_module_globals(pst_text)
-                    for diff_item in non_target_fn_diffs:
-                        sym = diff_item.split(":", 2)[1] if diff_item.startswith("attr:") else diff_item
+                    for sym, diff_item in non_target_fn_diffs.items():
                         o_st = ost_defs.get(sym)
                         p_st = pst_defs.get(sym)
                         if o_st is None or p_st is None or o_st[0] != p_st[0]:
@@ -721,20 +815,30 @@ def validate_tu_patch(
                             unexpected_diffs.append(f"added_global:{sym}")
                 else:
                     unchanged_preserved = False
-                    unexpected_diffs.extend(non_target_fn_diffs)
+                    unexpected_diffs.extend(non_target_fn_diffs.values())
                     unexpected_diffs.extend(raw_global_diffs)
 
         env_nosolver = dict(os.environ)
         env_nosolver["PATH"] = "/usr/bin:/bin"
 
-        for fn in fn_names:
-            entry_sym = f"__popt_tv_entry_{fn}"
+        # Stubs isolate source drift; when targets use inline-context-dependent constructs
+        # (e.g. __builtin_constant_p), modular congruence does not apply and changed callers
+        # must be directly proved and replayed on the original IR.
+        entries: list[tuple[str, str, bool]] = [(fn, f"__popt_tv_entry_{fn}", False) for fn in fn_names]
+        if unchanged_preserved and inline_context_dep:
+            entries.extend((sym, sym, True) for sym in non_target_fn_diffs)
+        for fn, entry_sym, caller in entries:
+            bundle_id = f"caller-{len(results)}" if caller else fn
             if entry_sym not in orig_defs or entry_sym not in patched_defs:
                 all_ok = False
+                if caller:
+                    unchanged_preserved = False
+                    unexpected_diffs.append(fn)
                 results.append(
                     {
                         "fn_name": fn,
                         "ir_symbol": entry_sym,
+                        "bundle_id": bundle_id,
                         "verified": False,
                         "verdict": "symbol_missing_in_ir",
                         "bundle_dir": None,
@@ -754,11 +858,34 @@ def validate_tu_patch(
             body_lines_o = "\n".join(o_body.splitlines()[1:])
             body_lines_p = "\n".join(p_body.splitlines()[1:])
             has_global_ref = ("@" in body_lines_o) or ("@" in body_lines_p)
-            if o_hash == p_hash and not has_call and not has_global_ref:
+            identical_ir = (not caller) and o_hash == p_hash and not has_call and not has_global_ref
+            if replay_dir is not None:
+                from .build_driver import _replay_and_bind_bundle
+
+                kind = "identical_ir" if identical_ir else "bundle"
+                ok = replay_kinds is not None and replay_kinds.get(bundle_id) == kind
+                bundle = replay_dir / f"tv_bundle_{bundle_id}"
+                if ok and not identical_ir:
+                    _check_no_symlinks_in_path(bundle)
+                    ok = _replay_and_bind_bundle(
+                        bundle, orig_ll, patched_ll, fp_mode, tc, width_bytes=width_bytes,
+                        fn_a=entry_sym, fn_b=entry_sym, timeout=timeout,
+                    )
+                all_ok = all_ok and ok
+                if caller and not ok:
+                    unchanged_preserved = False
+                    unexpected_diffs.append(fn)
+                results.append(dict(fn_name=fn, ir_symbol=entry_sym, bundle_id=bundle_id, verified=ok,
+                                    verdict=kind if ok else "cached_tv_replay_failed",
+                                    bundle_dir=None if identical_ir else str(bundle),
+                                    bundle_manifest_sha256=None))
+                continue
+            if identical_ir:
                 results.append(
                     {
                         "fn_name": fn,
                         "ir_symbol": entry_sym,
+                        "bundle_id": bundle_id,
                         "verified": True,
                         "verdict": "Equal (identical self-contained IR)",
                         "bundle_dir": None,
@@ -767,7 +894,7 @@ def validate_tu_patch(
                 )
                 continue
 
-            staged = tmp / f"bundle_{fn}"
+            staged = tmp / f"bundle_{bundle_id}"
             prove_cmd = [
                 sys.executable,
                 str(bundle_tool),
@@ -814,11 +941,14 @@ def validate_tu_patch(
                 replayed = (not r_res.timed_out) and r_res.returncode == 0 and ("verdict: Equal (replayed)" in r_res.stdout)
                 if replayed:
                     manifest_sha = _sha256_file(staged / "manifest.json")
-                    staged_tv_bundles.append((len(results), fn, staged))
+                    staged_tv_bundles.append((len(results), bundle_id, staged))
 
             fn_ok = proved and replayed
             if not fn_ok:
                 all_ok = False
+                if caller:
+                    unchanged_preserved = False
+                    unexpected_diffs.append(fn)
             verdict = "Equal (checked+replayed)" if fn_ok else (
                 "replay_failed" if proved else (p_out.splitlines()[-1] if p_out else f"exit={p_res.returncode}")
             )
@@ -826,6 +956,7 @@ def validate_tu_patch(
                 {
                     "fn_name": fn,
                     "ir_symbol": entry_sym,
+                    "bundle_id": bundle_id,
                     "verified": fn_ok,
                     "verdict": verdict,
                     "bundle_dir": None,
@@ -840,7 +971,7 @@ def validate_tu_patch(
                 published = publish_bundle_dir(staged, out_dir / f"tv_bundle_{fn}", force=force)
                 results[res_idx]["bundle_dir"] = str(published)
 
-    identical = [r["fn_name"] for r in results if r["verified"] and not r["bundle_manifest_sha256"]]
+    identical = [r["fn_name"] for r in results if r["verified"] and not r["bundle_manifest_sha256"] and not r["bundle_dir"]]
     level, verifier = "certificate_checked", "PulseEquiv F* LRAT"
     assumptions = [f"footprint_mode={fp_mode}", "exact_normalized_ir_flags"]
     if identical:

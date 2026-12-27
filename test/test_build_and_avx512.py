@@ -54,7 +54,7 @@ static uint32_t app_scan_ascii16(const uint8_t *buf) {
   return 0U;
 }
 
-static uint32_t app_scan_json16(const uint8_t *buf) {
+static inline __attribute__((always_inline)) uint32_t app_scan_json16(const uint8_t *buf) {
   for (int i = 0; i < 16; i++) {
     uint8_t c = buf[i];
     if (c == 0x22U || c == 0x5CU || c < 0x20U) return 1U;
@@ -62,6 +62,8 @@ static uint32_t app_scan_json16(const uint8_t *buf) {
   return 0U;
 }
 
+/* Keep the caller location stable across both generated intrinsic headers. */
+#line 100
 int main(void) {
   uint8_t clean[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};
   uint8_t non_ascii[16] = {'a','b','c','d','e','f','g',0xC3,'i','j','k','l','m','n','o','p'};

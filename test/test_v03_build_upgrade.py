@@ -47,7 +47,7 @@ int main(void) {
 
 WIDE64_APP_C = """\
 #include <stdint.h>
-static uint32_t scan_ascii64(const uint8_t *p) {
+static inline __attribute__((always_inline)) uint32_t scan_ascii64(const uint8_t *p) {
   for (int i = 0; i < 64; i++) {
     if (p[i] >= 0x80U) return 1U;
   }

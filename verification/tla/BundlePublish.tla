@@ -21,6 +21,7 @@ EXTENDS Naturals, FiniteSets
  *)
 
 CONSTANTS
+  OverwriteLive, SkipReplay,
   Checkers,                \* e.g. {"v1", "v2"}
   AllowStaleApply,         \* BOOLEAN: TRUE injects stale-checker apply bug
   AllowContextDrift,       \* BOOLEAN: TRUE injects TU context drift bug
@@ -29,6 +30,7 @@ CONSTANTS
   AllowTVContextDrift      \* BOOLEAN: TRUE injects stale TV-context reuse bug
 
 VARIABLES
+  generation, index, phase, flag, proof, accepted,
   stagingState,           \* "empty" | "partial" | "complete"
   stagingChecker,         \* element of Checkers
   publishedState,         \* "none" | "valid" | "tampered"
@@ -67,7 +69,43 @@ baseVars == <<stagingState, stagingChecker, publishedState, publishedChecker,
           appliedTvContext, appliedActiveTvContext>>
 
 versionVars == <<currentTvVersion, tvRecordVersion, appliedTvVersionOK>>
-vars == <<baseVars, versionVars>>
+protocol == <<baseVars, versionVars>>
+faultVars == <<generation, index, phase, flag, proof, accepted>>
+vars == <<protocol, faultVars>>
+
+FaultInit ==
+  /\ generation = {"old"}
+  /\ index = "old"
+  /\ phase = "ready"
+  /\ flag = FALSE
+  /\ proof = FALSE
+  /\ accepted = FALSE
+
+PublishGeneration ==
+  /\ phase = "ready"
+  /\ generation' = IF OverwriteLive THEN {"new"} ELSE {"old", "new"}
+  /\ phase' = "published"
+  /\ UNCHANGED <<index, flag, proof, accepted>>
+
+FinishIndex ==
+  /\ phase = "published"
+  /\ phase' \in {"commit", "failure", "crash"}
+  /\ index' = IF phase' = "commit" THEN "new" ELSE index
+  /\ generation' = IF phase' = "crash" THEN generation ELSE generation \cap {index'}
+  /\ UNCHANGED <<flag, proof, accepted>>
+
+TVStep ==
+  /\ UNCHANGED <<generation, index, phase>>
+  /\ \/ /\ proof' \in BOOLEAN
+        /\ flag' = proof'
+        /\ accepted' = FALSE
+     \/ /\ flag' = TRUE
+        /\ UNCHANGED <<proof, accepted>>
+     \/ /\ accepted' = (flag /\ (SkipReplay \/ proof))
+        /\ UNCHANGED <<flag, proof>>
+
+IndexIntact == phase \in {"commit", "failure", "crash"} => index \in generation
+ReplayRequired == accepted => proof
 
 Init ==
   /\ currentTvVersion \in Checkers
@@ -381,7 +419,10 @@ Next ==
      /\ appliedTvVersionOK' = (tvRecordVersion = currentTvVersion)
      /\ UNCHANGED <<currentTvVersion, tvRecordVersion>>
 
-Spec == Init /\ [][Next]_vars
+Spec == (Init /\ FaultInit) /\ [][Next /\ UNCHANGED faultVars]_vars
+
+\* Check independent storage and replay faults without multiplying the reader state space.
+FaultSpec == (Init /\ FaultInit) /\ [][(PublishGeneration \/ FinishIndex \/ TVStep) /\ UNCHANGED protocol]_vars
 
 TypeOK ==
   /\ currentTvVersion \in Checkers

@@ -23,7 +23,7 @@ import tempfile
 from pathlib import Path
 
 from .build_driver import ProofCache, _canonical_ir_sha256, _open_nofollow
-from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
+from .cegis_plug import _check_no_symlinks_in_path, _run_bounded
 from .ir_pipeline import _extract_machine_fingerprint, compile_kernel
 from .reprove import reprove_bundle
 from .toolchain import Toolchain
@@ -138,7 +138,7 @@ def maintain_cache(
             fn_name = str(entry.get("fn_name", ""))
             cand_name = str(entry.get("candidate", ""))
             try:
-                b_dir = cache.bundle_path_for_key(key)
+                b_dir = cache.bundle_for_entry(key, entry)
             except ValueError as exc:
                 counts["INVALID"] += 1
                 report_entries.append(
@@ -331,11 +331,11 @@ def maintain_cache(
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
                 try:
                     cur_idx = cache._read_index_unlocked()
+                    replacements = []
                     for key, staged_dir, snap_entry in to_reprove_publish:
                         if cur_idx["entries"].get(key) != snap_entry:
                             continue
-                        target_b = cache.bundle_path_for_key(key)
-                        publish_bundle_dir(staged_dir, target_b, force=True)
+                        replacements.append((key, snap_entry, staged_dir))
                     moved_bundles: list[tuple[Path, Path]] = []
                     if to_prune:
                         retired_dir = cache.root / "retired"
@@ -346,9 +346,9 @@ def maintain_cache(
                             if cur_idx["entries"].get(key) != snap_entry:
                                 continue
                             cur_idx["entries"].pop(key, None)
-                            moved_bundles.append((cache.bundle_path_for_key(key), retired_dir / key))
+                            moved_bundles.append((cache.bundle_for_entry(key, snap_entry), retired_dir / key))
                     # Atomically persist updated index FIRST so an index-write failure never leaves dangling references
-                    cache._write_index_unlocked(cur_idx)
+                    cache._publish_index_unlocked(cur_idx, replacements)
                     for src_b, dst_b in moved_bundles:
                         if src_b.is_dir() and not src_b.is_symlink():
                             if dst_b.exists():

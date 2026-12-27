@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Regression tests for v2.7 build soundness & UX fixes.
 
+P0-D coverage ledger and work log (2026-12-27)
+## 対象ファイル
+pulse_opt/{build_driver,maintain,tv_validate}.py, verification/tla/BundlePublish*, Makefile, test/{test_build_and_avx512,test_v03_build_upgrade}.py
+## PICT
+not_applicable: independent two-axis checks (side output × protected path, TV result × proof integrity, publication × index outcome). Existing TV context matrix retained.
+必須の組み合わせ: なし: exhaustive collision cases and explicit fault injections.
+## TLA+
+BundlePublish models index failure and forged TV success, with negative controls.
+
 R2 coverage ledger
 ## 対象ファイル
 pulse_opt/build_driver.py, pulse_opt/tv_validate.py
@@ -408,6 +417,17 @@ def test_p0_tv_record_gate_and_tbaa_reason(tc, tmp: Path) -> None:
     assert "cached_only_missing_or_rejected_tv_record" in d2["decisions"][0]["reason"], d2
     assert subprocess.check_output([str(p2)], text=True).strip() == "0 1"
 
+    index = cache_d / "index.json"
+    saved = index.read_bytes()
+    forged = json.loads(saved)
+    rejected = next(iter(forged["tv_records"].values()))
+    assert rejected["tv_verified"] is False
+    rejected["tv_verified"] = True
+    index.write_text(json.dumps(forged))
+    retry = json.loads(subprocess.check_output(r2.args, env=env_nosolver))
+    assert retry["decisions"][0]["status"] == "tv_rejected", retry
+    index.write_bytes(saved)
+
     # 3. Build with `-O3 -fno-strict-aliasing`: TV passes and records tv_verified=True
     p3 = tmp / "pure_nsa"
     r3 = subprocess.run(
@@ -443,6 +463,16 @@ def test_p0_tv_record_gate_and_tbaa_reason(tc, tmp: Path) -> None:
     assert d4["decisions"][0]["status"] == "cache_hit_applied", d4
     assert d4["assumption_notice"] is not None and "PROVED" in d4["assumption_notice"]
     assert subprocess.check_output([str(p4)], text=True).strip() == "0 1"
+
+    record = next(r for r in json.loads(index.read_bytes())["tv_records"].values() if r["tv_verified"])
+    proof = cache_d / record["tv_bundle_dir"] / "tv_bundle_scan_ascii16" / "manifest.json"
+    assert record["tv_kinds"] == {"scan_ascii16": "bundle"}
+    assert d4["tv_reports"][0]["tu_tv_skipped"] is False
+    original = proof.read_bytes()
+    proof.write_text("{}")
+    retry = json.loads(subprocess.check_output(r4.args, env=env_nosolver))
+    assert retry["decisions"][0]["status"] == "tv_rejected", retry
+    proof.write_bytes(original)
 
     for mode, output in [(["-c", "-MMD"], "pure_ascii.o"), (["-S"], "pure_ascii.s"),
                          (["-c", "-MD", "-MF", "custom.d"], "pure_ascii.o")]:
@@ -910,7 +940,12 @@ def test_p1_mixed_language_and_maintain_empty(tc, tmp: Path) -> None:
 
 def test_pict_dogfood_v27(tmp: Path) -> None:
     pict_path = REPO / "build" / "pict" / "dogfood_v27.tsv"
-    assert pict_path.is_file(), f"missing PICT table: {pict_path}"
+    model = REPO / "verification/pict/dogfood_v27.pict"
+    seeds = model.with_suffix(".seed.tsv")
+    if not pict_path.is_file():
+        pict_path.parent.mkdir(parents=True, exist_ok=True)
+        pict_path.write_bytes(subprocess.check_output(["pict", model, f"/e:{seeds}"]))
+    subprocess.run(["pict-check", model, seeds, pict_path], check=True)
     with pict_path.open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh, delimiter="\t"))
     assert len(rows) > 0
@@ -973,9 +1008,9 @@ def test_pict_dogfood_v27(tmp: Path) -> None:
             row_cache.record_tv_result(**drifted_args, tv_verified=True, reason="")
         cur_k = ProofCache.make_tv_key(**base_args)
         rec = row_cache.lookup_tv_record(cur_k)
-        allow_cached_apply = (lang == "c") and isinstance(rec, dict) and (rec.get("tv_verified") is True)
-        expected_allow = (lang == "c") and (tv_state == "verified")
-        assert allow_cached_apply is expected_allow, (idx, row, rec)
+        eligible_for_replay = (lang == "c") and isinstance(rec, dict) and (rec.get("tv_verified") is True)
+        expected_eligible = (lang == "c") and (tv_state == "verified")
+        assert eligible_for_replay is expected_eligible, (idx, row, rec)
 
         snippet, expected_has_def = pattern_samples[scan_pat]
         assert _has_c_function_definition(snippet, "scan_p") is expected_has_def, (idx, row, scan_pat)
@@ -2024,10 +2059,90 @@ def test_r4_tv(tc, tmp: Path) -> None:
         assert report["verified"] and "-x" in report["ir_flags"], report
 
 
+def test_publication_and_outputs(tc, tmp):
+    cache = ProofCache(tmp / "generation")
+    key = "a" * 24
+    staged = tmp / "stage"
+    staged.mkdir()
+    (staged / "proof").write_text("old")
+    old = cache.store(key, {}, staged)
+    before = cache.index_path.read_bytes()
+    (staged / "proof").write_text("new")
+    with patch.object(cache, "_write_index_unlocked", side_effect=OSError("full")):
+        try:
+            cache.store(key, {}, staged)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("missing index failure")
+    assert cache.index_path.read_bytes() == before and (old / "proof").read_text() == "old"
+    assert list(cache.bundles_dir.resolve().iterdir()) == [old]
+    new = cache.store(key, {}, staged)
+    assert new != old and not old.exists() and (new / "proof").read_text() == "new"
+    assert cache.bundle_for_entry(key, cache.lookup(key)).resolve() == new
+    assert cache.bundle_for_entry(key, {}) == cache.bundle_path_for_key(key)
+    try:
+        cache.bundle_for_entry(key, {"bundle_dir": "../stage"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted out-of-cache generation")
+
+    src = tmp / "protected.c"
+    src.write_text(PURE_ASCII_C)
+    alias = tmp / "alias"
+    os.link(src, alias)
+    obj = tmp / "obj"
+    obj.write_text("keep")
+    dep = tmp / "dep"
+    cmd = [str(tc.clang), str(src), "-c"]
+    for name in ("report_path", "emit_pgs_derived_cert_path"):
+        for path, flags in [(src, []), (alias, []), (obj, ["-o", str(obj)]),
+                            (dep, ["-MF" + str(dep)]), (Path("protected.o"), []),
+                            (Path("protected.s"), ["-S"])]:
+            with patch("subprocess.run", side_effect=AssertionError("compiler started")):
+                try:
+                    run_build_driver(cmd + flags, tc, **{name: path})
+                except ValueError as error:
+                    assert "collision" in str(error)
+                else:
+                    raise AssertionError(path)
+    try:
+        run_build_driver(cmd, tc, report_path=dep, emit_pgs_derived_cert_path=dep)
+    except ValueError as error:
+        assert "collision" in str(error)
+    else:
+        raise AssertionError("overlapping side outputs")
+    assert src.read_text() == PURE_ASCII_C and obj.read_text() == "keep"
+
+
+def test_p0_tv_ir(tc, tmp: Path) -> None:
+    from pulse_opt.tv_validate import validate_tu_patch
+    src, alt = tmp / "tv.c", tmp / "alt.c"
+    cases = [
+        ("static inline __attribute__((always_inline)) int f(int x) { return __builtin_constant_p(x) ? 1 : x; }\n"
+         "int g(void) { return f(7); }\n", "? 1", "? 2", "g"),
+        ('int f(int x) { (void)__COUNTER__; return x; }\n#line 1 "<generated>"\n'
+         'int g(void) { return __COUNTER__; }\n', "(void)__COUNTER__;", "", "non_target_preprocessing"),
+        ("struct S { int a[1]; int x; int b[2]; };\nint f(int x) { return x; }\n"
+         "__attribute__((optnone)) int *g(struct S *p) { return &p->x; }\n", "a[1]; int x; int b[2]", "a[2]; int x; int b[1]", "type:struct.S"),
+    ]
+    for source, old, new, reason in cases:
+        src.write_text(source)
+        alt.write_text(source.replace(old, new))
+        report = validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3"], tc)
+        assert not report["verified"] and not report["unchanged_symbols_preserved"], report
+        assert reason in report["unexpected_symbol_diffs"], report
+        if reason == "g":
+            assert any(r["ir_symbol"] == "g" and not r["verified"] for r in report["functions"]), report
+
+
 def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
         tmp = Path(tmp_str)
+        test_p0_tv_ir(tc, tmp)
+        test_publication_and_outputs(tc, tmp)
         test_r4_tv(tc, tmp)
         test_r3_line_and_language(tc, tmp)
         test_r3_cache_and_self_include(tc, tmp)

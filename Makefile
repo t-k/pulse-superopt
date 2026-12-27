@@ -58,6 +58,11 @@ verify-tla:
 	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_tv_ctx.log
 	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_StaleTVVersion.cfg verification/tla/BundlePublish.tla > build/tla/neg_tv_version.log 2>&1
 	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_tv_version.log
+	tla2tools -metadir build/tla -config verification/tla/BundlePublish_Faults.cfg verification/tla/BundlePublish.tla
+	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_Index.cfg verification/tla/BundlePublish.tla > build/tla/Broken_Index.log 2>&1
+	grep -q "Invariant IndexIntact is violated" build/tla/Broken_Index.log
+	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_Replay.cfg verification/tla/BundlePublish.tla > build/tla/Broken_Replay.log 2>&1
+	grep -q "Invariant ReplayRequired is violated" build/tla/Broken_Replay.log
 
 verify-formal: verify-pict verify-tla
 

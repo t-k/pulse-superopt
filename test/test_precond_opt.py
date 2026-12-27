@@ -87,6 +87,18 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="popt-precond-test-") as tmp_str:
         tmp = Path(tmp_str)
         hdr = tmp / "precond_kernels.h"
+        for rewrite, error in [
+            ("#define g(x) div10_lhs(x)", "defined as a macro"),
+            ('uint32_t g(uint32_t) __asm__("other");', "directly call"),
+        ]:
+            hdr.write_text(FIXTURE_C + rewrite + "\n", encoding="utf-8")
+            for lhs, rhs in [("g", "div10_lhs"), ("div10_lhs", "g")]:
+                try:
+                    prove_guarded_u32_pair(hdr, lhs, rhs, cases[0][3], tmp / "invalid", tc)
+                except ValueError as exc:
+                    assert error in str(exc), exc
+                else:
+                    raise AssertionError((rewrite, lhs, rhs))
         hdr.write_text(FIXTURE_C, encoding="utf-8")
 
         for idx, (label, lhs, rhs, preconds) in enumerate(cases):

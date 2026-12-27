@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .cegis_plug import _run_bounded, publish_bundle_dir
-from .ir_pipeline import _strip_llvm_comment, validate_c_identifier
+from .ir_pipeline import _extract_define_symbol, _strip_llvm_comment, validate_c_identifier
 from .toolchain import Toolchain
 
 R1_CERT_SCHEMA = "popt-r1-cert-v1"
@@ -146,11 +146,13 @@ def _abi_extension(tokens: list[str]) -> str | None:
 def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
     """Extract a single straight-line scalar function from LLVM IR text (fail-closed)."""
     validate_c_identifier(fn_name, "fn_name")
-    lines = [_strip_llvm_comment(line) for line in ll_text.splitlines()]
+    lines = [_strip_llvm_comment(line) for line in re.split(r"\r\n|\n|\r", ll_text)]
+    if sum(_extract_define_symbol(line.lstrip()) == fn_name for line in lines) > 1:
+        raise UnsupportedIR(f"Duplicate definition of @{fn_name}")
     attr_groups = _parse_attr_groups(lines)
     header_re = re.compile(
         r'^(?P<prefix>define\s+(?:[^"@]|"[^"]*")*)'
-        rf"@(?:\"{re.escape(fn_name)}\"|{re.escape(fn_name)})\s*\(([^)]*)\)([^{{]*)\{{\s*$"
+        rf"@(?:\"{re.escape(fn_name)}\"|{re.escape(fn_name)})\s*\(([^\"()]*)\)([^{{]*)\{{\s*$"
     )
     start_idx = -1
     ret_width = 0

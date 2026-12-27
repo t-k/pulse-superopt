@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1346,6 +1347,44 @@ class ProofCache:
             raise ValueError(f"invalid cache key: {key!r}")
         return self.bundles_dir / key
 
+    def bundle_for_entry(self, key: str, entry: dict) -> Path:
+        legacy = self.bundle_path_for_key(key)
+        if "bundle_dir" not in entry:
+            return legacy
+        value = entry["bundle_dir"]
+        if not isinstance(value, str) or not re.fullmatch(rf"bundles/{key}\.gen-[0-9a-f]{{32}}", value):
+            raise ValueError("invalid bundle generation")
+        return self.root / value
+
+    def tv_generation(self, key: str, relative: object) -> Path | None:
+        if isinstance(relative, str) and re.fullmatch(rf"tv_bundles/{key}\.gen-[0-9a-f]{{32}}", relative):
+            directory = self.root / relative
+            _check_no_symlinks_in_path(directory)
+            return directory
+        return None
+
+    def _publish_index_unlocked(self, idx: dict, replacements: list[tuple[str, dict, Path]]) -> list[Path]:
+        """Switch all staged generations with one index replacement under LOCK_EX."""
+        fresh, obsolete = [], []
+        try:
+            for key, entry, staged in replacements:
+                previous = idx["entries"].get(key)
+                if previous is not None:
+                    obsolete.append(self.bundle_for_entry(key, previous))
+                relative = f"bundles/{key}.gen-{uuid.uuid4().hex}"
+                stored = dict(entry, cache_key=key, bundle_dir=relative)
+                target = self.bundle_for_entry(key, stored)
+                fresh.append(publish_bundle_dir(staged, target, force=False))
+                idx["entries"][key] = stored
+            self._write_index_unlocked(idx)
+        except Exception:
+            for path in fresh:
+                shutil.rmtree(path, ignore_errors=True)
+            raise
+        for path in obsolete:
+            shutil.rmtree(path, ignore_errors=True)
+        return fresh
+
     def _read_index_unlocked(self) -> dict:
         if not self.index_path.exists():
             return {"schema": CACHE_SCHEMA, "entries": {}, "tv_records": {}}
@@ -1410,6 +1449,8 @@ class ProofCache:
         tv_verified: bool,
         reason: str = "",
         cache_keys: list[str] | None = None,
+        tv_bundle_dir: str | None = None,
+        tv_kinds: dict[str, str] | None = None,
     ) -> str:
         """Persist TU Translation Validation pass/fail record bound to full preprocessed/patch/context digests."""
         if (
@@ -1440,6 +1481,7 @@ class ProofCache:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
                 idx = self._read_index_unlocked()
+                previous = idx["tv_records"].get(tv_key)
                 idx["tv_records"][tv_key] = {
                     "orig_tu_sha256": orig_tu_sha256,
                     "orig_pp_sha256": orig_pp_sha256,
@@ -1452,6 +1494,8 @@ class ProofCache:
                     "width_bytes": int(width_bytes),
                     "tv_targets": norm_targets,
                     "tv_verified": bool(tv_verified),
+                    "tv_bundle_dir": tv_bundle_dir,
+                    "tv_kinds": tv_kinds,
                     "reason": str(reason)[:240],
                 }
                 for ck in cache_keys or []:
@@ -1460,24 +1504,25 @@ class ProofCache:
                         ent["tv_verified"] = bool(tv_verified)
                         ent["tv_reason"] = str(reason)[:240]
                 self._write_index_unlocked(idx)
+                if isinstance(previous, dict) and previous.get("tv_bundle_dir") != tv_bundle_dir:
+                    try:
+                        obsolete = self.tv_generation(tv_key, previous.get("tv_bundle_dir"))
+                    except (OSError, ValueError):
+                        obsolete = None
+                    if obsolete:
+                        shutil.rmtree(obsolete, ignore_errors=True)
                 return tv_key
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def store(self, key: str, entry: dict, staged_bundle: Path) -> Path:
         self._ensure_dirs()
-        target_bundle = self.bundle_path_for_key(key)
         fd = _open_nofollow(self.lock_path, os.O_CREAT | os.O_RDWR)
         with os.fdopen(fd, "r+", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
-                published = publish_bundle_dir(staged_bundle, target_bundle, force=True)
                 idx = self._read_index_unlocked()
-                stored = dict(entry)
-                stored["cache_key"] = key
-                idx["entries"][key] = stored
-                self._write_index_unlocked(idx)
-                return published
+                return self._publish_index_unlocked(idx, [(key, entry, staged_bundle)])[0]
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
@@ -1809,6 +1854,45 @@ def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags
     return None
 
 
+def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None) -> None:
+    if report is None and cert is None:
+        return
+    args = cmd[_compiler_driver_index(cmd) + 1:]
+    inputs, outputs, deps = [], [], []
+    tokens = iter(args)
+    for token in tokens:
+        if token == "--":
+            inputs.extend(map(Path, tokens))
+            break
+        if token.startswith(("-o", "-MF")):
+            flag = "-MF" if token.startswith("-MF") else "-o"
+            value = token[len(flag):] or next(tokens, None)
+            if value:
+                (deps if flag == "-MF" else outputs).append(Path(value))
+        elif token in _FLAGS_WITH_ARG:
+            next(tokens, None)
+        elif not token.startswith("-"):
+            inputs.append(Path(token))
+    if not outputs and inputs:
+        if "-c" in args or "-S" in args:
+            suffix = ".s" if "-S" in args else ".o"
+            outputs = [Path(src.stem + suffix) for src in inputs]
+        elif not _PASSTHROUGH_ONLY_FLAGS.intersection(args):
+            outputs = [Path("a.out")]
+    if not deps and ("-MD" in args or "-MMD" in args):
+        deps = [out.with_suffix(".d") for out in outputs]
+    protected = inputs + outputs + deps
+    for path in (report, cert):
+        if path is None:
+            continue
+        for other in protected:
+            if (path.resolve() == other.resolve()
+                    or path.parent.resolve() / path.name == other.parent.resolve() / other.name
+                    or (path.exists() and other.exists() and os.path.samefile(path, other))):
+                raise ValueError(f"build output collision: {path} and {other}")
+        protected.append(path)
+
+
 def run_build_driver(
     compiler_cmd: list[str],
     tc: Toolchain,
@@ -1841,6 +1925,7 @@ def run_build_driver(
             "build --cached-only cannot be combined with --no-validate-tu "
             "(refusing to apply cached patches without a persisted TV-pass record)"
         )
+    _check_side_outputs(compiler_cmd, report_path, emit_pgs_derived_cert_path)
     if emit_pgs_derived_cert_path is not None:
         _check_no_symlinks_in_path(emit_pgs_derived_cert_path)
     if report_path is not None:
@@ -2045,7 +2130,7 @@ def run_build_driver(
                     cache_key = cache.make_key(pp_sha, fn_name, use_site, tc.cpu, objective, evidence, tc_fp, width_bytes, lang="c")
                     cached = cache.lookup(cache_key)
                     if cached is not None:
-                        b_dir = cache.bundle_path_for_key(cache_key)
+                        b_dir = cache.bundle_for_entry(cache_key, cached)
                         cached_c = str(cached.get("c_code", ""))
                         proof_ok = _validate_cached_c_code(cached_c) and _matches_generated_candidate(
                             cached, fn_name, use_site, width_bytes, tc
@@ -2596,26 +2681,29 @@ def run_build_driver(
                                     and tv_rec.get("width_bytes") == int(width_bytes)
                                     and tv_rec.get("tv_targets") == norm_tv_targets
                                 )
+                                replay = None
                                 if rec_match:
-                                    tv_reports.append(
-                                        {
-                                            "schema": "popt-tv-report-v1",
-                                            "verified": True,
-                                            "tu_tv_skipped": True,
-                                            "mode": "cached_only_tv_record_matched",
-                                            "tv_record_key": tv_key,
-                                            "orig_src_sha256": orig_tu_sha,
-                                            "orig_pp_sha256": orig_pp_sha,
-                                            "patched_src_sha256": patched_tu_sha,
-                                            "patched_pp_sha256": patched_pp_sha,
-                                            "compiler_flags_hash": flags_hash,
-                                            "checker_digest": tc_fp,
-                                            "fp_mode": fp_mode,
-                                            "evidence": evidence,
-                                            "width_bytes": width_bytes,
-                                            "tv_targets": norm_tv_targets,
-                                        }
-                                    )
+                                    relative = tv_rec.get("tv_bundle_dir")
+                                    kinds = tv_rec.get("tv_kinds")
+                                    if isinstance(kinds, dict) and set(norm_tv_targets).issubset(kinds.keys()):
+                                        try:
+                                            directory = cache.tv_generation(tv_key, relative)
+                                            if directory is not None and directory.is_dir():
+                                                replay = validate_tu_patch(
+                                                    orig_src=src_path, source_name=source_name, patched_src=patched_src,
+                                                    fn_names=tv_targets, compiler_cmd=norm_c_cmd, tc=tc,
+                                                    width_bytes=width_bytes, fp_mode=fp_mode,
+                                                    replay_dir=directory, replay_kinds=kinds,
+                                                )
+                                        except (OSError, ValueError):
+                                            replay = None
+                                if replay and replay.get("verified") is True:
+                                    tv_reports.append(dict(
+                                        replay, mode="cached_only_tv_record_matched", tv_record_key=tv_key,
+                                        tu_tv_skipped=False, orig_pp_sha256=orig_pp_sha, patched_pp_sha256=patched_pp_sha,
+                                        compiler_flags_hash=flags_hash, checker_digest=tc_fp, fp_mode=fp_mode,
+                                        evidence=evidence, tv_targets=norm_tv_targets,
+                                    ))
                                     tv_ok = True
                                 else:
                                     prior_reason = ""
@@ -2626,7 +2714,7 @@ def run_build_driver(
                                         {
                                             "schema": "popt-tv-report-v1",
                                             "verified": False,
-                                            "tu_tv_skipped": True,
+                                            "tu_tv_skipped": replay is None,
                                             "mode": "cached_only_tv_record_missing_or_rejected",
                                             "tv_record_key": tv_key,
                                             "error": tv_reason,
@@ -2635,6 +2723,8 @@ def run_build_driver(
                                     tv_ok = False
                         else:
                             assert orig_pp_sha is not None and patched_pp_sha is not None
+                            tv_relative = None
+                            tv_kinds = None
                             if patched_use_site_unverified_callers or not tv_targets:
                                 # Fail closed if lexical fallback ran without AST caller discovery
                                 tv_reason = "use_site_tv_missing_ast_callers_fail_closed"
@@ -2648,7 +2738,13 @@ def run_build_driver(
                                 )
                                 tv_ok = False
                             else:
+                                tv_key = cache.make_tv_key(
+                                    orig_tu_sha, orig_pp_sha, patched_tu_sha, patched_pp_sha, flags_hash,
+                                    tc_fp, fp_mode, evidence, width_bytes, norm_tv_targets,
+                                )
+                                generation = f"tv_bundles/{tv_key}.gen-{uuid.uuid4().hex}"
                                 tv_rep = validate_tu_patch(
+                                    out_dir=cache.root / generation,
                                     orig_src=src_path,
                                     source_name=source_name,
                                     patched_src=patched_src,
@@ -2660,6 +2756,10 @@ def run_build_driver(
                                 )
                                 tv_reports.append(tv_rep)
                                 tv_ok = bool(tv_rep.get("verified"))
+                                if tv_ok:
+                                    tv_relative = generation
+                                    tv_kinds = {r.get("bundle_id", r["fn_name"]): ("bundle" if r["bundle_dir"] else "identical_ir")
+                                                for r in tv_rep["functions"]}
                                 tv_reason = "" if tv_ok else _summarize_tv_failure(tv_rep)
                             cache.record_tv_result(
                                 orig_tu_sha256=orig_tu_sha,
@@ -2675,6 +2775,7 @@ def run_build_driver(
                                 tv_verified=tv_ok,
                                 reason=tv_reason,
                                 cache_keys=tu_cache_keys,
+                                tv_bundle_dir=tv_relative, tv_kinds=tv_kinds,
                             )
                     if tv_ok:
                         iq = f"-iquote{src_path.parent}"

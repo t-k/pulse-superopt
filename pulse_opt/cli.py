@@ -53,7 +53,7 @@ from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .repo_scan import format_scan_text, scan_repository
-from .reprove import reprove_bundle
+from .reprove import reprove_bundle, validate_safe_out_dir
 from .rust_frontend import suggest_rust_kernel
 from .span_opt import SPAN_BRIDGE_ASSUMPTION, find_span_bridge, verify_span_bridge_binding
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
@@ -485,10 +485,11 @@ def cmd_suggest(args: argparse.Namespace) -> int:
 
         out_dir = Path(args.out) if args.out else None
         if out_dir is not None:
-            if out_dir.is_symlink():
-                print(f"error: refusing to write to symlink: {out_dir}", file=sys.stderr)
-                return 4
-            out_dir = out_dir.parent.resolve() / out_dir.name
+            try:
+                out_dir = validate_safe_out_dir(out_dir, [Path(args.source)])
+            except (ValueError, OSError, RuntimeError) as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return EXIT_ERROR
             out_is_nonempty = out_dir.exists() and not (out_dir.is_dir() and not any(out_dir.iterdir()))
             if out_is_nonempty and not args.force:
                 print(f"error: output directory already exists and is non-empty (use --force to replace): {out_dir}", file=sys.stderr)
@@ -3553,6 +3554,16 @@ def main(argv: list[str] | None = None) -> int:
         if handler is None:
             print(f"error: unknown command {eff_cmd!r}", file=sys.stderr)
             return 4
+        if eff_cmd.startswith("suggest") and args.out:
+            inputs = [Path(args.source)]
+            for attr in ("pgs_cert", "pgs_key_file"):
+                if value := getattr(args, attr, None):
+                    inputs.append(Path(value))
+            try:
+                validate_safe_out_dir(Path(args.out), inputs)
+            except (ValueError, OSError, RuntimeError) as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return EXIT_ERROR
         return handler(args)
     except (ToolchainError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)

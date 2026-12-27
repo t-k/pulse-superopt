@@ -558,7 +558,68 @@ def test_pyproject_license_compat() -> None:
     print("OK   pyproject/license_compat")
 
 
+def test_span_cpu_flags() -> None:
+    from pulse_opt import span_opt
+
+    for cpu, flag in (("apple-m5", "-mcpu=apple-m5"), ("x86-64-v3", "-march=x86-64-v3")):
+        tc = load_toolchain(cpu_override=cpu)
+        with patch.object(span_opt, "check_direct_target"), patch.object(span_opt, "normalize_ir_source"), patch.object(span_opt.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0)
+            span_opt._emit_span_ll(Path("kernel.h"), "kernel", Path("kernel.ll"), tc)
+            probe, emit = run.call_args_list
+            assert flag in probe.args[0] and flag in emit.args[0]
+            run.reset_mock()
+            run.return_value = subprocess.CompletedProcess([], 1, stderr="unsupported cpu")
+            try:
+                span_opt._emit_span_ll(Path("kernel.h"), "kernel", Path("kernel.ll"), tc)
+            except ValueError as exc:
+                assert flag in str(exc), exc
+            else:
+                raise AssertionError("unsupported CPU accepted")
+            assert run.call_count == 1
+
+
+def test_output_boundaries() -> None:
+    from unittest import TestCase
+    from pulse_opt import span_opt
+    from pulse_opt.reprove import validate_safe_out_dir
+
+    check = TestCase()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        src = root / "kernel.h"
+        src.touch()
+        bundle = root / "bundle"
+        bundle.mkdir()
+        for out, inp in ((src, src), (bundle / "child", bundle), (Path("."), src), (Path(".."), src), (Path("/"), src)):
+            with check.assertRaises(ValueError):
+                validate_safe_out_dir(out, [inp])
+        assert validate_safe_out_dir(root / "safe", [src]) == root.resolve() / "safe"
+        tc = load_toolchain()
+        for suggest in (span_opt.suggest_span_loop, span_opt.suggest_span_index, span_opt.suggest_span_transform, span_opt.suggest_span_count):
+            with check.assertRaisesRegex(ValueError, "overlap"):
+                suggest(src, "kernel", tc=tc, width_bytes=16, out_dir=root, force=True)
+
+
+def test_suggest_force_preserves_inputs() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "work"
+        work.mkdir()
+        src = work / "kernel.h"
+        sibling = work / "keep"
+        src.write_text("/* input */")
+        sibling.write_text("keep")
+        for command in ("suggest", "suggest-span"):
+            with redirect_stderr(io.StringIO()) as errors:
+                rc = cli.main([command, str(src), "--fn", "kernel", "--out", str(work), "--force"])
+            assert rc == 4 and "overlap" in errors.getvalue(), errors.getvalue()
+            assert src.read_text() == "/* input */" and sibling.read_text() == "keep"
+
+
 def main() -> int:
+    test_span_cpu_flags()
+    test_output_boundaries()
+    test_suggest_force_preserves_inputs()
     from unittest.mock import patch
     from pulse_opt import cli
     with redirect_stderr(io.StringIO()):

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import TypeGuard
 
-from .ir_pipeline import validate_c_identifier
+from .ir_pipeline import check_direct_target, target_call_guard, validate_c_identifier
 from .pal_contract import ScalarPrecond
 from .toolchain import Toolchain, prove_subprocess_env
 
@@ -121,19 +121,13 @@ def prove_guarded_u32_pair(
 ) -> tuple[bool, str]:
     validate_c_identifier(lhs_fn, "lhs_fn")
     validate_c_identifier(rhs_fn, "rhs_fn")
-    if preconds:
-        _, cond = normalize_and_check_u32_preconds(preconds)
-        wrap_c = (
-            "#include <stdint.h>\n"
-            f"uint32_t guarded_lhs(uint32_t x) {{ return ({cond}) ? {lhs_fn}(x) : 0U; }}\n"
-            f"uint32_t guarded_rhs(uint32_t x) {{ return ({cond}) ? {rhs_fn}(x) : 0U; }}\n"
-        )
-    else:
-        wrap_c = (
-            "#include <stdint.h>\n"
-            f"uint32_t guarded_lhs(uint32_t x) {{ return {lhs_fn}(x); }}\n"
-            f"uint32_t guarded_rhs(uint32_t x) {{ return {rhs_fn}(x); }}\n"
-        )
+    cond = normalize_and_check_u32_preconds(preconds)[1] if preconds else None
+    targets = (("guarded_lhs", lhs_fn), ("guarded_rhs", rhs_fn))
+    wrap_c = "#include <stdint.h>\n"
+    for wrapper, fn in targets:
+        wrap_c += target_call_guard(fn, check_return=False)
+        result = f"({cond}) ? {fn}(x) : 0U" if cond else f"{fn}(x)"
+        wrap_c += f"uint32_t {wrapper}(uint32_t x) {{ return {result}; }}\n"
 
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
     with tempfile.TemporaryDirectory(prefix="popt-precond-") as tmp_str:
@@ -141,19 +135,12 @@ def prove_guarded_u32_pair(
         src_c = tmp / "guarded.c"
         ll_p = tmp / "guarded.ll"
         src_c.write_text(wrap_c, encoding="utf-8")
-        cmd = (
-            tc.clang_base_flags()
-            + [
-                f"-I{source_path.resolve().parent}",
-                "-include",
-                str(source_path.resolve()),
-                "-S",
-                "-emit-llvm",
-                str(src_c),
-                "-o",
-                str(ll_p),
-            ]
-        )
+        base = tc.clang_base_flags() + [
+            f"-I{source_path.resolve().parent}", "-include", str(source_path.resolve()),
+        ]
+        for wrapper, fn in targets:
+            check_direct_target(base, str(src_c), wrapper, fn)
+        cmd = base + ["-S", "-emit-llvm", str(src_c), "-o", str(ll_p)]
         subprocess.run(cmd, check=True, timeout=30)
 
         p_res = subprocess.run(

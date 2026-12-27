@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .ir_pipeline import _strip_llvm_comment, validate_c_identifier
+from .ir_pipeline import _extract_define_symbol, _strip_llvm_comment, validate_c_identifier
 
 MASK32 = 0xFFFFFFFF
 
@@ -297,10 +297,12 @@ def _check_sdot_attrs(trailing: str, lines: list[str]) -> None:
             raise ValueError(f"Unsupported or missing attribute group: {token}")
 
 
-def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, str]], list[str]] | None:
+def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, str, int]], list[str]] | None:
     """Extract (typed_params, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
     header_re = re.compile(rf"^\s*define\s+(?:dso_local\s+)?(?:noundef\s+)?i32\s+@{re.escape(fn_name)}\s*\(")
-    lines = [_strip_llvm_comment(line) for line in ir_text.splitlines()]
+    lines = [_strip_llvm_comment(line) for line in re.split(r"\r\n|\n|\r", ir_text)]
+    if sum(_extract_define_symbol(line.lstrip()) == fn_name for line in lines) > 1:
+        raise ValueError(f"Duplicate definition of @{fn_name}")
     start = None
     params_raw = ""
     for idx, line in enumerate(lines):
@@ -332,7 +334,7 @@ def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, st
             break
     if start is None:
         return None
-    params: list[tuple[str, str]] = []
+    params: list[tuple[str, str, int]] = []
     # Split only at top-level commas, preserving implicit LLVM slot numbers.
     depth = slot = begin = 0
     for end, ch in enumerate(params_raw + ","):
@@ -349,7 +351,11 @@ def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, st
             name = pm.group(1) if pm else f"%{slot}"
             if name[1:].isdigit():
                 slot = int(name[1:]) + 1
-            params.append((part.split()[0], name))
+            aligns = re.findall(r"(?:^|\s)align\s+([0-9]+)(?=\s|$)", part)
+            alignment = int(aligns[0]) if aligns else 1
+            if len(aligns) > 1 or alignment < 1 or alignment & (alignment - 1):
+                raise ValueError("Invalid pointer alignment")
+            params.append((part.split()[0], name, alignment))
     body: list[str] = []
     seen_label = False
     for line in lines[start:]:
@@ -387,7 +393,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
         if extracted is None:
             raise ValueError(f"Function @{fn_name} not found in LLVM IR")
         params, body = extracted
-        if [ty for ty, _ in params] != ["ptr", "ptr"] or params[0][1] == params[1][1]:
+        if [ty for ty, _, _ in params] != ["ptr", "ptr"] or params[0][1] == params[1][1]:
             raise ValueError(f"Expected exactly two distinct pointer parameters, got {params}")
     except ValueError as exc:
         return DotVerifyResult(
@@ -407,6 +413,12 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
         params[0][1]: ("ptr", "a", 0),
         params[1][1]: ("ptr", "b", 0),
     }
+
+    base_align = {"a": params[0][2], "b": params[1][2]}
+
+    def check_alignment(base: str, offset: int, required: int) -> None:
+        if required < 1 or required & (required - 1) or base_align[base] % required or offset % required:
+            raise ValueError(f"Cannot prove alignment {required} for {base}+{offset}")
 
     loaded_i8: set[str] = set()
     widened_i8: set[str] = set()
@@ -477,24 +489,26 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 continue
 
             # load <16 x i8>, ptr %p  OR  load <8 x i8>, ptr %p  OR  load i8, ptr %p
-            m_vload = re.match(r"^load\s+<(\d+)\s*x\s*i8>,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,\s*align\s+\d+)?$", rhs)
+            m_vload = re.match(r"^load\s+<(\d+)\s*x\s*i8>,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,\s*align\s+(\d+))?$", rhs)
             if m_vload:
                 n_lanes = int(m_vload.group(1))
                 ptr_val = env.get(m_vload.group(2))
                 if not (isinstance(ptr_val, tuple) and len(ptr_val) == 3 and ptr_val[0] == "ptr"):
                     raise ValueError(f"Vector load from non-pointer: {stmt}")
                 base_name, off = ptr_val[1], int(ptr_val[2])
+                check_alignment(base_name, off, int(m_vload.group(3) or n_lanes))
                 if off < 0 or off + n_lanes > n_elems:
                     raise ValueError(f"Out-of-bounds vector load [{off}..{off + n_lanes}) for N={n_elems}")
                 env[dst] = [Poly32.var(f"{base_name}{off + j}") for j in range(n_lanes)]
                 continue
 
-            m_sload = re.match(r"^load\s+i8,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,\s*align\s+\d+)?$", rhs)
+            m_sload = re.match(r"^load\s+i8,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,\s*align\s+(\d+))?$", rhs)
             if m_sload:
                 ptr_val = env.get(m_sload.group(1))
                 if not (isinstance(ptr_val, tuple) and len(ptr_val) == 3 and ptr_val[0] == "ptr"):
                     raise ValueError(f"Scalar load from non-pointer: {stmt}")
                 base_name, off = ptr_val[1], int(ptr_val[2])
+                check_alignment(base_name, off, int(m_sload.group(2) or 1))
                 if off < 0 or off >= n_elems:
                     raise ValueError(f"Out-of-bounds scalar load {off} for N={n_elems}")
                 loaded_i8.add(dst)

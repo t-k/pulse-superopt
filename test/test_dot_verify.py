@@ -122,6 +122,34 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
         self.assertEqual(res.status, "VERIFIED_RING")
         self.assertTrue(res.ir_verified)
 
+        for sep in "\u2028\u2029\v\f\x1c\x1d\x1e\x85":
+            hidden = ";X" + ir_good.replace("\n", sep)
+            self.assertEqual(verify_sdot_llvm_ir(hidden, "dot16", 16).status, "UNSUPPORTED_IR")
+        for duplicate in (ir_good, ir_good.replace("@dot16", '@"dot16"')):
+            self.assertEqual(verify_sdot_llvm_ir(ir_good + duplicate, "dot16", 16).status, "UNSUPPORTED_IR")
+        for sep in ("\r", "\r\n"):
+            self.assertTrue(verify_sdot_llvm_ir(ir_good.replace("\n", sep), "dot16", 16).verified)
+
+        for base in (1, 16, 32):
+            aligned = ir_good.replace("ptr noundef", f"ptr align {base} noundef", 1)
+            for offset in (0, 16):
+                for required in (1, 16, 32, 3, None):
+                    suffix = "" if required is None else f", align {required}"
+                    extra = (f"  %p = getelementptr i8, ptr %0, i64 {offset}\n"
+                             f"  %v = load <16 x i8>, ptr %p{suffix}\n")
+                    ir = aligned.replace("  %3 =", extra + "  %3 =")
+                    result = verify_sdot_llvm_ir(ir, "dot16", 32)
+                    k = required or 16
+                    # N=32に対して先頭16要素しか集計しないため、整列を満たす場合は反例になる。
+                    expected = "REFUTED_RING" if base % k == offset % k == 0 else "UNSUPPORTED_IR"
+                    self.assertEqual(result.status, expected, (base, offset, required, result.detail))
+        for suffix, expected in (("", True), (", align 1", True), (", align 2", False), (", align 0", False)):
+            ir = ir_good.replace("  %3 =", f"  %s = load i8, ptr %0{suffix}\n  %3 =")
+            self.assertEqual(verify_sdot_llvm_ir(ir, "dot16", 16).verified, expected)
+        implicit = ir_good.replace(", align 1", "")
+        self.assertFalse(verify_sdot_llvm_ir(implicit, "dot16", 16).verified)
+        self.assertTrue(verify_sdot_llvm_ir(implicit.replace("ptr noundef", "ptr align 16 noundef"), "dot16", 16).verified)
+
         named = ir_good.replace("%0", "%b").replace("%1", "%c")
         for case, ir in {
             "inline return": ir_good.replace("{", "{ ret i32 0"),

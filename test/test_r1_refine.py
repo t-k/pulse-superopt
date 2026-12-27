@@ -89,6 +89,22 @@ def test_abi_extensions() -> None:
 def main() -> int:
     from pulse_opt.r1_refine import UnsupportedIR, parse_llvm_scalar_fn
 
+    good = "define i8 @f() {\n  ret i8 1\n}\n"
+    for sep in ("\n", "\r", "\r\n"):
+        parse_llvm_scalar_fn("; comment" + sep + good.replace("\n", sep), "f")
+    for bad_ir in [
+        good + good,
+        good + good.replace("@f", '@"f"'),
+        good.replace("()", '(i8 %"x) noreturn y")'),
+        good.replace("()", '(i8 %"x,i8 %y")'),
+        *[";X" + sep + good.replace("\n", sep) for sep in "\u2028\u2029\v\f\x1c\x1d\x1e\x85"],
+    ]:
+        try:
+            parse_llvm_scalar_fn(bad_ir, "f")
+        except UnsupportedIR:
+            continue
+        raise AssertionError(repr(bad_ir))
+
     for bad in ('define i32 @foo() "tag"="@f()" {', 'define i32 @f() {\n  ret i32 1 dead:'):
         try:
             parse_llvm_scalar_fn(bad + "\n  ret i32 0\n}", "f")
