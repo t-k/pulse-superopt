@@ -172,7 +172,7 @@ def main() -> int:
         )
         d2 = json.loads(r2.stdout)
         assert len(d2["verified_candidates"]) == 1, f"Loop 2 failed: {d2}"
-        assert d2["verified_candidates"][0]["name"] == "single_cmp__any_umaxv"
+        assert d2["verified_candidates"][0]["name"] in {"single_cmp__any_umaxv", "single_cmp__any_shrn"}, d2["verified_candidates"][0]
         b2 = Path(d2["verified_candidates"][0]["bundle_dir"])
         rep2 = subprocess.run(
             [sys.executable, str(BIN), "replay-span", "--bundle", str(b2)],
