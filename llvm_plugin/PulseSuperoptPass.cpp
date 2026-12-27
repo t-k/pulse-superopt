@@ -123,9 +123,12 @@ static std::string serializeFunctionIR(const Function &F) {
       types.push_back(GEP->getSourceElementType());
     for (const Use &U : I.operands()) {
       operands.push_back(U.get());
-      if (auto *value = dyn_cast<MetadataAsValue>(U.get()))
+      if (auto *value = dyn_cast<MetadataAsValue>(U.get())) {
         if (auto *node = dyn_cast<MDNode>(value->getMetadata()))
           metadata.push_back(node);
+        else if (auto *wrapped = dyn_cast<ValueAsMetadata>(value->getMetadata()))
+          operands.push_back(wrapped->getValue());
+      }
     }
   }
   if (!metadata.empty()) {
@@ -141,6 +144,8 @@ static std::string serializeFunctionIR(const Function &F) {
       for (const MDOperand &operand : node->operands())
         if (auto *child = dyn_cast_or_null<MDNode>(operand.get()))
           metadata.push_back(child);
+        else if (auto *wrapped = dyn_cast_or_null<ValueAsMetadata>(operand.get()))
+          operands.push_back(wrapped->getValue());
     }
   }
   SmallPtrSet<const Value *, 32> seenValues;
@@ -281,13 +286,37 @@ static bool hasContextIntrinsic(const Function &F) {
 static bool hasExternalDependency(const Function &F) {
   if (hasContextIntrinsic(F))
     return true;
+  SmallVector<const Metadata *> pending;
+  auto addAttachments = [&](const auto &value) {
+    SmallVector<std::pair<unsigned, MDNode *>> attachments;
+    value.getAllMetadata(attachments);
+    for (const auto &attachment : attachments)
+      pending.push_back(attachment.second);
+  };
+  addAttachments(F);
   for (const Instruction &I : instructions(F)) {
+    addAttachments(I);
     if (const auto *Call = dyn_cast<CallBase>(&I))
       if (!Call->getCalledFunction() || !Call->getCalledFunction()->isIntrinsic())
         return true;
     for (const Use &U : I.operands()) {
+      if (auto *M = dyn_cast<MetadataAsValue>(U.get()))
+        pending.push_back(M->getMetadata());
       if (valueHasForbiddenGlobalRef(U.get(), F))
         return true;
+    }
+  }
+  SmallPtrSet<const Metadata *, 32> seen;
+  while (!pending.empty()) {
+    const Metadata *M = pending.pop_back_val();
+    if (!M || !seen.insert(M).second)
+      continue;
+    if (auto *wrapped = dyn_cast<ValueAsMetadata>(M)) {
+      if (wrapped->getValue() != &F && valueHasForbiddenGlobalRef(wrapped->getValue(), F))
+        return true;
+    } else if (auto *node = dyn_cast<MDNode>(M)) {
+      for (const MDOperand &operand : node->operands())
+        pending.push_back(operand.get());
     }
   }
   return false;
@@ -480,9 +509,9 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       return false;
     }
   }
-  if (TargetF.isDeclaration() || hasUnsupportedAbiAttrs(TargetF)) {
+  if (TargetF.hasLocalLinkage() || TargetF.isDeclaration() || hasUnsupportedAbiAttrs(TargetF)) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
-           << ": declaration or unsupported ABI attributes\n";
+           << ": local linkage, declaration or unsupported ABI attributes\n";
     return false;
   }
   if (hasExternalDependency(TargetF)) {

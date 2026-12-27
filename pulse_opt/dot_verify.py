@@ -332,6 +332,9 @@ def _check_intrinsic_declarations(lines, body):
         if dot and int(dot[2]) == 4 * int(dot[1]):
             ret = f"<{dot[1]} x i32>"
             args = [ret, f"<{dot[2]} x i8>", f"<{dot[2]} x i8>"]
+        elif name in {"llvm.dbg.value", "llvm.dbg.declare", "llvm.dbg.addr", "llvm.dbg.assign", "llvm.dbg.label"}:
+            count = {"llvm.dbg.label": 1, "llvm.dbg.assign": 6}.get(name, 3)
+            ret, args = "void", ["metadata"] * count
         elif reduce:
             ret, args = "i32", [f"<{reduce[1]} x i32>"]
         else:
@@ -534,7 +537,8 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             stmt = re.sub(r"(?:,\s*!(?:dbg|tbaa|alias\.scope|noalias|llvm\.loop)\s+!\d+)+\s*$", "", stmt).strip()
             if re.search(r",\s*![A-Za-z_]", stmt):
                 raise ValueError(f"Unsupported metadata: {stmt}")
-            if group := re.search(r"\s+(#\d+)$", stmt):
+            if (re.match(r"^(?:%[\w.$]+\s*=\s*)?(?:tail\s+)?call\s", stmt)
+                    and (group := re.search(r"\s+(#\d+)$", stmt))):
                 _check_sdot_attrs(group.group(1), lines)
                 stmt = stmt[:group.start()]
 

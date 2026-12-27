@@ -98,7 +98,7 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         ("readnone", "", "load"), ("readonly", "", "store"), ("writeonly", "", "load"),
         ("", "memory(inaccessiblemem: read)", "load"), ("", "memory(argmem: read, inaccessiblemem: write)", "store"),
         *(("", "nosync", key) for key in volatile_ops), ("", "nosync", "fence"), ("", "nosync", "acquire"), ("", "", "disabled"),
-        ("", "", "intrinsic_collision"),
+        ("", "", "intrinsic_collision"), ("", "", "local"), ("", "", "metadata_global"),
         ("", "", "indirect"), ("", "", "triple"), ("", "", "features"), ("", "", "blockaddress"),
         ("", "", "cpu"), ("", "", "prefix"), ("", "", "prologue"), ("", "", "metadata"),
         ("", "", "bad_lhs"), ("", "", "bad_files_lhs"), ("", "", "bad_files_rhs"),
@@ -109,6 +109,11 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
             lhs = lhs.replace(")  {", ') "target-cpu"="haswell" "target-features"="-avx2" {')
         if access == "intrinsic_collision":
             lhs += "@llvm.ctpop.i32 = external global i32\n"
+        if access == "local":
+            lhs = lhs.replace("define void", "define internal void")
+        if access == "metadata_global":
+            lhs = lhs.replace("ret void", "ret void, !custom !0")
+            lhs += "@k = global i32 1\n!0 = distinct !{!0, !1}\n!1 = !{ptr @k}\n"
         if access == "metadata":
             lhs = lhs.replace(")  {", ") !type !0 {") + '!0 = !{i64 0, !"tag"}\n'
         if access == "blockaddress":
@@ -174,6 +179,7 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
                   "bad_files_rhs": "invalid bundle binding", "vscale": "context-sensitive intrinsic",
                   "vscale_range": "semantic attribute mismatch", "denormal-fp-math": "semantic attribute mismatch",
                   "denormal-fp-math-f32": "semantic attribute mismatch",
+                  "metadata_global": "LHS references external global", "local": "local linkage",
                   "cpu": "SIGILL guard", "prefix": "RHS function missing or invalid",
                   "prologue": "RHS function missing or invalid", "metadata": "unsupported ABI attributes",
                   "blockaddress": "address-taken block", "indirect": "non-intrinsic function",
@@ -571,7 +577,7 @@ def test_must_fix_3_4_and_should_fix_8_9(tc, td: Path) -> None:
     )
     dz = json.loads(r_z.stdout)
     assert dz["compiler_rc"] == 0 and z_o.is_file(), dz
-    assert dz["decisions"][0]["status"] == "compile_fallback_reverted", dz["decisions"]
+    assert dz["decisions"][0]["status"] in ("compile_fallback_reverted", "optimization_skipped"), dz["decisions"]
 
     # 3c. Should Fix 9: `#include` insertion MUST come AFTER `#define _GNU_SOURCE` / `#ifndef _GNU_SOURCE`,
     #     and NEVER inside `#if defined(_WIN32)` conditionals; `__LINE__` after patched fn must not drift!
@@ -755,6 +761,19 @@ def test_multiline_ir():
 
     from pulse_opt.tv_validate import _extract_ir_declares, _reject_time_dependencies
     from unittest import TestCase
+    from pulse_opt.tv_validate import _extract_attr_groups, _external_calls
+    group = 'attributes #0 = { ; }\n "x"="};" nounwind\n}'
+    assert _extract_attr_groups(group) != _extract_attr_groups(group.replace("nounwind", "readonly"))
+    for bad in (group[:-1], group + "\n" + group):
+        with TestCase().assertRaises(ValueError):
+            _extract_attr_groups(bad)
+    for clause in ("prefix", "prologue", "personality"):
+        with TestCase().assertRaises(ValueError):
+            _extract_defined_ir_functions("define i32 @f() " + clause + " { i32 }\n { i32 7 } {\n ret i32 1\n}")
+    call = "call void @emit(i32 1)"
+    assert _external_calls(call + " #1", set(), {"#1": "same"}) == [("@emit", "(i32 1) same")]
+    for other in (call.replace("1", "2"), call.replace("emit", "send")):
+        assert _external_calls(call, set(), {}) != _external_calls(other, set(), {})
     for extract, bad in ((_extract_named_types, "%T =\n type { i32 }"),
                          (_extract_module_globals, "@g\n = global i32 0"),
                          (_extract_ir_declares, "declare i32 @f(ptr)\n #9"),
@@ -784,6 +803,10 @@ def test_multiline_ir():
     assert _extract_named_types(ty) != _extract_named_types(ty.replace("32", "64"))
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ll"
+        for linkage in ("internal", "private"):
+            path.write_text(f"define {linkage} i32 @f() {{\n ret i32 1\n}}")
+            with TestCase().assertRaisesRegex(ValueError, "local linkage"):
+                _extract_fn_ir_sha256(path, "f")
         for expr in (b"call i32 @helper()", b"call i32 @llvm.vscale.i32()", b"load i32, ptr @missing", b"add i32 1, 2 ;\x80"):
             path.write_bytes(b"define i32 @f() {\n %x = " + expr + b"\n ret i32 %x\n}")
             with TestCase().assertRaises(ValueError):

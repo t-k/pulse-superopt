@@ -248,6 +248,19 @@ def test_side_output_collisions() -> None:
         rsp.write_text(f"-c a.c -o {root / 'out'}")
         clang = str(load_toolchain().clang)
         src = root / "test.c"
+        src.write_text('#include "generated.h"\n')
+        for mode in (["-E"], ["-fsyntax-only"], []):
+            for flag in ("-MD", "-MMD"):
+                for report, cert in ((Path("test.d"), None), (None, Path("test.d"))):
+                    with TestCase().assertRaisesRegex(ValueError, "build output collision: test.d"):
+                        _check_side_outputs([clang, *mode, flag, str(src)], report, cert,
+                                            cache_root=root / "cache", auxiliary=())
+        for output, depfile in (("named.i", "named.d"), ("-", "-.d")):
+            with TestCase().assertRaisesRegex(ValueError, "build output collision: " + depfile):
+                _check_side_outputs([clang, "-E", "-MD", "-o", output, str(src)], Path(depfile), None,
+                                    cache_root=root / "cache", auxiliary=())
+        _check_side_outputs([clang, "-MM", "-MG", str(src)], None, None,
+                            cache_root=root / "cache", auxiliary=())
         quoted = root / "gen'1' config#$.h"
         quoted.touch()
         src.write_text(f'#include "{quoted.name}"\n')

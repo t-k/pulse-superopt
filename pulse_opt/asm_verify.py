@@ -112,11 +112,11 @@ def _require_readonly_elf_section(objdump: Path, obj_path: Path, section: str) -
 
 def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, is_elf: bool,
                        relocs: dict[int, tuple[str, str]], base: int,
-                       start: int, end: int) -> dict[int, tuple[str, int, int, bool]]:
+                       start: int, end: int, sections: list[str]) -> dict[int, tuple[str, int, int, bool]]:
     """Resolve the relocation's actual symbol index, including unnamed ELF section symbols."""
     try:
         result = subprocess.run([str(objdump.with_name("llvm-readobj")), "--relocs", "--expand-relocs",
-                                 "--symbols", *([] if is_elf else ["--sections"]), str(obj_path)], capture_output=True, text=True, check=False)
+                                 "--symbols", str(obj_path)], capture_output=True, text=True, check=False)
     except (OSError, UnicodeError) as exc:
         raise UnsupportedAsmInsn("cannot inspect indexed relocations") from exc
     if result.returncode or result.stderr:
@@ -125,7 +125,35 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
         prefix = r"\(\d+\) \.rela?" if is_elf else ""
         return re.findall(rf"^  Section {prefix}{re.escape(name)} \{{\n(.*?)^  \}}", result.stdout, re.M | re.S)
 
+    def number(section: str, field: str) -> int:
+        values = re.findall(rf"^    {field}: (0x[\da-fA-F]+|\d+)$", section, re.M)
+        if len(values) != 1:
+            raise UnsupportedAsmInsn(f"unverified relocation count: missing or ambiguous {field}")
+        return int(values[0], 16 if values[0].startswith("0x") else 10)
+
+    def expected_count(name: str) -> int:
+        if not is_elf:
+            matches = [sec for sec in sections if re.search(rf"^    Name: {re.escape(name)} \(", sec, re.M)]
+            if len(matches) != 1:
+                raise UnsupportedAsmInsn("unverified Mach-O relocation count")
+            return number(matches[0], "RelocationCount")
+        indices = re.findall(rf"^\s*(\d+)\s+{re.escape(name)}\s+", headers, re.M)
+        if len(indices) != 1:
+            raise UnsupportedAsmInsn("unverified ELF relocation count")
+        count = 0
+        for sec in sections:
+            if not re.search(r"^    Type: SHT_RELA?\b", sec, re.M) or number(sec, "Info") != int(indices[0]):
+                continue
+            size, stride = number(sec, "Size"), number(sec, "EntrySize")
+            if not stride or size % stride:
+                raise UnsupportedAsmInsn("invalid ELF relocation count")
+            count += size // stride
+        return count
+
     blocks = relocation_blocks(code)
+    records = [record for block in blocks for record in re.findall(r"^    Relocation \{\n(.*?)^    \}", block, re.M | re.S)]
+    if len(records) != expected_count(code):
+        raise UnsupportedAsmInsn("code relocation count mismatch")
     if not blocks and not relocs:
         return {}
     if len(blocks) != 1:
@@ -140,9 +168,8 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
         if len(header) != 32:
             raise UnsupportedAsmInsn("missing Mach-O flags")
         subsections = int.from_bytes(header[24:28], "little") & 0x2000  # MH_SUBSECTIONS_VIA_SYMBOLS
-        sections = re.findall(r"^  Section \{\n(.*?)^  \}", result.stdout, re.M | re.S)
     resolved = {}
-    for record in re.findall(r"^    Relocation \{\n(.*?)^    \}", blocks[0], re.M | re.S):
+    for record in records:
         offset = re.search(r"^      Offset: (0x[\da-fA-F]+)$", record, re.M)
         if not offset:
             raise UnsupportedAsmInsn("missing relocation offset")
@@ -175,7 +202,7 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
         rows = re.findall(rf"^\s*(\d+)\s+{re.escape(sec[1])}\s+", headers, re.M)
         if len(rows) != 1 or int(rows[0]) + int(not is_elf) != int(sec[2], 16):
             raise UnsupportedAsmInsn("constant section index mismatch")
-        if any(block.strip() for block in relocation_blocks(sec[1])):
+        if expected_count(sec[1]) or any(block.strip() for block in relocation_blocks(sec[1])):
             raise UnsupportedAsmInsn("indexed constant section contains relocation")
         addend = 0
         if is_elf:
@@ -353,6 +380,8 @@ def _extract_strict_aarch64_disasm(
         word_hex = m.group(2).lower()
         body = m.group(3).split("//", 1)[0].split(";", 1)[0].strip()
         body_norm = re.sub(r"\s+", " ", body)
+        if not body_norm:
+            raise UnsupportedAsmInsn("empty instruction mnemonic")
         if prev_addr is None:
             if sym_start_addr is not None and addr != sym_start_addr:
                 raise UnsupportedAsmInsn(
@@ -464,7 +493,7 @@ def _extract_strict_aarch64_disasm(
     const_pool_relocs: _Relocations = {}
     sym_reloc_addrs = [a for a in insn_addrs if a in code_relocs_by_addr]
     indexed = _indexed_constants(objdump, obj_path, target_sec_norm, headers.stdout, is_elf,
-                                 code_relocs_by_addr, code_base, sym_start_addr, sym_end_addr)
+                                 code_relocs_by_addr, code_base, sym_start_addr, sym_end_addr, sections)
     if sym_reloc_addrs:
         merge_sizes = {}
         sec_cache: dict[str, tuple[int, bytes]] = {}
@@ -834,7 +863,7 @@ def lift_aarch64_to_smt2(
     for insn_idx, raw_line in enumerate(disasm):
         line = raw_line.strip()
         if not line:
-            continue
+            raise UnsupportedAsmInsn("empty instruction")
         parts = line.split(" ", 1)
         op = parts[0].lower()
         ops = _split_operands(parts[1]) if len(parts) > 1 else []

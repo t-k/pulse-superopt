@@ -61,6 +61,12 @@ class DotVerifyTest(unittest.TestCase):
 
         with patch("pulse_opt.dot_verify.verify_i8_mul_widening_lemma", return_value=False):
             self.assertFalse(verify_sdot_llvm_ir(ir, "dot", 1).verified)
+        for stmt in ("%p = mul nsw i16 %u, %v", "ret i32 %r", "%x = load i8, ptr %a"):
+            bad = ir.replace(stmt, stmt + " #0") + "\nattributes #0 = { nounwind }"
+            self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
+        debug = ir.replace("ret i32", "call void @llvm.dbg.label(metadata !0)\n  ret i32")
+        debug += "\ndeclare void @llvm.dbg.label(metadata)\n!0 = !{}"
+        self.assertTrue(verify_sdot_llvm_ir(debug, "dot", 1).verified)
         square = ir.replace("mul nsw i16 %u, %v", "mul nsw i16 %u, %u")
         self.assertEqual(verify_sdot_llvm_ir(square, "dot", 1).status, "UNSUPPORTED_IR")
         # r*(r+1) is even for every input, despite its nonzero formal coefficients.

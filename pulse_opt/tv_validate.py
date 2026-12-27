@@ -220,6 +220,8 @@ def _extract_defined_ir_functions(ll_text: str) -> dict[str, tuple[str, str]]:
                 if i == start:
                     code = code[m.end():]
                 bare = re.sub(r'"(?:\\.|[^"\\])*"', "", code)
+                if not opened and re.search(r"(?<![-@%.\w$])(?:prefix|prologue|personality)\b", bare):
+                    raise ValueError(f"unsupported define clause: {sym}")
                 for char in bare:
                     if params:
                         params += (char == "(") - (char == ")")
@@ -313,13 +315,13 @@ def _extract_ir_declares(ll_text: str) -> list[str]:
     return sorted(declarations)
 
 
-def _observable_globals(ir: str, roots: set[str] | None = None) -> set[str]:
+def _observable_globals(ir: str, roots: set[str] | None = None, *, public=True) -> set[str]:
     result = set(roots or ())
     edges = {}
     for name, line in _global_definitions(ir):
         body = re.split(r'\s+=\s*', line, maxsplit=1)[-1]
         edges[name] = {_global_key(ref) for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', body)}
-        if (re.search(r"\balias\b", body) or name in ("llvm.used", "llvm.compiler.used") or 'section "' in body
+        if public and (re.search(r"\balias\b", body) or name in ("llvm.used", "llvm.compiler.used") or 'section "' in body
                 or not body.startswith(("internal ", "private "))):
             result.add(name)
     pending = list(result)
@@ -350,16 +352,15 @@ def _module_metadata(ir: str) -> list[str]:
 
 
 def _extract_attr_groups(ll_text: str) -> dict[str, str]:
-    """Extract `{#id: line_sha256}` for module-level `attributes #N = { ... }`."""
+    """Hash balanced attribute records, including continuation lines."""
     out: dict[str, str] = {}
-    attr_re = re.compile(r"^attributes\s+(#\d+)\s*=")
-    for line in ll_text.splitlines():
-        line = _strip_llvm_comment(line).strip()
-        m = attr_re.match(line)
-        if m:
+    for line in _module_records(ll_text.splitlines(), tv=True):
+        if m := re.fullmatch(r"attributes\s+(#\d+)\s*=\s*\{.*\}", line):
+            if m[1] in out:
+                raise ValueError("duplicate attribute group")
             # Inlining SIMD code can raise this codegen hint even when the caller IR is identical.
             line = re.sub(r' "min-legal-vector-width"="[0-9]+"', '', line)
-            out[m.group(1)] = hashlib.sha256(line.split("=", 1)[1].encode("utf-8")).hexdigest()
+            out[m.group(1)] = hashlib.sha256(line.split("=", 1)[1].strip().encode("utf-8")).hexdigest()
     return out
 
 
@@ -446,7 +447,7 @@ def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
         if "{" in signature or "<%" in signature:
             raise ValueError("unsupported tag definition in target declaration")
         masked = _mask_c_comments_and_strings(re.sub(r"\\\r?\n", "", data[start:end].decode()))
-        if re.search(r"^\s*#|%:|\?\?=|\b_Pragma\b", masked, re.M):
+        if re.search(r"^\s*#|%:|\?\?=|\b(?:_Pragma|__COUNTER__)\b", masked, re.M):
             raise ValueError("function definition contains preprocessor directives")
         storage = b"static " if node.get("storageClass") == "static" else b"extern "
         decl = storage + ret.encode() + b" " + data[name:brace] + b";"
@@ -650,6 +651,27 @@ def _direct_callees(body):
             and callee.startswith("@")}
 
 
+def _external_calls(body, defined, attrs):
+    """Compare direct external calls in order, ignoring only local SSA names."""
+    calls = []
+    for line in body.splitlines():
+        code = _strip_llvm_comment(line)
+        if not re.search(r"\b(?:call|invoke|callbr)\b", code):
+            continue
+        callee = _extract_non_intrinsic_call_callee(code)
+        if not callee:
+            if re.search(r'@llvm\.[\w.]+\(', code):
+                continue
+            return None
+        if not callee.startswith("@") or not re.search(r"\)(?:\s+#\d+)?\s*$", code):
+            return None
+        if callee[1:] not in defined:
+            args = _expand_attrs(code.split(callee, 1)[1], attrs)
+            calls.append((callee, re.sub(r'"(?:\\.|[^"\\])*"|%[-\w.$]+',
+                                         lambda m: "%" if m[0].startswith("%") else m[0], args)))
+    return calls
+
+
 def _canonical_return_type(node, nodes):
     # Clang often emits only qualType on the function itself.
     ty = node["type"]
@@ -701,8 +723,22 @@ def _emit_tu_ir_in(
     # The overlay preserves the source path and Clang’s quote search order.
     cmd.extend(ir_flags)
     wrappers: list[str] = []
+    pre_deps = set()
+    source_stat = src_path.stat()
     if force_keep_fns or stub_fns:
-        overlay = _source_overlay(aux / "source.ast.yaml", source_name, src_path)
+        snapshot = aux / "snapshot.c"
+        snapshot.write_bytes(src_text.encode())
+        os.utime(snapshot, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+        overlay = _source_overlay(aux / "source.ast.yaml", source_name, snapshot)
+        if stub_fns:
+            scan = _run_clang([*cmd, *overlay, "-M", "-MT", "inputs", "-MF", "-", "-x", "c", source_name],
+                              timeout=timeout)
+            if scan.timed_out or scan.returncode:
+                return False, f"dependency scan failed: {scan.stderr[:300]}"
+            try:
+                pre_deps = _dependency_paths(scan.stdout, source_name)
+            except ValueError as exc:
+                return False, f"dependency scan failed: {exc}"
         ast = _run_clang([*cmd, *overlay, "-fsyntax-only", "-Xclang", "-ast-dump=json", "-x", "c", source_name], timeout=timeout)
         if ast.timed_out or ast.returncode:
             return False, f"ast_failed: {ast.stderr[:300]}"
@@ -762,7 +798,6 @@ def _emit_tu_ir_in(
 
     if wrappers:
         src_text += "\n#if __INCLUDE_LEVEL__ == 0\n" + "".join(wrappers) + "#endif\n"
-    source_stat = src_path.stat()
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".c", dir=aux) as stream:
         tmp_src = Path(stream.name)
         if tmp_src.resolve() == src_path.resolve():
@@ -796,7 +831,7 @@ def _emit_tu_ir_in(
         if check.timed_out or check.returncode:
             return False, f"ir_emit_failed: invalid LLVM IR: {check.stderr[:300]}"
         depfile = (aux / "inputs.d").read_text()
-        for path in _dependency_paths(depfile, source_name):
+        for path in pre_deps | _dependency_paths(depfile, source_name):
             if out_ll.resolve() == path.resolve() or (out_ll.exists() and out_ll.samefile(path)):
                 return False, "output overlaps dependency"
         out_ll.write_text(fresh, encoding="utf-8")
@@ -1269,14 +1304,8 @@ def validate_tu_patch(
             if sym in allowed_changed:
                 continue
             p_entry = patched_defs.get(sym)
-            if p_entry is None or p_entry[0] != o_hash:
+            if p_entry is None or _expand_attrs(o_body, orig_attrs) != _expand_attrs(p_entry[1], patched_attrs):
                 non_target_fn_diffs[sym] = sym
-                continue
-            # Also verify any `#N` attribute group referenced by this non-target function is unchanged
-            for ref in set(re.findall(r"#\d+", o_body)):
-                if orig_attrs.get(ref) != patched_attrs.get(ref):
-                    non_target_fn_diffs[sym] = f"attr:{sym}:{ref}"
-                    break
         for sym in patched_defs:
             if sym in orig_defs or sym in allowed_changed:
                 continue
@@ -1297,6 +1326,15 @@ def validate_tu_patch(
             observable = _observable_globals(orig_ll_text, roots) | _observable_globals(patched_ll_text, roots)
         except ValueError as exc:
             return invalid_ir(exc)
+        changed_storage = set()
+        if raw_global_diffs:
+            for fn in fn_names:
+                for ir, defs in ((orig_ll_text, orig_defs), (patched_ll_text, patched_defs)):
+                    if fn in defs:
+                        refs = {_global_key(ref) for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', defs[fn][1])}
+                        if any(orig_globals.get(g) != patched_globals.get(g)
+                               for g in _observable_globals(ir, refs, public=False)):
+                            changed_storage.add(fn)
         for sym in sorted(observable):
             if orig_globals.get(sym) != patched_globals.get(sym):
                 unchanged_preserved = False
@@ -1384,20 +1422,17 @@ def validate_tu_patch(
                     for sym, diff_item in non_target_fn_diffs.items():
                         o_st = ost_defs.get(sym)
                         p_st = pst_defs.get(sym)
-                        if o_st is None or p_st is None or o_st[0] != p_st[0]:
+                        if (o_st is None or p_st is None or
+                                _expand_attrs(o_st[1], ost_attrs) != _expand_attrs(p_st[1], pst_attrs)):
                             unchanged_preserved = False
                             unexpected_diffs.append(diff_item)
                             continue
                         # The target may be inlined away in both real builds.
-                        if (_direct_callees(o_st[1]).intersection(fn_names)
-                                and all(sym in defs and _direct_callees(defs[sym][1]) - defs.keys() - set(fn_names)
-                                        for defs in (orig_defs, patched_defs))):
-                            exempt_callers.add(sym)
-                        # Also verify every `#N` attribute group referenced by `sym` matches in the stubbed IR
-                        for ref in set(re.findall(r"#\d+", o_st[1])):
-                            if ost_attrs.get(ref) != pst_attrs.get(ref):
-                                unchanged_preserved = False
-                                unexpected_diffs.append(f"attr:{sym}:{ref}")
+                        if _direct_callees(o_st[1]).intersection(fn_names) and sym in patched_defs:
+                            before = _external_calls(orig_defs[sym][1], orig_defs.keys() | set(fn_names), orig_attrs)
+                            after = _external_calls(patched_defs[sym][1], patched_defs.keys() | set(fn_names), patched_attrs)
+                            if before and before == after:
+                                exempt_callers.add(sym)
                     for sym, o_ghash in ost_globals.items():
                         if pst_globals.get(sym) != o_ghash:
                             unchanged_preserved = False
@@ -1420,7 +1455,8 @@ def validate_tu_patch(
         # A separately emitted body may differ even when its inlined wrapper is identical.
         entries.extend((fn, fn, False) for fn in fn_names
                        if fn in orig_defs and fn in patched_defs
-                       and _expand_attrs(orig_defs[fn][1], orig_attrs) != _expand_attrs(patched_defs[fn][1], patched_attrs))
+                       and (fn in changed_storage or _expand_attrs(orig_defs[fn][1], orig_attrs)
+                            != _expand_attrs(patched_defs[fn][1], patched_attrs)))
         for sym in non_target_fn_diffs:
             after = patched_defs.get(sym, ("", ""))[1]
             if (sym not in exempt_callers or inline_context_dep
@@ -1459,7 +1495,7 @@ def validate_tu_patch(
             body_lines_o = "\n".join(o_body.splitlines()[1:])
             body_lines_p = "\n".join(p_body.splitlines()[1:])
             has_global_ref = ("@" in body_lines_o) or ("@" in body_lines_p)
-            identical_ir = (not caller and not has_call and not has_global_ref
+            identical_ir = (not caller and entry_sym not in changed_storage and not has_call and not has_global_ref
                             and _expand_attrs(o_body, orig_attrs) == _expand_attrs(p_body, patched_attrs))
             if replay_dir is not None:
                 kind = "identical_ir" if identical_ir else "bundle"

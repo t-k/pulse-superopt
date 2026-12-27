@@ -2029,7 +2029,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             if value and value != "-":
                 (outputs if output_flag == "-o" else deps).append(Path(value))
             continue
-        if token in ("-MD", "-MMD", "-M", "-MM", "-MP", "-MG", "-MV", "-c", "-S", "-E", "-emit-llvm"):
+        if token in ("-MD", "-MMD", "-M", "-MM", "-MP", "-MV", "-c", "-S", "-E", "-emit-llvm"):
             continue
         if token.startswith(("-MT", "-MQ")):
             if len(token) == 3:
@@ -2090,7 +2090,10 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         elif not _PASSTHROUGH_ONLY_FLAGS.intersection(args):
             outputs = [Path("a.out")]
     if not any(t.startswith("-MF") for t in args) and ("-MD" in args or "-MMD" in args):
-        deps.extend(out.with_suffix(".d") for out in outputs)
+        # Without -o, Clang names depfiles after sources even for preprocessing,
+        # syntax checks and implicit a.out links.
+        bases = (outputs or [Path("-")]) if explicit_output else [Path(src.name) for src in inputs]
+        deps.extend(out.with_suffix(".d") for out in bases)
     if any(flag in args for flag in ("--coverage", "-ftest-coverage", "-fprofile-arcs")):
         deps.extend(out.with_suffix(".gcno") for out in outputs)
     for flag in auxiliary_flags:

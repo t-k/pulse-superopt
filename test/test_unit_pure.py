@@ -404,6 +404,8 @@ def test_v10_p0_p1_negative_guards() -> None:
 
     # P0-1: uninitialized register, uninitialized NZCV flag, uninitialized movk MUST fail closed
     for bad_seq in (
+        ["mov w0, #0", "", "ret"],
+        ["mov w0, #0", " \t", "ret"],
         ["mov w0, w1", "ret"],
         ["cset w0, eq", "ret"],
         ["movk w0, #1", "ret"],

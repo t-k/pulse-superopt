@@ -684,7 +684,7 @@ def test_relocation_overlap() -> None:
     from itertools import product
     for segment, typ, attrs in product(("__TEXT", "__DATA"), (0, 3), (0, 4, 0x800000)):
         metadata = ("  Section {\n"
-            f"    Name: __text (1)\n    Segment: {segment} (2)\n    Alignment: 2\n"
+            f"    Name: __text (1)\n    RelocationCount: 0\n    Segment: {segment} (2)\n    Alignment: 2\n"
             f"    Type: {'Regular' if not typ else '4ByteLiterals'} (0x{typ:x})\n    Attributes [ (0x{attrs:x})\n    ]\n  }}")
         outputs = (dis.replace(".text", "__TEXT,__text").replace("<f>", "<_f>"), "", "1 __text 8 0 TEXT", metadata, "Relocations [\n]")
         responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
@@ -696,10 +696,50 @@ def test_relocation_overlap() -> None:
                 with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "Mach-O code section"):
                     asm._extract_strict_aarch64_disasm(*args)
 
+    for comment in ("// mnemonic missing", "; missing"):
+        response = subprocess.CompletedProcess([], 0, dis.replace("ret", comment))
+        with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", return_value=response):
+            with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "empty instruction mnemonic"):
+                asm._extract_strict_aarch64_disasm(*args)
+
+    rela = ("\n  Section {\n    Type: SHT_RELA (0x4)\n    Info: 1\n"
+            "    Size: 24\n    EntrySize: 24\n  }")
+    macho = ("  Section {\n    Name: __text (1)\n    Segment: __TEXT (2)\n    Alignment: 2\n"
+             "    Type: Regular (0x0)\n    Attributes [ (0x4)\n    ]\n  }")
+    for elf, metadata in ((True, sections + rela), (True, sections + rela.replace("RELA", "REL")),
+                          (False, macho), (False, macho.replace("  }", "    RelocationCount: 1\n  }"))):
+        body = dis if elf else dis.replace(".text", "__TEXT,__text").replace("<f>", "<_f>")
+        outputs = (body, "", "1 .text 8 0 TEXT" if elf else "1 __text 8 0 TEXT", metadata, "Relocations [\n]")
+        responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
+        with patch.object(asm, "_validate_object_header", return_value=elf), patch.object(subprocess, "run", side_effect=responses):
+            with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "relocation count"):
+                asm._extract_strict_aarch64_disasm(*args)
+
+    from unittest.mock import mock_open
+
+    # The referenced constant has a relocation in the header only.
+    for elf in (True, False):
+        code, const = (".text", ".rodata") if elf else ("__text", "__const")
+        kind = "R_AARCH64_ADR_PREL_PG_HI21" if elf else "ARM64_RELOC_PAGE21"
+        prefix = "(3) .rela" if elf else ""
+        indexed = (f"  Section {prefix}{code} {{\n    Relocation {{\n      Offset: 0x0\n"
+                   f"      Type: {kind} (1)\n      Length: 2\n      PCRel: 1\n      Symbol: c (0)\n    }}\n  }}\n"
+                   f"  Symbol {{\n    Name: c (1)\n    Section: {const} (0x2)\n    Value: 0x0\n  }}")
+        metadata = ([rela, rela.replace("Info: 1", "Info: 2")] if elf else
+                    [f"    Name: {name} (1)\n    RelocationCount: 1\n" for name in (code, const)])
+        headers = f"{int(elf)} {code} 8 0 TEXT\n{1 + int(elf)} {const} 16 0 DATA"
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, indexed)):
+            with patch.object(Path, "open", mock_open(read_data=bytes(32))):
+                inputs = (Path("objdump"), Path("f.o"), code, headers, elf, {0: (kind, "c")}, 0, 0, 8)
+                with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "constant section contains relocation"):
+                    asm._indexed_constants(*inputs, metadata)
+                with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "code relocation count mismatch"):
+                    asm._indexed_constants(*inputs, [] if elf else [metadata[0].replace("Count: 1", "Count: 0")])
+
     for offset in (0, 4, 7):
         indexed = ("  Section (2) .rela.text {\n    Relocation {\n"
                    f"      Offset: 0x{offset:x}\n      Type: R_AARCH64_ABS64 (257)\n    }}\n  }}")
-        outputs = (dis, "", "1 .text 8 0 TEXT", sections, indexed)
+        outputs = (dis, "", "1 .text 8 0 TEXT", sections + rela, indexed)
         responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
         with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses):
             with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "unaccounted"):

@@ -268,23 +268,30 @@ def prove_mutant_pair(
 
         freeze([orig_p, mut_p])
         common = tc.clang_base_flags() + inc_flags + ["-Werror=date-time"]
-        if not in_place:
-            # Keep sibling lookup intact and reject filename macros, including token pastes.
-            guard = tmp / "filename-macros.h"
-            guard.write_text("#pragma GCC poison __FILE__ __BASE_FILE__ __FILE_NAME__\n")
-            common.extend(["-include", str(guard)])
-        common.append("-ivfsoverlay")
+        # Resolving even sibling paths can change filename-dependent expressions.
+        guard = tmp / "filename-macros.h"
+        guard.write_text("#pragma GCC poison __FILE__ __BASE_FILE__ __FILE_NAME__\n")
+        common.extend(["-include", str(guard), "-ivfsoverlay"])
+
+        def unknown(reason):
+            return {"schema": MUTANT_SCHEMA, "classification": "unknown", "reason": str(reason),
+                    "counterexample": None, "bundle_dir": None}
 
         def compile_input(src):
             if src == mut_p and in_place:
-                return common + [str(mutant_overlay)], str(orig_p)
-            return common + [str(overlay)], str(src)
+                return common + [str(mutant_overlay)], str(orig_source)
+            return common + [str(overlay)], str(orig_source if src == orig_p else mutant_source)
 
         sources = [src for src in (orig_p, mut_p) if src.suffix != ".ll"]
         dependencies = {}
         for src in sources:
             base, logical = compile_input(src)
-            paths = set(_protect_dependencies(out_dir, base, [logical]))
+            try:
+                paths = set(_protect_dependencies(None, base, [logical]))
+            except (ValueError, OSError) as exc:
+                return unknown(exc)
+            if out_dir is not None:
+                validate_safe_out_dir(out_dir, list(paths))
             dependencies[src] = paths
             freeze(paths)
 
@@ -295,7 +302,10 @@ def prove_mutant_pair(
                     raise ValueError(f"dependency set changed for {src}")
             verify_inputs(digests)
 
-        check_dependencies()
+        try:
+            check_dependencies()
+        except (ValueError, OSError) as exc:
+            return unknown(exc)
         signatures = []
         for src_p, ll_p, name in ((orig_p, a_ll, orig_fn), (mut_p, b_ll, mutant_fn)):
             if src_p.suffix == ".ll":
@@ -313,33 +323,42 @@ def prove_mutant_pair(
                         "bundle_dir": None,
                     }
 
-                if set(_parse_dependencies(depfile.read_text())) != dependencies[src_p]:
-                    raise ValueError(f"dependency set changed during IR compilation for {src_p}")
+                try:
+                    emitted = set(_parse_dependencies(depfile.read_text()))
+                except (ValueError, OSError) as exc:
+                    return unknown(exc)
+                if emitted != dependencies[src_p]:
+                    return unknown(f"dependency set changed during IR compilation for {src_p}")
                 ast = _run_bounded(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", logical], timeout=20)
-                if ast.timed_out or ast.returncode:
-                    raise ValueError(f"cannot check C symbol {name}: {ast.stderr[:200]}")
+                if ast.timed_out:
+                    return unknown(f"AST timeout for {name}")
+                if ast.returncode:
+                    return unknown(f"cannot check C symbol {name}: {ast.stderr[:200]}")
                 expected = ("_" if "-apple-" in tc.target_triple() else "") + name
                 definitions = []
-                tree = json.loads(ast.stdout)
-                pending = [tree]
-                while pending:
-                    node = pending.pop()
-                    children = node.get("inner", [])
-                    pending.extend(children)
-                    if node.get("kind") != "FunctionDecl":
-                        continue
-                    declared = node.get("name")
-                    symbol = node.get("mangledName")
-                    attrs = {child.get("kind") for child in children}
-                    if ("OverloadableAttr" in attrs
-                            or (declared == name and symbol != expected)
-                            or (symbol == expected and declared != name)
-                            or ("AsmLabelAttr" in attrs and (declared == name or symbol in (name, expected)))):
-                        return {"schema": MUTANT_SCHEMA, "classification": "unknown",
-                                "reason": f"ambiguous or mangled C symbol {name}",
-                                "counterexample": None, "bundle_dir": None}
-                    if declared == name and any(c.get("kind") == "CompoundStmt" for c in children):
-                        definitions.append(_signature(tree, node))
+                try:
+                    tree = json.loads(ast.stdout)
+                    pending = [tree]
+                    while pending:
+                        node = pending.pop()
+                        children = node.get("inner", [])
+                        pending.extend(children)
+                        if node.get("kind") != "FunctionDecl":
+                            continue
+                        declared = node.get("name")
+                        symbol = node.get("mangledName")
+                        attrs = {child.get("kind") for child in children}
+                        if ("OverloadableAttr" in attrs
+                                or (declared == name and symbol != expected)
+                                or (symbol == expected and declared != name)
+                                or ("AsmLabelAttr" in attrs and (declared == name or symbol in (name, expected)))):
+                            return {"schema": MUTANT_SCHEMA, "classification": "unknown",
+                                    "reason": f"ambiguous or mangled C symbol {name}",
+                                    "counterexample": None, "bundle_dir": None}
+                        if declared == name and any(c.get("kind") == "CompoundStmt" for c in children):
+                            definitions.append(_signature(tree, node))
+                except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError) as exc:
+                    return unknown(f"invalid AST for {name}: {exc}")
                 ir_definitions = re.findall(r"(?m)^define\b[^\n@]*@" + re.escape(name) + r"\(", ll_p.read_text())
                 if (len(ir_definitions) != 1 or len(definitions) != 1 or definitions[0] is None
                         or (signatures and definitions[0] != signatures[0])):

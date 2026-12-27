@@ -921,13 +921,22 @@ def test_mutant_inputs():
                               "__attribute__((overloadable)) int _Z1gi(int x){return x+1;}")
         result = mp.prove_mutant_pair(overloaded, "_Z1gi", overloaded, "_Z1gi", tc)
         assert result["classification"] == "unknown" and "symbol" in result["reason"], result
+        previous = Path.cwd()
+        try:
+            os.chdir(root)
+            a.write_text("int f(void) { return sizeof(__FILE__) > 4; }")
+            b.write_text("int f(void) { return 1; }")
+            result = mp.prove_mutant_pair(Path("a.c"), "f", Path("b.c"), "f", tc)
+            assert result["classification"] == "unknown" and "__FILE__" in result["reason"], result
+        finally:
+            os.chdir(previous)
         longer = root / "aa.c"
         for macro in ("__FILE__", "__BASE_FILE__", "__FILE_NAME__"):
             body = '#include "dep.h"\nR f(int x) { return sizeof(' + macro + ') - '
             a.write_text(body + '0; }')
             longer.write_text(body + '1; }')
             result = mp.prove_mutant_pair(a, "f", longer, "f", tc)
-            assert result["classification"] == "non_equivalent", result
+            assert result["classification"] == "unknown" and macro in result["reason"], result
         a.write_text('#include "dep.h"\nR f(int x) { return x; }')
         original = a.read_bytes()
         for src, value in ((a, "-1"), (b, "0xffffffffU")):
@@ -963,6 +972,21 @@ def test_mutant_inputs():
         run = mp._run_bounded
         proved = []
 
+        for fault in ("dependency set changed", "timeout", "invalid AST"):
+            def fail(cmd, **kwargs):
+                assert "prove-pair" not in cmd
+                if "-ast-dump=json" in cmd:
+                    return _ProcResult(0, "{", "", timed_out=fault == "timeout")
+                proc = run(cmd, **kwargs)
+                if "-emit-llvm" in cmd and fault == "dependency set changed":
+                    Path(cmd[cmd.index("-MF") + 1]).write_text("deps: extra.h\n")
+                return proc
+
+            with patch.object(mp, "_run_bounded", fail):
+                result = mp.prove_mutant_pair(a, "f", b, "f", tc)
+                assert result["classification"] == "unknown" and fault in result["reason"], result
+                assert result["bundle_dir"] is result["counterexample"] is None
+
         def change(cmd, **kwargs):
             if "prove-pair" in cmd:
                 proved.append(True)
@@ -985,8 +1009,8 @@ def test_mutant_inputs():
         b = higher / "b.c"
         for macro in ("__FILE_NAME__", "JOIN(__FI,LE__)"):
             b.write_text("#define JOIN(a,b) a##b\nint f(int x) { return sizeof(" + macro + "); }")
-            with TestCase().assertRaisesRegex(ValueError, "poisoned identifier"):
-                mp.prove_mutant_pair(a, "f", b, "f", tc)
+            result = mp.prove_mutant_pair(a, "f", b, "f", tc)
+            assert result["classification"] == "unknown" and "poisoned identifier" in result["reason"], result
         b.write_bytes(original)
 
         def shadow_before_refutation(cmd, **kwargs):

@@ -146,7 +146,7 @@ def _module_records(lines, *, tv=False):
                 nxt = _strip_llvm_comment(lines[i]).strip()
                 if not nxt or re.match(r'(?:define|declare|attributes|target|module|source_filename)\b|[@%!$]', nxt):
                     break
-            elif not (define or (declare and tv)):
+            elif not (define or (tv and (declare or line.startswith("attributes ")))):
                 raise ValueError(f"incomplete LLVM record: {line}")
             if i >= len(lines):
                 raise ValueError(f"incomplete LLVM record: {line}")
@@ -184,6 +184,8 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         raise ValueError(f"duplicate definition of @{fn_sym} in {ll_path}")
     start = matches[0]
     header = lines[start].strip()
+    if re.match(r"define\s+(?:internal|private)\b", header):
+        raise ValueError(f"local linkage is unsupported for @{fn_sym}")
     # Skip quoted strings and normalize only the defined function symbol.
     name = re.escape(fn_sym)
     symbol = re.match(rf'^(?:[^"@]|"(?:\\.|[^"\\])*")*(@(?:{name}|"{name}"))\s*\(', header)

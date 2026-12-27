@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Regression tests for v2.7 build soundness & UX fixes.
 
+Round 15 coverage ledger and work log (2026-12-28)
+## 対象ファイル
+pulse_opt/build_driver.py, pulse_opt/mutant_prove.py
+## PICT
+dep.pict (mode: E, fsyntax-only / flag: MD, MMD / side: report, cert) passed pict-check and all eight collision checks. Also test implicit links, missing headers, filename macros and verification failures.
+必須の組み合わせ: dep.seed.tsv (E MD report, fsyntax-only MMD cert)
+## TLA+
+not_applicable: static path and input checks, no protocol change.
+
 Round 14 coverage ledger and work log
 ## 対象ファイル
 pulse_opt/build_driver.py, pulse_opt/mutant_prove.py
@@ -2460,6 +2469,24 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     for dest in (hardlink, header):
         ok, note = tv_validate._emit_tu_ir(unit, tmp, [], tc, dest)
         assert not ok and "overlaps dependency" in note and header.read_text() == "#define K 1\n", note
+    for expr in ("__COUNTER__", "NEXT"):
+        unit.write_text("#define NEXT __COUNTER__\nint f(void) { return " + expr +
+                        '; }\n#if __COUNTER__ == 1\n#include "r14 header.h"\n#endif\n')
+        ok, note = tv_validate._emit_tu_ir(unit, tmp, [], tc, header, stub_fns=["f"])
+        assert not ok and header.read_text() == "#define K 1\n", note
+    unit.write_text('#include "r14 header.h"\nint f(void) { return K; }\n')
+    real_clang = tv_validate._run_clang
+
+    def swap_before_ast(cmd, **kwargs):
+        if "-ast-dump=json" in cmd:
+            unit.write_text("int different(void) { return 0; }\n")
+        return real_clang(cmd, **kwargs)
+
+    original_bytes = unit.read_bytes()
+    with patch.object(tv_validate, "_run_clang", side_effect=swap_before_ast):
+        ok, note = tv_validate._emit_tu_ir(unit, tmp, [], tc, tmp / "snapshot.ll", force_keep_fns=["f"])
+        assert ok and unit.read_bytes() != original_bytes, note
+    unit.write_bytes(original_bytes)
     sibling = tmp / "r14"
     sibling.mkdir()
     other = sibling / unit.name
@@ -2473,6 +2500,13 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     assert not ok and "date-time" in note, note
     unit.write_text("int f(int x) { return x; }\nint g(void) { return 1; }\n")
     real_emit = tv_validate._emit_tu_ir
+
+    for path, value in ((unit, 1), (other, 2)):
+        path.write_text("int f(void) {\n static volatile int k = " + str(value) +
+                        ";\n static volatile int *volatile p = &k;\n return *p;\n}\n")
+    result = validate_tu_patch(unit, other, ["f"], [str(tc.clang), "-O2"], tc, replay_dir=tmp, replay_kinds={})
+    assert any(row["bundle_id"] == "body-f" for row in result["functions"]), result
+    unit.write_text("int f(int x) { return x; }\nint g(void) { return 1; }\n")
 
     def change_only_real_g(*args, **kwargs):
         result = real_emit(*args, **kwargs)
