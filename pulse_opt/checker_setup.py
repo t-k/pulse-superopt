@@ -145,10 +145,12 @@ def setup_checkers(
     """Download (or copy local archive), SHA-256 verify, stage-check, and atomically install PulseEquiv binaries."""
     import json
 
+    from .reprove import validate_safe_out_dir
+
     target_dir = (dest_dir or default_checker_cache_dir()).expanduser()
-    if target_dir.is_symlink():
-        raise ValueError(f"refusing symlink destination: {target_dir}")
-    target_dir = target_dir.parent.resolve() / target_dir.name
+    target_dir = validate_safe_out_dir(target_dir, [archive_path] if archive_path else [])
+    if target_dir.exists() and not target_dir.is_dir():
+        raise FileExistsError(f"checker destination is not a directory: {target_dir}")
 
     if archive_path is not None:
         arch_p = archive_path.resolve()
@@ -173,16 +175,19 @@ def setup_checkers(
                 meta = json.loads(meta_p.read_text(encoding="utf-8"))
             except Exception:
                 meta = {}
+            if not isinstance(meta, dict) or not isinstance(meta.get("archive_sha256"), str) or not meta.get("version"):
+                raise FileExistsError(f"invalid checker installation metadata: {target_dir}")
             info = inspect_checker_root(target_dir)
             if (
                 meta.get("archive_sha256", "").lower() == want_sha.lower()
-                and info["pequiv"]
-                and info["bundle_tool"]
+                and not info["missing_checkers"]
             ):
                 info["status"] = "already_installed" if info["replay_ready"] else "incomplete_missing_checkers"
                 info["version"] = PINNED_PULSE_EQUIV_VERSION
                 info["archive_sha256"] = meta["archive_sha256"]
                 return info
+        elif any(target_dir.iterdir()):
+            raise FileExistsError(f"unmanaged checker directory (use --force to replace): {target_dir}")
 
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".popt-setup-", dir=str(target_dir.parent)) as tmp_str:
@@ -218,10 +223,8 @@ def setup_checkers(
 
         # Validate required layout inside staging BEFORE touching existing target_dir
         staged_info = inspect_checker_root(inner)
-        if not staged_info["pequiv"] or not staged_info["bundle_tool"]:
-            raise ValueError(
-                "PulseEquiv archive missing required files (need bin/pequiv and tools/pequiv-bundle.py)"
-            )
+        if staged_info["missing_checkers"]:
+            raise ValueError("PulseEquiv archive missing required files: " + ", ".join(staged_info["missing_checkers"]))
         (inner / ".install_meta.json").write_text(
             json.dumps({"version": PINNED_PULSE_EQUIV_VERSION, "archive_sha256": actual_sha}, indent=2) + "\n",
             encoding="utf-8",

@@ -46,6 +46,11 @@ class DotVerifyTest(unittest.TestCase):
   ret i32 %r
 }"""
         self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 1).status, "VERIFIED_RING")
+        layout = 'target datalayout = "e-i8:32:32"\n'
+        self.assertEqual(verify_sdot_llvm_ir(layout + ir, "dot", 1).status, "UNSUPPORTED_IR")
+        self.assertTrue(verify_sdot_llvm_ir(layout + ir.replace("ptr %", "ptr align 4 %", 2), "dot", 1).verified)
+        for attr in ("readnone", "writeonly", "dead_on_unwind", "inaccessiblememonly"):
+            self.assertEqual(verify_sdot_llvm_ir(ir.replace("ptr %a", f"ptr {attr} %a", 1), "dot", 1).status, "UNSUPPORTED_IR")
         round_trip = ir.replace("  %x = load i8, ptr %a", """  %out = getelementptr inbounds i8, ptr %a, i64 2
   %back = getelementptr inbounds i8, ptr %out, i64 -2
   %x = load i8, ptr %back""")
@@ -122,6 +127,10 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
         self.assertEqual(res.status, "VERIFIED_RING")
         self.assertTrue(res.ir_verified)
 
+        call = ir_good.replace("%5)\n", "%5) #1\n")
+        for bad in ("/*" + ir_good + "*/", ir_good + "/*", call, call + "attributes #1 = { noreturn }"):
+            self.assertEqual(verify_sdot_llvm_ir(bad, "dot16", 16).status, "UNSUPPORTED_IR")
+        self.assertTrue(verify_sdot_llvm_ir(call + "attributes #1 = { nounwind }", "dot16", 16).verified)
         for sep in "\u2028\u2029\v\f\x1c\x1d\x1e\x85":
             hidden = ";X" + ir_good.replace("\n", sep)
             self.assertEqual(verify_sdot_llvm_ir(hidden, "dot16", 16).status, "UNSUPPORTED_IR")
@@ -139,16 +148,19 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
                              f"  %v = load <16 x i8>, ptr %p{suffix}\n")
                     ir = aligned.replace("  %3 =", extra + "  %3 =")
                     result = verify_sdot_llvm_ir(ir, "dot16", 32)
-                    k = required or 16
+                    k = required
                     # N=32に対して先頭16要素しか集計しないため、整列を満たす場合は反例になる。
-                    expected = "REFUTED_RING" if base % k == offset % k == 0 else "UNSUPPORTED_IR"
+                    expected = "REFUTED_RING" if k and base % k == offset % k == 0 else "UNSUPPORTED_IR"
                     self.assertEqual(result.status, expected, (base, offset, required, result.detail))
         for suffix, expected in (("", True), (", align 1", True), (", align 2", False), (", align 0", False)):
             ir = ir_good.replace("  %3 =", f"  %s = load i8, ptr %0{suffix}\n  %3 =")
             self.assertEqual(verify_sdot_llvm_ir(ir, "dot16", 16).verified, expected)
         implicit = ir_good.replace(", align 1", "")
         self.assertFalse(verify_sdot_llvm_ir(implicit, "dot16", 16).verified)
-        self.assertTrue(verify_sdot_llvm_ir(implicit.replace("ptr noundef", "ptr align 16 noundef"), "dot16", 16).verified)
+        aligned = implicit.replace("ptr noundef", "ptr align 16 noundef")
+        for layout in ("", 'target datalayout = "e-v128:256:256"\n'):
+            self.assertEqual(verify_sdot_llvm_ir(layout + aligned, "dot16", 16).status, "UNSUPPORTED_IR")
+            self.assertTrue(verify_sdot_llvm_ir(layout + ir_good, "dot16", 16).verified)
 
         named = ir_good.replace("%0", "%b").replace("%1", "%c")
         for case, ir in {

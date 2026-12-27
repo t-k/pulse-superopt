@@ -616,7 +616,78 @@ def test_suggest_force_preserves_inputs() -> None:
             assert src.read_text() == "/* input */" and sibling.read_text() == "keep"
 
 
+def test_force_inputs() -> None:
+    from unittest import TestCase
+    from pulse_opt.mutant_prove import prove_mutant_pair
+    from pulse_opt.multiversion import synthesize_multiversion
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        work = root / "work"
+        work.mkdir()
+        src = root / "a.c"
+        src.touch()
+        other = work / "b.c"
+        other.touch()
+        for flag in ("--k2-store", "--pgs-cert"):
+            with redirect_stderr(io.StringIO()) as err:
+                assert cli.main(["suggest", str(src), "--fn", "f", flag, str(other), "--out", str(work), "--force"]) == 4
+                assert "overlap" in err.getvalue(), err.getvalue()
+        with TestCase().assertRaisesRegex(ValueError, "overlap"):
+            prove_mutant_pair(src, "f", other, "f", None, out_dir=work, force=True)
+        link = root / "link.c"
+        link.symlink_to(other)
+        with TestCase().assertRaisesRegex(ValueError, "overlap"):
+            synthesize_multiversion(link, "f", ["znver5"], out_dir=work, force=True)
+        intermediate = work / "intermediate"
+        intermediate.symlink_to(src)
+        outer = root / "outer"
+        outer.symlink_to(intermediate)
+        with TestCase().assertRaisesRegex(ValueError, "overlap"):
+            cli.validate_safe_out_dir(work, [outer])
+        safe = root / "output"
+        assert cli.validate_safe_out_dir(safe, [outer]) == safe
+        assert other.exists()
+
+
+def test_checker_preservation() -> None:
+    import tarfile
+    from unittest import TestCase
+    from pulse_opt.checker_setup import setup_checkers, sha256_file
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        work = root / "work"
+        work.mkdir()
+        keep = work / "keep"
+        keep.write_text("keep")
+        archive = root / "release.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for name in ("bin/pequiv", "tools/pequiv-bundle.py"):
+                tar.add(keep, arcname=name)
+        digest = sha256_file(archive)
+        with TestCase().assertRaises(FileExistsError):
+            setup_checkers(work, archive, expected_sha256=digest)
+        with TestCase().assertRaisesRegex(ValueError, "missing"):
+            setup_checkers(work, archive, expected_sha256=digest, force=True)
+        inside = archive.rename(work / archive.name)
+        with TestCase().assertRaisesRegex(ValueError, "overlap"):
+            setup_checkers(work, inside, expected_sha256=digest, force=True)
+        assert inside.exists() and keep.read_text() == "keep"
+
+        empty = root / "empty"
+        empty.mkdir()
+        with tarfile.open(archive, "w:gz") as tar:
+            for name in ("bin/pequiv", "bin/pair-checker", "bin/span-checker", "tools/pequiv-bundle.py"):
+                tar.add(keep, arcname=name)
+        for status in ("installed", "already_installed"):
+            result = setup_checkers(empty, archive, expected_sha256=sha256_file(archive))
+            assert result["status"] == status and not result["missing_checkers"]
+
+
 def main() -> int:
+    test_force_inputs()
+    test_checker_preservation()
     test_span_cpu_flags()
     test_output_boundaries()
     test_suggest_force_preserves_inputs()

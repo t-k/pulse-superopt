@@ -27,6 +27,12 @@ from .ir_pipeline import _extract_define_symbol, _strip_llvm_comment, compile_ke
 from .toolchain import Toolchain, prove_subprocess_env
 
 
+_CONTEXT_INTRINSIC = re.compile(
+    r'@"?llvm\.(?:objectsize|is\.constant|returnaddress|frameaddress|stacksave|stackrestore|'
+    r'eh\.|addressofreturnaddress|localescape|localrecover)'
+)
+
+
 def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     """Hash the normalized LLVM IR definition block of `@fn_sym` only (ignoring unrelated TU symbols)."""
     lines = ll_path.read_text(encoding="utf-8", errors="replace").split("\n")
@@ -49,6 +55,8 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     fn_lines = [re.sub(r"\s+#\d+\s*\{$", " {", header)]
     for ln in lines[start + 1:]:
         stripped = ln.strip()
+        if _CONTEXT_INTRINSIC.search(_strip_llvm_comment(stripped)):
+            raise ValueError(f"context-sensitive intrinsic in @{fn_sym} in {ll_path}")
         # Strip module-global metadata IDs while keeping all opcodes/types/operands.
         cleaned = re.sub(r",\s*![a-zA-Z0-9_.]+\s+!\d+", "", stripped)
         fn_lines.append(re.sub(r"\s+#\d+\b", "", cleaned))
@@ -112,6 +120,22 @@ def emit_llvm_manifest(
     allow_window: bool = False,
 ) -> dict:
     """Verify bundle + LHS binding, capture early-pipeline metadata, and write PassPlugin manifest."""
+    if out_manifest.is_symlink():
+        raise ValueError("out_manifest must not be a symlink")
+    output = out_manifest.resolve()
+    protected = (source_path.resolve(), plugin_path.resolve(), bundle_dir.resolve())
+    if any(output == path or path in output.parents or output in path.parents for path in protected):
+        raise ValueError("out_manifest overlaps a protected input")
+    # Case-insensitive filesystems can give the same bundle directory multiple spellings.
+    if bundle_dir.is_dir() and any(parent.exists() and parent.samefile(bundle_dir) for parent in output.parents):
+        raise ValueError("out_manifest is inside the bundle")
+    if output.exists():
+        if not output.is_file() or any(output.samefile(path) for path in protected if path.exists()):
+            raise ValueError("invalid or aliased out_manifest")
+        if output.stat().st_nlink > 1 and any(
+            output.samefile(path) for path in bundle_dir.rglob("*") if path.is_file()
+        ):
+            raise ValueError("out_manifest aliases a bundle file")
     validate_c_identifier(fn_name, "fn_name")
     if use_site != "none":
         raise ValueError(
@@ -259,6 +283,8 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
         if not matched:
             raise ValueError(f"function {fn_name!r} not found in compiled module {src_p}")
         lhs_meta = matched[0]
+        if lhs_meta.get("context_intrinsic") is not False:
+            raise ValueError("pre-optimization context-sensitive intrinsic check failed or missing")
 
     rhs_bytes = b_ll.read_bytes()
     rhs_sha = hashlib.sha256(rhs_bytes).hexdigest()
@@ -281,5 +307,11 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
     }
     doc = {"schema_version": 1, "entries": [entry]}
     out_manifest.parent.mkdir(parents=True, exist_ok=True)
-    out_manifest.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_manifest.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(json.dumps(doc, indent=2) + "\n")
+        os.replace(tmp.name, out_manifest)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
     return doc

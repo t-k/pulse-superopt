@@ -1448,7 +1448,7 @@ class ProofCache:
         tv_targets: list[str] | tuple[str, ...],
         tv_verified: bool,
         reason: str = "",
-        cache_keys: list[str] | None = None,
+        cache_keys: dict[str, str] | None = None,
         tv_bundle_dir: str | None = None,
         tv_kinds: dict[str, str] | None = None,
     ) -> str:
@@ -1498,9 +1498,11 @@ class ProofCache:
                     "tv_kinds": tv_kinds,
                     "reason": str(reason)[:240],
                 }
-                for ck in cache_keys or []:
+                # Legacy key-only callers cannot identify the verified generation.
+                generations = cache_keys if isinstance(cache_keys, dict) else {}
+                for ck, expected in generations.items():
                     ent = idx["entries"].get(ck)
-                    if isinstance(ent, dict):
+                    if isinstance(ent, dict) and expected and ent.get("bundle_dir") == expected:
                         ent["tv_verified"] = bool(tv_verified)
                         ent["tv_reason"] = str(reason)[:240]
                 self._write_index_unlocked(idx)
@@ -1854,10 +1856,20 @@ def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags
     return None
 
 
-def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None) -> None:
+def _implicit_suffix(args: list[str]) -> str:
+    if "-emit-llvm" in args:
+        return ".ll" if "-S" in args else ".bc"
+    return ".s" if "-S" in args else ".o"
+
+
+def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
+                        *, cache_root: Path, auxiliary: tuple[Path | None, ...]) -> None:
     if report is None and cert is None:
         return
     args = cmd[_compiler_driver_index(cmd) + 1:]
+    if any(token.startswith("@") for token in cmd):
+        raise ValueError("cannot exclude build output collision with response file arguments")
+    forced = []
     inputs, outputs, deps = [], [], []
     tokens = iter(args)
     for token in tokens:
@@ -1869,24 +1881,30 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None) 
             value = token[len(flag):] or next(tokens, None)
             if value:
                 (deps if flag == "-MF" else outputs).append(Path(value))
+        elif token.startswith(("-include", "-imacros")):
+            value = token[8:] or next(tokens, None)
+            if value:
+                forced.append(Path(value))
         elif token in _FLAGS_WITH_ARG:
             next(tokens, None)
         elif not token.startswith("-"):
             inputs.append(Path(token))
     if not outputs and inputs:
         if "-c" in args or "-S" in args:
-            suffix = ".s" if "-S" in args else ".o"
+            suffix = _implicit_suffix(args)
             outputs = [Path(src.stem + suffix) for src in inputs]
         elif not _PASSTHROUGH_ONLY_FLAGS.intersection(args):
             outputs = [Path("a.out")]
     if not deps and ("-MD" in args or "-MMD" in args):
         deps = [out.with_suffix(".d") for out in outputs]
-    protected = inputs + outputs + deps
+    protected = inputs + outputs + deps + forced + [p for p in auxiliary if p is not None] + [cache_root]
     for path in (report, cert):
         if path is None:
             continue
+        resolved = path.resolve()
         for other in protected:
-            if (path.resolve() == other.resolve()
+            target = other.resolve()
+            if (resolved == target or target in resolved.parents or resolved in target.parents
                     or path.parent.resolve() / path.name == other.parent.resolve() / other.name
                     or (path.exists() and other.exists() and os.path.samefile(path, other))):
                 raise ValueError(f"build output collision: {path} and {other}")
@@ -1925,7 +1943,9 @@ def run_build_driver(
             "build --cached-only cannot be combined with --no-validate-tu "
             "(refusing to apply cached patches without a persisted TV-pass record)"
         )
-    _check_side_outputs(compiler_cmd, report_path, emit_pgs_derived_cert_path)
+    cache_root = cache_dir or (Path.cwd() / ".pulse-opt-cache")
+    _check_side_outputs(compiler_cmd, report_path, emit_pgs_derived_cert_path,
+                        cache_root=cache_root, auxiliary=(pgs_cert, pgs_key_file, profile_path))
     if emit_pgs_derived_cert_path is not None:
         _check_no_symlinks_in_path(emit_pgs_derived_cert_path)
     if report_path is not None:
@@ -2039,8 +2059,6 @@ def run_build_driver(
             )
         )
 
-    cache_root = cache_dir or (Path.cwd() / ".pulse-opt-cache")
-
     def prepare(tmp: Path, cache: ProofCache) -> None:
         nonlocal decisions
         tc_fp = _toolchain_fingerprint(tc)
@@ -2083,7 +2101,7 @@ def run_build_driver(
                 patched_body_fns: list[str] = []
                 patched_caller_fns: list[str] = []
                 patched_use_site_unverified_callers: list[str] = []
-                tu_cache_keys: list[str] = []
+                tu_cache_keys: dict[str, str] = {}
                 pending_patches: list[tuple[str, str, str, str, int, Path]] = []
                 eff_includes = [src_path.parent] + include_dirs
 
@@ -2488,7 +2506,9 @@ def run_build_driver(
                                 cur_text = _patch_use_site_calls(cur_text, p_fn, p_us, p_code)
                                 patched_use_site_unverified_callers.append(f"{p_fn}:{p_us}")
                         modified = True
-                        tu_cache_keys.append(p_ck)
+                        bundle = decisions[p_dec_idx].bundle_dir
+                        if bundle:
+                            tu_cache_keys[p_ck] = f"bundles/{Path(bundle).name}"
                     except ValueError as exc:
                         old_d = decisions[p_dec_idx]
                         decisions[p_dec_idx] = BuildDecision(
@@ -2989,7 +3009,7 @@ def run_build_driver(
                 output_artifact_path = Path(tok[2:])
                 break
         if output_artifact_path is None and (has_compile_only or "-S" in compiler_cmd) and total_source_inputs == 1 and len(c_indices) == 1:
-            suffix = ".s" if "-S" in compiler_cmd else ".o"
+            suffix = _implicit_suffix(compiler_cmd)
             output_artifact_path = Path(c_indices[0][1].stem + suffix)
         if output_artifact_path is not None and output_artifact_path.is_file() and not output_artifact_path.is_symlink():
             output_sha256 = hashlib.sha256(output_artifact_path.read_bytes()).hexdigest()

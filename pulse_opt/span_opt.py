@@ -14,7 +14,7 @@ from pathlib import Path
 from .assurance import make_assurance
 from .build_driver import _mask_c_comments_and_strings
 from .g1_synth import CandidateSpec, synthesize_candidates
-from .ir_pipeline import check_direct_target, missing_target_headers, normalize_ir_source, target_call_guard, validate_c_identifier
+from .ir_pipeline import check_direct_target, missing_target_headers, normalize_ir_source, target_call_guard, validate_c_identifier, wrapper_macro_guard
 from .repo_scan import _extract_feature_test_macros, _strip_if0_lines
 from .reprove import validate_safe_out_dir
 from .toolchain import Toolchain, prove_subprocess_env
@@ -201,6 +201,28 @@ def _extract_head_ftm_block(raw_text: str, fn_name: str) -> str:
     )
 
 
+def _span_wrapper_guard() -> str:
+    # C11 stdbool.h defines bool as _Bool. Keep that spelling available to candidates.
+    return (
+        "#if defined(bool) && !defined(__bool_true_false_are_defined)\n"
+        '#error "pulse-opt: bool macro interferes with wrapper"\n'
+        "#elif defined(bool)\n"
+        + '_Static_assert(__builtin_types_compatible_p(bool, _Bool), "pulse-opt: bool macro interferes with wrapper");\n'
+        + "#endif\n"
+        + wrapper_macro_guard(*(
+            "main pequiv_entry pulse_opt_target pulse_opt_cand pulse_opt_sep pulse_opt_cnt pulse_opt_cnt2 "
+            "_popt_blk_xform _popt_orig_span_idx_blk _popt_cand_span_idx_blk "
+            "pulse_opt_span_index pulse_opt_span_count pulse_opt_span_transform "
+            "p n in out len restrict pos total idx b x r r0 rm rh hit_b miss_b buf lens li L hp i "
+            "inb outb REF_T flatten always_inline _Generic default while printf __builtin_memset"
+        ).split())
+    )
+
+
+def _span_call_guard(fn_name: str) -> str:
+    return _span_wrapper_guard() + target_call_guard(fn_name, check_return=False)
+
+
 def extract_span_loop_truth_table(
     source_path: Path,
     fn_name: str,
@@ -219,11 +241,10 @@ def extract_span_loop_truth_table(
     ftm_block = _extract_head_ftm_block(source_path.resolve().read_text(encoding="utf-8"), fn_name)
     probe_c = (
         ftm_block
-        + "#include <stdbool.h>\n"
-        "#include <stddef.h>\n"
+        + "#include <stddef.h>\n"
         "#include <stdint.h>\n"
         "#include <stdio.h>\n"
-        + target_call_guard(fn_name, check_return=False)
+        + _span_call_guard(fn_name)
         + "int main(void) {\n"
         "  uint8_t b = 0;\n"
         f"  _Static_assert(_Generic({fn_name}(&b, 0), _Bool: 1, default: 0), \"span target must return bool\");\n"
@@ -484,8 +505,9 @@ def _emit_span_ll(
         inc_flags.append(f"-I{d.resolve()}")
 
     wrapper_src = (
-        "\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
-        + target_call_guard(fn_name, check_return=False)
+        "\n#include <stddef.h>\n#include <stdint.h>\n"
+        + _span_call_guard(fn_name)
+        + "#include <stdbool.h>\n"
         + f"__attribute__((flatten)) _Bool pequiv_entry(const uint8_t *p, size_t n) {{ "
         f"_Static_assert(_Generic({fn_name}(p, n), _Bool: 1, default: 0), \"span target must return bool\"); "
         f"return {fn_name}(p, n); }}\n"
@@ -871,7 +893,7 @@ def suggest_span_loop(
 
 
 def _transform_guard(fn_name: str) -> str:
-    return target_call_guard(fn_name, check_return=False) + (
+    return _span_call_guard(fn_name) + (
         f"_Static_assert(__builtin_types_compatible_p(__typeof__({fn_name}((const uint8_t *)0, "
         "(uint8_t *)0, 0)), void), \"pulse-opt: expected void return type\");\n"
     )
@@ -908,7 +930,7 @@ def suggest_span_index(
 
     probe_c = (
         "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-        + target_call_guard(fn_name, check_return=False)
+        + _span_call_guard(fn_name)
         + "int main(void) {\n"
         "  uint8_t b = 0;\n"
         f"  if ({fn_name}(&b, 0) != 0U) return 2;\n"
@@ -948,16 +970,16 @@ def suggest_span_index(
         hit_b = next(iter(sorted(hit_set)), safe_b)
         cons_c = (
             "#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n"
-            + target_call_guard(fn_name, check_return=False)
+            + _span_call_guard(fn_name)
             + "int main(void) {\n"
             f"  size_t lens[] = {{0, 1, 2, 3, {width_bytes - 1}, {width_bytes}, {width_bytes + 1}, {2 * width_bytes + 1}}};\n"
             f"  uint8_t buf[{2 * width_bytes + 16}];\n"
             "  for (size_t li = 0; li < sizeof(lens)/sizeof(lens[0]); li++) {\n"
             "    size_t L = lens[li];\n"
-            f"    memset(buf, {safe_b}, sizeof(buf));\n"
+            f"    __builtin_memset(buf, {safe_b}, sizeof(buf));\n"
             f"    if ({fn_name}(buf, L) != L) return 10;\n"
             "    for (size_t hp = 0; hp < L; hp++) {\n"
-            f"      memset(buf, {safe_b}, sizeof(buf));\n"
+            f"      __builtin_memset(buf, {safe_b}, sizeof(buf));\n"
             f"      buf[hp] = (uint8_t){hit_b}U;\n"
             f"      if ({fn_name}(buf, L) != hp) return 11;\n"
             "    }\n"
@@ -987,7 +1009,7 @@ def suggest_span_index(
         orig_blk_h = tmp / "orig_blk.h"
         orig_blk_h.write_text(
             "#include <stddef.h>\n#include <stdint.h>\n"
-            + target_call_guard(fn_name, check_return=False)
+            + _span_call_guard(fn_name)
             + f"__attribute__((always_inline, flatten)) static inline size_t _popt_orig_span_idx_blk(const uint8_t *p) {{\n"
             f"  return (size_t){fn_name}(p, {width_bytes}U);\n"
             f"}}\n",
@@ -1020,7 +1042,8 @@ def suggest_span_index(
             c_hdr = tmp / f"cand_{idx}.h"
             c_hdr.write_text(
                 "#include <stddef.h>\n#include <stdint.h>\n"
-                f"{cand.c_code}\n"
+                + _span_wrapper_guard()
+                + f"{cand.c_code}\n"
                 "static inline size_t _popt_cand_span_idx_blk(const uint8_t *p) {\n"
                 "  return (size_t)pulse_opt_cand(p);\n"
                 "}\n",
@@ -1074,7 +1097,8 @@ def suggest_span_index(
 
             span_c = (
                 "#include <stddef.h>\n#include <stdint.h>\n"
-                f"{cand.c_code}\n"
+                + _span_wrapper_guard()
+                + f"{cand.c_code}\n"
                 f"static inline size_t pulse_opt_span_index(const uint8_t *p, size_t len) {{\n"
                 "  size_t pos = 0U;\n"
                 f"  while (len - pos >= {width_bytes}U) {{\n"
@@ -1228,8 +1252,8 @@ def suggest_span_transform(
         tbl_lit = ", ".join(f"{x}U" for x in table)
         cons_xf = (
             "#include <stddef.h>\n#include <stdint.h>\n"
-            f"static const uint8_t REF_T[256] = {{{tbl_lit}}};\n"
             + _transform_guard(fn_name)
+            + f"static const uint8_t REF_T[256] = {{{tbl_lit}}};\n"
             + "int main(void) {\n"
             f"  size_t lens[] = {{1, 2, 17, {width_bytes}, {width_bytes + 1}, {2 * width_bytes + 1}}};\n"
             f"  uint8_t inb[{2 * width_bytes + 16}], outb[{2 * width_bytes + 16}];\n"
@@ -1307,7 +1331,8 @@ def suggest_span_transform(
                     encoding="utf-8",
                 )
                 rhs_2w_c.write_text(
-                    f"{cand_code}\n"
+                    _span_wrapper_guard()
+                    + f"{cand_code}\n"
                     f"void pulse_opt_sep(const uint8_t *restrict in, uint8_t *restrict out) {{\n"
                     f"  pulse_opt_cand(in, out);\n"
                     f"  pulse_opt_cand(in + {width_bytes}U, out + {width_bytes}U);\n"
@@ -1489,7 +1514,7 @@ def suggest_span_count(
         # 1. Probe len=0 and all 256 1-byte inputs to extract hit_set
         probe_c = (
             "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-            + target_call_guard(fn_name, check_return=False)
+            + _span_call_guard(fn_name)
             + "int main(void) {\n"
             "  uint8_t b = 0;\n"
             f"  printf(\"%zu\\n\", (size_t){fn_name}(&b, 0U));\n"
@@ -1540,12 +1565,12 @@ def suggest_span_count(
         lhs_w_ll = tmp / "lhs_w.ll"
         lhs_2w_ll = tmp / "lhs_2w.ll"
         lhs_w_c.write_text(
-            target_call_guard(fn_name, check_return=False)
+            _span_call_guard(fn_name)
             + f"size_t pulse_opt_cnt(const uint8_t *p) {{ return {fn_name}(p, {width_bytes}U); }}\n",
             encoding="utf-8",
         )
         lhs_2w_c.write_text(
-            target_call_guard(fn_name, check_return=False)
+            _span_call_guard(fn_name)
             + f"size_t pulse_opt_cnt2(const uint8_t *p) {{ return {fn_name}(p, {two_w}U); }}\n",
             encoding="utf-8",
         )
@@ -1565,11 +1590,11 @@ def suggest_span_count(
             rhs_w_ll = tmp / f"rhs_w_{idx}.ll"
             rhs_2w_ll = tmp / f"rhs_2w_{idx}.ll"
             rhs_w_c.write_text(
-                f"#include <stddef.h>\n{cand.c_code}\nsize_t pulse_opt_cnt(const uint8_t *p) {{ return (size_t)pulse_opt_cand(p); }}\n",
+                f"#include <stddef.h>\n{_span_wrapper_guard()}{cand.c_code}\nsize_t pulse_opt_cnt(const uint8_t *p) {{ return (size_t)pulse_opt_cand(p); }}\n",
                 encoding="utf-8",
             )
             rhs_2w_c.write_text(
-                f"#include <stddef.h>\n{cand.c_code}\n"
+                f"#include <stddef.h>\n{_span_wrapper_guard()}{cand.c_code}\n"
                 f"size_t pulse_opt_cnt2(const uint8_t *p) {{ return (size_t)pulse_opt_cand(p) + (size_t)pulse_opt_cand(p + {width_bytes}U); }}\n",
                 encoding="utf-8",
             )
@@ -1634,7 +1659,7 @@ def suggest_span_count(
 
             span_c = (
                 "#include <stddef.h>\n#include <stdint.h>\n"
-                + target_call_guard(fn_name, check_return=False)
+                + _span_call_guard(fn_name)
                 + f"{cand.c_code}\n"
                 f"/* Arbitrary-length SIMD count loop ({width_bytes}B blocks + scalar tail) */\n"
                 f"static inline size_t pulse_opt_span_count(const uint8_t *p, size_t len) {{\n"

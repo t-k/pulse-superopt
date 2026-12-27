@@ -180,7 +180,28 @@ static bool valueHasForbiddenGlobalRef(const Value *V, const Function &Self) {
   return false;
 }
 
+static bool hasContextIntrinsic(const Function &F) {
+  for (const Instruction &I : instructions(F)) {
+    const auto *Call = dyn_cast<CallBase>(&I);
+    if (!Call)
+      continue;
+    const auto *Fn = dyn_cast<Function>(Call->getCalledOperand()->stripPointerCasts());
+    if (!Fn)
+      continue;
+    StringRef Name = Fn->getName();
+    for (StringRef Prefix : {"llvm.objectsize", "llvm.is.constant", "llvm.returnaddress",
+                             "llvm.frameaddress", "llvm.stacksave", "llvm.stackrestore",
+                             "llvm.eh.", "llvm.addressofreturnaddress", "llvm.localescape",
+                             "llvm.localrecover"})
+      if (Name.starts_with(Prefix))
+        return true;
+  }
+  return false;
+}
+
 static bool hasExternalDependency(const Function &F) {
+  if (hasContextIntrinsic(F))
+    return true;
   for (const Instruction &I : instructions(F)) {
     for (const Use &U : I.operands()) {
       if (valueHasForbiddenGlobalRef(U.get(), F))
@@ -315,7 +336,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
   }
   if (hasExternalDependency(TargetF)) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
-           << ": LHS references external global or non-intrinsic function\n";
+           << ": LHS references external global, non-intrinsic function or context-sensitive intrinsic\n";
     return false;
   }
   if (M.getTargetTriple().str() != E.target_triple) {
@@ -393,7 +414,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
   }
   if (hasExternalDependency(*RhsF)) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
-           << ": RHS references external global or non-intrinsic function\n";
+           << ": RHS references external global, non-intrinsic function or context-sensitive intrinsic\n";
     return false;
   }
   if (RhsF->getFunctionType() != TargetF.getFunctionType() ||
@@ -505,6 +526,7 @@ public:
           if (target == "*" || F.getName() == target) {
             std::string ir = serializeFunctionIR(F);
             json::Object info;
+            info["context_intrinsic"] = hasContextIntrinsic(F);
             info["fn_name"] = F.getName().str();
             info["lhs_ir_sha256"] = sha256Hex(ir);
             info["target_triple"] = M.getTargetTriple().str();

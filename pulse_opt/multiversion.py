@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 from .assurance import make_assurance
+from .reprove import validate_safe_out_dir
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import KernelArtifact, compare_artifacts, compile_kernel, validate_c_identifier
@@ -86,7 +87,7 @@ def synthesize_multiversion(
         raise FileNotFoundError(f"source not found: {src_resolved}")
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
-        out_dir = out_dir.parent.resolve() / out_dir.name
+        out_dir = validate_safe_out_dir(out_dir, [source_path])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 

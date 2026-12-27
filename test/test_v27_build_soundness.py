@@ -2118,8 +2118,29 @@ def test_publication_and_outputs(tc, tmp):
 
 def test_p0_tv_ir(tc, tmp: Path) -> None:
     from pulse_opt.tv_validate import validate_tu_patch
+    from pulse_opt.tv_validate import _ast_has_inline_context_dep, _extract_module_globals
+    ref = {"kind": "DeclRefExpr", "referencedDecl": {"kind": "VarDecl", "name": "op"}}
+    body = {"kind": "CompoundStmt", "inner": [{"kind": "CallExpr", "inner": [ref]}]}
+    fn = {"kind": "FunctionDecl", "name": "f", "inner": [body]}
+    assert _ast_has_inline_context_dep([fn], ["f"])
+    body["inner"] = [{"kind": "DeclRefExpr", "referencedDecl": {"name": "__builtin_constant_p"}}]
+    assert _ast_has_inline_context_dep([fn], ["other"])
+    assert "my-data" in _extract_module_globals("@my-data = global i32 1")
+    (tmp / "counter.h").write_text("int g(void) { return __COUNTER__; }\n")
     src, alt = tmp / "tv.c", tmp / "alt.c"
+    src.write_text("int f(int x) { return x; }\nint data = 1;\n")
+    alt.write_bytes(src.read_bytes())
+    with patch("pulse_opt.tv_validate._extract_module_globals", return_value={}):
+        report = validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3"], tc)
+        assert not report["unchanged_symbols_preserved"] and "unparsed_global" in report["unexpected_symbol_diffs"]
     cases = [
+        ("int h(int x) { return __builtin_constant_p(x) ? 1 : x; }\n"
+         "static int (*const op)(int) = h;\n"
+         "static inline __attribute__((always_inline)) int f(int x) { return op(x); }\n"
+         "int g(void) { return f(7); }\n", "return op(x)", "return x", "g"),
+        ("int f(int x) { (void)__COUNTER__; return x; }\n#include <counter.h>\n",
+         "(void)__COUNTER__;", "", "non_target_preprocessing"),
+        ('int f(int x) { return x; }\nint v __asm__("my-data") = 1;\n', "= 1", "= 2", "global:my-data"),
         ("static inline __attribute__((always_inline)) int f(int x) { return __builtin_constant_p(x) ? 1 : x; }\n"
          "int g(void) { return f(7); }\n", "? 1", "? 2", "g"),
         ('int f(int x) { (void)__COUNTER__; return x; }\n#line 1 "<generated>"\n'
@@ -2130,9 +2151,12 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     for source, old, new, reason in cases:
         src.write_text(source)
         alt.write_text(source.replace(old, new))
-        report = validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3"], tc)
+        report = validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3", "-isystem", str(tmp)], tc)
         assert not report["verified"] and not report["unchanged_symbols_preserved"], report
-        assert reason in report["unexpected_symbol_diffs"], report
+        if reason == "global:my-data":
+            assert {reason, r"global:\01my-data"}.intersection(report["unexpected_symbol_diffs"]), report
+        else:
+            assert reason in report["unexpected_symbol_diffs"], report
         if reason == "g":
             assert any(r["ir_symbol"] == "g" and not r["verified"] for r in report["functions"]), report
 

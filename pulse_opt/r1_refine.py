@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .cegis_plug import _run_bounded, publish_bundle_dir
-from .ir_pipeline import _extract_define_symbol, _strip_llvm_comment, validate_c_identifier
+from .ir_pipeline import _extract_define_symbol, strip_llvm_comments, validate_c_identifier
 from .toolchain import Toolchain
 
 R1_CERT_SCHEMA = "popt-r1-cert-v1"
@@ -120,18 +120,18 @@ def _check_fn_trailing_attrs(trailing: str, attr_groups: dict[str, str], fn_name
             text, count = re.subn(r"\([^()]*\)", " ", text)
             if not count:
                 raise UnsupportedIR(f"malformed attributes on @{fn_name}")
-        return text.split()
+        return re.sub(r"#\d+", r" \g<0> ", text).split()
 
     attrs = tokens(trailing)
     noreturn = False
+    for ref in re.findall(r"#\d+", " ".join(attrs)):
+        if ref not in attr_groups:
+            raise UnsupportedIR(f"unresolved attribute group {ref} on @{fn_name}")
+        noreturn |= "noreturn" in tokens(attr_groups[ref])
     for token in attrs:
         if token in ("prefix", "prologue", "personality"):
             break
-        if re.fullmatch(r"#\d+", token):
-            if token not in attr_groups:
-                raise UnsupportedIR(f"unresolved attribute group {token} on @{fn_name}")
-            noreturn |= "noreturn" in tokens(attr_groups[token])
-        elif token == "noreturn":
+        if token == "noreturn":
             noreturn = True
     return noreturn
 
@@ -146,7 +146,10 @@ def _abi_extension(tokens: list[str]) -> str | None:
 def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
     """Extract a single straight-line scalar function from LLVM IR text (fail-closed)."""
     validate_c_identifier(fn_name, "fn_name")
-    lines = [_strip_llvm_comment(line) for line in re.split(r"\r\n|\n|\r", ll_text)]
+    try:
+        lines = re.split(r"\r\n|\n|\r", strip_llvm_comments(ll_text))
+    except ValueError as exc:
+        raise UnsupportedIR(str(exc)) from exc
     if sum(_extract_define_symbol(line.lstrip()) == fn_name for line in lines) > 1:
         raise UnsupportedIR(f"Duplicate definition of @{fn_name}")
     attr_groups = _parse_attr_groups(lines)
@@ -161,7 +164,7 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
     ret_noreturn = False
     params_raw = ""
     for i, line in enumerate(lines):
-        m = header_re.match(line)
+        m = header_re.match(line.lstrip())
         if m:
             start_idx = i
             params_raw = m.group(2).strip()
@@ -539,6 +542,12 @@ def prove_r1_refinement(
     timeout: int = 15,
 ) -> R1Result:
     """Prove `lhs <=_R1 rhs` via Z3 QF_BV miter matching `PEquiv.Refine.fst`."""
+    if out_dir is not None:
+        output = out_dir.resolve()
+        for protected in (lhs_ll_path, rhs_ll_path, Path.cwd()):
+            for path in (protected.absolute(), protected.resolve()):
+                if output == path or output in path.parents:
+                    raise ValueError(f"Output directory would overwrite {protected}")
     z3_bin = shutil.which("z3")
     if not z3_bin:
         return R1Result("Refused (z3 not found in PATH)", False, None, None, None)

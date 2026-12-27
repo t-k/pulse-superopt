@@ -165,6 +165,33 @@ def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str)
     )
 
 
+def strip_llvm_comments(ir_text: str) -> str:
+    """Blank comments without changing offsets, quoted text or line endings."""
+    chars = list(ir_text)
+    i = 0
+    while i < len(chars):
+        if chars[i] == '"':
+            i += 1
+            while i < len(chars) and chars[i] != '"':
+                i += 2 if chars[i] == "\\" else 1
+            i += 1
+        elif chars[i] == ";":
+            while i < len(chars) and chars[i] not in "\r\n":
+                chars[i] = " "
+                i += 1
+        elif ir_text.startswith("/*", i):
+            end = ir_text.find("*/", i + 2)
+            if end < 0:
+                raise ValueError("Unterminated LLVM block comment")
+            while i < end + 2:
+                if chars[i] not in "\r\n":
+                    chars[i] = " "
+                i += 1
+        else:
+            i += 1
+    return "".join(chars)
+
+
 def _strip_llvm_comment(line: str) -> str:
     in_str = False
     escaped = False

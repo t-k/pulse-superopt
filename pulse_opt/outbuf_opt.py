@@ -17,7 +17,7 @@ from typing import Any
 
 from .cegis_plug import _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec
-from .ir_pipeline import check_direct_target, compare_artifacts, compile_kernel, outbuf_call_guard, validate_c_identifier
+from .ir_pipeline import check_direct_target, compare_artifacts, compile_kernel, outbuf_call_guard, validate_c_identifier, wrapper_macro_guard
 from .toolchain import Toolchain, prove_subprocess_env
 
 
@@ -43,13 +43,14 @@ def probe_byte_transform_table(
         "#include <stdint.h>\n"
         "#include <stdio.h>\n"
         "#include <string.h>\n"
+        + wrapper_macro_guard("main", "inb", "outb", "b", "i", "printf", "__builtin_memset", "_Alignas")
         + outbuf_call_guard(fn_name)
         + "int main(void) {\n"
         f"  _Alignas(64) uint8_t inb[{width_bytes}];\n"
         f"  _Alignas(64) uint8_t outb[{width_bytes}];\n"
         "  for (unsigned b = 0; b < 256U; b++) {\n"
-        f"    memset(inb, (int)b, {width_bytes});\n"
-        f"    memset(outb, 0xA5, {width_bytes});\n"
+        f"    __builtin_memset(inb, (int)b, {width_bytes});\n"
+        f"    __builtin_memset(outb, 0xA5, {width_bytes});\n"
         f"    {fn_name}(inb, outb);\n"
         f"    for (int i = 1; i < {width_bytes}; i++) {{\n"
         "      if (outb[i] != outb[0]) { fprintf(stderr, \"non-uniform lane output\\n\"); return 2; }\n"
@@ -64,7 +65,7 @@ def probe_byte_transform_table(
         src_c = tmp / "probe.c"
         exe = tmp / "probe"
         src_c.write_text(probe_c, encoding="utf-8")
-        inc_flags = [f"-I{source_path.resolve().parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+        inc_flags = [f"-I{(original_source or source_path).resolve().parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
         if original_source is not None:
             inc_flags.extend(["-include", str(original_source.resolve())])
         base = tc.clang_host_flags() + inc_flags + ["-include", str(source_path.resolve())]
@@ -488,6 +489,16 @@ def _summarize_verifier_output(out_txt: str, returncode: int, timed_out: bool) -
     return lines[-1][:200]
 
 
+@dataclass(frozen=True)
+class _TransformToolchain(Toolchain):
+    # compile_kernel adds the generated header directory before its include_dirs.
+    # Keep the original search path ahead of that directory on both proof sides.
+    source_dirs: tuple[Path, ...]
+
+    def clang_base_flags(self) -> list[str]:
+        return [*super().clang_base_flags(), *(f"-I{d}" for d in self.source_dirs)]
+
+
 def suggest_transform(
     source_path: Path,
     fn_name: str,
@@ -520,6 +531,11 @@ def suggest_transform(
     env_nosolver = dict(os.environ)
     env_nosolver["PATH"] = "/usr/bin:/bin"
 
+    proof_tc = tc
+    if original_source is not None:
+        dirs = (original_source.resolve().parent, *(d.resolve() for d in include_dirs or []))
+        proof_tc = _TransformToolchain(**vars(tc), source_dirs=dirs)
+
     verified = []
     verifier_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="popt-xform-") as tmp_str:
@@ -531,8 +547,8 @@ def suggest_transform(
             fn_name=fn_name,
             use_site="none",
             out_dir=tmp / "lhs",
-            toolchain=tc,
-            include_dirs=include_dirs,
+            toolchain=proof_tc,
+            include_dirs=None if original_source else include_dirs,
             sig="outbuf",
             wrapper_sym="pulse_opt_target",
         )
@@ -544,7 +560,7 @@ def suggest_transform(
                 fn_name="pulse_opt_cand",
                 use_site="none",
                 out_dir=tmp / f"rhs_{idx}",
-                toolchain=tc,
+                toolchain=proof_tc,
                 sig="outbuf",
                 wrapper_sym="pulse_opt_target",
             )

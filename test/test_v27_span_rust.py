@@ -298,7 +298,12 @@ def test_span_opt_fixes() -> None:
             "}\n",
             encoding="utf-8",
         )
-        with mock.patch("pulse_opt.span_opt.subprocess.run", return_value=fake_proc):
+        def missing_headers(cmd, **kwargs):
+            if "-fsyntax-only" in cmd and cmd[-1] == "-":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return fake_proc
+
+        with mock.patch("pulse_opt.span_opt.subprocess.run", side_effect=missing_headers):
             try:
                 _emit_span_ll(ok_h, "ok_fn", tmp / "ok.ll", tc)
                 raise AssertionError("_emit_span_ll must raise ValueError on missing cross headers")
@@ -337,7 +342,7 @@ def test_span_opt_fixes() -> None:
         err_buf = io.StringIO()
         with (
             mock.patch.object(popt_cli, "load_toolchain", return_value=tc),
-            mock.patch("pulse_opt.span_opt.subprocess.run", return_value=fake_proc),
+            mock.patch("pulse_opt.span_opt.subprocess.run", side_effect=missing_headers),
             mock.patch("pulse_opt.span_opt.extract_span_loop_truth_table", return_value=(1, set(range(0x80, 0x100)))),
             redirect_stderr(err_buf),
         ):
@@ -419,6 +424,8 @@ def test_span_opt_fixes() -> None:
         real_run = subprocess.run
 
         def _spy_run(cmd, *args, **kwargs):
+            if "-fsyntax-only" in cmd and cmd[-1] == "-":
+                return real_run(cmd, *args, **kwargs)
             assert kwargs.get("input") is None
             wrapper = next(Path(arg) for arg in cmd if Path(arg).name == "probe.c")
             assert [cmd[i+1] for i, arg in enumerate(cmd) if arg == "-include"] == [str(posix_h.resolve())]
@@ -491,7 +498,51 @@ def test_span_opt_fixes() -> None:
     print("OK   span_opt/fixes")
 
 
+def test_rust_proof_inputs() -> None:
+    from pulse_opt import rust_frontend as rust
+    from unittest import TestCase
+
+    checks = TestCase()
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "f.rs"
+        tc = load_toolchain(cpu_override="x86-64-v3")
+        for name in ("line", "column", "file", "module_path", "include", "include_str", "include_bytes"):
+            src.write_text(f"pub fn f(s: &[u8]) -> bool {{ let _ = {name} /* gap */ !(); true }}")
+            with checks.assertRaisesRegex(ValueError, name):
+                rust.suggest_rust_kernel(src, "f", tc)
+        flags = rust._rust_target_flags("rustc", tc)
+        assert flags[flags.index("--target") + 1].startswith("x86_64-")
+        assert "target-cpu=x86-64-v3" in flags
+        with checks.assertRaisesRegex(ValueError, "CPU"):
+            rust._rust_target_flags("rustc", load_toolchain(cpu_override="x86-invalid"))
+        for triple in ("", 'target triple = "arm64-apple-macosx14.0"'):
+            src.write_text(triple)
+            with checks.assertRaisesRegex(ValueError, "triple"):
+                rust._check_rust_triple(src, tc.arch)
+        rust._check_rust_triple(src, "aarch64")
+
+        original = "pub fn f(s: &[u8]) -> bool { s.iter().any(|&b| b >= 128) }"
+        src.write_text(original)
+        run = rust._run_bounded
+        emitted = []
+
+        def check_compile(cmd, **kwargs):
+            if "--emit=llvm-ir" in cmd:
+                emitted.append(Path(cmd[-3]).name)
+                assert cmd[1:1 + len(flags)] == flags
+                if emitted[-1] == "lhs.rs":
+                    assert Path(cmd[-3]).read_text().startswith(original)
+                    return subprocess.CompletedProcess(cmd, 1, "", "target unavailable")
+            return run(cmd, **kwargs)
+
+        with mock.patch.object(rust, "_run_bounded", side_effect=check_compile):
+            with checks.assertRaisesRegex(RuntimeError, "target unavailable"):
+                rust.suggest_rust_kernel(src, "f", tc)
+        assert emitted == ["lhs.rs"]
+
+
 def main() -> int:
+    test_rust_proof_inputs()
     test_sanitize_rustc_ll()
     test_rust_signatures_and_e2e()
     test_span_opt_fixes()

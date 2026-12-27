@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .cegis_plug import publish_bundle_dir
+from .reprove import validate_safe_out_dir
 from .toolchain import Toolchain, prove_subprocess_env
 
 
@@ -765,8 +766,16 @@ def verify_compute_kernel(
     *,
     target_arch: str = "arm64",
     out_dir: Path | None = None,
+    force: bool = False,
 ) -> ComputeProofReport:
     """Emit LLVM IR for LHS and RHS of a compute kernel, prove F* LRAT equivalence, and replay solver-free."""
+    if out_dir is not None:
+        out_dir = validate_safe_out_dir(out_dir, [])
+        final_bdir = validate_safe_out_dir(out_dir / f"bundle_{spec.name}_{target_arch}", [])
+        if final_bdir.parent != out_dir:
+            raise ValueError("invalid compute bundle path")
+        if final_bdir.exists() and (not force or not final_bdir.is_dir()):
+            raise FileExistsError(f"bundle already exists: {final_bdir}")
     required = spec.in_bytes or 0
     assumptions = (f"Input must provide {required} contiguous readable bytes",) if required else ()
     # PulseEquiv's footprint checker accepts at most one pointer parameter.
@@ -900,29 +909,11 @@ def verify_compute_kernel(
         ok_replay = (rp.returncode == 0) and bool(re.search(r"(?m)(?:^|\bverdict:\s*)Equal\b", rp_combined))
         published_dir: str | None = None
         if ok_replay and out_dir is not None:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            final_bdir = out_dir / f"bundle_{spec.name}_{target_arch}"
-            # Atomic swap: copy into sibling temp dir first, then swap with rollback on error
-            stage_copy = Path(tempfile.mkdtemp(prefix=".popt-pub-", dir=str(out_dir)))
-            stage_copy.rmdir()
             (staged_bdir / "read_footprint.json").write_text(
                 json.dumps({"required_readable_bytes": required, "assumptions": assumptions}, indent=2) + "\n",
                 encoding="utf-8",
             )
-            shutil.copytree(staged_bdir, stage_copy)
-            if final_bdir.exists():
-                backup = Path(tempfile.mkdtemp(prefix=".popt-bak-", dir=str(out_dir)))
-                backup.rmdir()
-                final_bdir.rename(backup)
-                try:
-                    stage_copy.rename(final_bdir)
-                except BaseException:
-                    backup.rename(final_bdir)
-                    raise
-                shutil.rmtree(backup, ignore_errors=True)
-            else:
-                stage_copy.rename(final_bdir)
-            published_dir = str(final_bdir)
+            published_dir = str(publish_bundle_dir(staged_bdir, final_bdir, force=force))
         return report(
             replayed=ok_replay,
             verdict="Equal (checked+replayed)" if ok_replay else "REPLAY_FAILED",

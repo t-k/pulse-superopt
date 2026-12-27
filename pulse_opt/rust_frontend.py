@@ -530,6 +530,28 @@ def _sanitize_rustc_ll(ll_path: Path) -> tuple[str, str, list[str]]:
     return raw_sha, san_sha, applied
 
 
+def _rust_target_flags(rustc: str, tc: Toolchain) -> list[str]:
+    if tc.arch not in ("aarch64", "x86_64"):
+        raise ValueError(f"unsupported Rust architecture: {tc.arch}")
+    triple = f"{tc.arch}-apple-darwin" if sys.platform == "darwin" else f"{tc.arch}-unknown-linux-gnu"
+    target = ["--target", triple]
+    # LLVM may warn and silently ignore an unknown CPU.
+    cpus = _run_bounded([rustc, *target, "--print", "target-cpus"], timeout=30)
+    if cpus.returncode != 0 or cpus.timed_out:
+        raise RuntimeError(f"rustc cannot query target {triple}: {cpus.stderr[:300]}")
+    supported = {line.split()[0] for line in cpus.stdout.splitlines() if line[:1].isspace() and line.strip()}
+    if tc.cpu not in supported:
+        raise ValueError(f"unsupported rustc CPU {tc.cpu} for {triple}")
+    return [*target, "-C", f"target-cpu={tc.cpu}"]
+
+
+def _check_rust_triple(path: Path, arch: str) -> None:
+    triples = re.findall(r'^target triple = "([^"]+)"$', path.read_text(encoding="utf-8"), re.MULTILINE)
+    allowed = ("aarch64", "arm64") if arch == "aarch64" else ("x86_64",)
+    if len(triples) != 1 or triples[0].partition("-")[0] not in allowed:
+        raise ValueError(f"rustc IR target triple mismatch: expected {arch}, got {triples}")
+
+
 def suggest_rust_kernel(
     source_path: Path,
     fn_name: str,
@@ -554,7 +576,15 @@ def suggest_rust_kernel(
         raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
 
     src_text = src_resolved.read_text(encoding="utf-8")
+    # Reject location-sensitive invocations even with comments between tokens.
+    macro = re.search(
+        r"\b(line|column|file|module_path|include|include_str|include_bytes)\b"
+        r"(?=\s*(?:!|/\*|//|as\b))", src_text,
+    )
+    if macro:
+        raise ValueError(f"unsupported location-dependent Rust macro: {macro.group(1)}!")
     param_kind, ret_kind = _detect_rust_sig(src_text, fn_name, width_bytes=width_bytes)
+    proof_flags = _rust_target_flags(rustc, tc)
     call_expr = _rust_call_expr(fn_name, param_kind, ret_kind, width_bytes)
 
     with tempfile.TemporaryDirectory(prefix="popt-rust-") as tmp_str:
@@ -563,8 +593,7 @@ def suggest_rust_kernel(
         probe_rs = tmp / "probe.rs"
         probe_bin = tmp / "probe"
         probe_rs.write_text(
-            "#![allow(dead_code, unused_variables, unused_unsafe)]\n"
-            + src_text
+            src_text
             + "\n"
             + "fn main() {\n"
             + f"    let mut buf = [0u8; {width_bytes}];\n"
@@ -594,7 +623,7 @@ def suggest_rust_kernel(
             + "}\n",
             encoding="utf-8",
         )
-        c_probe = _run_bounded([rustc, "--edition=2021", "-O", str(probe_rs), "-o", str(probe_bin)], timeout=30)
+        c_probe = _run_bounded([rustc, "-A", "warnings", "--edition=2021", "-O", str(probe_rs), "-o", str(probe_bin)], timeout=30)
         if c_probe.returncode != 0:
             raise ValueError(f"failed to compile Rust probe for {fn_name}: {c_probe.stderr.strip()[:300]}")
         r_probe = _run_bounded([str(probe_bin)], timeout=10)
@@ -616,8 +645,7 @@ def suggest_rust_kernel(
         lhs_rs = tmp / "lhs.rs"
         lhs_ll = tmp / "lhs.ll"
         lhs_rs.write_text(
-            "#![allow(dead_code, unused_variables, unused_unsafe)]\n"
-            + src_text
+            src_text
             + "\n#[no_mangle]\n"
             + "pub unsafe extern \"C\" fn pulse_opt_target(p: *const u8) -> u32 {\n"
             + f"    {call_expr}\n"
@@ -627,7 +655,7 @@ def suggest_rust_kernel(
         # Use -C opt-level=3 -C llvm-args=-vectorize-loops=false to avoid LLVM poison shufflevectors in scalar LHS
         c_lhs = _run_bounded(
             [
-                rustc,
+                rustc, *proof_flags, "-A", "warnings",
                 "--edition=2021",
                 "--crate-type=lib",
                 "-C",
@@ -645,8 +673,9 @@ def suggest_rust_kernel(
             ],
             timeout=30,
         )
-        if c_lhs.returncode != 0:
-            raise RuntimeError(f"rustc LHS IR emission failed: {c_lhs.stderr.strip()[:300]}")
+        if c_lhs.returncode != 0 or c_lhs.timed_out:
+            raise RuntimeError(f"rustc LHS IR emission failed for {tc.arch}/{tc.cpu}: {c_lhs.stderr.strip()[:300]}")
+        _check_rust_triple(lhs_ll, tc.arch)
         lhs_raw_sha, lhs_san_sha, lhs_transforms = _sanitize_rustc_ll(lhs_ll)
 
         # 3. Synthesize & prove Rust candidates
@@ -662,8 +691,7 @@ def suggest_rust_kernel(
             rhs_rs = tmp / f"rhs_{idx}.rs"
             rhs_ll = tmp / f"rhs_{idx}.ll"
             rhs_rs.write_text(
-                "#![allow(dead_code, unused_variables, unused_unsafe)]\n"
-                + cand.rust_code.replace("pub unsafe fn pulse_opt_cand", "#[inline(always)]\nunsafe fn pulse_opt_cand")
+                cand.rust_code.replace("pub unsafe fn pulse_opt_cand", "#[inline(always)]\nunsafe fn pulse_opt_cand")
                 + "\n#[no_mangle]\n"
                 + "pub unsafe extern \"C\" fn pulse_opt_target(p: *const u8) -> u32 {\n"
                 + "    pulse_opt_cand(p)\n"
@@ -671,12 +699,13 @@ def suggest_rust_kernel(
                 encoding="utf-8",
             )
             c_rhs = _run_bounded(
-                [rustc, "--edition=2021", "--crate-type=lib", "-C", "opt-level=3", "-C", "panic=abort", "--emit=llvm-ir", str(rhs_rs), "-o", str(rhs_ll)],
+                [rustc, *proof_flags, "-A", "warnings", "--edition=2021", "--crate-type=lib", "-C", "opt-level=3", "-C", "panic=abort", "--emit=llvm-ir", str(rhs_rs), "-o", str(rhs_ll)],
                 timeout=30,
             )
             if c_rhs.returncode != 0:
                 verifier_errors.append(f"{cand.name} compile: {c_rhs.stderr.strip().splitlines()[-1] if c_rhs.stderr else 'err'}")
                 continue
+            _check_rust_triple(rhs_ll, tc.arch)
             rhs_raw_sha, rhs_san_sha, rhs_transforms = _sanitize_rustc_ll(rhs_ll)
             b_rel = f"bundle_{idx:02d}_{cand.name}"
             b_dir = stage / b_rel

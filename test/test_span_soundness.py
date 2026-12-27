@@ -149,6 +149,22 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="popt-span-sound-") as td:
         tmp = Path(td)
 
+        from pulse_opt.span_opt import _emit_span_ll
+        from pulse_opt.toolchain import load_toolchain
+        from unittest import TestCase
+
+        tc = load_toolchain()
+        for macro in (
+            "pequiv_entry(P,N) replacement(P,N)", "p other", "n other", "bool int",
+            "main fake", "pulse_opt_target fake", "in other", "out other", "len other",
+        ):
+            header = tmp / "macro.h"
+            header.write_text("#include <stdint.h>\n#include <stddef.h>\n"
+                              "static inline _Bool f(const uint8_t *p, size_t n) { return n != 0; }\n"
+                              f"#define {macro}\n")
+            with TestCase().assertRaisesRegex(ValueError, "macro interferes"):
+                _emit_span_ll(header, "f", tmp / "macro.ll", tc)
+
         # 1. len==40 counterexample on suggest-span-index: MUST NOT print VERIFIED, MUST NOT exit 0
         f_idx40 = tmp / "idx40.h"
         f_idx40.write_text(LEN40_INDEX_H, encoding="utf-8")
@@ -169,13 +185,19 @@ def main() -> int:
 
         # 2. len==40 counterexample on suggest-span-transform: MUST NOT print VERIFIED, MUST NOT exit 0
         f_xf40 = tmp / "xf40.h"
-        f_xf40.write_text(LEN40_TRANSFORM_H, encoding="utf-8")
-        r2 = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "--bytes", "16"])
+        other = tmp / "other"
+        other.mkdir()
+        # Also collide with the temporary adapter name injected by compile_kernel.
+        (tmp / "config.h").write_text("#include <blk_wrap.h>\n")
+        (tmp / "blk_wrap.h").write_text("/* Source directory wins. */\n")
+        (other / "config.h").write_text("#error wrong include order\n")
+        f_xf40.write_text("#include <config.h>\n" + LEN40_TRANSFORM_H, encoding="utf-8")
+        r2 = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "-I", str(other), "--bytes", "16"])
         assert r2.returncode == EXIT_BLOCK_ONLY, f"expected rc={EXIT_BLOCK_ONLY}, got {r2.returncode}: {r2.stdout}{r2.stderr}"
         assert "VERIFIED" not in r2.stdout, f"false VERIFIED printed for len==40 transform bug:\n{r2.stdout}"
         assert "BLOCK-ONLY" in r2.stdout, f"expected BLOCK-ONLY in output:\n{r2.stdout}"
 
-        r2j = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "--bytes", "16", "--json"])
+        r2j = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "-I", str(other), "--bytes", "16", "--json"])
         assert r2j.returncode == EXIT_BLOCK_ONLY
         d2 = json.loads(r2j.stdout)
         assert d2["verdict"] == "BLOCK-ONLY", d2

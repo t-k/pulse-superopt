@@ -616,8 +616,12 @@ def test_cli_verdicts() -> None:
         report = ComputeProofReport("varint_decode_u32", "test", "aarch64", True, True, 1, 1,
                                     "Equal (required_readable_bytes=5, footprint=window)", "", None, 5, ("read five",))
         buf = io.StringIO()
-        with patch.object(cli, "verify_compute_kernel", return_value=report), redirect_stdout(buf):
+        with patch.object(cli, "verify_compute_kernel", return_value=report) as verify, redirect_stdout(buf):
             assert cli.main(["experimental", "compute-verify", "--kernel", report.name, "--json"]) == 0
+            assert verify.call_args.kwargs["force"] is False
+            with redirect_stdout(io.StringIO()):
+                assert cli.main(["experimental", "compute-verify", "--kernel", report.name, "--force"]) == 0
+            assert verify.call_args.kwargs["force"] is True
         row = json.loads(buf.getvalue())["results"][0]
         assert row["required_readable_bytes"] == 5 and row["assumptions"] == ["read five"]
         assert row["footprint_mode"] == "window"
@@ -780,7 +784,49 @@ def test_malformed_relocation_header() -> None:
             raise AssertionError("accepted malformed relocation header")
 
 
+def test_compute_preservation() -> None:
+    import tempfile
+    from unittest import TestCase
+    from pulse_opt import compute_kernels as ck
+
+    spec = ck.COMPUTE_KERNELS["varint_decode_u32"]
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp).resolve()
+        bundle = out / f"bundle_{spec.name}_arm64"
+        bundle.mkdir()
+        keep = bundle / "keep"
+        keep.touch()
+        with TestCase().assertRaises(FileExistsError):
+            ck.verify_compute_kernel(spec, None, out_dir=out)
+        with TestCase().assertRaises(ValueError):
+            ck.verify_compute_kernel(spec, None, out_dir=Path.cwd(), force=True)
+        assert keep.exists()
+
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from pulse_opt.toolchain import Toolchain
+
+        def run(cmd, **kwargs):
+            if "--emit-bundle" in cmd:
+                Path(cmd[cmd.index("--emit-bundle") + 1]).mkdir()
+            return SimpleNamespace(returncode=0, stdout="verdict: Equal", stderr="")
+
+        tc = Toolchain(REPO, Path("clang"), Path("llvm-objdump"), "generic", "arm64", None, REPO)
+        with patch.object(ck, "_count_fn_insns", return_value=1), patch.object(ck.subprocess, "run", run):
+            report = ck.verify_compute_kernel(spec, tc, out_dir=out, force=True)
+            assert report.verified and report.bundle_dir == str(bundle)
+            fresh = ck.verify_compute_kernel(spec, tc, out_dir=out / "fresh")
+            assert fresh.verified and Path(fresh.bundle_dir).is_dir()
+        assert not keep.exists() and (bundle / "read_footprint.json").is_file()
+        bundle.rename(out / "saved")
+        bundle.touch()
+        with TestCase().assertRaises(FileExistsError):
+            ck.verify_compute_kernel(spec, tc, out_dir=out, force=True)
+        assert bundle.is_file()
+
+
 def main() -> int:
+    test_compute_preservation()
     test_malformed_relocation_header()
     test_direct_target_timeout()
     test_r4_bundle_binding()

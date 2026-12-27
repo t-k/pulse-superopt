@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .ir_pipeline import _extract_define_symbol, _strip_llvm_comment, validate_c_identifier
+from .ir_pipeline import _extract_define_symbol, strip_llvm_comments, validate_c_identifier
 
 MASK32 = 0xFFFFFFFF
 
@@ -297,10 +297,9 @@ def _check_sdot_attrs(trailing: str, lines: list[str]) -> None:
             raise ValueError(f"Unsupported or missing attribute group: {token}")
 
 
-def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, str, int]], list[str]] | None:
+def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str, str, int]], list[str]] | None:
     """Extract (typed_params, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
     header_re = re.compile(rf"^\s*define\s+(?:dso_local\s+)?(?:noundef\s+)?i32\s+@{re.escape(fn_name)}\s*\(")
-    lines = [_strip_llvm_comment(line) for line in re.split(r"\r\n|\n|\r", ir_text)]
     if sum(_extract_define_symbol(line.lstrip()) == fn_name for line in lines) > 1:
         raise ValueError(f"Duplicate definition of @{fn_name}")
     start = None
@@ -351,6 +350,12 @@ def _extract_ir_function(ir_text: str, fn_name: str) -> tuple[list[tuple[str, st
             name = pm.group(1) if pm else f"%{slot}"
             if name[1:].isdigit():
                 slot = int(name[1:]) + 1
+            decl = part[:pm.start()] if pm else part
+            if not re.fullmatch(
+                r"ptr(?:\s+(?:noundef|readonly|nocapture|noalias|nonnull|align\s+\d+"
+                r"|dereferenceable(?:_or_null)?\(\d+\)|captures\([a-z_,:\s]+\)))*", decl
+            ):
+                raise ValueError(f"Unsupported pointer parameter: {part}")
             aligns = re.findall(r"(?:^|\s)align\s+([0-9]+)(?=\s|$)", part)
             alignment = int(aligns[0]) if aligns else 1
             if len(aligns) > 1 or alignment < 1 or alignment & (alignment - 1):
@@ -389,7 +394,19 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
     if not isinstance(n_elems, int) or isinstance(n_elems, bool) or n_elems <= 0:
         raise ValueError("n_elems must be a positive integer")
     try:
-        extracted = _extract_ir_function(ir_text, fn_name)
+        clean = strip_llvm_comments(ir_text)
+        lines = re.split(r"\r\n|\n|\r", clean)
+        i8_align = 1
+        for layout in re.findall(r'\btarget\s+datalayout\s*=\s*"([^"]*)"', clean):
+            if "\\" in layout:
+                raise ValueError("Escaped DataLayout is unsupported")
+            for spec in layout.split("-"):
+                if spec.startswith("i8:"):
+                    bits = int(spec.split(":")[1])
+                    if bits % 8 or bits < 8:
+                        raise ValueError("Invalid i8 ABI alignment")
+                    i8_align = max(i8_align, bits // 8)
+        extracted = _extract_ir_function(lines, fn_name)
         if extracted is None:
             raise ValueError(f"Function @{fn_name} not found in LLVM IR")
         params, body = extracted
@@ -443,7 +460,9 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             stmt = re.sub(r"(?:,\s*!(?:dbg|tbaa|alias\.scope|noalias|llvm\.loop)\s+!\d+)+\s*$", "", stmt).strip()
             if re.search(r",\s*![A-Za-z_]", stmt):
                 raise ValueError(f"Unsupported metadata: {stmt}")
-            stmt = re.sub(r"\s+#\d+\s*$", "", stmt).strip()
+            if group := re.search(r"\s+(#\d+)$", stmt):
+                _check_sdot_attrs(group.group(1), lines)
+                stmt = stmt[:group.start()]
 
             # Ignore debug/lifetime metadata calls
             if re.fullmatch(r"call void @llvm\.(?:dbg|lifetime)\.[\w.]+\([^()]*\)", stmt):
@@ -496,7 +515,9 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 if not (isinstance(ptr_val, tuple) and len(ptr_val) == 3 and ptr_val[0] == "ptr"):
                     raise ValueError(f"Vector load from non-pointer: {stmt}")
                 base_name, off = ptr_val[1], int(ptr_val[2])
-                check_alignment(base_name, off, int(m_vload.group(3) or n_lanes))
+                if m_vload.group(3) is None:
+                    raise ValueError("Vector loads require explicit alignment")
+                check_alignment(base_name, off, int(m_vload.group(3)))
                 if off < 0 or off + n_lanes > n_elems:
                     raise ValueError(f"Out-of-bounds vector load [{off}..{off + n_lanes}) for N={n_elems}")
                 env[dst] = [Poly32.var(f"{base_name}{off + j}") for j in range(n_lanes)]
@@ -508,7 +529,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 if not (isinstance(ptr_val, tuple) and len(ptr_val) == 3 and ptr_val[0] == "ptr"):
                     raise ValueError(f"Scalar load from non-pointer: {stmt}")
                 base_name, off = ptr_val[1], int(ptr_val[2])
-                check_alignment(base_name, off, int(m_sload.group(2) or 1))
+                check_alignment(base_name, off, int(m_sload.group(2) or i8_align))
                 if off < 0 or off >= n_elems:
                     raise ValueError(f"Out-of-bounds scalar load {off} for N={n_elems}")
                 loaded_i8.add(dst)

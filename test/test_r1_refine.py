@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -90,10 +91,31 @@ def main() -> int:
     from pulse_opt.r1_refine import UnsupportedIR, parse_llvm_scalar_fn
 
     good = "define i8 @f() {\n  ret i8 1\n}\n"
+    from pulse_opt.ir_pipeline import strip_llvm_comments
+    from pulse_opt.r1_refine import prove_r1_refinement
+
+    quoted = r'"a\";/*x*/"'
+    assert strip_llvm_comments(quoted + "/*x\r\ny*/;z\r") == quoted + "   \r\n     \r"
+    assert not parse_llvm_scalar_fn(good.replace("()", "() /* noreturn */"), "f").ret_noreturn
+    assert parse_llvm_scalar_fn(good.replace("()", "() nounwind#0") + "attributes #0 = { noreturn }", "f").ret_noreturn
+    assert parse_llvm_scalar_fn(good.replace("()", "() #0noreturn") + "attributes #0 = { nounwind }", "f").ret_noreturn
+    with tempfile.TemporaryDirectory() as tmp, patch("pulse_opt.r1_refine.publish_bundle_dir", side_effect=AssertionError):
+        src = Path(tmp) / "f.ll"
+        src.write_text(good)
+        for out in (src, src.parent, Path.cwd(), Path.cwd().parent):
+            try:
+                prove_r1_refinement(src, "f", src, "f", out_dir=out, force=True)
+            except ValueError:
+                assert src.read_text() == good
+            else:
+                raise AssertionError(out)
     for sep in ("\n", "\r", "\r\n"):
         parse_llvm_scalar_fn("; comment" + sep + good.replace("\n", sep), "f")
     for bad_ir in [
         good + good,
+        "/*\n" + good + "*/",
+        good + "/*",
+        good.replace("()", "() nounwind#99"),
         good + good.replace("@f", '@"f"'),
         good.replace("()", '(i8 %"x) noreturn y")'),
         good.replace("()", '(i8 %"x,i8 %y")'),

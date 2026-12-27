@@ -33,6 +33,21 @@ def validate_safe_out_dir(out_dir: Path, input_paths: list[Path]) -> Path:
     if contains(out, Path.cwd().resolve()):
         raise ValueError(f"out_dir must not replace the working directory or its ancestors: {out}")
     for path in input_paths:
+        # Protect intermediate links too, even when the final target is outside out.
+        pending = list(reversed(path.absolute().parts))
+        current = Path(pending.pop())
+        links = 0
+        while pending:
+            current /= pending.pop()
+            if current.is_symlink():
+                links += 1
+                if links > 64:
+                    raise ValueError(f"too many symlinks in input: {path}")
+                if contains(out, current.parent.resolve() / current.name):
+                    raise ValueError(f"out_dir must not overlap with input: {path}")
+                target = Path(os.readlink(current))
+                current = current.parent
+                pending.extend(reversed(target.parts))
         # Protect both the input directory entry and its symlink target.
         for src in (path.absolute(), path.parent.resolve() / path.name, path.resolve()):
             if contains(out, src) or contains(src, out):

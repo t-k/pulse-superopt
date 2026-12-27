@@ -269,6 +269,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _suggest_inputs(args: argparse.Namespace) -> list[Path]:
+    return [Path(value) for attr in ("source", "k2_store", "pgs_cert", "pgs_key_file")
+            if (value := getattr(args, attr, None))]
+
+
 def cmd_suggest(args: argparse.Namespace) -> int:
     if getattr(args, "all_fns", False) or getattr(args, "fn_regex", None):
         import re as _re
@@ -486,7 +491,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         out_dir = Path(args.out) if args.out else None
         if out_dir is not None:
             try:
-                out_dir = validate_safe_out_dir(out_dir, [Path(args.source)])
+                out_dir = validate_safe_out_dir(out_dir, _suggest_inputs(args))
             except (ValueError, OSError, RuntimeError) as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_ERROR
@@ -2717,7 +2722,7 @@ def cmd_supercode(args: argparse.Namespace) -> int:
 
 def cmd_compute_verify(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
-    out_dir = Path(args.out).resolve() if args.out else None
+    out_dir = Path(args.out) if args.out else None
     if args.kernel:
         if args.kernel not in COMPUTE_KERNELS:
             print(f"error: unknown compute kernel {args.kernel!r}; available: {sorted(COMPUTE_KERNELS)}", file=sys.stderr)
@@ -2730,7 +2735,11 @@ def cmd_compute_verify(args: argparse.Namespace) -> int:
     reports = []
     all_ok = True
     for spec in specs:
-        rep = verify_compute_kernel(spec, tc, target_arch=args.arch, out_dir=out_dir)
+        try:
+            rep = verify_compute_kernel(spec, tc, target_arch=args.arch, out_dir=out_dir, force=args.force)
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_ERROR
         all_ok = all_ok and rep.verified
         row = asdict(rep)
         # Older reports carry the footprint only in the verdict suffix.
@@ -3453,6 +3462,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cv.add_argument("--arch", default="arm64", choices=["arm64", "x86_64"])
     p_cv.add_argument("--cpu", default=None)
     p_cv.add_argument("--out", default=None, help="Optional directory to emit verified proof bundles")
+    p_cv.add_argument("--force", action="store_true", help="Replace existing proof bundles")
     p_cv.add_argument("--json", action="store_true")
 
     p_elm = _add_cmd(
@@ -3555,12 +3565,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: unknown command {eff_cmd!r}", file=sys.stderr)
             return 4
         if eff_cmd.startswith("suggest") and args.out:
-            inputs = [Path(args.source)]
-            for attr in ("pgs_cert", "pgs_key_file"):
-                if value := getattr(args, attr, None):
-                    inputs.append(Path(value))
             try:
-                validate_safe_out_dir(Path(args.out), inputs)
+                validate_safe_out_dir(Path(args.out), _suggest_inputs(args))
             except (ValueError, OSError, RuntimeError) as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_ERROR

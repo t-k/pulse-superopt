@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .reprove import validate_safe_out_dir
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .ir_pipeline import validate_c_identifier
 from .toolchain import Toolchain
@@ -65,7 +66,7 @@ def prove_mutant_pair(
         raise FileNotFoundError("orig or mutant source file not found")
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
-        out_dir = out_dir.parent.resolve() / out_dir.name
+        out_dir = validate_safe_out_dir(out_dir, [orig_source, mutant_source])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import TypeGuard
 
-from .ir_pipeline import check_direct_target, target_call_guard, validate_c_identifier
+from .ir_pipeline import check_direct_target, target_call_guard, validate_c_identifier, wrapper_macro_guard
 from .pal_contract import ScalarPrecond
 from .toolchain import Toolchain, prove_subprocess_env
 
@@ -124,8 +124,13 @@ def prove_guarded_u32_pair(
     cond = normalize_and_check_u32_preconds(preconds)[1] if preconds else None
     targets = (("guarded_lhs", lhs_fn), ("guarded_rhs", rhs_fn))
     wrap_c = "#include <stdint.h>\n"
+    wrap_c += wrapper_macro_guard("guarded_lhs", "guarded_rhs", "x", "uint32_t")
     for wrapper, fn in targets:
         wrap_c += target_call_guard(fn, check_return=False)
+        wrap_c += (
+            f"_Static_assert(__builtin_types_compatible_p(__typeof__({fn}), uint32_t(uint32_t)), "
+            '"pulse-opt: expected uint32_t(uint32_t)");\n'
+        )
         result = f"({cond}) ? {fn}(x) : 0U" if cond else f"{fn}(x)"
         wrap_c += f"uint32_t {wrapper}(uint32_t x) {{ return {result}; }}\n"
 

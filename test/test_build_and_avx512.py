@@ -96,7 +96,63 @@ def _ensure_pict_rows() -> list[dict[str, str]]:
         return list(csv.DictReader(fh, delimiter="\t"))
 
 
+def test_generation_binding() -> None:
+    from pulse_opt.build_driver import ProofCache
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        stage = root / "stage"
+        stage.mkdir()
+        cache = ProofCache(root / "cache")
+        key = "a" * 24
+        old, new = [str(cache.store(key, {}, stage).relative_to(cache.root)) for _ in range(2)]
+        missing, invalid = "b" * 24, "c" * 24
+        index = json.loads(cache.index_path.read_text())
+        index["entries"][invalid] = {"bundle_dir": ""}
+        cache.index_path.write_text(json.dumps(index))
+        for generation, expected in ((old, False), (new, True)):
+            cache.record_tv_result(
+                orig_tu_sha256="a", orig_pp_sha256="b", patched_tu_sha256="c", patched_pp_sha256="d",
+                compiler_flags_hash="e", checker_digest="f", fp_mode="lhs-implied", evidence="lhs-implied",
+                width_bytes=16, tv_targets=["f"], tv_verified=True, cache_keys={key: generation, missing: old, invalid: ""},
+            )
+            assert cache.lookup(key).get("tv_verified", False) is expected
+            assert cache.lookup(invalid) == {"bundle_dir": ""}
+
+
+def test_side_output_collisions() -> None:
+    from unittest import TestCase
+    from pulse_opt.build_driver import run_build_driver
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        header = root / "forced.h"
+        header.write_text("keep")
+        alias = root / "alias"
+        os.link(header, alias)
+        rsp = root / "args.rsp"
+        rsp.write_text(f"-c a.c -o {root / 'out'}")
+        for args, path, options in [
+            (["-include", str(header)], alias, {}),
+            (["-imacros", str(header)], header, {}),
+            ([f"@{rsp}"], root / "out", {}),
+            ([f"@{rsp}"], rsp, {}),
+            (["-S", "src/a.c"], Path("a.s"), {}),
+            (["-c", "src/a.c"], Path("a.o"), {}),
+            (["-S", "-emit-llvm", "src/a.c"], Path("a.ll"), {}),
+            (["-c", "-emit-llvm", "src/a.c"], Path("a.bc"), {}),
+            (["-c", "a.c"], root / "cache/index.json", {"cache_dir": root / "cache"}),
+            *[([], alias, {name: header}) for name in ("profile_path", "pgs_cert", "pgs_key_file")],
+        ]:
+            for side in ("report_path", "emit_pgs_derived_cert_path"):
+                with TestCase().assertRaisesRegex(ValueError, "collision|response"):
+                    run_build_driver(["clang", *args], None, **options, **{side: path})
+        assert header.read_text() == "keep"
+
+
 def main() -> int:
+    test_generation_binding()
+    test_side_output_collisions()
     tc_m5 = load_toolchain(cpu_override="apple-m5")
     tc_z5 = load_toolchain(cpu_override="znver5")
     env_nosolver = dict(os.environ)

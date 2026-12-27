@@ -60,6 +60,22 @@ def main() -> int:
     )
     assert w_sparse == 0x20000, f"Expected 0x20000 witness, got {w_sparse:#x}"
 
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "source.c"
+        for suffix, diagnostic in (
+            ("#define guarded_rhs(arg) guarded_rhs(arg) {return g(0U);} uint32_t unused_rhs(arg)", "macro interferes"),
+            ("#define x y", "macro interferes"),
+            ("", "expected uint32_t"),
+        ):
+            ret = "uint32_t" if suffix else "uint64_t"
+            source.write_text(FIXTURE_C + f"{ret} g(uint32_t x) {{ return 0x100000000ULL + x; }}\n{suffix}\n")
+            try:
+                prove_guarded_u32_pair(source, "div10_lhs", "g", [], Path(tmp) / "bundle", tc)
+            except ValueError as exc:
+                assert diagnostic in str(exc), exc
+            else:
+                raise AssertionError((suffix, ret))
+
     cases = [
         (
             "Range (x <= 65535): narrow div10",

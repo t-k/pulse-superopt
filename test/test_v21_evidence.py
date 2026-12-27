@@ -179,6 +179,8 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         # 1. Valid chain-of-evidence manifest creation & PassPlugin application (matching target CPU)
         cpu_flags = [f"-mcpu={tc.cpu}"] if tc.arch == "aarch64" else [f"-march={tc.cpu}"]
         man_p = td / "manifest.json"
+        man_p.write_text("previous manifest")
+        previous = man_p.stat()
         doc = emit_llvm_manifest(
             bundle_dir=bdir,
             source_path=src_c,
@@ -190,8 +192,30 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
             extra_cflags=cpu_flags,
             allow_window=True,
         )
+        assert not os.path.samestat(previous, man_p.stat())
+        assert json.loads(man_p.read_text()) == doc
         assert doc["schema_version"] == 1 and len(doc["entries"]) == 1
         assert doc["entries"][0]["footprint"] == "window" and doc["entries"][0]["window_bytes"] == 16
+        sensitive = td / "context.c"
+        sensitive.write_text("unsigned ascii16_fn(const unsigned char *p) {\n"
+                             "  if (__builtin_object_size(p, 0) == 16) return 7U;\n"
+                             "  for (int i = 0; i < 16; i++) if (p[i] >= 128) return 1U;\n"
+                             "  return 0U;\n}\n")
+        dump = td / "context.json"
+        subprocess.run(
+            tc.clang_host_flags() + ["-O3", *cpu_flags, f"-fpass-plugin={plugin}", "-S", "-emit-llvm",
+                                     str(sensitive), "-o", str(td / "context.ll")],
+            env={**os.environ, "PULSE_OPT_DUMP_LHS_FILE": str(dump), "PULSE_OPT_DUMP_LHS_HASH": "ascii16_fn"},
+            check=True,
+        )
+        assert json.loads(dump.read_text())[0]["context_intrinsic"] is True
+        rejected = subprocess.run(
+            tc.clang_host_flags() + ["-O3", *cpu_flags, f"-fpass-plugin={plugin}", "-c", str(sensitive),
+                                     "-o", str(td / "unsafe.o")],
+            env={**os.environ, "PULSE_OPT_MANIFEST": str(man_p), "PULSE_OPT_STRICT": "1", "PULSE_OPT_ALLOW_WINDOW": "1"},
+            capture_output=True, text=True,
+        )
+        assert rejected.returncode and "context-sensitive intrinsic" in rejected.stderr, rejected.stderr
         r_apply = subprocess.run(
             tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", str(src_c), "-o", str(td / "app_opt")],
             env={**os.environ, "PULSE_OPT_MANIFEST": str(man_p), "PULSE_OPT_STRICT": "1", "PULSE_OPT_ALLOW_WINDOW": "1"},
@@ -269,6 +293,15 @@ def test_manifest_symbol() -> None:
         assert _extract_fn_ir_sha256(path, "f") == expected
         path.write_text(target.replace("@f(", '@"g"(', 1))
         assert _extract_fn_ir_sha256(path, "g") == expected
+        for intrinsic in ("objectsize.i64.p0", "is.constant.i8", "returnaddress", "frameaddress.p0",
+                          "stacksave.p0", "stackrestore.p0", "eh.typeid.for"):
+            path.write_text(target.replace("ret i8 1", f'call void @"llvm.{intrinsic}"()'))
+            try:
+                _extract_fn_ir_sha256(path, "f")
+            except ValueError as exc:
+                assert "intrinsic" in str(exc)
+            else:
+                raise AssertionError(intrinsic)
         for invalid in (decoy, target + target):
             path.write_text(invalid)
             try:
@@ -279,6 +312,24 @@ def test_manifest_symbol() -> None:
 
 
 def main() -> int:
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        bundle = base / "proof"
+        bundle.mkdir()
+        src, plugin, proof = base / "input.c", base / "plugin", bundle / "manifest.json"
+        for file in (src, plugin, proof):
+            file.write_text("protected")
+        (base / "link").symlink_to(base / "missing")
+        os.link(proof, base / "alias")
+        for output in (src, plugin, bundle, proof, bundle / "new", base / "link", base / "alias"):
+            try:
+                emit_llvm_manifest(bundle_dir=bundle, source_path=src, fn_name="f", plugin_path=plugin,
+                                   out_manifest=output, tc=load_toolchain())
+            except ValueError as exc:
+                assert "out_manifest" in str(exc), exc
+            else:
+                raise AssertionError(output)
+        assert all(file.read_text() == "protected" for file in (src, plugin, proof))
     test_manifest_symbol()
     tc = load_toolchain()
     test_1_verify_asm_const_pool(tc)

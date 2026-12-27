@@ -227,11 +227,11 @@ def _extract_module_globals(ll_text: str) -> dict[str, str]:
     """Extract `{symbol: line_sha256}` for ALL module-level global definitions/aliases (`@sym = ...`),
     including private string literals (`@.str*`) and constant pools (`@__const.*`)."""
     out: dict[str, str] = {}
-    glob_re = re.compile(r'^@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\s*=')
+    glob_re = re.compile(r'^[ \t]*@(?:"((?:\\.|[^"\\])*)"|([-A-Za-z0-9_.$]+))\s*=')
     for line in ll_text.splitlines():
         m = glob_re.match(line)
         if m:
-            sym = m.group(1) or m.group(2)
+            sym = m.group(1) if m.group(1) is not None else m.group(2)
             out[sym] = hashlib.sha256(line.encode("utf-8")).hexdigest()
     return out
 
@@ -243,6 +243,8 @@ def _extract_attr_groups(ll_text: str) -> dict[str, str]:
     for line in ll_text.splitlines():
         m = attr_re.match(line)
         if m:
+            # Inlining SIMD code can raise this codegen hint even when the caller IR is identical.
+            line = re.sub(r' "min-legal-vector-width"="[0-9]+"', '', line)
             out[m.group(1)] = hashlib.sha256(line.encode("utf-8")).hexdigest()
     return out
 
@@ -381,8 +383,11 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str]) -> bool:
 
     visited: set[str] = set()
     queue = list(fn_names)
-    while queue:
-        cur = queue.pop()
+    # Scan remaining definitions for context-sensitive helpers hidden behind tables.
+    remaining = list(fn_defs)
+    while queue or remaining:
+        reachable = bool(queue)
+        cur = queue.pop() if reachable else remaining.pop()
         if cur in visited:
             continue
         visited.add(cur)
@@ -395,12 +400,20 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str]) -> bool:
             kind = node.get("kind")
             if kind in _CONTEXT_DEP_AST_KINDS:
                 return True
+            if reachable and kind == "CallExpr":
+                children = node.get("inner") or [{}]
+                callee = children[0]
+                while callee.get("kind") in ("ImplicitCastExpr", "ParenExpr"):
+                    callee = (callee.get("inner") or [{}])[0]
+                if (callee.get("kind") != "DeclRefExpr" or
+                        (callee.get("referencedDecl") or {}).get("kind") != "FunctionDecl"):
+                    return True
             if kind == "DeclRefExpr":
                 ref = node.get("referencedDecl") or {}
                 rname = ref.get("name")
                 if rname in _CONTEXT_DEP_BUILTINS:
                     return True
-                if isinstance(rname, str) and rname in fn_defs and rname not in visited:
+                if reachable and isinstance(rname, str) and rname in fn_defs and rname not in visited:
                     queue.append(rname)
             for child in node.get("inner", []):
                 if isinstance(child, dict):
@@ -539,19 +552,18 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
         cur_file = b""
         cur_line = 0
         in_sys = False
-        user_lines: list[tuple[bytes, int, bytes]] = []
+        pp_lines: list[tuple[bytes, bool, int, bytes]] = []
         for raw_line in joined.splitlines():
             m = marker_re.match(raw_line)
             if m:
                 cur_line = int(m.group(1))
                 cur_file = m.group(2)
-                flags_toks = m.group(3).split()
-                in_sys = b"3" in flags_toks
+                in_sys = b"3" in m.group(3).split()
                 continue
-            if not in_sys and raw_line.strip():
-                user_lines.append((cur_file, cur_line, raw_line))
+            if raw_line.strip():
+                pp_lines.append((cur_file, in_sys, cur_line, raw_line))
             cur_line += 1
-        return tuple(user_lines)
+        return tuple(pp_lines)
     except (OSError, KeyError, ValueError, TypeError, RecursionError):
         return None
 
@@ -706,8 +718,18 @@ def validate_tu_patch(
         if _extract_module_asm(orig_ll_text) != _extract_module_asm(patched_ll_text):
             unchanged_preserved = False
             unexpected_diffs.append("module asm")
-        orig_globals = _extract_module_globals(orig_ll_text)
-        patched_globals = _extract_module_globals(patched_ll_text)
+
+        def checked_globals(ir: str) -> dict[str, str]:
+            nonlocal unchanged_preserved
+            parsed = _extract_module_globals(ir)
+            if len(re.findall(r"^[ \t]*@[^\n]*=", ir, re.M)) != len(parsed):
+                unchanged_preserved = False
+                if "unparsed_global" not in unexpected_diffs:
+                    unexpected_diffs.append("unparsed_global")
+            return parsed
+
+        orig_globals = checked_globals(orig_ll_text)
+        patched_globals = checked_globals(patched_ll_text)
         orig_attrs = _extract_attr_groups(orig_ll_text)
         patched_attrs = _extract_attr_groups(patched_ll_text)
 
@@ -763,7 +785,21 @@ def validate_tu_patch(
                 return _non_target_pp(src, source_name, orig_src.parent, ir_flags, tc, ll.with_suffix(".c"), fn_names, timeout)
 
             before = outside_targets(orig_src, orig_ll)
-            if before is None or before != outside_targets(patched_src, patched_ll):
+            after = outside_targets(patched_src, patched_ll) if before is not None else None
+            pp_ok = False
+            if before is not None and after is not None:
+                before_user = [(f, ln_no, raw) for f, is_sys, ln_no, raw in before if not is_sys]
+                after_user = [(f, ln_no, raw) for f, is_sys, ln_no, raw in after if not is_sys]
+                before_sys: dict[bytes, list[tuple[int, bytes]]] = {}
+                for f, is_sys, ln_no, raw in before:
+                    if is_sys:
+                        before_sys.setdefault(f, []).append((ln_no, raw))
+                after_sys: dict[bytes, list[tuple[int, bytes]]] = {}
+                for f, is_sys, ln_no, raw in after:
+                    if is_sys and f in before_sys:
+                        after_sys.setdefault(f, []).append((ln_no, raw))
+                pp_ok = (before_user == after_user) and (before_sys == after_sys)
+            if not pp_ok:
                 unchanged_preserved = False
                 unexpected_diffs.extend([*non_target_fn_diffs.values(), *raw_global_diffs, "non_target_preprocessing"])
             else:
@@ -791,8 +827,8 @@ def validate_tu_patch(
                         unexpected_diffs.append("unparsed_stub_define")
                     ost_attrs = _extract_attr_groups(ost_text)
                     pst_attrs = _extract_attr_groups(pst_text)
-                    ost_globals = _extract_module_globals(ost_text)
-                    pst_globals = _extract_module_globals(pst_text)
+                    ost_globals = checked_globals(ost_text)
+                    pst_globals = checked_globals(pst_text)
                     for sym, diff_item in non_target_fn_diffs.items():
                         o_st = ost_defs.get(sym)
                         p_st = pst_defs.get(sym)
