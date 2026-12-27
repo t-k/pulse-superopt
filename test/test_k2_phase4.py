@@ -192,9 +192,9 @@ def main() -> int:
                 "--fn", "unseen_has_high_bit", "--evidence", "user-asserted",
                 "--k2-store", str(empty_store), "--k2-only", "--json",
             ],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=False,
         )
-        assert len(json.loads(r_miss.stdout)["verified_candidates"]) == 0
+        assert r_miss.returncode == 2 and len(json.loads(r_miss.stdout)["verified_candidates"]) == 0
 
     print(
         "PASS test_k2_phase4: Pareto frontier, K2 cross-project transfer (--k2-only) on unseen JSON & ASCII "
