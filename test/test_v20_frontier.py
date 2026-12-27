@@ -400,6 +400,60 @@ def test_track4_integrations(tc) -> None:
             assert "APPLIED verified replacement" in ro.stderr, ro.stderr
             out = subprocess.run([str(td / "opt")], capture_output=True, text=True, check=True).stdout.strip()
             assert out == "0 1", out
+            # Rebind the digest so the plugin must inspect the parsed modules.
+            manifest = man.read_text()
+            rhs = rhs_ll.read_bytes()
+
+            def expect_rejection(args, metadata, a, b, reason):
+                proof = binding.replace(rhs_sha.encode(), hashlib.sha256(b).hexdigest().encode())
+                entry_doc = json.loads(manifest)
+                entry = entry_doc["entries"][0]
+                entry.update(metadata)
+                entry["rhs_ir_sha256"] = hashlib.sha256(b).hexdigest()
+                entry["bundle_digest"] = hashlib.sha256(
+                    (f'm={hashlib.sha256(proof).hexdigest()}|a={hashlib.sha256(a).hexdigest()}'
+                     f'|b={entry["rhs_ir_sha256"]}|lhs={metadata["lhs_ir_sha256"]}|fn=f').encode()
+                ).hexdigest()
+                man.write_text(json.dumps(entry_doc))
+                (td / "manifest.json").write_bytes(proof)
+                (td / "a.ll").write_bytes(a)
+                rhs_ll.write_bytes(b)
+                rejected = subprocess.run(args, env={**os.environ, "PULSE_OPT_MANIFEST": str(man)},
+                                          capture_output=True, text=True, check=True)
+                assert "APPLIED" not in rejected.stderr and reason in rejected.stderr, (reason, rejected.stderr)
+
+            for a, b, reason in (
+                (lhs.replace(b'target triple = "', b'target triple = "bad-', 1), rhs, "incompatible bundle LHS"),
+                (lhs.replace(b"nounwind", b"convergent nounwind"), rhs, "LHS semantic attribute mismatch"),
+                (lhs, rhs.replace(b"@rhs_f(ptr ", b"@rhs_f(ptr dereferenceable_or_null(64) ", 1),
+                 "stronger RHS argument precondition"),
+            ):
+                assert (a, b) != (lhs, rhs)
+                expect_rejection(ro.args, meta, a, b, reason)
+
+            # Inspect x86 IR without executing host-incompatible instructions.
+            scalar = td / "scalar.ll"
+            scalar.write_text('define float @f(float %x) nounwind "target-features"="+avx512f" { ret float %x }\n')
+            cmd = [str(tc.clang), "--target=x86_64-linux-gnu", "-mavx512f", "-O3", "-S", "-emit-llvm",
+                   f"-fpass-plugin={plugin}", str(scalar), "-o", "-"]
+            dumped = subprocess.run(cmd, env={**os.environ, "PULSE_OPT_DUMP_LHS_HASH": "f"},
+                                    capture_output=True, text=True, check=True)
+            info = json.loads(next(line.split(" ", 1)[1] for line in dumped.stderr.splitlines()
+                                   if line.startswith("PULSE_OPT_LHS_META ")))
+            prefix = (f'target triple = "{info["target_triple"]}"\n'
+                      f'target datalayout = "{info["data_layout"]}"\n')
+            base = "define float @rhs_f(float %x) nounwind {\n  ret float %x\n}\n"
+            expect_rejection(cmd, info, dumped.stdout.encode(),
+                             (prefix + base.replace("float %x)", "float nofpclass(nan) %x)")).encode(),
+                             "stronger RHS argument precondition")
+            vec = "<16 x i32>"
+            intrinsic = "@llvm.x86.avx512.vpdpbusd.512"
+            args = ", ".join([vec + " zeroinitializer"] * 3)
+            call = f"%v = call {vec} {intrinsic}({args})\n  ret"
+            vnni = base.replace("ret float", call + " float") + f"declare {vec} {intrinsic}({vec}, {vec}, {vec})\n"
+            expect_rejection(cmd, info, dumped.stdout.encode(), (prefix + vnni).encode(), "SIGILL guard")
+            man.write_text(manifest)
+            rhs_ll.write_bytes(rhs)
             # Moving a newline across the file boundary preserves raw concatenation.
             (td / "manifest.json").write_bytes(binding[:-1])
             (td / "a.ll").write_bytes(binding[-1:] + lhs)

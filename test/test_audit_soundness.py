@@ -820,11 +820,18 @@ def test_multiline_ir():
     assert signature("call i8 @read()") != signature("call zeroext i8 @read()")
     branch = sink + "\n br i1 true, label %left, label %right\nleft:\n ret i32 0\nright:"
     assert signature(branch) != signature(branch.replace("%left, label %right", "%right, label %left"))
-    assert _external_calls("call void @sink(i32 %0)", set(), {}) != _external_calls("call void @sink(i32 %1)", set(), {})
+    assert _external_calls("call void @sink(i32 %0)", set(), {}) is None
+    def calls(call, params="i32, i32"):
+        return _external_calls(f"define void @g({params}) {{\n{call}\nret void\n}}", set(), {"#1": "same"})
+    for params in ("i32, i32", "ptr %x, i32, i32", "i32 %0, i32"):
+        assert calls("call void @sink(i32 %0)", params) != calls("call void @sink(i32 %1)", params)
     call = "call void @emit(i32 1)"
-    assert _external_calls(call + " #1", set(), {"#1": "same"}) == [("@emit", call + " same")]
+    assert ("@emit", call + " same") in calls(call + " #1")
     for other in (call.replace("1", "2"), call.replace("emit", "send")):
-        assert _external_calls(call, set(), {}) != _external_calls(other, set(), {})
+        assert calls(call) != calls(other)
+    from pulse_opt.tv_validate import _section_order
+    a, b = [f'@{name} = global ptr null, section ".init_array"\n' for name in "ab"]
+    assert _section_order(a + b) != _section_order(b + a)
     for extract, bad in ((_extract_named_types, "%T =\n type { i32 }"),
                          (_extract_module_globals, "@g\n = global i32 0"),
                          (_extract_ir_declares, "declare i32 @f(ptr)\n #9"),

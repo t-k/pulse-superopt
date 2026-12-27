@@ -507,12 +507,17 @@ def test_p0_tv_record_gate_and_tbaa_reason(tc, tmp: Path) -> None:
                                       target_specs=["scan_ascii16"], cache_dir=cache_d, passthrough_io=False)
     assert rc == 0 and not report["decisions"], report
 
-    for mode, output in [(["-c", "-MMD"], "pure_ascii.o"), (["-S"], "pure_ascii.s"),
+    unused = tmp / "unused.d"
+    unused.write_text("keep")
+    for mode, output in [(["-c", "-MF", "unused.d"], "pure_ascii.o"),
+                         (["-c", "-MFunused.d"], "pure_ascii.o"),
+                         (["-c", "-MMD"], "pure_ascii.o"), (["-S"], "pure_ascii.s"),
                          (["-c", "-MD", "-MF", "custom.d"], "pure_ascii.o")]:
         result = subprocess.run(r4.args[:-2] + mode, cwd=tmp, capture_output=True, text=True, check=True)
         report = json.loads(result.stdout)
         assert report["decisions"][0]["status"] == "cache_hit_applied", report
         assert (tmp / output).is_file()
+        assert unused.read_text() == "keep"
     for path in ("pure_ascii.d", "custom.d"):
         deps = (tmp / path).read_text()
         assert "patched_" not in deps and str(pure_c) in deps, deps
@@ -2399,6 +2404,18 @@ def test_round6(tc, tmp):
     signatures = [signature(prefix) for prefix in ("", "inline ", "__attribute__((pure)) ",
                   "__attribute__((nonnull(1))) ", "__attribute__((nonnull(2))) ")]
     assert len(set(signatures)) == len(signatures)
+    layouts = []
+    for attr in ("", "__attribute__((aligned(32)))"):
+        src.write_text(f"typedef struct {attr} S {{ int x; }} S;\nstatic inline S f(S v) {{ return v; }}\n")
+        abi = {}
+        ok, msg = tv._emit_tu_ir(src, tmp, [], tc, tmp / "six.ll", force_keep_fns=["f"], abi_out=abi)
+        assert ok, msg
+        layouts.append(abi)
+    assert layouts[0] != layouts[1]
+    for code in ("#line 50\nint f(void) { return 1; }\n#line 50\nint g(void) { return 2; }\n",
+                 "int f(void) {\n#line 1000000000\nreturn 1; }\n"):
+        src.write_text(code)
+        assert not tv._emit_tu_ir(src, tmp, [], tc, tmp / "six.ll", stub_fns=["f"])[0]
     for directive in ('#line 100 "example.c"', '# 100 "example.c"'):
         src.write_text(f'int\n{directive}\nf(void) {{ return 1; }}\nint line = __builtin_LINE();\n')
         assert not tv._emit_tu_ir(src, tmp, [], tc, tmp / "six.ll", stub_fns=["f"])[0]
@@ -2534,7 +2551,7 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     unit.write_text('#include "r14 header.h"\nint f(void) { return K; }\n')
     calls = "%q = getelementptr %A, ptr %p, i64 1\ncall void @sink(ptr %q)"
     def context(body):
-        return tv_validate._external_calls(body, set(), {}, {"A", "B"})
+        return tv_validate._external_calls("define void @g(ptr %p) {\n" + body + "\nret void\n}", set(), {}, {"A", "B"})
     assert context(calls) != context(calls.replace("%A", "%B"))
     assert context(calls) == context(calls.replace("%q", "%renamed"))
     for mode in ("g++", "cl", "unknown"):
@@ -2682,6 +2699,15 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     high, low = tmp / "high", tmp / "low"
     high.mkdir()
     low.mkdir()
+    for folder, value in ((high, 1), (low, 2)):
+        (folder / "config.h").write_text(f"#undef VALUE\n#define VALUE {value}\n")
+    unit = high / "unit.c"
+    alternate = low / "unit.c"
+    unit.write_text(f'#include "{high}/config.h"\n#include "{low}/config.h"\n'
+                    '#include "config.h"\nint f(void) { return VALUE; }\n')
+    alternate.write_bytes(unit.read_bytes())
+    report = validate_tu_patch(unit, alternate, ["f"], [str(tc.clang), "-c", str(unit)], tc)
+    assert not report["verified"] and report.get("reason") == "dependency include order changed", report
     (low / "shadow.h").write_text("#define VALUE 1\n")
     src.write_text('#include <shadow.h>\nint f(void) { return VALUE; }\n')
     emit = tv_validate._emit_tu_ir
@@ -2845,6 +2871,17 @@ def test_round16_flags(tc, tmp):
     src = tmp / "flags.c"
     src.write_text("int main(void){return 0;}")
     base = [str(tc.clang), *(["-isysroot", tc.sdk_path] if tc.sdk_path else []), str(src)]
+    for suffix in (".o", ".a", ".cpp"):
+        variant = tmp / ("variant" + suffix)
+        variant.write_text("int variant;")
+        cmd = [base[0], "-x", "c", str(src), str(variant), "-L", ".", "-l", "entry", "-xnone", "link.o"]
+        parsed = bd._parse_compiler_argv_ex(cmd)
+        assert parsed.total_source_inputs == 2 and parsed.c_indices == [(3, src.resolve()), (4, variant.resolve())]
+        assert bd._collect_sibling_sources_and_flags(cmd, 0)[0] == [(i, p, "c") for i, p in parsed.c_indices]
+    for flags in (["-lentry"], ["-l", "entry"], ["-Wl,-lentry"], ["-Wl,libentry.a"]):
+        with TestCase().assertRaises(bd._OutputCollision):
+            bd._check_side_outputs([base[0], "-L.", *flags], Path("a.out"), None,
+                                   cache_root=tmp / "cache", auxiliary=())
     for mode in ("-S", "-c", "-E", "-fsyntax-only"):
         with TestCase().assertRaises(bd._OutputCollision):
             bd._check_side_outputs(base + ["-Xlinker", mode], Path("a.out"), None,

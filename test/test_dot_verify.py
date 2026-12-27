@@ -72,7 +72,7 @@ class DotVerifyTest(unittest.TestCase):
         tbaa = ir.replace("ptr %a\n", "ptr %a, !tbaa !0\n")
         tbaa += '\n!0 = !{!1, !1, i64 0}\n!1 = !{!"char", !2, i64 0}\n!2 = !{!"root"}'
         self.assertTrue(verify_sdot_llvm_ir(tbaa, "dot", 1).verified)
-        for bad in (ir.replace("{", "{\nentry:").replace("%x", "%entry"),
+        for bad in (ir.replace("%x", "%1bad"), ir.replace("{", "{\nentry:").replace("%x", "%entry"),
                     ir.replace("{", "{\na:"), ir.replace("%x", "%0"),
                     ir.replace("%a", "%0").replace("%b", "%1").replace("%x", "%2")):
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
@@ -83,6 +83,9 @@ class DotVerifyTest(unittest.TestCase):
                 patch("pulse_opt.dot_verify.subprocess.run", return_value=subprocess.CompletedProcess([], 1, stderr=b"invalid")):
             self.assertIn("llvm_as_rejected", verify_sdot_llvm_ir(ir, "dot", 1).detail)
         with patch("pulse_opt.dot_verify._llvm_as", return_value=None):
+            missing = verify_sdot_llvm_ir(ir, "dot", 1)
+            self.assertEqual(missing.status, "UNSUPPORTED_IR")
+            self.assertIn("llvm_as_unavailable", missing.detail)
             for malformed in (debug.replace("metadata !0", "i32 %missing"),
                               debug.replace("metadata !0", "metadata i32 %missing"),
                               ir.replace("ptr %a,", "ptr captures(bogus) %a,"),

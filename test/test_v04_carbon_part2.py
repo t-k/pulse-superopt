@@ -44,10 +44,18 @@ static inline void scalar_tolower_span(const uint8_t *in, uint8_t *out, size_t l
 }
 """
 
+# Leave enough logical lines for the generated SWAR body before the
+# driver restores the caller's line number.
 PAL_C = """\
 #include <stdint.h>
+#include <string.h>
 static uint32_t certified_ascii16(const uint8_t *p) {
-  for (int i = 0; i < 16; i++) if (p[i] >= 0x80U) return 1U;
+  for (int i = 0; i < 16; i++) {
+    if (p[i] >= 0x80U) {
+      return 1U;
+    }
+  }
+
   return 0U;
 }
 uint32_t entry_pal(const uint8_t *p) { return certified_ascii16(p); }

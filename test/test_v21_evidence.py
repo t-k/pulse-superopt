@@ -648,12 +648,17 @@ def test_object_constants(tc) -> None:
         with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "code section alignment"):
             asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
 
-        for alignment, split in ((3, 16), (4, 8), (4, 16)):
-            source = (".text\n.p2align 2\n.globl _f\n_f:\nadrp x8, c@PAGE\nldr q0, [x8, c@PAGEOFF]\nret\n"
-                      f".section __TEXT,__const\n.p2align {alignment}\nc: .space {split}\nd: .space 16\n.subsections_via_symbols\n")
+        for alignment, split, external in ((3, 16, False), (4, 8, False), (4, 16, False), (4, 16, True)):
+            source = (".text\n.p2align 2\n.globl _f\n_f:\nadrp x8, lExternalTable@PAGE\nldr q0, [x8, lExternalTable@PAGEOFF]\nret\n"
+                      f".section __TEXT,__const\n.p2align {alignment}\nlExternalTable: .space {split}\nd: .space 16\n.subsections_via_symbols\n")
+            if external:
+                source = ".globl lExternalTable\n" + source
             subprocess.run([str(tc.clang), "-target", "arm64-apple-macos", "-x", "assembler", "-c", "-", "-o", str(obj)],
                            input=source, text=True, check=True)
-            if alignment == 4 and split == 16:
+            if external:
+                with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "expected local Mach-O constant"):
+                    asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
+            elif alignment == 4 and split == 16:
                 asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
             else:
                 with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "align|atom"):
@@ -680,7 +685,18 @@ def test_object_constants(tc) -> None:
             subprocess.run([str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
                            input=source, text=True, check=True)
             if accepted:
-                reloc = asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")[2][1]
+                validate = asm._validate_object_header
+
+                def swap_after_header(path, machine):
+                    elf = validate(path, machine)
+                    obj.write_bytes(b"replaced")
+                    return elf
+
+                original = obj.read_bytes()
+                with patch.object(asm, "_validate_object_header", side_effect=swap_after_header) as header:
+                    reloc = asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")[2][1]
+                assert not header.call_args.args[0].exists()
+                obj.write_bytes(original)
                 assert isinstance(reloc[1], tuple) and reloc[2] == bytes(16)
                 with patch.object(asm, "_extract_section_bytes", return_value=(0, bytes(49))), check.assertRaisesRegex(asm.UnsupportedAsmInsn, "mergeable"):
                     asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
@@ -689,6 +705,7 @@ def test_object_constants(tc) -> None:
                     asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
 
 
+@patch.object(Path, "read_bytes", new=lambda self: b"mock object")
 def test_relocation_overlap() -> None:
     from unittest import TestCase
     from pulse_opt import asm_verify as asm
@@ -870,9 +887,13 @@ def main() -> int:
         with TestCase().assertRaises(asm.UnsupportedAsmInsn):
             asm.lift_aarch64_to_smt2(code, 16, {**pool, 2: ("PAGEOFF", key, bad)})
     with patch.object(asm.subprocess, "run", side_effect=subprocess.TimeoutExpired("z3", 30)):
-        result = verify_asm_against_spec(disasm=["mov w0, #0", "ret"], raw_code_sha256="0"*64, symbol="f",
+        instructions = ["mov w0, #0", "ret"]
+        result = verify_asm_against_spec(disasm=instructions, raw_code_sha256="0"*64, symbol="f",
                                          arch="aarch64", width_bytes=16, hit_set=set(), kind="any_true")
         assert result.status == "UNSUPPORTED_ASM" and "timeout" in result.detail
+        instructions.clear()
+        assert result.disasm == ("mov w0, #0", "ret")
+        assert result.to_dict()["disasm"] == list(result.disasm)
     for stdout, stderr in (("", "unsat"), ("unsat\nsat", "")):
         with patch.object(asm.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout, stderr)):
             assert not verify_asm_against_spec(disasm=["mov w0, #0", "ret"], raw_code_sha256="0"*64, symbol="f",

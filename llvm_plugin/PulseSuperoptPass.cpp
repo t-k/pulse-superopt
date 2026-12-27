@@ -349,12 +349,36 @@ static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
       continue;
     if (name.starts_with("llvm.x86.") ? !triple.isX86() : !triple.isAArch64())
       return false;
+    if (name.starts_with("llvm.x86.avx512.")) {
+      auto enabled = [&](StringRef feature) {
+        return llvm::is_contained(lhs, ("+" + feature).str()) &&
+               !llvm::is_contained(lhs, ("-" + feature).str());
+      };
+      auto [op, width] = name.drop_front(StringRef("llvm.x86.avx512.").size()).rsplit('.');
+      if (!enabled("avx512f") || (width != "512" &&
+          ((width != "128" && width != "256") || !enabled("avx512vl"))))
+        return false;
+      StringRef feature = StringSwitch<StringRef>(op)
+          .Cases({"vpdpbusd", "vpdpbusds", "vpdpwssd", "vpdpwssds"}, "avx512vnni")
+          .Cases({"vpopcnt", "vpopcnt.d", "vpopcnt.q", "vpopcntd", "vpopcntq"}, "avx512vpopcntdq")
+          .Cases({"vpopcnt.b", "vpopcnt.w", "vpopcntb", "vpopcntw"}, "avx512bitalg")
+          .Cases({"pshufbitqmb", "vpshufbitqmb"}, "avx512bitalg")
+          .Cases({"vbmi", "permi2var.qi", "vpermi2var.qi", "vpermvar.qi", "permvar.qi"}, "avx512vbmi")
+          .Cases({"mask.cmp.b", "mask.pcmpeq.b", "mask.pcmpgt.b", "mask.pshuf.b"}, "avx512bw")
+          .Cases({"mask.ptestm.b", "mask.ptestn.b", "bw", "permvar.hi", "vpermi2var.hi"}, "avx512bw")
+          .Cases({"pternlog.d", "pternlog.q", "permvar.di", "permvar.si"}, "avx512f")
+          .Cases({"vpermi2var.d", "vpermi2var.q", "vpermi2var.ps", "vpermi2var.pd"}, "avx512f")
+          .Case("pmull.q", "avx512dq")
+          .Default("");
+      if (feature.empty() || !enabled(feature))
+        return false;
+      continue;
+    }
     StringRef required = StringSwitch<StringRef>(name)
         .StartsWith("llvm.x86.sse42.", "sse4.2")
         .StartsWith("llvm.x86.sse41.", "sse4.1")
         .StartsWith("llvm.x86.ssse3.", "ssse3")
         .StartsWith("llvm.x86.avx2.", "avx2")
-        .StartsWith("llvm.x86.avx512.", "avx512f")
         .StartsWith("llvm.x86.avx.", "avx")
         .StartsWith("llvm.aarch64.crc32", "crc")
         .StartsWith("llvm.aarch64.neon.", "neon")
@@ -522,6 +546,28 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
   return true;
 }
 
+static bool bodyIsNoSync(const Function &F) {
+  for (const Instruction &I : instructions(F)) {
+    bool sync = isa<FenceInst>(I);
+    if (auto *L = dyn_cast<LoadInst>(&I))
+      sync |= L->isVolatile() || isStrongerThanMonotonic(L->getOrdering());
+    if (auto *S = dyn_cast<StoreInst>(&I))
+      sync |= S->isVolatile() || isStrongerThanMonotonic(S->getOrdering());
+    if (auto *R = dyn_cast<AtomicRMWInst>(&I))
+      sync |= R->isVolatile() || isStrongerThanMonotonic(R->getOrdering());
+    if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I))
+      sync |= X->isVolatile() || isStrongerThanMonotonic(X->getSuccessOrdering()) ||
+              isStrongerThanMonotonic(X->getFailureOrdering());
+    if (auto *M = dyn_cast<MemIntrinsic>(&I))
+      sync |= M->isVolatile();
+    if (auto *CB = dyn_cast<CallBase>(&I))
+      sync |= !CB->hasFnAttr(Attribute::NoSync);
+    if (sync)
+      return false;
+  }
+  return true;
+}
+
 static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
                                         const ManifestEntry &E) {
   if (E.footprint == "window") {
@@ -580,10 +626,26 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       parseIR(MemoryBufferRef(E.rhs_bytes, "pulse_opt_rhs.ll"), Err, Ctx);
   Ctx.setDiscardValueNames(prevDiscard);
   Function *AF = LhsMod ? LhsMod->getFunction(E.lhs_fn_name) : nullptr;
-  if (!AF || AF->isDeclaration() || AF->getFunctionType() != TargetF.getFunctionType() ||
+  if (!AF || AF->isDeclaration() || LhsMod->getDataLayoutStr() != E.data_layout ||
+      LhsMod->getTargetTriple().normalize() != M.getTargetTriple().normalize() ||
+      hasUnsupportedAbiAttrs(*AF) || hasExternalDependency(*AF) ||
+      AF->getFunctionType() != TargetF.getFunctionType() ||
       AF->getCallingConv() != TargetF.getCallingConv() || !abiSignZeroExtMatch(TargetF, *AF)) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name << ": incompatible bundle LHS\n";
     return false;
+  }
+  for (auto K : {Attribute::NullPointerIsValid, Attribute::StrictFP, Attribute::Convergent,
+                 Attribute::Speculatable, Attribute::NoSync, Attribute::NoUnwind}) {
+    // O3 can infer nosync after the early hook. Check the bodies before
+    // accepting that inference and enforce it on the replacement below.
+    if (K == Attribute::NoSync && AF->hasFnAttribute(K) && !TargetF.hasFnAttribute(K) &&
+        bodyIsNoSync(TargetF) && bodyIsNoSync(*AF))
+      continue;
+    if (AF->hasFnAttribute(K) != TargetF.hasFnAttribute(K)) {
+      errs() << "[pulse-superopt-pass] reject " << E.fn_name << ": LHS semantic attribute mismatch: "
+             << Attribute::getNameFromAttrKind(K) << "\n";
+      return false;
+    }
   }
   if (!RhsMod) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
@@ -592,7 +654,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     return false;
   }
   if (RhsMod->getDataLayoutStr() != E.data_layout ||
-      RhsMod->getTargetTriple().str() != M.getTargetTriple().str()) {
+      RhsMod->getTargetTriple().normalize() != M.getTargetTriple().normalize()) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
            << ": RHS module target triple/data_layout mismatch\n";
     return false;
@@ -619,10 +681,42 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     auto L = TargetF.getAttributes().getParamAttrs(i);
     auto R = RhsF->getAttributes().getParamAttrs(i);
     auto stronger = [&](Attribute::AttrKind K) { return R.hasAttribute(K) && !L.hasAttribute(K); };
+    for (Attribute A : R) {
+      if (!A.isStringAttribute()) {
+        switch (A.getKindAsEnum()) {
+        case Attribute::SExt:
+        case Attribute::ZExt:
+        case Attribute::NonNull:
+        case Attribute::NoUndef:
+        case Attribute::NoAlias:
+        case Attribute::Alignment:
+        case Attribute::Dereferenceable:
+        case Attribute::DereferenceableOrNull:
+        case Attribute::NoFPClass:
+        case Attribute::Range:
+        case Attribute::Captures:
+        case Attribute::ReadOnly:
+        case Attribute::WriteOnly:
+        case Attribute::ReadNone:
+        case Attribute::NoFree:
+          continue;
+        default:
+          break;
+        }
+      }
+      errs() << "[pulse-superopt-pass] reject unsupported RHS argument attribute: " << A.getAsString() << "\n";
+      return false;
+    }
+    uint64_t nullable = R.getDereferenceableOrNullBytes();
+    bool window = i == 0 && E.footprint == "window";
     uint64_t bytes = R.getDereferenceableBytes();
-    bool covered = i == 0 && E.footprint == "window" && bytes <= uint64_t(E.window_bytes);
+    bool covered = window && bytes <= uint64_t(E.window_bytes);
     if (stronger(Attribute::NonNull) || stronger(Attribute::NoUndef) || stronger(Attribute::NoAlias) ||
         (R.getAlignment() && (!L.getAlignment() || *L.getAlignment() < *R.getAlignment())) ||
+        (R.hasAttribute(Attribute::NoFPClass) &&
+         (!L.hasAttribute(Attribute::NoFPClass) || (R.getNoFPClass() & L.getNoFPClass()) != R.getNoFPClass())) ||
+        (nullable > std::max(L.getDereferenceableBytes(), L.getDereferenceableOrNullBytes()) &&
+         !(window && nullable <= uint64_t(E.window_bytes))) ||
         (bytes > L.getDereferenceableBytes() && !covered) ||
         (R.hasAttribute(Attribute::Range) && R.getAttribute(Attribute::Range) != L.getAttribute(Attribute::Range))) {
       errs() << "[pulse-superopt-pass] reject " << E.fn_name << ": stronger RHS argument precondition\n";
@@ -668,26 +762,11 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       errs() << "[pulse-superopt-pass] reject incompatible nounwind/willreturn\n";
       return false;
     }
-    if (!TargetF.hasFnAttribute(Attribute::NoSync))
-      continue;
-    bool sync = isa<FenceInst>(I);
-    if (auto *L = dyn_cast<LoadInst>(&I))
-      sync |= L->isVolatile() || isStrongerThanMonotonic(L->getOrdering());
-    if (auto *S = dyn_cast<StoreInst>(&I))
-      sync |= S->isVolatile() || isStrongerThanMonotonic(S->getOrdering());
-    if (auto *R = dyn_cast<AtomicRMWInst>(&I))
-      sync |= R->isVolatile() || isStrongerThanMonotonic(R->getOrdering());
-    if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I))
-      sync |= X->isVolatile() || isStrongerThanMonotonic(X->getSuccessOrdering()) ||
-              isStrongerThanMonotonic(X->getFailureOrdering());
-    if (auto *M = dyn_cast<MemIntrinsic>(&I))
-      sync |= M->isVolatile();
-    if (auto *CB = dyn_cast<CallBase>(&I))
-      sync |= !CB->hasFnAttr(Attribute::NoSync);
-    if (sync) {
-      errs() << "[pulse-superopt-pass] reject incompatible nosync\n";
-      return false;
-    }
+  }
+  if ((TargetF.hasFnAttribute(Attribute::NoSync) || AF->hasFnAttribute(Attribute::NoSync)) &&
+      !bodyIsNoSync(*RhsF)) {
+    errs() << "[pulse-superopt-pass] reject incompatible nosync\n";
+    return false;
   }
 
   // Without pointer provenance, conservatively treat every access as potentially

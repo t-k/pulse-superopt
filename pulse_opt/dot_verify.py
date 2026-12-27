@@ -354,6 +354,9 @@ def _check_intrinsic_declarations(records, body):
         raise ValueError("Missing intrinsic declaration")
 
 
+_SSA = r'%(?:[0-9]+|[A-Za-z_.$][-A-Za-z0-9_.$]*|"[^"\\]+")'
+
+
 def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str, str, int, tuple[int, ...]]], list[str]] | None:
     """Extract (typed_params, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
     if not isinstance(fn_name, str) or not re.fullmatch(r"[A-Za-z_.$][-A-Za-z0-9_.$]*", fn_name):
@@ -413,7 +416,7 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
             begin = end + 1
             if not part:
                 raise ValueError("Missing parameter")
-            pm = re.search(r"\s(%[A-Za-z0-9_.$]+)$", part)
+            pm = re.search(rf"\s({_SSA})$", part)
             name = pm.group(1) if pm else f"%{slot}"
             define(name)
             if name[1:].isdigit():
@@ -453,7 +456,7 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
             raise ValueError("Instruction after return")
         if not seen_label and not body:
             define(f"%{slot}")
-        if assignment := re.match(r"(%[A-Za-z0-9_.$]+)\s*=", s):
+        if assignment := re.match(rf"({_SSA})\s*=", s):
             define(assignment[1])
         body.append(s)
     else:
@@ -486,14 +489,16 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
     try:
         if n_elems > _MAX_TERMS:
             raise ValueError("reference polynomial term limit exceeded")
-        if assembler := _llvm_as():
-            try:
-                result = subprocess.run([assembler, "-o", "/dev/null", "-"], input=ir_text.encode(),
-                                        stderr=subprocess.PIPE, timeout=15)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise ValueError(f"llvm_as_rejected: {exc}") from exc
-            if result.returncode:
-                raise ValueError("llvm_as_rejected: " + result.stderr[:300].decode(errors="replace"))
+        assembler = _llvm_as()
+        if not assembler:
+            raise ValueError("llvm_as_unavailable")
+        try:
+            result = subprocess.run([assembler, "-o", "/dev/null", "-"], input=ir_text.encode(),
+                                    stderr=subprocess.PIPE, timeout=15)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f"llvm_as_rejected: {exc}") from exc
+        if result.returncode:
+            raise ValueError("llvm_as_rejected: " + result.stderr[:300].decode(errors="replace"))
         clean = strip_llvm_comments(ir_text)
         lines = re.split(r"\r\n|\n|\r", clean)
         idx_bits = 64
@@ -588,7 +593,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 stmt = stmt[:match.start()].strip()
             if re.search(r",\s*![A-Za-z_]", stmt):
                 raise ValueError(f"Unsupported metadata: {stmt}")
-            if (re.match(r"^(?:%[\w.$]+\s*=\s*)?(?:tail\s+)?call\s", stmt)
+            if (re.match(rf"^(?:{_SSA}\s*=\s*)?(?:tail\s+)?call\s", stmt)
                     and (group := re.search(r"\s+(#\d+)$", stmt))):
                 _check_sdot_attrs(group.group(1), lines)
                 stmt = stmt[:group.start()]
@@ -602,13 +607,13 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                     ref = re.fullmatch(r"metadata\s+!(\d+)", arg.strip())
                     if ref and ref[1] in metadata:
                         continue
-                    value = re.fullmatch(r"metadata\s+(ptr|i\d+)\s+(%[\w.$]+)", arg.strip())
+                    value = re.fullmatch(rf"metadata\s+(ptr|i\d+)\s+({_SSA})", arg.strip())
                     if not value or types.get(value[2]) != (("ptr",) if value[1] == "ptr" else ("i", int(value[1][1:]))):
                         raise ValueError("Invalid debug operand")
                 continue
 
             # ret i32 %val
-            m_ret = re.match(r"^ret\s+i32\s+(%[A-Za-z0-9_.$]+|-?\d+)\s*$", stmt)
+            m_ret = re.match(rf"^ret\s+i32\s+({_SSA}|-?\d+)\s*$", stmt)
             if m_ret:
                 v = eval_val(m_ret.group(1))
                 if not isinstance(v, Poly32):
@@ -617,14 +622,14 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 break
 
             # Assignment: %dst = ...
-            m_asn = re.match(r"^(%[A-Za-z0-9_.$]+)\s*=\s*(.+)$", stmt)
+            m_asn = re.match(rf"^({_SSA})\s*=\s*(.+)$", stmt)
             if not m_asn:
                 raise ValueError(f"Unsupported statement: {stmt}")
             dst, rhs = m_asn.group(1), m_asn.group(2)
 
             # getelementptr [inbounds] [nuw] i8, ptr %base, i64 <offset>
             m_gep = re.match(
-                r"^getelementptr\s+(?:(inbounds)\s+(?:(nuw)\s+)?)?i8,\s*ptr\s+(%[A-Za-z0-9_.$]+),\s*i(32|64)\s+(-?\d+)\s*$",
+                rf"^getelementptr\s+(?:(inbounds)\s+(?:(nuw)\s+)?)?i8,\s*ptr\s+({_SSA}),\s*i(32|64)\s+(-?\d+)\s*$",
                 rhs,
             )
             if m_gep:
@@ -649,7 +654,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 continue
 
             # load <16 x i8>, ptr %p  OR  load <8 x i8>, ptr %p  OR  load i8, ptr %p
-            m_vload = re.match(r"^load\s+<(\d+)\s*x\s*i8>,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,\s*align\s+(\d+))?$", rhs)
+            m_vload = re.match(rf"^load\s+<(\d+)\s*x\s*i8>,\s*ptr\s+({_SSA})(?:\s*,\s*align\s+(\d+))?$", rhs)
             if m_vload:
                 n_lanes = int(m_vload.group(1))
                 ptr_val = env.get(m_vload.group(2))
@@ -665,7 +670,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 env[dst] = [Poly32.var(f"{base_name}{off + j}") for j in range(n_lanes)]
                 continue
 
-            m_sload = re.match(r"^load\s+i8,\s*ptr\s+(%[A-Za-z0-9_.$]+)(?:\s*,\s*align\s+(\d+))?$", rhs)
+            m_sload = re.match(rf"^load\s+i8,\s*ptr\s+({_SSA})(?:\s*,\s*align\s+(\d+))?$", rhs)
             if m_sload:
                 ptr_val = env.get(m_sload.group(1))
                 if not (isinstance(ptr_val, tuple) and len(ptr_val) == 3 and ptr_val[0] == "ptr"):
@@ -680,7 +685,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 continue
 
             # sext i8 %x to i16/i32  OR  sext i16 %x to i32 (exact for i8 and i8*i8 values)
-            m_sext = re.match(r"^sext\s+i(8|16)\s+(%[A-Za-z0-9_.$]+)\s+to\s+i(16|32)\s*$", rhs)
+            m_sext = re.match(rf"^sext\s+i(8|16)\s+({_SSA})\s+to\s+i(16|32)\s*$", rhs)
             if m_sext:
                 width, src, target = m_sext.groups()
                 if width == "8":

@@ -139,7 +139,7 @@ def _is_cpp_compiler_cmd(compiler_cmd: list[str]) -> bool:
     i = driver_idx + 1
     while i < len(compiler_cmd):
         tok = compiler_cmd[i]
-        if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
+        if (tok in _FLAGS_WITH_ARG or tok in ("-l", "-L")) and i + 1 < len(compiler_cmd):
             i += 2
             continue
         if tok.lower() in _CPP_DRIVER_MODES:
@@ -552,18 +552,22 @@ def _collect_sibling_sources_and_flags(
             i += 2
             continue
         if tok.startswith(("-l", "-L", "-Wl,")):
-            i += 1
+            i += 2 if tok in ("-l", "-L") else 1
             continue
         if not tok.startswith("-"):
             p = Path(tok)
             suf_raw = p.suffix
             suf_low = suf_raw.lower()
+            if current_lang not in (None, "none"):
+                if current_lang not in _skip_lang_modes and p.is_file():
+                    sources.append((i, p.resolve(), current_lang))
+                i += 1
+                continue
             if suf_low in _OBJECT_OR_LIB_EXTENSIONS:
                 i += 1
                 continue
-            is_explicit_src = current_lang is not None and current_lang not in _skip_lang_modes
             is_known_src = (suf_raw in (".c", ".C", ".S")) or (suf_low in _preprocess_exts and suf_low != ".s")
-            if (is_explicit_src or is_known_src) and p.is_file():
+            if is_known_src and p.is_file():
                 sources.append((i, p.resolve(), current_lang))
                 i += 1
                 continue
@@ -1841,44 +1845,24 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             pp_flags.append(tok)
             i += 1
             continue
-        if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
+        if (tok in _FLAGS_WITH_ARG or tok in ("-l", "-L")) and i + 1 < len(compiler_cmd):
             i += 2
             continue
         if not tok.startswith("-"):
             p = Path(tok)
             suffix_raw = p.suffix
             suffix_low = suffix_raw.lower()
-            if suffix_raw == ".C" or suffix_low in _CPP_EXTENSIONS:
+            explicit_lang = current_lang not in (None, "none")
+            is_cpp = (current_lang in _CPP_LANG_MODES if explicit_lang
+                      else suffix_raw == ".C" or suffix_low in _CPP_EXTENSIONS)
+            is_c = current_lang in _C_LANG_MODES if explicit_lang else suffix_raw == ".c"
+            if explicit_lang or is_cpp or is_c or suffix_raw == ".S" or suffix_low in _OTHER_SOURCE_EXTENSIONS:
                 total_source_inputs += 1
                 all_source_dirs.add(_src_parent_dir(p))
-                if p.is_file():
-                    skipped_cpp_inputs.append(p.resolve())
-                else:
-                    skipped_cpp_inputs.append(p)
-            elif suffix_raw == ".c":
-                total_source_inputs += 1
-                all_source_dirs.add(_src_parent_dir(p))
-                if p.is_file():
-                    resolved = p.resolve()
-                    if is_cpp_driver:
-                        skipped_cpp_inputs.append(resolved)
-                    elif current_lang is not None and current_lang != "none":
-                        if current_lang in _CPP_LANG_MODES:
-                            skipped_cpp_inputs.append(resolved)
-                        elif current_lang in _C_LANG_MODES:
-                            c_indices.append((i, resolved))
-                    else:
-                        c_indices.append((i, resolved))
-            elif suffix_raw == ".S" or suffix_low in _OTHER_SOURCE_EXTENSIONS:
-                total_source_inputs += 1
-                all_source_dirs.add(_src_parent_dir(p))
-            elif (
-                current_lang is not None
-                and current_lang != "none"
-                and suffix_low not in _OBJECT_OR_LIB_EXTENSIONS
-            ):
-                total_source_inputs += 1
-                all_source_dirs.add(_src_parent_dir(p))
+                if is_cpp or (is_c and is_cpp_driver):
+                    skipped_cpp_inputs.append(p.resolve() if p.is_file() else p)
+                elif is_c and p.is_file():
+                    c_indices.append((i, p.resolve()))
         i += 1
 
     if wrapper_skip_reason is None and not is_cpp_driver and compiler_cmd and not reads_stdin:
@@ -2081,10 +2065,13 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             forced.append(Path(token[8:]))
         elif not token.startswith("-"):
             inputs.append(Path(token))
+    linker_input = False
     linker = iter(linker_args)
     for item in linker:
         if item.startswith("@"):
             raise ValueError("cannot exclude build output collision with linker response file")
+        if item.startswith("-l") or item.startswith("--library="):
+            linker_input = True
         if item in ("-Map", "--Map", "-map", "-o", "--output"):
             value = next(linker, "")
         elif item.startswith(("-Map=", "--Map=", "-map=", "--output=")):
@@ -2099,12 +2086,13 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             elif item.startswith("-"):
                 continue
             if item:
+                linker_input |= Path(item).suffix.lower() in _OBJECT_OR_LIB_EXTENSIONS
                 forced.append(Path(item))
             continue
         if value and value != "-":
             deps.append(Path(value))
     modes = _driver_options(args)
-    if not explicit_output and inputs:
+    if not explicit_output and (inputs or libraries or linker_input):
         if "-c" in modes or "-S" in modes:
             suffix = _implicit_suffix(modes)
             outputs = [Path(src.stem + suffix) for src in inputs]
@@ -3481,13 +3469,11 @@ def run_build_driver(
                 command = patched_cmd.copy()
                 dep_mode = next((f for f in reversed(modes) if f in ("-MD", "-MMD")), None)
                 mf = next((f[3:] for f in reversed(modes) if f.startswith("-MF")), None)
-                if dep_mode or mf:
+                if dep_mode:
                     if total_source_inputs != 1:
                         raise ValueError("cannot verify shared multi-source depfile")
                     base = Path(explicit) if explicit else Path(compiler_cmd[c_indices[0][0]]).name
                     depfile = Path(mf) if mf else Path(base).with_suffix(".d")
-                    if not dep_mode:
-                        command.insert(driver_idx + 1, "-MD")
                     if dep_mode == "-MMD":
                         expected = set(_check_side_outputs(patched_cmd, None, None, cache_root=cache_root,
                                                            auxiliary=(), user_only=True))
@@ -3496,7 +3482,9 @@ def run_build_driver(
                 else:
                     # Multiple cc1 jobs would overwrite a shared -MF file. Collect
                     # their rules on one inherited stream instead.
-                    command[driver_idx + 1:driver_idx + 1] = ["-MD", "-MF", "-" if total_source_inputs > 1 else str(depfile)]
+                    # Clang uses the last -MF. Override any otherwise inactive user -MF.
+                    pos = command.index("--", driver_idx + 1) if "--" in command[driver_idx + 1:] else len(command)
+                    command[pos:pos] = ["-MD", "-MF", "-" if total_source_inputs > 1 else str(depfile)]
                 previous = depfile.stat() if depfile.exists() else None
                 if total_source_inputs > 1:
                     with depfile.open("wb") as stream:

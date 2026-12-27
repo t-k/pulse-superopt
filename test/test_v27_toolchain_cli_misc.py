@@ -976,10 +976,14 @@ def test_mutant_inputs():
         run = mp._run_bounded
         proved = []
 
-        for fault in ("dependency set changed", "timeout", "invalid AST"):
+        for fault in ("dependency set changed", "dependency set changed during AST", "timeout", "invalid AST"):
             def fail(cmd, **kwargs):
                 assert "prove-pair" not in cmd
                 if "-ast-dump=json" in cmd:
+                    proc = run(cmd, **kwargs)
+                    if fault == "dependency set changed during AST":
+                        Path(cmd[cmd.index("-MF") + 1]).write_text("deps: extra.h\n")
+                        return proc
                     return _ProcResult(0, "{", "", timed_out=fault == "timeout")
                 proc = run(cmd, **kwargs)
                 if "-emit-llvm" in cmd and fault == "dependency set changed":

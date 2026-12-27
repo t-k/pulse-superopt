@@ -286,6 +286,14 @@ def _global_key(token: str) -> str:
     return token
 
 
+def _section_order(ir):
+    sections = {}
+    for sym, line in _global_definitions(ir):
+        for section in re.findall(r',\s*section\s+"([^"]*)"', line):
+            sections.setdefault(section, []).append(sym)
+    return sections
+
+
 def _extract_module_globals(ll_text: str) -> dict[str, str]:
     """Extract `{symbol: line_sha256}` for ALL module-level global definitions/aliases (`@sym = ...`),
     including private string literals (`@.str*`) and constant pools (`@__const.*`)."""
@@ -469,13 +477,17 @@ def _outside_stub_lines(output, source_name, excluded):
     result = []
     filename = ""
     number = 0
-    for line in output.split("\n"):
+    seen = set()
+    for line in output.removesuffix("\n").split("\n"):
         marker = re.fullmatch(r'# (\d+) ("(?:[^"\\]|\\.)*")(?: [1234])*', line)
         if marker:
             filename = json.loads(marker[2])
             number = int(marker[1])
             continue
-        if filename == source_name and number in excluded:
+        if filename == source_name and any(lo <= number <= hi for lo, hi in excluded):
+            if number in seen:
+                raise ValueError("ambiguous preprocessed stub lines")
+            seen.add(number)
             if line.lstrip().startswith("#"):
                 raise ValueError("directive expanded inside stub")
         elif line.strip():
@@ -507,6 +519,8 @@ _CONTEXT_DEP_AST_KINDS = frozenset({
     "GenericSelectionExpr",
 })
 _CONTEXT_DEP_BUILTINS = frozenset({
+    "__builtin_assume",
+    "__builtin_unreachable",
     "__builtin_constant_p",
     "__builtin_object_size",
     "__builtin_dynamic_object_size",
@@ -663,7 +677,8 @@ def _target_attributes(node, data):
             if not 0 <= start < stop <= len(data):
                 raise ValueError("invalid attribute range")
             spelling = data[start:stop]
-        attrs.append((attr["kind"], spelling, attr.get("visibility"), attr.get("implicit")))
+        attrs.append((attr["kind"], spelling, attr.get("visibility"), attr.get("implicit"),
+                      tuple(c.get("value") for c in attr.get("inner", []))))
     return tuple(attrs)
 
 
@@ -692,11 +707,29 @@ def _external_calls(body, defined, attrs, named_types=()):
     # Anchor branch destinations to block order, not first use in a branch.
     labels = re.findall(r'^\s*("[^"]*"|[-\w.$]+):', body, re.M)
     names = {"%" + label: f"%bb{i}" for i, label in enumerate(labels)}
-    has_header = body.lstrip().startswith("define ")
+    header = re.match(r'^\s*define\s+[^@\n]+@(?:"[^"]+"|[-\w.$]+)\(([^\n]*)\)[^()\n{]*\{', body)
+    if not header:
+        return None
+    # Accept simple parameter attributes with balanced, non-nested arguments.
+    params = re.sub(r'\([^()]*\)', '', header[1])
+    slot = 0
+    for i, part in enumerate(params.split(",") if params.strip() else []):
+        part = part.strip()
+        if not re.fullmatch(r'(?:ptr|i\d+|half|float|double|bfloat|%[-\w.$]+)(?:\s+[-\w.]+)*(?:\s+%(?:"[^"]+"|[-\w.$]+))?', part):
+            return None
+        param = re.search(r'\s(%(?:"[^"]+"|[-\w.$]+))$', part)
+        token = param[1] if param else f"%{slot}"
+        if token[1:].isdigit():
+            if token != f"%{slot}":
+                return None
+            slot += 1
+        if token in names or token[1:] in named_types:
+            return None
+        names[token] = f"%p{i}"
 
     def rename(match):
         token = match[0]
-        if not token.startswith("%") or token[1:] in named_types or (not has_header and token[1:].isdigit()):
+        if not token.startswith("%") or token[1:] in named_types:
             return token
         return names.setdefault(token, f"%v{len(names)}")
 
@@ -733,6 +766,49 @@ def _canonical_return_type(node, nodes):
             typ = decl["type"]
             return typ.get("desugaredQualType", typ["qualType"])
     return ret
+
+
+def _record_abi(node, nodes, data):
+    """Bind complete by-value record definitions, including nested field layouts."""
+    records = {}
+
+    def visit(ty):
+        if "*" in ty:
+            return
+        for tag, name in re.findall(r"\b(struct|union)\s+(\w+)", ty):
+            key = (tag, name)
+            if key in records:
+                continue
+            matches = [n for n in nodes if n["kind"] == "RecordDecl" and n.get("completeDefinition")
+                       and (n.get("tagUsed"), n.get("name")) == key]
+            if len(matches) != 1:
+                raise ValueError("unresolved ABI record")
+            record = matches[0]
+            if any(c["kind"] == "MaxFieldAlignmentAttr" for c in record.get("inner", [])):
+                raise ValueError("unresolved pragma pack alignment")
+            fields = []
+            for field in record.get("inner", []):
+                if field["kind"] != "FieldDecl":
+                    continue
+                typ = field["type"]
+                canonical = typ.get("desugaredQualType", typ["qualType"])
+                width = None
+                if field.get("isBitfield"):
+                    width = next((v["value"] for v in field["inner"] if v["kind"] == "ConstantExpr"), None)
+                    if width is None:
+                        raise ValueError("unresolved bitfield width")
+                fields.append((field.get("name"), canonical, width, _target_attributes(field, data)))
+                visit(canonical)
+            records[key] = (_target_attributes(record, data), tuple(fields))
+        if re.search(r"\b(?:struct|union)\s+\(", ty):
+            raise ValueError("anonymous ABI record")
+
+    visit(_canonical_return_type(node, nodes))
+    for param in node["inner"]:
+        if param["kind"] == "ParmVarDecl":
+            typ = param["type"]
+            visit(typ.get("desugaredQualType", typ["qualType"]))
+    return tuple(records.items())
 
 
 def _emit_tu_ir(src_path, orig_dir, ir_flags, tc, out_ll, **kwargs):
@@ -822,7 +898,7 @@ def _emit_tu_ir_in(
                     attrs = _target_attributes(node, src_text.encode())
                     abi_out[fn] = (node.get("storageClass"), node.get("inline"), node.get("isInlineSpecified"),
                                    node["type"]["qualType"], node["type"].get("desugaredQualType"),
-                                   _canonical_return_type(node, nodes), attrs)
+                                   _canonical_return_type(node, nodes), attrs, _record_abi(node, nodes, src_text.encode()))
                 if stub_fns:
                     if "includedFrom" in node["loc"]:
                         return False, f"header_definition: {fn}"
@@ -845,22 +921,35 @@ def _emit_tu_ir_in(
                 if context_dep_out is not None and _ast_has_inline_context_dep(nodes, stub_fns, src_text.encode()):
                     context_dep_out.append(True)
                 data = src_text.encode()
-                excluded = set()
-                def _logical_line_at(buf: bytes, offset: int) -> int:
-                    ln = 1
-                    prefix_end = buf.rfind(b"\n", 0, offset) + 1
-                    for raw in buf[:prefix_end].splitlines():
-                        m_ln = re.match(rb"^\s*#\s*(?:line\s+)?(\d+)\b", raw)
-                        ln = int(m_ln.group(1)) if m_ln else ln + 1
-                    return ln
-
-                for node in definitions:
+                src_text = _stub_functions_in_c(src_text, definitions)
+                excluded = []
+                boundaries = {}
+                for node in sorted(definitions, key=lambda n: n["range"]["begin"]["offset"]):
                     start = node["range"]["begin"]["offset"]
                     end = node["range"]["end"]["offset"]
                     if data[data.rfind(b"\n", 0, start) + 1:start].strip():
                         raise ValueError("tokens before stub on the same line")
-                    excluded.update(range(_logical_line_at(data, start), _logical_line_at(data, end) + 1))
-                src_text = _stub_functions_in_c(src_text, definitions)
+                    boundaries[data.count(b"\n", 0, start)] = True
+                    boundaries[data.count(b"\n", 0, end) + 1] = False
+                # Track contiguous physical runs without allocating by logical line number.
+                number = 1
+                runs = []
+                stub = False
+                for row, raw in enumerate(data.removesuffix(b"\n").split(b"\n")):
+                    stub = boundaries.get(row, stub)
+                    if not runs or row in boundaries or number != runs[-1][1] + 1:
+                        runs.append([number, number, stub])
+                    else:
+                        runs[-1][1] = number
+                    marker = re.match(rb"^\s*#\s*(?:line\s+)?(\d+)\b", raw)
+                    if not marker and re.match(rb"^\s*#\s*line\b", raw):
+                        raise ValueError("unresolved logical line directive")
+                    number = int(marker[1]) if marker else number + 1
+                for index, (lo, hi, stub) in enumerate(runs):
+                    if stub:
+                        if any(a <= hi and lo <= b for j, (a, b, _) in enumerate(runs) if j != index):
+                            raise ValueError("ambiguous logical stub lines")
+                        excluded.append((lo, hi))
                 original = _run_clang([*cmd, *overlay, "-E", "-x", "c", source_name], timeout=timeout)
                 if original.timed_out or original.returncode:
                     return False, "original preprocessing failed"
@@ -1177,16 +1266,22 @@ def validate_tu_patch(
         patched_ll = tmp / "patched.ll"
 
         scanned = {}
+        traces = {}
+
+        def include_trace(result):
+            return re.findall(r"^\.+ .+$", result.stderr, re.M)
+
         header_roots = []
         snapshots = {}
         try:
             for snapshot in (original, patched):
                 _reject_time_dependencies(snapshot.read_bytes())
                 overlay = _source_overlay(snapshot.with_suffix(".deps.yaml"), source_name, snapshot)
-                deps = _run_clang([str(tc.clang), *sdk, *ir_flags, *overlay, "-M", "-MT", "inputs",
+                deps = _run_clang([str(tc.clang), *sdk, *ir_flags, *overlay, "-H", "-M", "-MT", "inputs",
                                      "-MF", "-", "-x", "c", source_name], timeout=timeout)
                 if deps.timed_out or deps.returncode or not deps.stdout.startswith("inputs:"):
                     raise ValueError(deps.stderr[:300] or "invalid dependency list")
+                traces[snapshot] = include_trace(deps)
                 scanned[snapshot] = _dependency_paths(deps.stdout, source_name)
                 for path in scanned[snapshot]:
                     if path in dependencies:
@@ -1230,13 +1325,15 @@ def validate_tu_patch(
                         quote = []
                         if snapshot == patched and inputs[1].parent != inputs[0].parent:
                             quote = ["-iquote", str(Path(source_name).parent)]
-                        deps = _run_clang([str(tc.clang), *sdk, *quote, *ir_flags, "-M", "-MT",
+                        deps = _run_clang([str(tc.clang), *sdk, *quote, *ir_flags, "-H", "-M", "-MT",
                                              "inputs", "-MF", "-", "-x", "c", main], timeout=timeout)
                         if deps.timed_out or deps.returncode:
                             return False, "dependency rescan failed"
                         paths = _dependency_paths(deps.stdout, main)
                         if {p.absolute() for p in paths} != {p.absolute() for p in scanned[snapshot]}:
                             return False, "dependency set changed"
+                        if include_trace(deps) != traces[snapshot]:
+                            return False, "dependency include order changed"
                 if Path(source_name).resolve() != source_target or _sha256_file(Path(source_name)) != source_hash:
                     return False, "source_changed"
                 if tuple(_sha256_file(path) for path in inputs) != hashes:
@@ -1303,7 +1400,7 @@ def validate_tu_patch(
                     if ref.startswith("#") and ref not in attrs:
                         raise ValueError(f"unresolved attribute group: {ref}")
             return (ir, defs, checked_globals(ir), attrs,
-                    (_module_metadata(ir), _extract_ir_declares(ir), _extract_named_types(ir)))
+                    (_module_metadata(ir), _extract_ir_declares(ir), _extract_named_types(ir), _section_order(ir)))
 
         def invalid_ir(exc):
             return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": f"invalid IR: {exc}",
@@ -1360,6 +1457,9 @@ def validate_tu_patch(
             if before[1] != after[1]:
                 unchanged_preserved = False
                 unexpected_diffs.append("declare")
+            if before[3] != after[3]:
+                unchanged_preserved = False
+                unexpected_diffs.append("section_order")
             left, right = before[2], after[2]
             for name in sorted(left.keys() | right.keys()):
                 if left.get(name) != right.get(name):

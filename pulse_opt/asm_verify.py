@@ -52,10 +52,10 @@ class AsmVerifyResult:
     hit_set_size: int
     use_site: str
     detail: str
-    disasm: list[str]
+    disasm: tuple[str, ...]
 
     def to_dict(self) -> dict:
-        return dict(asdict(self), verified=self.verified)
+        return dict(asdict(self), disasm=list(self.disasm), verified=self.verified)
 
     @property
     def verified(self) -> bool:
@@ -213,7 +213,7 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
             addend = int(add[1], 16)
             section_name = sec[1]
         else:
-            if "Extern" in sym or "Type: Section (0xE)" not in sym:
+            if re.search(r"^\s*(?:Private)?Extern(?:\s*:\s*Yes)?\s*$", sym, re.M) or "Type: Section (0xE)" not in sym:
                 raise UnsupportedAsmInsn("expected local Mach-O constant")
             idx = int(rows[0])
             metadata = sections[idx] if idx < len(sections) else ""
@@ -321,6 +321,15 @@ def _extract_strict_aarch64_disasm(
     - Returns `(normalized_disasm, raw_code_sha256, const_pool_relocs)` where `raw_code_sha256`
       binds BOTH the raw instruction bytes AND all resolved relocation records + 16B constants.
     """
+    with tempfile.TemporaryDirectory() as directory:
+        snapshot = Path(directory) / "input.o"
+        snapshot.write_bytes(obj_path.read_bytes())
+        return _extract_aarch64_snapshot(objdump, snapshot, sym_name)
+
+
+def _extract_aarch64_snapshot(
+    objdump: Path, obj_path: Path, sym_name: str
+) -> tuple[list[str], str, _Relocations]:
     is_elf = _validate_object_header(obj_path, 183)
     target_sym = sym_name if is_elf else f"_{sym_name}"
 
@@ -1355,7 +1364,7 @@ def verify_asm_against_spec(
             hit_set_size=len(hit_set),
             use_site=use_site,
             detail=f"machine-code QF_BV lifting supports aarch64 and x86_64 (got {arch})",
-            disasm=disasm,
+            disasm=tuple(disasm),
         )
     req_isa: list[str] = []
     try:
@@ -1385,7 +1394,7 @@ def verify_asm_against_spec(
             hit_set_size=len(hit_set),
             use_site=use_site,
             detail=str(exc),
-            disasm=disasm,
+            disasm=tuple(disasm),
         )
 
     z3_bin = shutil.which("z3")
@@ -1430,7 +1439,7 @@ def verify_asm_against_spec(
                 + (f", isa={','.join(req_isa)}" if req_isa else "")
                 + "; TCB: objdump+lifter+spec+Z3)"
             ),
-            disasm=disasm,
+            disasm=tuple(disasm),
         )
     if res.returncode == 0 and answer == "sat":
         return AsmVerifyResult(
@@ -1447,7 +1456,7 @@ def verify_asm_against_spec(
             hit_set_size=len(hit_set),
             use_site=use_site,
             detail="Z3 QF_BV found counterexample where emitted machine code disagrees with specification",
-            disasm=disasm,
+            disasm=tuple(disasm),
         )
     return AsmVerifyResult(
         schema=ASM_VERIFY_SCHEMA,
@@ -1463,7 +1472,7 @@ def verify_asm_against_spec(
         hit_set_size=len(hit_set),
         use_site=use_site,
         detail=f"z3 solver error: {out[:200]}",
-        disasm=disasm,
+        disasm=tuple(disasm),
     )
 
 
@@ -1595,7 +1604,7 @@ os.execv(clang, [clang, *args])
                 hit_set_size=len(hit_set),
                 use_site=use_site,
                 detail=str(exc),
-                disasm=[],
+                disasm=(),
             )
         return verify_asm_against_spec(
             disasm=strict_disasm,

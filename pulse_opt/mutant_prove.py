@@ -328,11 +328,19 @@ def prove_mutant_pair(
                     return unknown(exc)
                 if emitted != dependencies[src_p]:
                     return unknown(f"dependency set changed during IR compilation for {src_p}")
-                ast = _run_bounded(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", logical], timeout=20)
+                ast_depfile = ll_p.with_suffix(".ast.d")
+                ast = _run_bounded(base + ["-MD", "-MF", str(ast_depfile), "-MT", "deps",
+                                          "-fsyntax-only", "-Xclang", "-ast-dump=json", logical], timeout=20)
                 if ast.timed_out:
                     return unknown(f"AST timeout for {name}")
                 if ast.returncode:
                     return unknown(f"cannot check C symbol {name}: {ast.stderr[:200]}")
+                try:
+                    emitted = set(_parse_dependencies(ast_depfile.read_text()))
+                except (ValueError, OSError) as exc:
+                    return unknown(exc)
+                if emitted != dependencies[src_p]:
+                    return unknown(f"dependency set changed during AST dump for {src_p}")
                 expected = ("_" if "-apple-" in tc.target_triple() else "") + name
                 definitions = []
                 try:
