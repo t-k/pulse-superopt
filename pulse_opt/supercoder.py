@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .assurance import make_assurance
-from .cegis_plug import command_input_paths, prove_expr_pair, publish_bundle_dir
+from .cegis_plug import command_input_paths, proof_input_paths, prove_expr_pair, publish_bundle_dir
 from .reprove import validate_safe_out_dir
 from .egraph import C_BV_HELPERS, Expr, _C_KEYWORDS, expr_vars, parse_expr
 from .ir_pipeline import validate_c_identifier
@@ -598,7 +598,7 @@ def run_supercode(
     """Run Verified SuperCoder (MCMC / LLM / Hybrid) gated by F* LRAT + solver-free replay."""
     t0 = time.monotonic()
     if out_dir is not None:
-        inputs = [tc.clang, tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"]
+        inputs = [*proof_input_paths(tc), tc.objdump]
         if llm_cmd:
             inputs.extend(command_input_paths(shlex.split(llm_cmd)))
         out_dir = validate_safe_out_dir(out_dir, inputs)

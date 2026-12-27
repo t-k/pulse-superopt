@@ -610,16 +610,31 @@ def suggest_rust_kernel(
             return [f"--remap-path-prefix={source.parent}={logical_parent}",
                     f"--emit=dep-info={source.parent / 'inputs.d'}"]
 
-        def protect_inputs(source: Path) -> None:
-            if out_dir is None:
-                return
+        dependencies = {}
+
+        def protect_inputs(source: Path, expected: set[Path] | None = None) -> set[Path]:
             # rustc lists dependencies in the first rule and escapes spaces with a backslash.
             rule = (source.parent / "inputs.d").read_text().splitlines()[0]
             _, sep, body = rule.partition(": ")
             if not sep or not body:
                 raise ValueError("cannot determine Rust dependencies")
             paths = [Path(word.replace(r"\ ", " ")) for word in re.split(r"(?<!\\) +", body)]
-            validate_safe_out_dir(out_dir, paths)
+            if out_dir is not None:
+                validate_safe_out_dir(out_dir, paths)
+            external = set(paths) - {source}
+            if expected is not None and external != expected:
+                raise RuntimeError("Rust dependency changed during compilation")
+            for path in external:
+                current = hashlib.sha256(path.read_bytes()).digest()
+                if dependencies.setdefault(path, current) != current:
+                    raise RuntimeError(f"Rust dependency changed during proof: {path}")
+            return external
+
+        def scan_inputs(source: Path, flags: list[str]) -> set[Path]:
+            scan = _run_bounded([rustc, "--edition=2021", *flags, *source_flags(source), str(source)], timeout=30)
+            if scan.returncode or scan.timed_out:
+                raise ValueError(f"cannot determine Rust dependencies: {scan.stderr[:300]}")
+            return protect_inputs(source)
 
         # 1. Probe 256 uniform inputs + mixed-lane disambiguation
         probe_rs = tmp / "probe_src" / source_path.name
@@ -656,10 +671,11 @@ def suggest_rust_kernel(
             + "}\n}\n",
             encoding="utf-8",
         )
+        probe_inputs = scan_inputs(probe_rs, ["-O"])
         c_probe = _run_bounded([rustc, "-A", "warnings", "--edition=2021", "-O", "--emit=link", *source_flags(probe_rs), str(probe_rs), "-o", str(probe_bin)], timeout=30)
         if c_probe.returncode != 0:
             raise ValueError(f"failed to compile Rust probe for {fn_name}: {c_probe.stderr.strip()[:300]}")
-        protect_inputs(probe_rs)
+        protect_inputs(probe_rs, probe_inputs)
         r_probe = _run_bounded([str(probe_bin)], timeout=10)
         if r_probe.returncode != 0:
             raise ValueError(f"Rust probe failed for {fn_name}: {r_probe.stderr.strip()[:200]}")
@@ -688,6 +704,7 @@ def suggest_rust_kernel(
             encoding="utf-8",
         )
         # Use -C opt-level=3 -C llvm-args=-vectorize-loops=false to avoid LLVM poison shufflevectors in scalar LHS
+        lhs_inputs = scan_inputs(lhs_rs, [*proof_flags, "--crate-type=lib", "-O", "-C", "panic=abort"])
         c_lhs = _run_bounded(
             [
                 rustc, *proof_flags, "-A", "warnings",
@@ -711,7 +728,7 @@ def suggest_rust_kernel(
         )
         if c_lhs.returncode != 0 or c_lhs.timed_out:
             raise RuntimeError(f"rustc LHS IR emission failed for {tc.arch}/{tc.cpu}: {c_lhs.stderr.strip()[:300]}")
-        protect_inputs(lhs_rs)
+        protect_inputs(lhs_rs, lhs_inputs)
         _check_rust_triple(lhs_ll, tc.arch)
         lhs_raw_sha, lhs_san_sha, lhs_transforms = _sanitize_rustc_ll(lhs_ll)
 
@@ -841,6 +858,9 @@ def suggest_rust_kernel(
         }
         if out_dir is not None:
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        for path, expected in dependencies.items():
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).digest() != expected:
+                raise RuntimeError(f"Rust dependency changed during proof: {path}")
         if hashlib.sha256(src_resolved.read_bytes()).hexdigest() != digest:
             raise RuntimeError(f"source changed during proof: {src_resolved}")
         if out_dir is not None:

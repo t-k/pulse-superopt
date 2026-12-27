@@ -154,6 +154,11 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
                            env=dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(metadata)))
             return json.loads(metadata.read_text())[0]
 
+        for header, call in ((" #0", ""), ("", " #0")):
+            grouped = (f"define i32 @f() noinline optnone{header} {{\n  %v = call i32 @g(){call}\n"
+                       '  ret i32 %v\n}\ndeclare i32 @g()\nattributes #0 = { "test-attr"="one" }\n')
+            assert dump_ir(grouped)["lhs_ir_sha256"] != dump_ir(grouped.replace('"one"', '"two"'))["lhs_ir_sha256"]
+
         ranged = ("define i8 @f(ptr %p) noinline optnone {\n  %v = load i8, ptr %p, !range !0\n"
                   "  ret i8 %v\n}\n!0 = !{i8 0, i8 4}\n")
         assert dump_ir(ranged)["lhs_ir_sha256"] != dump_ir(ranged.replace("i8 4", "i8 5"))["lhs_ir_sha256"]
@@ -338,16 +343,16 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
 
         # 2. SIGILL guard: applying an apple-m5 RHS to a lower-baseline build (without -mcpu=apple-m5) MUST be rejected!
         man_low = td / "manifest_low.json"
-        emit_llvm_manifest(
-            bundle_dir=bdir,
-            source_path=src_c,
-            fn_name="ascii16_fn",
-            plugin_path=plugin,
-            out_manifest=man_low,
-            tc=tc,
-            include_dirs=[td],
-            allow_window=True,
-        )
+        # CPU attributes can already block manifest generation. Isolate the plugin guard
+        # by pairing the actual low-baseline hash with the high-baseline RHS.
+        low_dump = td / "low.json"
+        subprocess.run(tc.clang_host_flags() + ["-O3", f"-I{td}", f"-fpass-plugin={plugin}", "-S",
+                       "-emit-llvm", str(src_c), "-o", os.devnull], check=True,
+                       env=dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(low_dump),
+                                PULSE_OPT_DUMP_LHS_HASH="ascii16_fn"))
+        low_doc = json.loads(man_p.read_text())
+        low_doc["entries"][0]["lhs_ir_sha256"] = json.loads(low_dump.read_text())[0]["lhs_ir_sha256"]
+        man_low.write_text(json.dumps(low_doc))
         r_sigill = subprocess.run(
             tc.clang_host_flags() + ["-O3", f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(src_c), "-o", str(td / "low.o")],
             env={**os.environ, "PULSE_OPT_MANIFEST": str(man_low), "PULSE_OPT_STRICT": "1", "PULSE_OPT_ALLOW_WINDOW": "1"},
@@ -395,6 +400,24 @@ def test_manifest_symbol() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "input.ll"
+        def digest_of(ir):
+            path.write_text(ir)
+            return _extract_fn_ir_sha256(path, "f")
+
+        quoted = ('define i8 @f(i8 %"v #1", i8 %"v #2") {\n  ret i8 %"v #1"\n}\n')
+        assert digest_of(quoted) != digest_of(quoted.replace('ret i8 %"v #1"', 'ret i8 %"v #2"'))
+        for header, call in ((" #0", ""), ("", " #0")):
+            grouped = (f"define i8 @f(){header} {{\n  %v = call i8 @g(){call}\n  ret i8 %v\n}}\n"
+                       "declare i8 @g()\nattributes #0 = { vscale_range(1,1) }\n")
+            assert digest_of(grouped) == digest_of(grouped.replace("#0", "#7"))
+            assert digest_of(grouped) != digest_of(grouped.replace("1,1", "2,2"))
+        for prefix in ("", "@P = private constant ptr @K\n"):
+            load = "  %p = load ptr, ptr @P\n" if prefix else ""
+            ir = (prefix + "@K = private constant i32 1\n" + "define i32 @f() {\n" + load
+                  + "  %x = load i32, ptr " + ("%p" if prefix else "@K") + "\n  ret i32 %x\n}\n")
+            assert digest_of(ir) != digest_of(ir.replace("i32 1", "i32 2"))
+            assert digest_of(ir) == digest_of(ir + "@unused = constant i32 2\n")
+
         target = 'define i8 @f() section "@f(" {\n  ret i8 1\n}\n'
         annotated = target.replace("ret i8 1", "%v = load i8, ptr null, !range !4\n  ret i8 %v") + "!4 = !{i8 0, i8 5}\n"
         path.write_text(annotated)

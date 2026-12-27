@@ -247,7 +247,39 @@ def main() -> int:
         candidate = d3["verified_candidates"][0]
         assert "scalar1" in str(candidate["assurance"]["assumptions"])
         binding = candidate["bridge_binding"]
-        for changes in ({"hit_set_sha256": "g" * 64}, {"hit_set_sha256": "a" * 63},
+        import hashlib
+        from unittest import TestCase
+        from pulse_opt.span_opt import _span_digest
+        hits = sorted(set(binding["hit_set"]) ^ {42})
+        forged = dict(binding, hit_set=hits, hit_set_sha256=hashlib.sha256(bytes(hits)).hexdigest())
+        originals = {}
+        for bundle, field in ((b3_bridge, "lhs_bridge_bundle_digest"), (b3, "span_bundle_digest")):
+            path = bundle / "manifest.json"
+            originals[path] = path.read_bytes()
+            manifest = json.loads(originals[path])
+            manifest.update(hit_set=hits, hit_set_sha256=forged["hit_set_sha256"])
+            forged[field] = manifest["bundle_digest"] = _span_digest(manifest)
+            path.write_text(json.dumps(manifest))
+        with TestCase().assertRaisesRegex(ValueError, "template"):
+            verify_span_bridge_binding(b3_bridge, b3, forged)
+        for path, data in originals.items():
+            path.write_bytes(data)
+        # Replace only scalar2 and recompute every affected hash.
+        from pulse_opt.span_opt import _build_scalar_2loop_ref_c, _emit_span_ll
+        mixed = tmp / "mixed"
+        mixed.mkdir()
+        shutil.copyfile(b3 / "a.ll", mixed / "a.ll")
+        other = tmp / "other.h"
+        other.write_text(_build_scalar_2loop_ref_c(binding["empty_ret"], set(hits), binding["width_bytes"]))
+        _emit_span_ll(other, "pulse_opt_scalar_ref2", mixed / "b.ll", tc, compiler=str(tc.clang))
+        manifest = json.loads(originals[b3 / "manifest.json"])
+        manifest["b_ll_sha256"] = hashlib.sha256((mixed / "b.ll").read_bytes()).hexdigest()
+        manifest["bundle_digest"] = _span_digest(manifest)
+        (mixed / "manifest.json").write_text(json.dumps(manifest))
+        forged = dict(binding, scalar2_ll_sha256=manifest["b_ll_sha256"], span_bundle_digest=manifest["bundle_digest"])
+        with TestCase().assertRaisesRegex(ValueError, "scalar2 template"):
+            verify_span_bridge_binding(b3_bridge, mixed, forged)
+        for changes in ({"hit_set": None}, {"hit_set_sha256": "g" * 64}, {"hit_set_sha256": "a" * 63},
                         {"hit_set_sha256": "0" * 64}, {"empty_ret": 1 - binding["empty_ret"]},
                         {"width_bytes": 48 - binding["width_bytes"]}):
             try:

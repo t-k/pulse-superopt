@@ -104,7 +104,7 @@ def test_generation_binding() -> None:
         root = Path(tmp).resolve()
         stage = root / "stage"
         stage.mkdir()
-        cache = ProofCache(root / "cache")
+        cache = ProofCache(Path(os.path.relpath(root / "cache")))
         key = "a" * 24
         old, new = [str(cache.store(key, {}, stage).relative_to(cache.root)) for _ in range(2)]
         from unittest.mock import patch
@@ -183,6 +183,10 @@ def test_side_output_collisions() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        for flag in ("-", "-Wl,-Map,file", "-Wl,-Map=file", "-Wl,-T,file", "-Wl,-Tfile",
+                     "-Wl,-o,file", "-Wl,--version-script=file"):
+            with TestCase().assertRaisesRegex(ValueError, "collision"):
+                _check_side_outputs(["clang", flag], Path("file"), None, cache_root=root / "cache", auxiliary=())
         from pulse_opt.build_driver import _sdk_flags
         assert _sdk_flags([], "/sdk") == ["-isysroot", "/sdk"]
         for flags in (["-isysroot", "/other"], ["-isysroot/other"], ["--sysroot=/other"]):
@@ -390,14 +394,25 @@ def main() -> int:
                         from pulse_opt import build_driver
 
                         fp = build_driver._toolchain_fingerprint(row_tc)
+                        run = subprocess.run
+                        header = tmp / "local_helper.h"
+
+                        def race(cmd, **kwargs):
+                            if "-ivfsoverlay" in cmd and str(out_obj) in cmd and "-c" in cmd:
+                                header.write_text("#error late change")
+                            return run(cmd, **kwargs)
+
                         for final_fp in (fp, "changed"):
                             with patch.object(build_driver, "_toolchain_fingerprint", side_effect=[fp, final_fp]), patch(
-                                "subprocess.run", wraps=subprocess.run
+                                "subprocess.run", side_effect=race
                             ) as calls:
                                 rc, report = build_driver.run_build_driver(
                                     cc_row, row_tc, cached_only=True, evidence="user-asserted",
                                     target_specs=tgt_args[1::2], objective=obj, cache_dir=row_cache, passthrough_io=False,
                                 )
+                            if fp == final_fp:
+                                assert header.read_text() == "#error late change"
+                                header.write_text(LOCAL_HELPER_H)
                             assert rc == 0
                             final_cmd = calls.call_args.args[0]
                             if fp == final_fp:

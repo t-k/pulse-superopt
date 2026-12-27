@@ -83,6 +83,18 @@ def test_track1_supercoder(tc) -> None:
         with TestCase().assertRaises(ValueError):
             run_supercode("x + 0", ["x"], tc, engine="llm", llm_cmd=f'{sys.executable} "{protected}"',
                           out_dir=Path(d) / "out", force=True)
+        from dataclasses import replace
+        from pulse_opt.cegis_plug import run_cegis_loop
+
+        out = protected.parent.parent
+        for arg in (f"--config={protected}", str(protected.parent), f"--dir={protected.parent}"):
+            with TestCase().assertRaises(ValueError):
+                run_supercode("x", ["x"], tc, engine="llm", llm_cmd=f'{sys.executable} "{arg}"', out_dir=out, force=True)
+            with TestCase().assertRaises(ValueError):
+                run_cegis_loop("x", ["x"], [sys.executable, arg], tc, out_dir=out, max_rounds=0)
+        for tools in (replace(tc, clang=protected), replace(tc, pulse_equiv_root=protected.parent)):
+            with TestCase().assertRaises(ValueError):
+                run_cegis_loop("x", ["x"], [sys.executable], tools, out_dir=out, max_rounds=0)
         assert protected.read_bytes() == adapter.read_bytes()
         print("OK   track1/llm_gate   : malicious AST + undeclared var + wrong expr rejected; valid winner F* LRAT proved")
 
@@ -114,6 +126,17 @@ def test_track3_x86_verify_asm(tc) -> None:
             [str(tc.clang), "--target=x86_64-linux-gnu", "-O3", "-march=znver5", "-c", str(c), "-o", str(o)],
             check=True,
         )
+        from unittest import TestCase
+        from pulse_opt.asm_verify import UnsupportedAsmInsn, _validate_object_header
+
+        assert _validate_object_header(o, 62)
+        with TestCase().assertRaises(UnsupportedAsmInsn):
+            _validate_object_header(o, 183)
+        header = o.read_bytes()
+        o.write_bytes(header[:5] + b"\x02" + header[6:])
+        with TestCase().assertRaises(UnsupportedAsmInsn):
+            _validate_object_header(o, 62)
+        o.write_bytes(header)
         dis, sha = extract_strict_x86_64_disasm(tc.objdump, o, "swar_ascii16")
         r1 = verify_asm_against_spec(
             disasm=dis,

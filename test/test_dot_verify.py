@@ -56,6 +56,11 @@ class DotVerifyTest(unittest.TestCase):
   %r = sext i16 %p to i32
   ret i32 %r
 }"""
+        for attr in ("dereferenceable", "dereferenceable_or_null"):
+            for size in (0, 1, 2):
+                annotated = ir.replace("ptr %a,", f"ptr noundef {attr}({size}) %a,", 1)
+                self.assertEqual(verify_sdot_llvm_ir(annotated, "dot", 1).status,
+                                 "VERIFIED_RING" if size == 1 else "UNSUPPORTED_IR")
         self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 1).status, "VERIFIED_RING")
         for op in ("start", "end"):
             bad = ir.replace("%x =", f"call void @llvm.lifetime.{op}.p0(ptr %a)\n  %x =")

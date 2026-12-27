@@ -61,7 +61,18 @@ def test_store_transactions() -> None:
         with check.assertRaises(ValueError):
             store.save_k2_store(source, [], rewrite_rules=[])
         assert source.read_text() == '{"schema":"other"}'
-        store.save_k2_store(path, [])
+        from dataclasses import replace as changed
+        with mock.patch.object(store.fcntl, "flock", wraps=store.fcntl.flock) as lock:
+            store.save_k2_store(path, [])
+            lock.assert_any_call(mock.ANY, store.fcntl.LOCK_EX)
+        regular = store.K2Rule("id", "aarch64", "any_true", "t", "r", "general", "f", -1)
+        rw = store.ProvedRewriteRule("rw", "x", "x", ["x"], 32, [], None, None)
+        original = path.read_bytes()
+        for rules, rewrites in (([regular, regular], []), ([], [rw, rw]), ([], [changed(rw, width=16)]),
+                                ([], [changed(rw, params=["x", "x"])]), ([], [changed(rw, lhs_expr=" ")])):
+            with check.assertRaises(ValueError):
+                store.save_k2_store(path, rules, rewrites)
+            assert path.read_bytes() == original
         before = path.read_bytes()
         for field in ("fn", "template", "reduction"):
             candidate = dict(template="t", reduction="r", comparison=dict(insn_delta=-1))
@@ -84,7 +95,7 @@ def test_store_transactions() -> None:
 
         with mock.patch.object(store, "_prove_conditional_expr_pair", prove):
             assert register(None).bundle_dir is None
-            with mock.patch.object(store, "save_k2_store", side_effect=OSError), mock.patch.object(store.shutil, "rmtree") as cleanup:
+            with mock.patch.object(store, "_save_k2_store_unlocked", side_effect=OSError), mock.patch.object(store.shutil, "rmtree") as cleanup:
                 with check.assertRaises(OSError):
                     register(None)
                 cleanup.assert_not_called()
@@ -97,11 +108,14 @@ def test_store_transactions() -> None:
             assert old.is_absolute() and old.is_dir()
             assert store.load_rewrite_rules(path)[0].bundle_dir == str(old)
             before = path.read_bytes()
-            with mock.patch.object(store, "save_k2_store", side_effect=OSError), check.assertRaises(OSError):
+            with mock.patch.object(store, "_save_k2_store_unlocked", side_effect=OSError), check.assertRaises(OSError):
                 register()
             assert path.read_bytes() == before and list(bundles.iterdir()) == [old]
+            copy = root / "copy.json"
+            copy.write_bytes(before)
             new = Path(register().bundle_dir)
-            assert new.is_dir() and not old.exists() and store.load_rewrite_rules(path)[0].bundle_dir == str(new)
+            assert Path(store.load_rewrite_rules(copy)[0].bundle_dir).is_dir()
+            assert new.is_dir() and old.is_dir() and store.load_rewrite_rules(path)[0].bundle_dir == str(new)
 
             replace = os.replace
 
@@ -184,8 +198,8 @@ def test_store_transactions() -> None:
                 assert unrelated.is_dir()
             with mock.patch.object(store.shutil, "rmtree", wraps=shutil.rmtree) as cleanup:
                 register()
-                assert cleanup.call_args.kwargs["ignore_errors"]
-                with mock.patch.object(store, "save_k2_store", side_effect=OSError), check.assertRaises(OSError):
+                cleanup.assert_not_called()
+                with mock.patch.object(store, "_save_k2_store_unlocked", side_effect=OSError), check.assertRaises(OSError):
                     register()
                 assert cleanup.call_args.kwargs["ignore_errors"]
 

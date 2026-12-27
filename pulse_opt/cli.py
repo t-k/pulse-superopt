@@ -1172,7 +1172,7 @@ def cmd_replay_span(args: argparse.Namespace) -> int:
                 )
                 if res.returncode:
                     return res.returncode
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, ToolchainError) as exc:
         print(f"error: span replay failed: {exc}", file=sys.stderr)
         return 4
     if bridge:

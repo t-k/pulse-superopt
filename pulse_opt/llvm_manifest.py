@@ -60,16 +60,70 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         return re.sub(r'"(?:\\.|[^"\\])*"|,?\s*!(?:dbg|srcloc|prof)\s+!\d+',
                       lambda match: match[0] if match[0].startswith('"') else "", _strip_llvm_comment(line)).rstrip()
 
-    header = strip_annotations(header)
-    fn_lines = [re.sub(r"\s+#\d+\s*\{$", " {", header)]
+    quoted = r'"(?:\\.|[^"\\])*"'
+    groups = {}
+    globals_by_name = {}
+    global_name = rf'@(?:{quoted}|[-a-zA-Z$._0-9]+)'
+    global_token = re.compile(rf'{quoted}|({global_name})')
+    def global_key(token):
+        if token.startswith('@"'):
+            return "@" + re.sub(r'\\([0-9a-fA-F]{2})', lambda m: chr(int(m[1], 16)), token[2:-1])
+        return token
+
+    for index, raw in enumerate(lines):
+        line = _strip_llvm_comment(raw).strip()
+        group = re.fullmatch(r"attributes\s+(#\d+)\s*=\s*\{(.*)\}", line)
+        if group:
+            # Preserve spaces in string attributes and ignore only the width hint.
+            tokens = re.findall(rf'(?:{quoted}|[^"\s])+', group[2])
+            groups[group[1]] = " ".join(t for t in tokens if not re.fullmatch(
+                r'"min-legal-vector-width"="\d+"', t))
+        definition = re.match(rf'({global_name})\s*=', line)
+        if definition:
+            globals_by_name[global_key(definition[1])] = index
+
+    def expand(match):
+        ref = match[1]
+        if not ref:
+            return match[0]
+        if ref not in groups:
+            raise ValueError(f"unresolved LLVM attribute group: {ref}")
+        return " { " + groups[ref] + " }" if groups[ref] else ""
+
+    def normalize(line):
+        return re.sub(rf'{quoted}|\s*(#\d+)\b', expand, strip_annotations(line))
+
+    fn_lines = [normalize(header)]
     for ln in lines[start + 1:]:
         stripped = ln.strip()
         if _CONTEXT_INTRINSIC.search(_strip_llvm_comment(stripped)):
             raise ValueError(f"context-sensitive intrinsic in @{fn_sym} in {ll_path}")
-        cleaned = strip_annotations(stripped)
-        fn_lines.append(re.sub(r"\s+#\d+\b", "", cleaned))
+        fn_lines.append(normalize(stripped))
         if stripped == "}":
             break
+
+    def references(text):
+        names = (global_key(m[1]) for m in global_token.finditer(text) if m[1])
+        return {name for name in names if not name.startswith("@llvm.")}
+
+    pending = references("\n".join(fn_lines[1:]))
+    reachable = {}
+    while pending:
+        symbol = pending.pop()
+        if symbol in reachable or symbol not in globals_by_name:
+            continue
+        parts = []
+        depth = 0
+        for index in range(globals_by_name[symbol], len(lines)):
+            part = strip_annotations(lines[index].strip())
+            parts.append(part)
+            bare = re.sub(quoted, "", part)
+            depth += sum(bare.count(c) for c in "([{<") - sum(bare.count(c) for c in ")]}>")
+            if depth == 0 and not bare.endswith(","):
+                break
+        reachable[symbol] = " ".join(parts)
+        pending.update(references(reachable[symbol]))
+    fn_lines.extend(sorted(reachable.values()))
     fn_lines = canonical_metadata(fn_lines, lines)
     type_ref = re.compile(r'%(?:"[^"]*"|[-a-zA-Z$._0-9]+)')
     definitions = {}

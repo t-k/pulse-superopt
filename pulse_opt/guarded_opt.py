@@ -24,6 +24,7 @@ Soundness guarantee:
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import json
 import os
 import re
@@ -95,6 +96,14 @@ def _measure_fn_cost(c_src: str, fn_name: str, tc: Toolchain, tmp: Path, tag: st
 def _publish_generation(stage: Path, out: Path, force: bool) -> None:
     """Swap complete directories without a gap in which the old output is missing."""
     _check_no_symlinks_in_path(out)
+    lock = out.parent / f".{out.name}.lock"
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        _publish_locked(stage, out, force)
+
+
+def _publish_locked(stage: Path, out: Path, force: bool) -> None:
+    _check_no_symlinks_in_path(out)
     if not out.exists():
         try:
             os.rename(stage, out)
@@ -106,6 +115,8 @@ def _publish_generation(stage: Path, out: Path, force: bool) -> None:
         raise FileExistsError(f"output directory exists (use --force): {out}")
     if not out.is_dir() or out.is_symlink():
         raise ValueError(f"invalid output directory: {out}")
+    files = {}
+    bundle = None
     if any(out.iterdir()):
         report = out / "guarded_report.json"
         if report.is_symlink() or not report.is_file():
@@ -119,10 +130,44 @@ def _publish_generation(stage: Path, out: Path, force: bool) -> None:
                 or bundle.is_symlink() or not header.is_file() or not bundle.is_dir()):
             raise ValueError(f"unmanaged files in output directory: {out}")
         managed = {"manifest.json", "a.ll", "b.ll", "proof.lrat", "lhs_ir_mode.json"}
-        # Bundles are flat. Reject every directory before the recursive cleanup.
+        files = {report: report.lstat(), header: header.lstat()}
         for child in bundle.iterdir():
             if child.name not in managed or child.is_symlink() or not child.is_file():
                 raise ValueError(f"unmanaged bundle entry: {child}")
+            files[child] = child.lstat()
+
+    # Exchange outside the temporary tree so even interrupted cleanup preserves unknown files.
+    backup = Path(tempfile.mkdtemp(prefix=f".{out.name}.previous-", dir=out.parent))
+    os.rename(stage, backup)
+    try:
+        _exchange(backup, out)
+    except OSError:
+        os.rename(backup, stage)
+        raise
+
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        root_fd = os.open(backup, flags)
+        try:
+            if bundle is not None:
+                bundle_fd = os.open(bundle.name, flags, dir_fd=root_fd)
+                try:
+                    for path, original in files.items():
+                        fd = root_fd if path.parent == out else bundle_fd
+                        current = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                        if os.path.samestat(original, current):
+                            os.unlink(path.name, dir_fd=fd)
+                finally:
+                    os.close(bundle_fd)
+                os.rmdir(bundle.name, dir_fd=root_fd)
+        finally:
+            os.close(root_fd)
+        backup.rmdir()
+    except OSError:
+        return
+
+
+def _exchange(stage: Path, out: Path) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     src, dst = os.fsencode(stage), os.fsencode(out)
     if sys.platform == "darwin":

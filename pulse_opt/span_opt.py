@@ -71,7 +71,14 @@ def _protect_dependencies(out_dir: Path | None, flags: list[str], inputs: list[s
     return paths
 
 
+def _check_time_macros(data: bytes) -> None:
+    macro = re.search(rb"\b(__TIMESTAMP__|__DATE__|__TIME__)\b", re.sub(rb"\\\r?\n", b"", data))
+    if macro:
+        raise ValueError(f"unsupported time macro: {macro[0].decode()}")
+
+
 def _check_span_context(path: Path, data: bytes, *, dependency=False) -> None:
+    _check_time_macros(data)
     # Headers are intentionally compiled at include depth one.
     if dependency or path.suffix.lower() != ".h":
         macro = re.search(rb"\b(__INCLUDE_LEVEL__|__BASE_FILE__|__FILE__)\b", re.sub(rb"\\\r?\n", b"", data))
@@ -90,7 +97,9 @@ class _CSource:
         self.path = self.original
         self.frozen = tmp / "input" / self.original.name
         self.frozen.parent.mkdir()
+        st = self.original.stat()
         self.frozen.write_bytes(data)
+        os.utime(self.frozen, ns=(st.st_atime_ns, st.st_mtime_ns))
         overlay = tmp / "source.json"
         overlay.write_text(json.dumps({
             "version": 0, "use-external-names": False,
@@ -112,11 +121,24 @@ class _CSource:
         for base in compilers or [tc.clang_host_flags(), tc.clang_base_flags()]:
             paths = _protect_dependencies(out_dir, base + self.flags, [*inputs, "-x", "c", "/dev/null"])
             self.record_headers(paths, Path("/dev/null"))
+            self.check_context(base + self.flags)
+
+    def check_context(self, flags: list[str]) -> None:
+        if self.original.suffix.lower() != ".c":
+            return
+        cmd = [*flags, "-E", "-P", "-x", "c"]
+        standalone = subprocess.run([*cmd, str(self.original)], capture_output=True, timeout=30)
+        included = subprocess.run([*cmd, "-include", str(self.original), "/dev/null"],
+                                  capture_output=True, timeout=30)
+        # Clang emits an extra newline for the empty main file.
+        if standalone.returncode or included.returncode or standalone.stdout.rstrip(b"\n") != included.stdout.rstrip(b"\n"):
+            raise ValueError(f"cannot establish identical preprocessing context for {self.original}")
 
     def record_headers(self, paths: list[Path], wrapper: Path) -> None:
         for dep in paths:
             if dep not in (self.original, wrapper) and dep not in self.dependencies:
                 data = dep.read_bytes()
+                _check_time_macros(data)
                 resolved = dep.resolve()
                 if not (resolved.is_relative_to("/usr/include") or "MacOSX.sdk" in dep.parts
                         or re.search(r"/MacOSX[0-9.]*[.]sdk/|/lib/clang/", str(resolved))):
@@ -250,7 +272,8 @@ def _bind_span_predicate(bundle: Path, predicate: dict) -> None:
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridge_binding: dict) -> None:
+def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridge_binding: dict,
+                               tc: Toolchain | None = None) -> None:
     """Check both bundle inputs and the shared generator parameters."""
     if not isinstance(bridge_binding, dict):
         raise ValueError("bridge_binding must be a dict")
@@ -270,6 +293,16 @@ def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridg
     if (type(bridge_binding.get("empty_ret")) is not int or bridge_binding["empty_ret"] not in (0, 1)
             or type(bridge_binding.get("width_bytes")) is not int or bridge_binding["width_bytes"] not in (16, 32)):
         raise ValueError("invalid empty_ret or width_bytes in bridge_binding")
+    hits = bridge_binding.get("hit_set")
+    if (not isinstance(hits, list) or len(hits) > 256
+            or any(type(b) is not int or not 0 <= b <= 255 for b in hits)
+            or hits != sorted(set(hits)) or hashlib.sha256(bytes(hits)).hexdigest() != bridge_binding["hit_set_sha256"]):
+        raise ValueError("invalid span bridge hit_set")
+    cpu = bridge_binding.get("cpu")
+    if type(bridge_binding.get("toolchain_clang")) is not bool:
+        raise ValueError("invalid span bridge compiler selection")
+    if not isinstance(cpu, str) or not re.fullmatch(r"[a-zA-Z0-9_.+-]+", cpu):
+        raise ValueError("invalid span bridge cpu")
     m1_path = lhs_bridge_bundle / "manifest.json"
     m2_path = span_bundle / "manifest.json"
     if not m1_path.is_file() or not m2_path.is_file():
@@ -287,7 +320,7 @@ def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridg
     if m2.get("b_ll_sha256") != bridge_binding["scalar2_ll_sha256"]:
         raise ValueError("span_bundle scalar2 IR digest mismatch")
     for bundle, manifest in ((lhs_bridge_bundle, m1), (span_bundle, m2)):
-        for key in ("empty_ret", "width_bytes", "hit_set_sha256"):
+        for key in ("empty_ret", "width_bytes", "hit_set_sha256", "hit_set", "cpu", "toolchain_clang"):
             if type(manifest.get(key)) is not type(bridge_binding[key]) or manifest[key] != bridge_binding[key]:
                 raise ValueError(f"span bridge {key} mismatch in {bundle.name}")
         if manifest["bundle_digest"] != _span_digest(manifest):
@@ -296,6 +329,23 @@ def verify_span_bridge_binding(lhs_bridge_bundle: Path, span_bundle: Path, bridg
             ir = bundle / f"{side}.ll"
             if not ir.is_file() or hashlib.sha256(ir.read_bytes()).hexdigest() != manifest.get(f"{side}_ll_sha256"):
                 raise ValueError(f"{bundle.name} {ir.name} file digest mismatch")
+
+    # The first proof places scalar1 on side A, the second places scalar2 on side B.
+    if tc is None:
+        from .toolchain import load_toolchain
+        tc = load_toolchain(cpu_override=cpu)
+    compiler = str(tc.clang) if bridge_binding.get("toolchain_clang") is True else _span_compiler(tc)
+    empty = bridge_binding["empty_ret"]
+    templates = (_build_scalar_1loop_ref_c(empty, set(hits)),
+                 _build_scalar_2loop_ref_c(empty, set(hits), bridge_binding["width_bytes"]))
+    with tempfile.TemporaryDirectory(prefix="popt-bridge-") as directory:
+        for i, code in enumerate(templates, 1):
+            header = Path(directory) / f"scalar{i}.h"
+            header.write_text(code)
+            ir = header.with_suffix(".ll")
+            _emit_span_ll(header, f"pulse_opt_scalar_ref{i}", ir, tc, compiler=compiler)
+            if hashlib.sha256(ir.read_bytes()).hexdigest() != bridge_binding[f"scalar{i}_ll_sha256"]:
+                raise ValueError(f"scalar{i} template mismatch in span bridge")
 
 
 def _extract_head_ftm_block(raw_text: str, fn_name: str) -> str:
@@ -597,11 +647,12 @@ def _emit_span_ll(
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
     *, main_file: Path | None = None, snapshot: _CSource | None = None, out_dir: Path | None = None,
+    compiler: str | None = None,
 ) -> None:
     """Emit Span-compatible LLVM IR for AArch64 or x86-64 (16B/32B)."""
     validate_c_identifier(fn_name, "fn_name")
     _check_span_context(source_path, source_path.read_bytes())
-    cc = _span_compiler(tc)
+    cc = compiler or _span_compiler(tc)
     triple = _span_target_triple(tc)
     arch_flags: list[str] = []
     if tc.cpu:
@@ -657,6 +708,7 @@ def _emit_span_ll(
                 paths = _protect_dependencies(out_dir, cmd, [str(wrapper)])
                 if snapshot is not None:
                     snapshot.record_headers(paths, wrapper)
+                    snapshot.check_context(cmd[:-2])
             check_direct_target(cmd, str(wrapper), "pequiv_entry", fn_name)
             cmd.extend(["-S", "-emit-llvm", "-o", str(out_ll), str(wrapper)])
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
@@ -729,6 +781,9 @@ def suggest_span_loop(
             return lines[-1] if lines else f"exit code {proc.returncode}"
 
         predicate = {
+            "hit_set": sorted(hit_set),
+            "toolchain_clang": _span_compiler(tc) == str(tc.clang),
+            "cpu": tc.cpu,
             "empty_ret": empty_ret,
             "width_bytes": width_bytes,
             "hit_set_sha256": hashlib.sha256(bytes(sorted(hit_set))).hexdigest(),
@@ -751,7 +806,7 @@ def suggest_span_loop(
             s1_ll = tmp / "scalar1.ll"
             s1_h.write_text(_build_scalar_1loop_ref_c(empty_ret, hit_set), encoding="utf-8")
             try:
-                _emit_span_ll(s1_h, "pulse_opt_scalar_ref1", s1_ll, tc, include_dirs)
+                _emit_span_ll(s1_h, "pulse_opt_scalar_ref1", s1_ll, tc)
             except (subprocess.SubprocessError, OSError, ValueError) as exc:
                 bridge_err = f"bridge emit_ll failed: {exc}"
                 return False
@@ -807,7 +862,7 @@ def suggest_span_loop(
                 encoding="utf-8",
             )
             try:
-                _emit_span_ll(s2_h, "pulse_opt_scalar_ref2", scalar2_ll, tc, include_dirs)
+                _emit_span_ll(s2_h, "pulse_opt_scalar_ref2", scalar2_ll, tc)
             except (subprocess.SubprocessError, OSError, ValueError) as exc:
                 bridge_err = f"bridge scalar2 emit_ll failed: {exc}"
                 shutil.rmtree(bridge_dir, ignore_errors=True)
@@ -963,7 +1018,7 @@ def suggest_span_loop(
                     "lhs_bridge_bundle_digest": bridge_bundle_digest,
                     "span_bundle_digest": str(span_manifest.get("bundle_digest", "")),
                 }
-                verify_span_bridge_binding(stage_dir / bridge_b_rel, b_dir, cand_entry["bridge_binding"])
+                verify_span_bridge_binding(stage_dir / bridge_b_rel, b_dir, cand_entry["bridge_binding"], tc)
                 cand_entry["assurance"] = make_assurance(
                     "inductive_checked", "two_step_span_bridge", [SPAN_BRIDGE_ASSUMPTION],
                     verifier="PulseEquiv Span",

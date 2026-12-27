@@ -1288,7 +1288,7 @@ class ProofCache:
 
     def __init__(self, cache_dir: Path) -> None:
         _check_no_symlinks_in_path(cache_dir)
-        self.root = cache_dir
+        self.root = cache_dir.resolve()
         self.index_path = self.root / "index.json"
         self.lock_path = self.root / ".lock"
         self.bundles_dir = self.root / "bundles"
@@ -1381,11 +1381,11 @@ class ProofCache:
             # A write may fail after the atomic index replacement.
             try:
                 current = self._read_index_unlocked()["entries"]
-                live = {self.bundle_for_entry(key, entry) for key, entry in current.items()}
+                live = {self.bundle_for_entry(key, entry).resolve() for key, entry in current.items()}
             except Exception:
                 live = set(fresh)
             for path in fresh:
-                if path not in live:
+                if path.resolve() not in live:
                     shutil.rmtree(path, ignore_errors=True)
             raise
         for path in obsolete:
@@ -1946,7 +1946,23 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         if any(token.startswith("@") for token in expanded):
             raise ValueError("cannot exclude cache collision with unresolved response file")
         args = expanded
+    if (report or cert) and "-" in args:
+        raise ValueError("cannot exclude build output collision with standard input")
     forced = []
+    for token in args:
+        if token.startswith("-Wl,"):
+            for item in token[4:].split(","):
+                if item.startswith("@") and (report or cert):
+                    raise ValueError("cannot exclude build output collision with linker response file")
+                # Include positional paths, separate option values and joined spellings.
+                if "=" in item:
+                    item = item.partition("=")[2]
+                elif item.startswith(("-T", "-o")):
+                    item = item[2:]
+                elif item.startswith("-"):
+                    continue
+                if item:
+                    forced.append(Path(item))
     inputs, outputs, deps = [], [], []
     scan = []
     auxiliary_flags = []
@@ -3035,6 +3051,21 @@ def run_build_driver(
                 patched_indices = set(overlays)
                 changed_paths = {Path(item["name"]).resolve() for item in overlays.values()}
                 all_sources, shared_pp_flags = _collect_sibling_sources_and_flags(compiler_cmd, driver_idx)
+                # Freeze the inputs before the final TV hash check and reuse that exact overlay.
+                scan_cmd = [*compiler_cmd[:driver_idx + 1], *sdk_flags, *overlay_flags,
+                            *compiler_cmd[driver_idx + 1:]]
+                dependencies = set(check_outputs(scan_cmd))
+                source_paths = {path.resolve() for _, path, _ in all_sources}
+                roots = list(overlays.values())
+                for dep in sorted(dependencies):
+                    if dep.resolve() in source_paths:
+                        continue
+                    copy = tmp / f"header-{len(roots)}"
+                    shutil.copy2(dep, copy)
+                    roots.append({"type": "file", "name": str(dep.absolute()), "external-contents": str(copy)})
+                overlay.write_text(json.dumps({"version": 0, "use-external-names": False, "roots": roots}))
+                if set(check_outputs(scan_cmd)) != dependencies:
+                    raise ValueError("dependency set changed during final snapshot")
                 # Preserve sibling diagnostics before checking the patched inputs.
                 all_sources.sort(key=lambda item: item[0] in patched_indices)
                 conflict = None

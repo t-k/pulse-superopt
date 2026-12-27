@@ -31,7 +31,7 @@ def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory() as td:
         obj = Path(td) / "custom.o"
-        from unittest import TestCase
+        from unittest import TestCase, mock
 
         check = TestCase()
         subprocess.run(
@@ -58,11 +58,31 @@ kernel:
             )
             if flags == "a":
                 assert len(_extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")[2]) == 2
+                run = subprocess.run
+
+                def duplicate_symbol(cmd, **kwargs):
+                    result = run(cmd, **kwargs)
+                    if "-t" in cmd:
+                        result.stdout += "\n0000000000000010 l     O .rodata.cst16.test .rodata.cst16.test\n"
+                    return result
+
+                with mock.patch.object(subprocess, "run", duplicate_symbol), check.assertRaisesRegex(UnsupportedAsmInsn, "ambiguous"):
+                    _extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")
+                original = obj.read_bytes()
+                for offset, value in ((4, 1), (5, 2), (18, 62)):
+                    obj.write_bytes(original[:offset] + bytes([value]) + original[offset + 1:])
+                    with mock.patch.object(subprocess, "run") as probe, check.assertRaises(UnsupportedAsmInsn):
+                        _extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")
+                    probe.assert_not_called()
+                for magic in ("feedfacf", "cefaedfe", "feedface"):
+                    obj.write_bytes(bytes.fromhex(magic))
+                    with mock.patch.object(subprocess, "run") as probe, check.assertRaises(UnsupportedAsmInsn):
+                        _extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")
+                    probe.assert_not_called()
             else:
                 with check.assertRaisesRegex(UnsupportedAsmInsn, "read-only"):
                     _extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")
         from pulse_opt.asm_verify import _extract_section_bytes
-        from unittest import mock
         subprocess.run(
             [str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
             input='.section .rodata,"a"\n.ascii "AAAAAAAA XYZ"\n', text=True, check=True,

@@ -9,6 +9,7 @@ Given single-parameter uint32_t preconditions P(x), checks:
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -148,7 +149,7 @@ def prove_guarded_u32_pair(
     fuel: int = 32,
     force: bool = False,
 ) -> tuple[bool, str]:
-    from .reprove import validate_safe_out_dir
+    from .reprove import decode_make_dependencies, validate_safe_out_dir
     from .cegis_plug import publish_bundle_dir
 
     validate_safe_out_dir(bundle_dir, [source_path])
@@ -175,15 +176,30 @@ def prove_guarded_u32_pair(
         staged = tmp / "proof"
         if source_path.suffix.lower() == ".c":
             path = str(source_path.resolve())
-            flags = tc.clang_base_flags() + [f"-I{source_path.resolve().parent}", "-E", "-P", "-x", "c"]
-            def preprocess(args):
-                result = subprocess.run(flags + args, input=b"", capture_output=True, timeout=30)
-                if result.returncode:
-                    raise ValueError(f"cannot check include context: {result.stderr[:300]!r}")
-                return result.stdout.strip()
+            flags = tc.clang_base_flags() + [f"-I{source_path.resolve().parent}", "-x", "c"]
+            sensitive = re.compile(rb"\b(?:__INCLUDE_LEVEL__|__BASE_FILE__|__builtin_(?:LINE|COLUMN|FILE|FILE_NAME))\b")
 
-            if (any(token in source_path.read_bytes() for token in (b"__INCLUDE_LEVEL__", b"__BASE_FILE__"))
-                    or preprocess([path]) != preprocess(["-include", path, "-"])):
+            def preprocess(args):
+                def run(options):
+                    result = subprocess.run(flags + options + args, input=b"", capture_output=True, timeout=30)
+                    if result.returncode:
+                        raise ValueError(f"cannot check include context: {result.stderr[:300]!r}")
+                    return result.stdout
+
+                deps = run(["-MM", "-MT", "popt", "-MF", "-"]).decode()
+                for dep in decode_make_dependencies(deps):
+                    if sensitive.search(re.sub(rb"\\\r?\n", b"", dep.read_bytes())):
+                        raise ValueError(f"source depends on include context: {dep}")
+
+                # Drop only Clang's outer driver frame. Keep nested line markers and columns.
+                output = run(["-E"])
+                marker = b'# 1 "' + path.encode() + (b'" 2\n' if args == [path] else b'" 1\n')
+                _, found, body = output.partition(marker)
+                if not found:
+                    raise ValueError("cannot identify source in include context")
+                return re.sub(rb'\n# \d+ "<built-in>" 2\n# 1 "<stdin>" 2\n*\Z', b'', body).rstrip(b"\n")
+
+            if preprocess([path]) != preprocess(["-include", path, "-"]):
                 raise ValueError("source depends on include context")
         src_c = tmp / "guarded.c"
         ll_p = tmp / "guarded.ll"

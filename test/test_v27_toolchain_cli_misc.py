@@ -849,7 +849,16 @@ def test_mutant_inputs():
         b.write_text("typedef unsigned int R; R f(int x) { return x; }")
         tc = load_toolchain()
         assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
-        b.write_bytes(a.read_bytes())
+        original = a.read_bytes()
+        for src, value in ((a, "-1"), (b, "0xffffffffU")):
+            src.write_text(f"enum E {{ V = {value} }}; enum E f(void) {{ return V; }}")
+        assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
+        a.write_bytes(original)
+        b.write_bytes(original)
+        dep.write_text("typedef int R; const char *stamp = __TIMESTAMP__;")
+        with TestCase().assertRaisesRegex(ValueError, "__TIMESTAMP__"):
+            mp.prove_mutant_pair(a, "f", b, "f", tc)
+        dep.write_text("typedef int R;")
         run = mp._run_bounded
         proved = []
 

@@ -162,7 +162,7 @@ def main() -> int:
         src = root / "scan.c"
         src.write_text('#include "outer.h"')
         (root / "outer.h").write_text('#include "dep.h"')
-        for macro in ("__INCLUDE_LEVEL__", "__BASE_FILE__", "__FILE__"):
+        for macro in ("__INCLUDE_LEVEL__", "__BASE_FILE__", "__FILE__", "__TIME__", "__TIMESTAMP__"):
             dep.write_text(f"#define MODE {macro}")
             work = root / macro
             work.mkdir()
@@ -170,7 +170,10 @@ def main() -> int:
                 _CSource(src, work, tc, None, None)
         dep.write_text("#define N 1")
         header.write_text(f'#include "dep.h"\n_Static_assert(sizeof(__FILE__) == {len(bytes(header))+1}, "wrong path");')
+        import os
+        os.utime(header, (1000000000, 1000000000))
         snap = _CSource(header, root, tc, None, root / "pub")
+        assert snap.frozen.stat().st_mtime_ns == header.stat().st_mtime_ns
         subprocess.run(tc.clang_host_flags() + snap.flags + ["-include", str(snap.path), "-x", "c", "-fsyntax-only", "/dev/null"], check=True)
         snap.check()
         dep.write_text("#define N 2")

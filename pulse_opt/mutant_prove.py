@@ -42,7 +42,34 @@ def _parse_counterexample(output: str) -> dict | None:
     return cex or None
 
 
-def _signature(ast: dict, node: dict) -> tuple:
+def _enum_representation(ast: dict, tag: str) -> tuple | None:
+    declarations = [d for d in ast.get("inner", []) if d.get("kind") == "EnumDecl" and d.get("name") == tag]
+    definitions = [d for d in declarations if any(c["kind"] == "EnumConstantDecl" for c in d.get("inner", []))]
+    if len(definitions) != 1 or any(c["kind"].endswith("Attr") for d in declarations for c in d.get("inner", [])):
+        return None
+    decl = definitions[0]
+    fixed = decl.get("fixedUnderlyingType")
+    if fixed:
+        return ("fixed", fixed.get("desugaredQualType") or fixed["qualType"])
+    # With identical target flags, equal extrema imply identical underlying type selection.
+    values = []
+    for item in decl["inner"]:
+        if item["kind"] != "EnumConstantDecl":
+            continue
+        children = item.get("inner", [])
+        if not children:
+            values.append(values[-1] + 1 if values else 0)
+            continue
+        expr = children[0]
+        while expr["kind"] == "ImplicitCastExpr" and len(expr.get("inner", [])) == 1:
+            expr = expr["inner"][0]
+        if expr["kind"] != "ConstantExpr" or not re.fullmatch(r"-?[0-9]+", expr.get("value", "")):
+            return None
+        values.append(int(expr["value"]))
+    return ("range", min(values), max(values))
+
+
+def _signature(ast: dict, node: dict) -> tuple | None:
     def spelling(decl):
         ty = decl["type"]
         return ty.get("desugaredQualType") or ty["qualType"]
@@ -61,8 +88,12 @@ def _signature(ast: dict, node: dict) -> tuple:
             expanded.update(names)
             value = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: aliases[m[0]] if m[0] in names else m[0], value)
 
-    return (canonical(node), tuple(canonical(c) for c in node.get("inner", []) if c.get("kind") == "ParmVarDecl"),
-            bool(node.get("variadic")))
+    types = (canonical(node), *(canonical(c) for c in node.get("inner", []) if c.get("kind") == "ParmVarDecl"))
+    tags = re.findall(r"\benum\s+(\w+)", " ".join(types))
+    representations = tuple(_enum_representation(ast, tag) for tag in tags)
+    if None in representations or len(tags) != len(re.findall(r"\benum\b", " ".join(types))):
+        return None
+    return types, bool(node.get("variadic")), representations
 
 
 def prove_mutant_pair(
@@ -106,7 +137,7 @@ def prove_mutant_pair(
         tmp = Path(tmp_str)
         a_ll = tmp / "orig.ll"
         b_ll = tmp / "mutant.ll"
-        from .span_opt import _protect_dependencies
+        from .span_opt import _check_time_macros, _protect_dependencies
 
         frozen = {}
         digests = {}
@@ -117,7 +148,11 @@ def prove_mutant_pair(
                 if path not in frozen:
                     data = path.read_bytes()
                     copy = tmp / f"input-{len(frozen)}"
+                    if path.suffix != ".ll":
+                        _check_time_macros(data)
+                    st = path.stat()
                     copy.write_bytes(data)
+                    os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
                     frozen[path] = copy
                     digests[path] = hashlib.sha256(data).digest()
             overlay.write_text(json.dumps({
@@ -168,7 +203,7 @@ def prove_mutant_pair(
                     if (node.get("kind") == "FunctionDecl" and node.get("name") == name
                             and any(c.get("kind") == "CompoundStmt" for c in children)):
                         definitions.append(_signature(tree, node))
-                if len(definitions) != 1 or (signatures and definitions[0] != signatures[0]):
+                if len(definitions) != 1 or definitions[0] is None or (signatures and definitions[0] != signatures[0]):
                     return {"schema": MUTANT_SCHEMA, "classification": "unknown",
                             "reason": "missing, ambiguous or mismatched C function type",
                             "counterexample": None, "bundle_dir": None}

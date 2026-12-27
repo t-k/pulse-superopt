@@ -129,6 +129,19 @@ def _extract_section_bytes(objdump: Path, obj_path: Path, sec_name: str, is_elf:
     return sec_start, bytes(buf)
 
 
+def _validate_object_header(obj_path: Path, machine: int) -> bool:
+    """Return True for ELF and False for little-endian Mach-O64."""
+    with obj_path.open("rb") as stream:
+        header = stream.read(20)
+    if header[:4] == b"\x7fELF":
+        if len(header) < 20 or header[4:6] != b"\x02\x01" or int.from_bytes(header[18:20], "little") != machine:
+            raise UnsupportedAsmInsn(f"expected little-endian ELF64 machine {machine} for {obj_path.name}")
+        return True
+    if header[:4] == b"\xcf\xfa\xed\xfe":
+        return False
+    raise UnsupportedAsmInsn(f"unsupported object file format magic {header[:4].hex()!r} for {obj_path.name}")
+
+
 def _extract_strict_aarch64_disasm(
     objdump: Path, obj_path: Path, sym_name: str
 ) -> tuple[list[str], str, dict[int, tuple[str, str, bytes]]]:
@@ -143,15 +156,8 @@ def _extract_strict_aarch64_disasm(
     - Returns `(normalized_disasm, raw_code_sha256, const_pool_relocs)` where `raw_code_sha256`
       binds BOTH the raw instruction bytes AND all resolved relocation records + 16B constants.
     """
-    magic = obj_path.read_bytes()[:4]
-    if magic == b"\x7fELF":
-        is_elf = True
-        target_sym = sym_name
-    elif magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce"):
-        is_elf = False
-        target_sym = f"_{sym_name}"
-    else:
-        raise UnsupportedAsmInsn(f"unsupported object file format magic {magic.hex()!r} for {obj_path.name}")
+    is_elf = _validate_object_header(obj_path, 183)
+    target_sym = sym_name if is_elf else f"_{sym_name}"
 
     # 1. Disassemble target symbol strictly first so relocation checks are scoped to this symbol
     res = subprocess.run(
@@ -280,6 +286,7 @@ def _extract_strict_aarch64_disasm(
         if st_res.returncode != 0:
             raise UnsupportedAsmInsn(f"failed to read symbol table for {obj_path.name}")
         local_ro_syms: dict[str, tuple[str, int]] = {}
+        ambiguous_ro_syms: set[str] = set()
         for sline in st_res.stdout.splitlines():
             # Format: `0000000000000040 l     O __TEXT,__literal16 lCPI0_0`
             # or ELF: `0000000000000000 l    d  .rodata.cst16 0000000000000000 .rodata.cst16`
@@ -291,6 +298,9 @@ def _extract_strict_aarch64_disasm(
             s_sec = ms.group(3)
             s_name = ms.group(4)
             if s_bind == "l" and _is_allowed_ro_section(s_sec, is_elf):
+                if s_name in local_ro_syms:
+                    ambiguous_ro_syms.add(s_name)
+                    continue
                 local_ro_syms[s_name] = (s_sec, s_addr)
 
         sec_cache: dict[str, tuple[int, bytes]] = {}
@@ -303,6 +313,8 @@ def _extract_strict_aarch64_disasm(
                 raise UnsupportedAsmInsn(f"unsupported relocation target syntax: {r_target!r}")
             t_sym = m_add.group(1)
             addend = int(m_add.group(2), 0) if m_add.group(2) else 0
+            if t_sym in ambiguous_ro_syms:
+                raise UnsupportedAsmInsn(f"ambiguous local constant symbol: {t_sym!r}")
             if t_sym in local_ro_syms:
                 t_sec, t_sym_addr = local_ro_syms[t_sym]
             elif is_elf and _is_allowed_ro_section(t_sym, is_elf):
@@ -1294,6 +1306,7 @@ def verify_asm_from_source(
                 else:
                     from .asm_verify_x86 import extract_strict_x86_64_disasm
 
+                    _validate_object_header(Path(art.obj_path), 62)
                     strict_disasm, raw_sha = extract_strict_x86_64_disasm(
                         tc.objdump, Path(art.obj_path), art.wrapper_symbol
                     )

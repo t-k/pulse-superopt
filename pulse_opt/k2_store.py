@@ -143,7 +143,7 @@ def _validate_rule_dict(item: object) -> K2Rule:
     if not required.issubset(item.keys()):
         raise ValueError(f"K2 rule missing required fields: {sorted(required - set(item.keys()))}")
     for k in ("rule_id", "arch", "semantics_kind", "template", "reduction", "hit_set_class", "origin_fn"):
-        if not isinstance(item[k], str) or not item[k]:
+        if not isinstance(item[k], str) or not item[k].strip():
             raise ValueError(f"K2 rule field {k!r} must be a non-empty string")
     if item["arch"] not in VALID_ARCHS:
         raise ValueError(f"unsupported K2 arch: {item['arch']!r}")
@@ -195,7 +195,14 @@ def load_k2_store(store_path: Path, require_exists: bool = True) -> list[K2Rule]
     raw_rules = data.get("rules")
     if not isinstance(raw_rules, list):
         raise ValueError("K2 store 'rules' must be a JSON array")
-    return [_validate_rule_dict(item) for item in raw_rules]
+    return _validate_rules(raw_rules)
+
+
+def _validate_rules(items: list) -> list[K2Rule]:
+    rules = [_validate_rule_dict(item) for item in items]
+    if len({rule.rule_id for rule in rules}) != len(rules):
+        raise ValueError("duplicate K2 rule ID")
+    return rules
 
 
 def _bundle_path(value: str | None) -> str | None:
@@ -213,6 +220,21 @@ def save_k2_store(
     rules: list[K2Rule],
     rewrite_rules: list[ProvedRewriteRule] | None = None,
 ) -> None:
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = store_path.parent.resolve() / f".{store_path.name}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            _save_k2_store_unlocked(store_path, rules, rewrite_rules)
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def _save_k2_store_unlocked(
+    store_path: Path,
+    rules: list[K2Rule],
+    rewrite_rules: list[ProvedRewriteRule] | None = None,
+) -> None:
     if store_path.is_symlink():
         raise ValueError(f"refusing to write K2 store to symlink: {store_path}")
     parent = store_path.parent.resolve()
@@ -225,16 +247,17 @@ def save_k2_store(
         stored = load_rewrite_rules(target, require_exists=True)
         if rewrite_rules is None:
             rewrite_rules = stored
-    payload: dict = {
-        "schema": K2_SCHEMA,
-        "rules": [r.to_dict() for r in sorted(rules, key=lambda x: x.rule_id)],
-    }
-    for item in payload["rules"]:
-        _validate_rule_dict(item)
+    if not isinstance(rules, list) or not all(isinstance(r, K2Rule) for r in rules):
+        raise ValueError("invalid K2 rules")
+    if rewrite_rules is not None and (not isinstance(rewrite_rules, list)
+                                     or not all(isinstance(r, ProvedRewriteRule) for r in rewrite_rules)):
+        raise ValueError("invalid K2 rewrite rules")
+    items = [r.to_dict() for r in rules]
+    _validate_rules(items)
+    payload = {"schema": K2_SCHEMA, "rules": sorted(items, key=lambda item: item["rule_id"])}
     if rewrite_rules:
-        payload["rewrite_rules"] = [r.to_dict() for r in sorted(rewrite_rules, key=lambda x: x.rule_id)]
-        for item in payload["rewrite_rules"]:
-            item["bundle_dir"] = _bundle_path(item["bundle_dir"])
+        validated = _validate_rewrite_rules([r.to_dict() for r in rewrite_rules])
+        payload["rewrite_rules"] = [r.to_dict() for r in sorted(validated, key=lambda r: r.rule_id)]
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-k2-", dir=str(parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -257,8 +280,11 @@ def load_rewrite_rules(store_path: Path, require_exists: bool = False) -> list[P
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict) or data.get("schema") != K2_SCHEMA:
         raise ValueError(f"unsupported K2 store schema in {store_path}")
+    return _validate_rewrite_rules(data.get("rewrite_rules", []))
+
+
+def _validate_rewrite_rules(items: object) -> list[ProvedRewriteRule]:
     out: list[ProvedRewriteRule] = []
-    items = data.get("rewrite_rules", [])
     if not isinstance(items, list):
         raise ValueError("K2 rewrite_rules must be a JSON array")
     seen = set()
@@ -456,7 +482,6 @@ def prove_and_store_rewrite_rule(
         try:
             existing_k2 = load_k2_store(store_path, require_exists=False)
             existing_rw = {r.rule_id: r for r in load_rewrite_rules(store_path, require_exists=False)}
-            previous = existing_rw.get(rid)
             owner = hashlib.sha256(os.fsencode(store_path.resolve())).hexdigest()[:32]
             prefix = f"{rid}.{owner}.gen-"
             if bundles_dir is not None:
@@ -493,7 +518,7 @@ def prove_and_store_rewrite_rule(
                 )
 
                 existing_rw[rid] = rule
-                save_k2_store(store_path, existing_k2, list(existing_rw.values()))
+                _save_k2_store_unlocked(store_path, existing_k2, list(existing_rw.values()))
             except BaseException:
                 if b_out is not None:
                     # A signal can arrive after replace committed but before save returned.
@@ -503,11 +528,7 @@ def prove_and_store_rewrite_rule(
                     except Exception:
                         pass
                 raise
-            # Never delete arbitrary paths supplied by the store.
-            if previous and isinstance(previous.bundle_dir, str) and bundles_dir is not None:
-                old = Path(previous.bundle_dir)
-                if old.parent == bundles_dir and re.fullmatch(rf"{re.escape(prefix)}[0-9a-f]{{32}}", old.name):
-                    _remove_unused_generation(old, [*existing_k2, *existing_rw.values()])
+            # Published generations may still be referenced by other stores.
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
     return rule
@@ -651,7 +672,7 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
                 )
                 existing[rid] = rule
                 added.append(rule)
-            save_k2_store(store_path, list(existing.values()))
+            _save_k2_store_unlocked(store_path, list(existing.values()))
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
     return added

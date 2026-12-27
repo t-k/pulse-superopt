@@ -80,13 +80,16 @@ static std::string serializeFunctionIR(const Function &F) {
 
   // Function::print references identified structs without their layouts.
   SmallVector<Type *> types{F.getFunctionType()};
-  auto addAttributeTypes = [&](AttributeList attrs) {
+  auto serializeAttributes = [&](AttributeList attrs) {
+    // AttributeList prints the indexed sets inline, independent of group IDs.
+    attrs.print(os);
+    os << "\n";
     for (AttributeSet set : attrs)
       for (Attribute attr : set)
         if (attr.isTypeAttribute())
           types.push_back(attr.getValueAsType());
   };
-  addAttributeTypes(F.getAttributes());
+  serializeAttributes(F.getAttributes());
 
   SmallVector<const MDNode *> metadata;
   auto addAttachments = [&](const auto &value) {
@@ -106,7 +109,7 @@ static std::string serializeFunctionIR(const Function &F) {
     addAttachments(I);
     if (auto *CB = dyn_cast<CallBase>(&I)) {
       types.push_back(CB->getFunctionType());
-      addAttributeTypes(CB->getAttributes());
+      serializeAttributes(CB->getAttributes());
     }
     if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
       types.push_back(GEP->getSourceElementType());

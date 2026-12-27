@@ -193,7 +193,18 @@ def test_guarded_opt() -> None:
             assert marker.exists() and stage.exists()
         (marker / "notes").unlink()
         marker.rmdir()
-        replacement = synthesize_guarded_opt(divisor=10, max_val=65535, fn_name="div10_fast", tc=tc, out_dir=out1, force=True)
+        import ctypes
+        import fcntl
+        load = ctypes.CDLL
+
+        def add_late_file(*args, **kwargs):
+            (out1 / "bundle_div10_fast" / "late.txt").write_text("keep")
+            return load(*args, **kwargs)
+
+        with mock.patch.object(ctypes, "CDLL", add_late_file), mock.patch.object(fcntl, "flock", wraps=fcntl.flock) as lock:
+            replacement = synthesize_guarded_opt(divisor=10, max_val=65535, fn_name="div10_fast", tc=tc, out_dir=out1, force=True)
+            lock.assert_any_call(mock.ANY, fcntl.LOCK_EX)
+        assert [f.read_text() for f in tmp.rglob("late.txt")] == ["keep"]
         assert not marker.exists() and json.loads((out1 / "guarded_report.json").read_text()) == replacement
         with TestCase().assertRaises(ValueError):
             synthesize_guarded_opt(divisor=10, max_val=65535, tc=tc, out_dir=Path.cwd(), force=True)
@@ -456,7 +467,7 @@ int main(void) {
         copytree = shutil.copytree
 
         def fail_archive(src, dst, *args, **kwargs):
-            if previous.parent in Path(dst).parents:
+            if previous.parent.resolve() in Path(dst).resolve().parents:
                 raise OSError("archive failed")
             return copytree(src, dst, *args, **kwargs)
 

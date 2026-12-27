@@ -84,6 +84,17 @@ def main() -> int:
             source.write_text(FIXTURE_C + f"unsigned level(void) {{ return {macro}; }}")
             with TestCase().assertRaisesRegex(ValueError, "include context"):
                 prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+        source.write_text('#include "defs.h"\n' + FIXTURE_C)
+        header = Path(tmp) / "defs.h"
+        header.write_text("#if __INCLUDE_LEVEL__ == 1\nunsigned n = __builtin_LINE();\n"
+                          "#else\nunsigned n = __builtin_LINE();\n#endif\n")
+        with TestCase().assertRaisesRegex(ValueError, "include context"):
+            prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+        # Token pasting hides both builtins from the dependency scan. Only line markers differ.
+        header.write_text("#define JOIN(a,b) a##b\n#if JOIN(__INCLUDE_,LEVEL__) == 1\n"
+                          "#line 100\n#else\n#line 200\n#endif\nunsigned n = JOIN(__builtin_,LINE)();\n")
+        with TestCase().assertRaisesRegex(ValueError, "include context"):
+            prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
         source.write_text(FIXTURE_C)
         for dest in (Path(tmp), bundle):
             with TestCase().assertRaises(ValueError):

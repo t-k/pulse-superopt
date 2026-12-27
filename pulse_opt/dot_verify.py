@@ -297,7 +297,7 @@ def _check_sdot_attrs(trailing: str, lines: list[str]) -> None:
             raise ValueError(f"Unsupported or missing attribute group: {token}")
 
 
-def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str, str, int]], list[str]] | None:
+def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str, str, int, tuple[int, ...]]], list[str]] | None:
     """Extract (typed_params, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
     header_re = re.compile(rf"^\s*define\s+(?:dso_local\s+)?(?:noundef\s+)?i32\s+@{re.escape(fn_name)}\s*\(")
     if sum(_extract_define_symbol(line.lstrip()) == fn_name for line in lines) > 1:
@@ -333,7 +333,7 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
             break
     if start is None:
         return None
-    params: list[tuple[str, str, int]] = []
+    params: list[tuple[str, str, int, tuple[int, ...]]] = []
     # Split only at top-level commas, preserving implicit LLVM slot numbers.
     depth = slot = begin = 0
     for end, ch in enumerate(params_raw + ","):
@@ -360,7 +360,8 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
             alignment = int(aligns[0]) if aligns else 1
             if len(aligns) > 1 or alignment < 1 or alignment & (alignment - 1):
                 raise ValueError("Invalid pointer alignment")
-            params.append((part.split()[0], name, alignment))
+            sizes = re.findall(r"\bdereferenceable(?:_or_null)?\((\d+)\)", decl)
+            params.append((part.split()[0], name, alignment, tuple(map(int, sizes))))
     body: list[str] = []
     seen_label = False
     for line in lines[start:]:
@@ -408,7 +409,9 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
         if extracted is None:
             raise ValueError(f"Function @{fn_name} not found in LLVM IR")
         params, body = extracted
-        if [ty for ty, _, _ in params] != ["ptr", "ptr"] or params[0][1] == params[1][1]:
+        if any(not 0 < size <= n_elems for _, _, _, sizes in params for size in sizes):
+            raise ValueError("Invalid dereferenceable byte count for i8 input")
+        if [ty for ty, _, _, _ in params] != ["ptr", "ptr"] or params[0][1] == params[1][1]:
             raise ValueError(f"Expected exactly two distinct pointer parameters, got {params}")
     except ValueError as exc:
         return DotVerifyResult(

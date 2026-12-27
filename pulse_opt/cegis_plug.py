@@ -103,8 +103,22 @@ def validate_params(params: list[str]) -> dict[str, str]:
     return var_map
 
 
+def proof_input_paths(tc: Toolchain) -> list[Path]:
+    inputs = [tc.clang, tc.clang.parent / "opt", tc.pulse_equiv_root, tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"]
+    if tc.sdk_path:
+        inputs.append(Path(tc.sdk_path))
+    return inputs
+
+
 def command_input_paths(argv: list[str]) -> list[Path]:
-    inputs = [Path(arg) for arg in argv if Path(arg).is_file()]
+    inputs = []
+    for arg in argv:
+        values = [arg]
+        if arg.startswith("--") and "=" in arg:
+            values.append(arg.split("=", 1)[1])
+        for value in values:
+            if value and ((path := Path(value)).is_file() or path.is_dir()):
+                inputs.append(path)
     if argv and (executable := shutil.which(argv[0])):
         inputs.append(Path(executable))
     return inputs
@@ -453,7 +467,10 @@ def run_cegis_loop(
         from .reprove import validate_safe_out_dir
 
         # The CLI has already split --generator with shlex.split.
-        validate_safe_out_dir(out_dir, command_input_paths(generator_cmd))
+        inputs = command_input_paths(generator_cmd)
+        if tc is not None:
+            inputs.extend(proof_input_paths(tc))
+        validate_safe_out_dir(out_dir, inputs)
     var_map = validate_params(params)
     internal_params = [var_map[p] for p in params]
     param_set = set(params)
