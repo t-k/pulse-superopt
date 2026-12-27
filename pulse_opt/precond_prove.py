@@ -114,13 +114,26 @@ def check_preconds_satisfiable(preconds: list[ScalarPrecond]) -> int:
     return witness
 
 
-def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str) -> None:
+def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, guarded=True) -> None:
     decls = [n for n in nodes if n.get("kind") == "FunctionDecl" and n.get("name") == wrapper]
     if (len(decls) != 1 or decls[0].get("previousDecl")
             or decls[0].get("mangledName") not in (wrapper, "_" + wrapper)
             or any(c["kind"] == "AsmLabelAttr" for c in decls[0]["inner"])):
         raise ValueError(f"predeclared or renamed wrapper {wrapper}")
     params = [c for c in decls[0]["inner"] if c["kind"] == "ParmVarDecl"]
+    bodies = [c for c in decls[0]["inner"] if c["kind"] == "CompoundStmt"]
+    statements = bodies[0].get("inner", []) if len(bodies) == 1 else []
+    if len(statements) != 1 or statements[0]["kind"] != "ReturnStmt" or len(statements[0].get("inner", [])) != 1:
+        raise ValueError("wrapper must contain a single return")
+    expr = statements[0]["inner"][0]
+    if guarded:
+        branches = expr.get("inner", [])
+        if (expr["kind"] != "ConditionalOperator" or len(branches) != 3
+                or branches[2]["kind"] != "IntegerLiteral" or branches[2].get("value") != "0"):
+            raise ValueError("wrapper must return zero outside the guard")
+        expr = branches[1]
+    if expr["kind"] != "CallExpr":
+        raise ValueError("wrapper must return the target call")
     calls = []
     pending = [decls[0]]
     while pending:
@@ -220,7 +233,7 @@ def prove_guarded_u32_pair(
         if {p.absolute() for p in _protect_dependencies(bundle_dir, base, [str(src_c)])} != frozen.keys():
             raise ValueError("dependency set changed during snapshot")
         verify_inputs(digests)
-        if resolved_source.suffix.lower() == ".c":
+        if resolved_source.suffix.lower() != ".h":
             path = str(resolved_source)
             flags = tc.clang_base_flags() + ["-Werror=date-time"] + vfs + [f"-I{resolved_source.parent}", "-x", "c"]
             sensitive = re.compile(rb"\b(?:__INCLUDE_LEVEL__|__BASE_FILE__|__builtin_(?:LINE|COLUMN|FILE|FILE_NAME))\b")
@@ -270,7 +283,7 @@ def prove_guarded_u32_pair(
         check_inputs()
         nodes = json.loads(ast.stdout)["inner"]
         for wrapper, fn in targets:
-            _check_guarded_wrapper(nodes, wrapper, fn)
+            _check_guarded_wrapper(nodes, wrapper, fn, guarded=bool(cond))
             check_direct_target(base, str(src_c), wrapper, fn)
         cmd = base + track + ["-S", "-emit-llvm", str(src_c), "-o", str(ll_p)]
         subprocess.run(cmd, check=True, timeout=30)

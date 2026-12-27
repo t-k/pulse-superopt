@@ -51,7 +51,14 @@ def main() -> int:
     callee = {"kind": "DeclRefExpr", "referencedDecl": {"name": "f"}}
     arg = {"kind": "DeclRefExpr", "referencedDecl": param}
     call = {"kind": "CallExpr", "inner": [callee, arg]}
-    nodes = [{"kind": "FunctionDecl", "name": "w", "mangledName": "w", "inner": [param, call]}]
+    fallback = {"kind": "IntegerLiteral", "value": "1"}
+    expr = {"kind": "ConditionalOperator", "inner": [arg, call, fallback]}
+    body = {"kind": "CompoundStmt", "inner": [{"kind": "ReturnStmt", "inner": [expr]}]}
+    nodes = [{"kind": "FunctionDecl", "name": "w", "mangledName": "w", "inner": [param, body]}]
+    from unittest import TestCase
+    with TestCase().assertRaises(ValueError):
+        _check_guarded_wrapper(nodes, "w", "f")
+    fallback["value"] = "0"
     _check_guarded_wrapper(nodes, "w", "f")
     call["inner"][1] = {"kind": "IntegerLiteral", "value": "0"}
     try:
@@ -101,6 +108,11 @@ def main() -> int:
             source.write_text(FIXTURE_C + f"unsigned level(void) {{ return {macro}; }}")
             with TestCase().assertRaisesRegex(ValueError, "include context"):
                 prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+        for name in ("unit.inc", "unit"):
+            other = Path(tmp) / name
+            other.write_text(FIXTURE_C + "unsigned level(void) { return __INCLUDE_LEVEL__; }")
+            with TestCase().assertRaisesRegex(ValueError, "include context"):
+                prove_guarded_u32_pair(other, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
         disguised = Path(tmp) / "disguised.h"
         disguised.symlink_to(source)
         with TestCase().assertRaisesRegex(ValueError, "include context"):

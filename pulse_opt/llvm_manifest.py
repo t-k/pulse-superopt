@@ -39,6 +39,11 @@ _CONTEXT_INTRINSIC = re.compile(
 )
 
 
+_QUOTED = r'"(?:\\.|[^"\\])*"'
+_IDENT = rf'(?:{_QUOTED}|[-\w.$]+)'
+_DECLARE = re.compile(rf'declare\s+(?:{_QUOTED}|[^"@])+(@{_IDENT})\s*\(')
+
+
 def _ir_definition(lines, start, *, named_type=False):
     """Collect one LLVM definition, ignoring delimiters in strings and comments."""
     parts = []
@@ -49,7 +54,9 @@ def _ir_definition(lines, start, *, named_type=False):
         line = _strip_llvm_comment(lines[index]).strip()
         if not line:
             continue
-        bare = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+        if '"' in re.sub(_QUOTED, '', line):
+            raise ValueError(f"invalid LLVM string: {line}")
+        bare = re.sub(_QUOTED, '""', line)
         if index != start and re.match(r'(?:define\b|declare\b|[@%]\S+\s*=)', bare):
             break
         parts.append(line)
@@ -86,6 +93,76 @@ def _ir_definition(lines, start, *, named_type=False):
     raise ValueError(f"incomplete LLVM definition: {lines[start]}")
 
 
+def _module_records(lines, *, tv=False):
+    """Yield complete module records, skipping function bodies and quoted delimiters."""
+    i = 0
+    while i < len(lines):
+        start = i
+        line = _strip_llvm_comment(lines[i]).strip()
+        i += 1
+        if not line:
+            continue
+        if line.startswith(("@", "%")):
+            named = line.startswith("%")
+            pattern = rf'%{_IDENT}\s*=\s*type\b' if named else rf'@{_IDENT}\s*='
+            if not re.match(pattern, line) and not (named and not tv and re.fullmatch(rf'%{_IDENT}\s*=', line)):
+                raise ValueError(f"invalid module definition: {line}")
+            parts = _ir_definition(lines, start, named_type=named)
+            for _ in parts[1:]:
+                while not _strip_llvm_comment(lines[i]).strip():
+                    i += 1
+                i += 1
+            line = " ".join(parts)
+            if named and not re.match(pattern, line):
+                raise ValueError(f"invalid type: {line}")
+            if re.search(r'\bgetelementptr(?:\s+inbounds)?$', line):
+                raise ValueError(f"incomplete initializer: {line}")
+            yield line
+            continue
+        define = bool(re.match(r'define\s', line))
+        declare = bool(re.match(r'declare\b', line))
+        stack = []
+        pairs = {')': '(', ']': '[', '}': '{', '>': '<'}
+        part = line
+        while True:
+            bare = re.sub(_QUOTED, '', part)
+            if '"' in bare:
+                raise ValueError(f"invalid LLVM string: {part}")
+            for char in bare:
+                if char in '([{<':
+                    stack.append(char)
+                elif char in pairs and (not stack or stack.pop() != pairs[char]):
+                    raise ValueError(f"unbalanced LLVM record: {part}")
+            if not stack:
+                if not (declare and tv and i < len(lines)):
+                    break
+                nxt = _strip_llvm_comment(lines[i]).strip()
+                if not nxt or re.match(r'(?:define|declare|attributes|target|module|source_filename)\b|[@%!$]', nxt):
+                    break
+            elif not (define or (declare and tv)):
+                raise ValueError(f"incomplete LLVM record: {line}")
+            if i >= len(lines):
+                raise ValueError(f"incomplete LLVM record: {line}")
+            part = _strip_llvm_comment(lines[i]).strip()
+            i += 1
+            if not define:
+                line += " " + part
+        if define:
+            if not re.search(rf'@{_IDENT}\s*\(', line) or not bare.rstrip().endswith("}"):
+                raise ValueError(f"invalid function definition: {line}")
+            continue
+        if declare:
+            if (not _DECLARE.match(line) or line.endswith((",", "="))
+                    or re.search(r'#(?!\d+\b)', re.sub(_QUOTED, '', line))):
+                raise ValueError(f"invalid declaration: {line}")
+        elif not re.fullmatch(
+                rf'(?:source_filename|target\s+(?:triple|datalayout))\s*=\s*{_QUOTED}'
+                rf'|attributes\s+#\d+\s*=\s*\{{.*\}}|![\w.$-]+\s*=\s*.+'
+                rf'|module\s+asm\s+{_QUOTED}|\${_IDENT}\s*=\s*comdat(?:\s+\w+)?', line):
+            raise ValueError(f"unknown LLVM record: {line}")
+        yield line
+
+
 def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     """Bind the normalized definition to its identified types and target layout."""
     lines = ll_path.read_text(encoding="utf-8").split("\n")
@@ -110,7 +187,7 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         return re.sub(r'"(?:\\.|[^"\\])*"|,?\s*!(?:dbg|srcloc|prof)\s+!\d+',
                       lambda match: match[0] if match[0].startswith('"') else "", _strip_llvm_comment(line)).rstrip()
 
-    quoted = r'"(?:\\.|[^"\\])*"'
+    quoted = _QUOTED
     groups = {}
     globals_by_name = {}
     global_name = rf'@(?:{quoted}|[-a-zA-Z$._0-9]+)'
@@ -120,10 +197,19 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
             return "@" + re.sub(r'\\([0-9a-fA-F]{2})', lambda m: chr(int(m[1], 16)), token[2:-1])
         return token[1:] if token[1:].isdigit() else token
 
-    for index, raw in enumerate(lines):
-        line = _strip_llvm_comment(raw).strip()
+    records = list(_module_records(lines))
+    declarations = {}
+    for line in records:
+        decl = _DECLARE.match(line)
+        if decl:
+            key = global_key(decl[1])
+            if key in declarations:
+                raise ValueError(f"duplicate declaration: {key}")
+            declarations[key] = line
         group = re.fullmatch(r"attributes\s+(#\d+)\s*=\s*\{(.*)\}", line)
         if group:
+            if group[1] in groups:
+                raise ValueError("duplicate attribute group")
             # Preserve spaces in string attributes and ignore only the width hint.
             tokens = re.findall(rf'(?:{quoted}|[^"\s])+', group[2])
             groups[group[1]] = " ".join(t for t in tokens if not re.fullmatch(
@@ -133,7 +219,7 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
             key = global_key(definition[1])
             if key in globals_by_name:
                 raise ValueError(f"duplicate global definition: {definition[1]}")
-            globals_by_name[key] = index
+            globals_by_name[key] = line
 
     def expand(match):
         ref = match[1]
@@ -176,8 +262,7 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         for name in names:
             if _CONTEXT_INTRINSIC.search(name):
                 raise ValueError(f"context-sensitive intrinsic {name}")
-            if not name.startswith("@llvm.") or name in globals_by_name:
-                result.add(name)
+            result.add(name)
         return result
 
     pending = references("\n".join(fn_lines).replace("@target(", "(", 1))
@@ -186,10 +271,14 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         symbol = pending.pop()
         if symbol in reachable:
             continue
+        if symbol in declarations and symbol in globals_by_name:
+            raise ValueError(f"ambiguous LLVM reference: {symbol}")
+        if symbol.startswith("@llvm.") and symbol in declarations:
+            reachable[symbol] = normalize(declarations[symbol])
+            continue
         if symbol not in globals_by_name:
             raise ValueError(f"unresolved or non-intrinsic reference {symbol} in @{fn_sym}")
-        parts = [strip_annotations(part) for part in _ir_definition(lines, globals_by_name[symbol])]
-        reachable[symbol] = " ".join(parts)
+        reachable[symbol] = normalize(globals_by_name[symbol])
         pending.update(references(reachable[symbol]))
     fn_lines.extend(sorted(reachable.values()))
     fn_lines = canonical_metadata(fn_lines, lines)
@@ -200,15 +289,13 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         return global_key("@" + token[1:])
 
     definitions = {}
-    for index, line in enumerate(lines):
-        line = _strip_llvm_comment(line).strip()
+    for line in records:
         match = type_ref.match(line)
         if match and re.match(r"\s*=\s*(?:type\b|$)", line[match.end():]):
-            parts = _ir_definition(lines, index, named_type=True)
             key = type_key(match[0])
             if key in definitions:
                 raise ValueError(f"duplicate type definition: {match[0]}")
-            definitions[key] = " ".join(parts)
+            definitions[key] = line
         elif re.match(r"target\s+(?:datalayout|triple)\s*=", line):
             fn_lines.append(line)
     # SSA values and block labels share the percent prefix with identified types.
@@ -234,6 +321,12 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         if label:
             locals_.add(type_key("%" + label[1]))
     pending = percent_names("\n".join(fn_lines))
+    # An SSA argument cannot satisfy a type operand of the same spelling.
+    for line in fn_lines:
+        for m in re.finditer(rf'{quoted}|\b(?:define|declare|alloca|load|store|phi|ret|getelementptr|byval|sret|byref|elementtype|extractvalue|insertvalue|call|to)\b'
+                             rf'(?:\s+(?:inbounds|nuw|nusw|atomic|volatile))*[\s(]+({type_ref.pattern})', line):
+            if m[1] and type_key(m[1]) not in definitions:
+                raise ValueError(f"unresolved LLVM type: {m[1]}")
     selected = {}
     while pending:
         name = pending.pop()
@@ -448,7 +541,11 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
             f"emit-llvm-manifest requires bundle footprint 'lhs-implied' or 'window' "
             f"(refusing unverified footprint={footprint!r}; pulse-equiv 'none' skips footprint checks)"
         )
-    window_bytes = int(bnd_meta.get("bytes") or 0)
+    window_bytes = bnd_meta.get("bytes")
+    if type(window_bytes) is not int or not 0 <= window_bytes < 2**63:
+        raise ValueError("missing or invalid bundle bytes")
+    if bnd_meta.get("use_site", "none") != "none":
+        raise ValueError("unsupported bundle use_site")
     if footprint == "window":
         if not allow_window:
             raise ValueError(
@@ -459,7 +556,9 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
             raise ValueError(f"bundle with footprint='window' must specify positive bytes, got {window_bytes}")
 
     fn_a = str(bnd_meta.get("fn_a") or "pulse_opt_target")
-    fn_b = str(bnd_meta.get("fn_b") or "pulse_opt_target")
+    fn_b = bnd_meta.get("fn_b")
+    if not isinstance(fn_b, str) or not fn_b:
+        raise ValueError("missing or invalid bundle fn_b")
     expected_a_sha = _extract_fn_ir_sha256(a_ll, fn_a)
     _extract_fn_ir_sha256(b_ll, fn_b)
 

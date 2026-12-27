@@ -99,12 +99,14 @@ def _require_readonly_elf_section(objdump: Path, obj_path: Path, section: str) -
     if (result.returncode or result.stderr or len(fields) != 9 or fields[0] != "PROGBITS"
             or "A" not in fields[5] or not set(fields[5]) <= set("AMSGR")):
         raise UnsupportedAsmInsn(f"cannot verify read-only section {section!r}")
-    if not fields[8].isdecimal() or int(fields[8]) < 16:
+    alignment = int(fields[8]) if fields[8].isdecimal() else 0
+    if alignment < 16 or alignment & (alignment - 1):
         raise UnsupportedAsmInsn("insufficient ELF constant section alignment")
     if "M" in fields[5]:
-        if "S" in fields[5] or not re.fullmatch("[0-9a-fA-F]+", fields[4]) or int(fields[4], 16) < 16:
+        stride = int(fields[4], 16) if re.fullmatch("[0-9a-fA-F]+", fields[4]) else 0
+        if "S" in fields[5] or not stride or stride % 16:
             raise UnsupportedAsmInsn("unsafe mergeable constant section")
-        return int(fields[4], 16)
+        return stride
     return 0
 
 
@@ -142,6 +144,11 @@ def _indexed_constants(objdump: Path, obj_path: Path, code: str, headers: str, i
         if addr not in relocs:
             continue
         kind, target = relocs[addr]
+        if not is_elf:
+            pcrel = "1" if kind == "ARM64_RELOC_PAGE21" else "0"
+            if (re.findall(r"^      Length: (.*)$", record, re.M) != ["2"]
+                    or re.findall(r"^      PCRel: (.*)$", record, re.M) != [pcrel]):
+                raise UnsupportedAsmInsn("invalid Mach-O relocation length or PC-relative flag")
         ref = re.search(r"^      Symbol: (\S+) \((\d+)\)$", record, re.M)
         if (not ref or addr in resolved or int(ref[2]) >= len(symbols)
                 or not re.search(rf"^      Type: {re.escape(kind)} \(", record, re.M)):
@@ -383,6 +390,13 @@ def _extract_strict_aarch64_disasm(
     # Mach-O stores log2(alignment), ELF stores bytes.
     if info.returncode or info.stderr or len(align) != 1 or int(align[0]) < (4 if is_elf else 2):
         raise UnsupportedAsmInsn("unverified AArch64 code section alignment")
+    if is_elf:
+        flags = re.findall(r"^    Flags \[ \((0x[\da-fA-F]+)\)$", matches[0], re.M)
+        bits = int(flags[0], 16) if len(flags) == 1 else 0
+        # Require SHF_ALLOC | SHF_EXECINSTR and forbid SHF_MERGE | SHF_STRINGS.
+        if (re.findall(r"^    Type: (.*)$", matches[0], re.M) != ["SHT_PROGBITS (0x1)"]
+                or bits & 0x6 != 0x6 or bits & 0x30):
+            raise UnsupportedAsmInsn("unsafe ELF code section type or flags")
     code_relocs_by_addr: dict[int, tuple[str, str]] = {}
     ro_relocs_by_sec: dict[str, list[str]] = {}
     cur_sec = ""
@@ -664,7 +678,7 @@ def lift_aarch64_to_smt2(
             return (val64, 64)
         return (f"((_ extract 31 0) {val64})", 32)
 
-    reserved = _CALLEE_SAVED_REGS | {"x18"} if is_darwin else _CALLEE_SAVED_REGS
+    reserved = _CALLEE_SAVED_REGS | {"x18"}  # Platform register on multiple AArch64 ABIs.
 
     def write_reg(tok: str, expr: str, w: int) -> None:
         info = _reg_info(tok)
@@ -1503,7 +1517,6 @@ os.execv(clang, [clang, *args])
                 spec_origin=spec_origin,
                 use_site=use_site,
                 const_pool_relocs=const_relocs,
-                is_darwin=any(tag in tc.target_triple().lower() for tag in ("apple", "darwin")),
             )
 
     def _prove_ref_ir_matches_spec() -> bool:

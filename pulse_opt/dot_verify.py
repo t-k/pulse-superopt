@@ -309,6 +309,36 @@ def _check_sdot_attrs(trailing: str, lines: list[str]) -> None:
             raise ValueError(f"Unsupported or missing attribute group: {token}")
 
 
+def _check_intrinsic_declarations(lines, body):
+    from .llvm_manifest import _module_records, _DECLARE
+
+    used = set(re.findall(r'@(llvm\.[\w.]+)\(', "\n".join(body)))
+    if not used or not any(re.match(r'\s*declare\b', line) for line in lines):
+        return
+    records = list(_module_records(lines))
+    allowed = r'mustprogress|nocallback|nocreateundeforpoison|nofree|nosync|nounwind|speculatable|willreturn|memory\(none\)'
+    seen = set()
+    for line in records:
+        decl = _DECLARE.match(line)
+        if not decl:
+            continue
+        name = decl[1][1:].strip('"')
+        if "\\" in name:
+            raise ValueError("Escaped intrinsic name")
+        if name not in used:
+            continue
+        ty = r'(?:i\d+|<\d+ x i\d+>)'
+        if name in seen or not re.fullmatch(
+                rf'declare\s+{ty}\s+{re.escape(decl[1])}\s*\({ty}(?:,\s*{ty})*\)(?:\s+(?:#\d+|{allowed}))*', line):
+            raise ValueError(f"Unsupported intrinsic declaration: {line}")
+        seen.add(name)
+        for ref in re.findall(r'#\d+', line):
+            groups = [m[1] for record in records
+                      if (m := re.fullmatch(rf'attributes\s+{ref}\s*=\s*\{{(.*)\}}', record))]
+            if len(groups) != 1 or any(not re.fullmatch(allowed, token) for token in groups[0].split()):
+                raise ValueError(f"Unsupported intrinsic attributes: {ref}")
+
+
 def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str, str, int, tuple[int, ...]]], list[str]] | None:
     """Extract (typed_params, body_lines) for `define ... @fn_name(...)` from LLVM IR."""
     if not isinstance(fn_name, str) or not re.fullmatch(r"[A-Za-z_.$][-A-Za-z0-9_.$]*", fn_name):
@@ -423,16 +453,17 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                     fields = spec.split(":")
                     if len(fields) not in (3, 4, 5) or not all(x.isdecimal() for x in fields[1:]):
                         raise ValueError("Invalid pointer layout")
-                    idx_bits = int(fields[4]) if len(fields) == 5 else 64
+                    idx_bits = int(fields[4]) if len(fields) == 5 else int(fields[1])
                     if idx_bits < 32:
                         raise ValueError("Unsupported pointer index width")
                 if spec.startswith("i8:"):
                     if spec not in ("i8:8", "i8:8:8"):
                         raise ValueError("Invalid i8 ABI alignment")
-        extracted = _extract_ir_function(lines, fn_name)
+        extracted = _extract_ir_function(lines.copy(), fn_name)
         if extracted is None:
             raise ValueError(f"Function @{fn_name} not found in LLVM IR")
         params, body = extracted
+        _check_intrinsic_declarations(lines, body)
         if any(not 0 < size <= n_elems for _, _, _, sizes in params for size in sizes):
             raise ValueError("Invalid dereferenceable byte count for i8 input")
         if [ty for ty, _, _, _ in params] != ["ptr", "ptr"] or params[0][1] == params[1][1]:

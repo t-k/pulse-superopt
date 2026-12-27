@@ -939,6 +939,16 @@ def test_mutant_inputs():
                 attr = "__attribute__((packed))" if src == b and fields == "unsigned a:3;" else ""
                 src.write_text(f"typedef struct R R; struct {attr} R {{ {fields} }}; R f(R x) {{ return x; }}")
             assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
+        ir = root / "mixed.ll"
+        ir.touch()
+        for lhs, rhs in ((a, ir), (ir, a)):
+            result = mp.prove_mutant_pair(lhs, "f", rhs, "f", tc)
+            assert result["classification"] == "unknown" and result["reason"] == "mixed_c_and_ir_unsupported"
+        for body in ("struct R { char a; B b; }; int f(struct R *p) { return p->b; }",
+                     "int f(B x) { return x; }", "B f(void) { return 0; }"):
+            for src, attr in ((a, ""), (b, "__attribute__((aligned(2)))")):
+                src.write_text(f"typedef unsigned char A {attr}; typedef A B; {body}")
+            assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
         a.write_bytes(original)
         b.write_bytes(original)
         dep.write_text("typedef int R; const char *stamp = __TIMESTAMP__;")
@@ -1007,7 +1017,8 @@ def test_mutant_inputs():
             if "prove-pair" in cmd:
                 stage = Path(cmd[-1])
                 stage.mkdir()
-                manifest = dict(fn_a="f", fn_b="g", bytes=0, footprint="none", bundle_digest="a" * 64)
+                manifest = dict(schema="pequiv-bundle-v1", out_param=None, out_bytes=None, out_init=None,
+                                fn_a="f", fn_b="g", bytes=0, footprint="none", bundle_digest="a" * 64)
                 for side, src in (("a", a), ("b", b)):
                     data = src.read_bytes()
                     manifest[f"{side}_ll_sha256"] = hashlib.sha256(data).hexdigest()
@@ -1034,7 +1045,7 @@ def test_mutant_inputs():
                 mp.prove_mutant_pair(a, "f", b, "g", tc, out_dir=out)
             assert not out.exists()
             a.write_bytes(b"lhs")
-            for bad in (None, "fn_a", "fn_b", "bytes", "footprint", "a_ll_sha256", "b_ll_sha256", "a", "b"):
+            for bad in (None, "schema", "out_param", "out_bytes", "out_init", "fn_a", "fn_b", "bytes", "footprint", "a_ll_sha256", "b_ll_sha256", "a", "b"):
                 result = mp.prove_mutant_pair(a, "f", b, "g", tc)
                 assert result["classification"] == ("unknown" if bad else "equivalent"), result
 

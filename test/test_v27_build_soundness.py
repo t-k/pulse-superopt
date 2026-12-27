@@ -1989,9 +1989,11 @@ def test_r3_line_and_language(tc, tmp: Path) -> None:
 def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     root = tmp / "r3-cache"
     root.mkdir()
-    src, header, app = root / "a.c", root / "row.h", root / "app"
+    late = root / "late"
+    late.mkdir()
+    src, header, app = root / "a.c", late / "row.h", root / "app"
     sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
-    cmd = [str(tc.clang), *sdk, "-O3", "-fno-strict-aliasing", str(src), "-o", str(app)]
+    cmd = [str(tc.clang), *sdk, "-I", str(late), "-O3", "-fno-strict-aliasing", str(src), "-o", str(app)]
 
     def build(**options):
         rc, report = run_build_driver(cmd, tc, budget_sec=30, evidence="user-asserted", target_specs=["scan_ascii16"],
@@ -2004,6 +2006,25 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     assert build() == "synthesized_applied"
     assert build(cached_only=True) == "cache_hit_applied"
     from pulse_opt import build_driver
+    scan = build_driver._check_side_outputs
+    early = root / "row.h"
+    original = header.read_bytes()
+    for change_at, target in ((3, early), (4, early), (3, header)):
+        scans = 0
+
+        def change_set(command, *args, **kwargs):
+            nonlocal scans
+            if "-ivfsoverlay" in command:
+                scans += 1
+                if scans == change_at:
+                    target.write_bytes(original + b"/* changed */")
+            return scan(command, *args, **kwargs)
+
+        with patch.object(build_driver, "_check_side_outputs", side_effect=change_set):
+            assert build(cached_only=True) == "optimization_skipped"
+        assert scans == change_at
+        early.unlink(missing_ok=True)
+        header.write_bytes(original)
     precheck = build_driver._precompile_check_tu
 
     def change_header(**kwargs):
@@ -2331,6 +2352,16 @@ def test_round5(tc, tmp):
     with patch.object(tv, "_emit_tu_ir", side_effect=attached):
         rep = tv.validate_tu_patch(src, src, ["f"], cmd, tc)
         assert not rep["verified"] and "module_metadata" in rep["unexpected_symbol_diffs"], rep
+    def invalid_stub(*args, **kwargs):
+        result = attached(*args, **kwargs)
+        ll = args[4]
+        if ll.stem == "patched_stub":
+            ll.write_text(ll.read_text() + "\n%Bad\n = type { i32 }\n")
+        return result
+
+    with patch.object(tv, "_emit_tu_ir", side_effect=invalid_stub):
+        rep = tv.validate_tu_patch(src, src, ["f"], cmd, tc)
+        assert rep["unexpected_symbol_diffs"] == ["invalid_ir"], rep
     out = tmp / "r5out"
     header = out / "tv_bundle_f/value.h"
     header.parent.mkdir(parents=True)
@@ -2370,6 +2401,56 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     report = validate_tu_patch(src, alt, ["f"], cmd, tc, replay_dir=tmp, replay_kinds={})
     assert {r["ir_symbol"]: r["bundle_id"] for r in report["functions"]} == {
         "__popt_tv_entry_f": "f", "f": "body-f"}, report
+    duplicate = [str(tc.clang), "-O2", "-x", "c++", str(src), "-x", "c", str(src)]
+    assert not validate_tu_patch(src, src, ["f"], duplicate, tc)["verified"]
+    stale = tmp / "stale.ll"
+    stale.write_text("define i32 @f() { ret i32 1 }")
+    assert not tv_validate._emit_tu_ir(src, tmp, ["-###"], tc, stale)[0]
+    for path, expr in ((src, "1"), (alt, "1 / x")):
+        path.write_text(f"static inline int f(int x) {{ return {expr}; }}\nint caller(void) {{ return f(0); }}\n")
+    report = validate_tu_patch(src, alt, ["f"], cmd, tc, replay_dir=tmp, replay_kinds={})
+    assert not report["verified"] and any(r["ir_symbol"] == "caller" for r in report["functions"]), report
+    emit = tv_validate._emit_tu_ir
+    link = tmp / "round13.c"
+    link.symlink_to(src)
+    alt.write_bytes(src.read_bytes())
+
+    def swap(*args, **kwargs):
+        result = emit(*args, **kwargs)
+        if args[4].stem == "orig":
+            link.unlink()
+            link.symlink_to(alt)
+        return result
+
+    with patch.object(tv_validate, "_emit_tu_ir", side_effect=swap):
+        report = validate_tu_patch(src, src, ["f"], cmd[:-1] + [str(link)], tc)
+        assert not report["verified"] and report["reason"] == "source_changed", report
+
+    src.write_text("extern int g(int); int f(int x) { return g(x); }\n")
+
+    def change_group(*args, **kwargs):
+        import re
+        result = emit(*args, **kwargs)
+        ll = args[4]
+        text, count = re.subn(r"(?m)(call i32 @g\(.*\)) #\d+", r"\1 #999", ll.read_text(), count=1)
+        assert count == 1
+        attr = "nounwind" if ll.stem == "orig" else "nounwind nosync"
+        ll.write_text(text + f"\nattributes #999 = {{ {attr} }}\n")
+        return result
+
+    with patch.object(tv_validate, "_emit_tu_ir", side_effect=change_group):
+        report = validate_tu_patch(src, src, ["f"], cmd, tc, replay_dir=tmp, replay_kinds={})
+        assert "body-f" in {r["bundle_id"] for r in report["functions"]}, report
+
+    def invalid(*args, **kwargs):
+        result = emit(*args, **kwargs)
+        ll = args[4]
+        ll.write_text(ll.read_text() + "\ndeclare void @bad() #999\n")
+        return result
+
+    with patch.object(tv_validate, "_emit_tu_ir", side_effect=invalid):
+        report = validate_tu_patch(src, src, ["f"], cmd, tc)
+        assert report["unexpected_symbol_diffs"] == ["invalid_ir"], report
     high, low = tmp / "high", tmp / "low"
     high.mkdir()
     low.mkdir()

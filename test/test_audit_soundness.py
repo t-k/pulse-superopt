@@ -75,12 +75,18 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         ("", "memory(none)", "load"), ("", "memory(read)", "store"), ("", "memory(write)", "load"),
         ("readnone", "", "load"), ("readonly", "", "store"), ("writeonly", "", "load"),
         ("", "memory(inaccessiblemem: read)", "load"), ("", "memory(argmem: read, inaccessiblemem: write)", "store"),
+        ("", "nosync", "fence"), ("", "nosync", "acquire"), ("", "", "disabled"),
+        ("", "", "intrinsic_collision"),
         ("", "", "indirect"), ("", "", "triple"), ("", "", "features"), ("", "", "blockaddress"),
         ("", "", "cpu"), ("", "", "prefix"), ("", "", "prologue"), ("", "", "metadata"),
         ("", "", "bad_lhs"), ("", "", "bad_files_lhs"), ("", "", "bad_files_rhs"),
         ("", "", "vscale"), ("", "", "vscale_range"), ("", "", "denormal-fp-math"), ("", "", "denormal-fp-math-f32"),
     )):
         lhs = f"define void @f(ptr {param} %p) {effect} {{\n br label %exit\nexit:\n ret void\n}}\n"
+        if access == "disabled":
+            lhs = lhs.replace(")  {", ') "target-cpu"="haswell" "target-features"="-avx2" {')
+        if access == "intrinsic_collision":
+            lhs += "@llvm.ctpop.i32 = external global i32\n"
         if access == "metadata":
             lhs = lhs.replace(")  {", ") !type !0 {") + '!0 = !{i64 0, !"tag"}\n'
         if access == "blockaddress":
@@ -95,12 +101,18 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         rhs = td / "memory.ll"
         op = "store i8 1, ptr %p" if access == "store" else "%v = load i8, ptr %p"
         rhs.write_text(f"define void @g(ptr %p) {{\n {op}\n ret void\n}}\n")
+        if access == "fence":
+            rhs.write_text(rhs.read_text().replace(op, "fence seq_cst"))
+        if access == "acquire":
+            rhs.write_text(rhs.read_text().replace(op, "%v = load atomic i8, ptr %p acquire, align 1"))
+        if access == "intrinsic_collision":
+            rhs.write_text("declare i32 @llvm.ctpop.i32(i32)\n" + rhs.read_text().replace(op, "%v = call i32 @llvm.ctpop.i32(i32 1)"))
         if access == "vscale":
             rhs.write_text("declare i32 @llvm.vscale.i32()\n" + rhs.read_text().replace(op, "%v = call i32 @llvm.vscale.i32()"))
         if access == "vscale_range" or access.startswith("denormal-"):
             attr = "vscale_range(1,4)" if access == "vscale_range" else f'"{access}"="preserve-sign"'
             rhs.write_text(rhs.read_text().replace(") {", f") {attr} {{"))
-        if access == "cpu":
+        if access in ("cpu", "disabled"):
             rhs.write_text(rhs.read_text().replace(") {", ') "target-cpu"="haswell" {'))
         if access in ("prefix", "prologue"):
             rhs.write_text(rhs.read_text().replace(") {", ") " + access + " i32 1 {"))
@@ -112,7 +124,7 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
             rhs.write_text(rhs.read_text().replace(") {", ') "target-features"="+avx2" {'))
         entry = dict(json.loads(dump.read_text())[0], rhs_ll_path=str(rhs), rhs_fn_name="g",
                      rhs_ir_sha256=hashlib.sha256(rhs.read_bytes()).hexdigest(), footprint="lhs-implied")
-        binding = json.dumps(dict(fn_b="g", b_ll_sha256=entry["rhs_ir_sha256"],
+        binding = json.dumps(dict(schema="pequiv-bundle-v1", fn_b="g", b_ll_sha256=entry["rhs_ir_sha256"],
                                   footprint="lhs-implied", bytes=16)).encode()
         if access in ("bad_lhs", "bad_files_lhs"):
             field = {"a_ll_sha256": "0" * 64} if access == "bad_lhs" else {"files": {"a.ll": "0" * 64}}
@@ -121,7 +133,7 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
             binding = json.dumps({**json.loads(binding), "files": {"b.ll": "0" * 64}}).encode()
         (td / "manifest.json").write_bytes(binding)
         (td / "a.ll").write_text(lhs)
-        entry.update(window_bytes=16, bundle_dir=str(td),
+        entry.update(use_site="none", window_bytes=16, bundle_dir=str(td),
                      bundle_digest=hashlib.sha256(
                          (f'm={hashlib.sha256(binding).hexdigest()}|a={hashlib.sha256(lhs.encode()).hexdigest()}'
                           f'|b={hashlib.sha256(rhs.read_bytes()).hexdigest()}|lhs={entry["lhs_ir_sha256"]}'
@@ -131,7 +143,8 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         manifest.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
         result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
                                 env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
-        reason = {"bad_lhs": "invalid bundle binding", "bad_files_lhs": "invalid bundle binding",
+        reason = {"disabled": "SIGILL guard", "acquire": "nosync", "fence": "nosync",
+                  "intrinsic_collision": "intrinsic declaration mismatch", "bad_lhs": "invalid bundle binding", "bad_files_lhs": "invalid bundle binding",
                   "bad_files_rhs": "invalid bundle binding", "vscale": "context-sensitive intrinsic",
                   "vscale_range": "semantic attribute mismatch", "denormal-fp-math": "semantic attribute mismatch",
                   "denormal-fp-math-f32": "semantic attribute mismatch",
@@ -338,7 +351,7 @@ define ptr @field(ptr %p) {{
     assert "APPLIED verified replacement for lim_scan" in r_allow.stderr, r_allow.stderr
 
     for key, value in (("lhs_ir_sha256", "0" * 64), ("fn_name", "other"),
-                       ("use_site", "ne16"), ("rhs_fn_name", "other"), ("window_bytes", 17),
+                       ("use_site", "ne16"), ("out_param", 0), ("rhs_fn_name", "other"), ("window_bytes", 17),
                        ("window_bytes", 8), ("bundle_dir", ""), ("bundle_digest", "0" * 64),
                        ("footprint", "lhs-implied"), ("rhs_ir_sha256", "0" * 64)):
         invalid = td / "invalid.json"
@@ -716,6 +729,14 @@ def test_multiline_ir():
 
     from pulse_opt.tv_validate import _extract_ir_declares, _reject_time_dependencies
     from unittest import TestCase
+    for extract, bad in ((_extract_named_types, "%T =\n type { i32 }"),
+                         (_extract_module_globals, "@g\n = global i32 0"),
+                         (_extract_ir_declares, "declare i32 @f(ptr)\n #9"),
+                         (_extract_ir_declares, "declare i32 @f")):
+        with TestCase().assertRaises(ValueError):
+            extract(bad)
+    assert _extract_ir_declares("declare i32 @f(ptr)\n #9\nattributes #9 = { memory(none) }") == [
+        "declare i32 @f(ptr) { memory(none) }"]
     decl = "declare void @g(\n ptr byval(i32),\n i8\n)"
     assert _extract_ir_declares(decl) != _extract_ir_declares(decl.replace("i8", "i16"))
     with TestCase().assertRaises(ValueError):
@@ -735,6 +756,18 @@ def test_multiline_ir():
         def digest(t):
             path.write_text(t + "\ndefine ptr @f() {\n %p = alloca %T\n ret ptr %p\n}")
             return _extract_fn_ir_sha256(path, "f")
+        for bad in ('target datalayout =\n "e"', '%S\n = type { i32 }',
+                    '@p = constant ptr getelementptr\n (i8, ptr null, i64 1)', 'unknown', '!0 = !{'):
+            with TestCase().assertRaises(ValueError):
+                digest(ty + "\n" + bad)
+        def intrinsic(attr):
+            path.write_text("define i32 @f(i32 %S) {\n %p = alloca %S\n %x = call i32 @llvm.ctpop.i32(i32 %S)\n"
+                            " ret i32 %x\n}\ndeclare i32 @llvm.ctpop.i32(i32 " + attr + ")\n%S = type { i8 }")
+            return _extract_fn_ir_sha256(path, "f")
+        assert intrinsic("") != intrinsic("noundef")
+        with TestCase().assertRaises(ValueError):
+            path.write_text(path.read_text().split("%S = type")[0])
+            _extract_fn_ir_sha256(path, "f")
         assert digest(ty) != digest(ty.replace("32", "64"))
         assert digest("%T =\ntype { i8 }") != digest("%T =\ntype { i32 }")
         with TestCase().assertRaises(ValueError):

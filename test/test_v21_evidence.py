@@ -583,6 +583,18 @@ def test_object_constants(tc) -> None:
             obj.write_bytes(data.replace(field, name.encode().ljust(16, b"\0")))
             if accepted:
                 asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
+                valid = obj.read_bytes()
+                # Flip r_pcrel and one r_length bit independently in each relocation.
+                for tag in (0x3D, 0x4C):
+                    record = bytes([0 if tag == 0x3D else 4]) + bytes(3)
+                    positions = [i for i in range(7, len(valid)) if valid[i] == tag and valid[i-7:i-3] == record]
+                    assert len(positions) == 1
+                    for bit in (1, 2):
+                        mutated = bytearray(valid)
+                        mutated[positions[0]] ^= bit
+                        obj.write_bytes(mutated)
+                        with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "Mach-O relocation"):
+                            asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
             else:
                 with check.assertRaisesRegex(asm.UnsupportedAsmInsn, "section type"):
                     asm._extract_strict_aarch64_disasm(tc.objdump, obj, "f")
@@ -637,7 +649,7 @@ def test_relocation_overlap() -> None:
     from pulse_opt import asm_verify as asm
 
     dis = "Disassembly of section .text:\n4 <f>:\n4: d65f03c0 ret"
-    sections = "  Section {\n    Name: .text (1)\n    AddressAlignment: 4\n  }"
+    sections = "  Section {\n    Name: .text (1)\n    Type: SHT_PROGBITS (0x1)\n    Flags [ (0x6)\n    ]\n    AddressAlignment: 4\n  }"
     for start, base, alignment, reason in (
         (2, 2, 4, "misaligned"), (4, 2, 4, "misaligned"), (2, 0, 4, "misaligned"),
         (4, 0, 2, "code section alignment"),
@@ -648,9 +660,27 @@ def test_relocation_overlap() -> None:
         with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses), TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, reason):
             asm._extract_strict_aarch64_disasm(Path("objdump"), Path("f.o"), "f")
     for op in ("mov w18, #1", "mov x18, #1", "ldr w18, [x0]", "adrp x18, 0"):
-        with TestCase().assertRaises(asm.UnsupportedAsmInsn):
-            asm.lift_aarch64_to_smt2([op, "mov w0, #0", "ret"], 16, {0: ("PAGE", ("ro", "key", 0), bytes(16))} if op.startswith("adrp") else {}, is_darwin=True)
-    asm.lift_aarch64_to_smt2(["mov w18, #1", "mov w0, w18", "ret"], 16)
+        pool = {0: ("PAGE", ("ro", "key", 0), bytes(16))} if op.startswith("adrp") else {}
+        for darwin in (False, True):
+            with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "reserved|adrp destination"):
+                asm.lift_aarch64_to_smt2([op, "mov w0, #0", "ret"], 16, pool, is_darwin=darwin)
+    asm.lift_aarch64_to_smt2(["mov w17, #1", "mov w0, w17", "ret"], 16)
+    for metadata in (sections.replace("SHT_PROGBITS (0x1)", "SHT_NOBITS (0x8)"),
+                     *(sections.replace("0x6", flags) for flags in ("0x2", "0x4", "0x16", "0x26"))):
+        outputs = (dis, "", "1 .text 00000008 00000000 TEXT", metadata)
+        responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
+        with patch.object(asm, "_validate_object_header", return_value=True), patch.object(subprocess, "run", side_effect=responses):
+            with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "ELF code section"):
+                asm._extract_strict_aarch64_disasm(Path("objdump"), Path("f.o"), "f")
+    for stride, alignment in ((24, 16), (16, 24), (32, 32)):
+        row = f"  [ 1] .rodata PROGBITS 0 0 60 {stride:x} AM 0 0 {alignment}"
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, row)):
+            args = (Path("objdump"), Path("f.o"), ".rodata")
+            if stride == 32:
+                assert asm._require_readonly_elf_section(*args) == 32
+            else:
+                with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "mergeable|alignment"):
+                    asm._require_readonly_elf_section(*args)
     for body, records, reason in (
         (dis + "\n\n8 <f>:", "", "duplicate symbol"),
         (dis.replace("4", "40"), "RELOCATION RECORDS FOR [.text]:\n0 R_AARCH64_ABS64 external", "unresolved code"),

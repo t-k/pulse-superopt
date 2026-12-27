@@ -210,9 +210,25 @@ def test_side_output_collisions() -> None:
                 with TestCase().assertRaisesRegex(ValueError, "^build output collision:"):
                     _check_side_outputs(cmd + extra, report, cert, cache_root=root / "cache", auxiliary=())
         with patch("subprocess.run") as run:
-            _check_side_outputs(["clang", "test.c", "-x", "c", "-"], root / "report", None,
+            _check_side_outputs(["clang", "test.c", "-x", "c", "-"], None, None,
                                 cache_root=root / "cache", auxiliary=())
+            header = root / "config.h"
+            header.write_text("keep")
+            for report, cert in ((header, None), (None, header), (root / "report", None)):
+                with TestCase().assertRaisesRegex(ValueError, "cannot safely combine stdin"):
+                    _check_side_outputs(["clang", "-x", "c", "-c", "-", "-o", "out.o"], report, cert,
+                                        cache_root=root / "cache", auxiliary=())
             run.assert_not_called()
+        from pulse_opt import build_driver as driver
+        a, b = root / "a.ll", root / "b.ll"
+        a.touch()
+        b.touch()
+        for key in ("out_param", "out_bytes", "out_init"):
+            manifest = dict(schema="pequiv-bundle-v1", bytes=1, footprint="exact", fn_a="f", fn_b="g")
+            manifest[key] = 0
+            (root / "manifest.json").write_text(json.dumps(manifest))
+            with patch.object(driver, "_run_bounded", side_effect=AssertionError("unexpected replay")):
+                assert not driver._replay_bound_snapshot(root, a, b, "exact", load_toolchain(), 1, "f", "g", 15)
         for flag, name in [("-ftime-trace", "obj.json"), ("-ftime-trace=custom", "custom"),
                            ("-fstack-usage", "obj.su"), ("-save-temps=obj", "test.i")]:
             with TestCase().assertRaisesRegex(ValueError, "collision"):
@@ -509,13 +525,16 @@ def main() -> int:
                             if fp == final_fp:
                                 assert header.read_text() == "#error late change"
                                 header.write_text(LOCAL_HELPER_H)
-                            assert rc == 0
-                            final_cmd = calls.call_args.args[0]
+                            assert calls.call_args.args[0] == cc_row
+                            decision = report["decisions"][0]
                             if fp == final_fp:
-                                assert any("-M" in c.args[0] and "-ivfsoverlay" in c.args[0] for c in calls.call_args_list)
-                                assert "-ivfsoverlay" in final_cmd and not any(t.startswith("-iquote") for t in final_cmd)
+                                assert rc != 0 and decision["status"] == "optimization_skipped"
+                                assert "input changed" in decision["reason"]
+                                assert "-M" in calls.call_args_list[-2].args[0]
+                                applied = calls.call_args_list[-3].args[0]
+                                assert "-ivfsoverlay" in applied and not any(t.startswith("-iquote") for t in applied)
                             else:
-                                assert final_cmd == cc_row and "fingerprint" in report["decisions"][0]["reason"]
+                                assert rc == 0 and "fingerprint" in decision["reason"]
                         for fresh in (True, False):
                             dest = tmp / "changed" if fresh else row_cache
                             with patch.object(build_driver, "_toolchain_fingerprint", side_effect=[fp, "changed"]), patch.object(

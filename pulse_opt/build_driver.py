@@ -45,7 +45,7 @@ from .ir_pipeline import (
     validate_c_identifier,
 )
 from .k2_store import pareto_frontier
-from .reprove import decode_make_dependencies
+from .reprove import decode_make_dependencies, snapshot_inputs, verify_inputs
 from .pal_contract import PalContract, PalContractError, certificate_signatures, load_pal_contract
 from .pgs_bridge import emit_pgs_derived_cert
 from .toolchain import Toolchain
@@ -1648,6 +1648,7 @@ def _replay_bound_snapshot(bundle_dir, lhs_ll_path, rhs_ll_path, expected_fp_mod
         if (not isinstance(manifest, dict) or manifest.get("schema") != "pequiv-bundle-v1"
                 or manifest.get("fn_a") != fn_a or manifest.get("fn_b") != fn_b
                 or type(manifest.get("bytes")) is not int or manifest["bytes"] != width_bytes
+                or any(manifest.get(k) is not None for k in ("out_param", "out_bytes", "out_init"))
                 or manifest.get("footprint") != expected_fp_mode):
             return False
     except Exception:
@@ -2133,6 +2134,8 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
     check_collisions(outputs + deps, protected)
     if report is None and cert is None and "-ivfsoverlay" not in args:
         return []
+    if reads_stdin and (report is not None or cert is not None):
+        raise ValueError("cannot safely combine stdin source input with --report/--emit-pgs-derived-cert")
     side_inputs = protected + outputs + deps
     check_collisions([report], side_inputs)
     check_collisions([cert], side_inputs + ([report] if report else []))
@@ -2187,7 +2190,13 @@ def run_build_driver(
         )
     cache_root = cache_dir or (Path.cwd() / ".pulse-opt-cache")
 
-    patched_dependencies: list[Path] = []
+    patched_dependencies: set[Path] = set()
+    verified_hashes: dict[Path, bytes] = {}
+
+    def verify_snapshot() -> None:
+        if {p.resolve() for p in check_outputs(patched_cmd)} != patched_dependencies:
+            raise ValueError("dependency set changed during final compilation")
+        verify_inputs(verified_hashes)
 
     def check_outputs(command: list[str] = compiler_cmd) -> list[Path]:
         signatures = certificate_signatures(pgs_cert) if pgs_cert else ()
@@ -3144,6 +3153,8 @@ def run_build_driver(
                 scan_cmd = [*compiler_cmd[:driver_idx + 1], *overlay_flags,
                             *compiler_cmd[driver_idx + 1:]]
                 dependencies = set(check_outputs(scan_cmd))
+                patched_dependencies.update(path.resolve() for path in dependencies)
+                verified_hashes.update(snapshot_inputs(list(patched_dependencies)))
                 source_paths = {path.resolve() for _, path, _ in all_sources}
                 roots = list(overlays.values())
                 for dep in sorted(dependencies):
@@ -3153,6 +3164,7 @@ def run_build_driver(
                     shutil.copy2(dep, copy)
                     roots.append({"type": "file", "name": str(dep.absolute()), "external-contents": str(copy)})
                 overlay.write_text(json.dumps({"version": 0, "use-external-names": False, "roots": roots}))
+                verified_hashes.update(snapshot_inputs([overlay, *(Path(item["external-contents"]) for item in roots)]))
                 if set(check_outputs(scan_cmd)) != dependencies:
                     raise ValueError("dependency set changed during final snapshot")
                 # Preserve sibling diagnostics before checking the patched inputs.
@@ -3261,31 +3273,17 @@ def run_build_driver(
                         )
                     )
 
-    with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
-        cache = None
-        try:
-            cache = ProofCache(cache_root)
-            prepare(Path(tmp_str), cache)
-        except (OSError, ValueError) as exc:
-            if cache is None and isinstance(exc, ValueError):
-                # Explicit symlink policy violations remain configuration errors.
-                raise
-            reason = f"optimization skipped: {exc}"
-            print(f"pulse-opt: warning: {reason}", file=sys.stderr)
-            patched_cmd = list(compiler_cmd)
-            decisions = [BuildDecision("<build>", "none", "optimization_skipped", None, 0, 0, None,
-                                       source_path=None, reason=reason)]
-            tv_reports.clear()
-            verified_pal_contracts.clear()
+    def fallback(exc):
+        nonlocal patched_cmd, decisions
+        reason = f"optimization skipped: {exc}"
+        print(f"pulse-opt: warning: {reason}", file=sys.stderr)
+        patched_cmd = list(compiler_cmd)
+        decisions = [BuildDecision("<build>", "none", "optimization_skipped", None, 0, 0, None,
+                                   source_path=None, reason=reason)]
+        tv_reports.clear()
+        verified_pal_contracts.clear()
 
-        if patched_cmd != compiler_cmd:
-            patched_dependencies = check_outputs(patched_cmd)
-            for idx, expected in pal_hashes.items():
-                source = compiler_cmd[idx]
-                if _preprocessed_source_hash(Path(source).resolve(), include_dirs, pp_flags, tv_tc,
-                                             source_name=source) != expected:
-                    raise ValueError(f"PAL preprocessed_sha256 changed before apply: {source}")
-
+    def compile_command():
         # Execute the wrapped user compiler command without arbitrary short timeout
         if passthrough_io:
             c_proc = subprocess.run(patched_cmd, check=False)
@@ -3295,6 +3293,37 @@ def run_build_driver(
             c_proc = subprocess.run(patched_cmd, capture_output=True, text=True, errors="replace", check=False)
             c_rc = c_proc.returncode
             c_stderr = c_proc.stderr.strip()[:500]
+        return c_rc, c_stderr
+
+    with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
+        cache = None
+        try:
+            cache = ProofCache(cache_root)
+            prepare(Path(tmp_str), cache)
+        except (OSError, ValueError) as exc:
+            if cache is None and isinstance(exc, ValueError):
+                # Explicit symlink policy violations remain configuration errors.
+                raise
+            fallback(exc)
+
+        if patched_cmd != compiler_cmd:
+            for idx, expected in pal_hashes.items():
+                source = compiler_cmd[idx]
+                if _preprocessed_source_hash(Path(source).resolve(), include_dirs, pp_flags, tv_tc,
+                                             source_name=source) != expected:
+                    raise ValueError(f"PAL preprocessed_sha256 changed before apply: {source}")
+            try:
+                verify_snapshot()
+            except (OSError, ValueError) as exc:
+                fallback(exc)
+
+        c_rc, c_stderr = compile_command()
+        if patched_cmd != compiler_cmd:
+            try:
+                verify_snapshot()
+            except (OSError, ValueError) as exc:
+                fallback(exc)
+                c_rc, c_stderr = compile_command()
 
     # Record SHA-256 of the final compiled artifact if determinable and present
     output_artifact_path: Path | None = None

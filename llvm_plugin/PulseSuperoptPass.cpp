@@ -13,6 +13,8 @@
 //   and FunctionType, and rejects `sret`/`byval` ABI attributes.
 // - On any mismatch or I/O error, leaves the module untouched (fail-safe).
 
+#include "llvm/ADT/SCCIterator.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -113,6 +115,8 @@ static std::string serializeFunctionIR(const Function &F) {
     if (auto *CB = dyn_cast<CallBase>(&I)) {
       types.push_back(CB->getFunctionType());
       serializeAttributes(CB->getAttributes());
+      if (auto *Callee = CB->getCalledFunction(); Callee && Callee->isIntrinsic())
+        serializeAttributes(Callee->getAttributes());
     }
     if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
       types.push_back(GEP->getSourceElementType());
@@ -288,7 +292,7 @@ static bool hasExternalDependency(const Function &F) {
   return false;
 }
 
-static std::set<std::string> extractEnabledTargetFeatures(const Function &F) {
+static std::set<std::string> extractTargetFeatures(const Function &F, bool enabled) {
   std::set<std::string> feats;
   if (!F.hasFnAttribute("target-features"))
     return feats;
@@ -297,9 +301,9 @@ static std::set<std::string> extractEnabledTargetFeatures(const Function &F) {
   raw.split(parts, ',', -1, /*KeepEmpty=*/false);
   for (StringRef p : parts) {
     p = p.trim();
-    if (p.starts_with("+"))
+    if (p.starts_with(enabled ? "+" : "-"))
       feats.insert(p.drop_front().str());
-    else if (p.starts_with("-"))
+    else if (p.starts_with(enabled ? "-" : "+"))
       feats.erase(p.drop_front().str());
   }
   return feats;
@@ -310,8 +314,12 @@ static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
   if (!cpu.empty() && cpu != "generic" &&
       (!LhsF.hasFnAttribute("target-cpu") || cpu != LhsF.getFnAttribute("target-cpu").getValueAsString()))
     return false;
-  auto lhsFeats = extractEnabledTargetFeatures(LhsF);
-  auto rhsFeats = extractEnabledTargetFeatures(RhsF);
+  auto lhsFeats = extractTargetFeatures(LhsF, true);
+  auto rhsFeats = extractTargetFeatures(RhsF, true);
+  auto rhsDisabled = extractTargetFeatures(RhsF, false);
+  for (const auto &f : extractTargetFeatures(LhsF, false))
+    if (!rhsDisabled.count(f))
+      return false;
   for (const auto &f : rhsFeats) {
     if (lhsFeats.find(f) == lhsFeats.end())
       return false;
@@ -345,7 +353,10 @@ static bool matchesBundle(ManifestEntry &E) {
     return false;
   }
   auto *obj = parsed->getAsObject();
-  if (!obj || obj->getString("fn_b") != StringRef(E.rhs_fn_name) ||
+  if (!obj || obj->getString("schema") != StringRef("pequiv-bundle-v1") ||
+      (obj->get("out_param") && !obj->getNull("out_param")) ||
+      (obj->get("use_site") && obj->getString("use_site") != StringRef("none")) ||
+      obj->getString("fn_b") != StringRef(E.rhs_fn_name) ||
       obj->getString("footprint") != StringRef(E.footprint))
     return false;
   if (obj->get("a_ll_sha256") && obj->getString("a_ll_sha256") != StringRef(lhsHash))
@@ -417,9 +428,7 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
       hadInvalidEntry = true;
       continue;
     }
-    int64_t wb = 0;
-    if (auto wbOpt = obj->getInteger("window_bytes"))
-      wb = *wbOpt;
+    int64_t wb = obj->getInteger("window_bytes").value_or(-1);
     if (*fp == "window" && wb <= 0) {
       errs() << "[pulse-superopt-pass] skipping window entry without positive window_bytes\n";
       hadInvalidEntry = true;
@@ -445,7 +454,8 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
     e.calling_conv = static_cast<unsigned>(*cc);
     e.footprint = fp->str();
     e.window_bytes = wb;
-    if ((obj->get("use_site") && obj->getString("use_site") != StringRef("none")) ||
+    if (obj->getString("use_site") != StringRef("none") || wb < 0 || rhs_fn->empty() ||
+        (obj->get("out_param") && !obj->getNull("out_param")) ||
         e.bundle_dir.empty() || e.bundle_digest.size() != 64 ||
         e.bundle_digest.find_first_not_of("0123456789abcdef") != std::string::npos ||
         !matchesBundle(e)) {
@@ -567,6 +577,38 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       return false;
     }
 
+  const bool willReturn = TargetF.hasFnAttribute(Attribute::WillReturn);
+  if (willReturn)
+    for (auto It = scc_begin(RhsF); !It.isAtEnd(); ++It)
+      if (It.hasCycle()) {
+        errs() << "[pulse-superopt-pass] reject possible cycle under willreturn\n";
+        return false;
+      }
+  for (const Instruction &I : instructions(*RhsF)) {
+    if ((TargetF.doesNotThrow() && I.mayThrow()) || (willReturn && !I.willReturn())) {
+      errs() << "[pulse-superopt-pass] reject incompatible nounwind/willreturn\n";
+      return false;
+    }
+    if (!TargetF.hasFnAttribute(Attribute::NoSync))
+      continue;
+    bool sync = isa<FenceInst>(I);
+    if (auto *L = dyn_cast<LoadInst>(&I))
+      sync |= isStrongerThanMonotonic(L->getOrdering());
+    if (auto *S = dyn_cast<StoreInst>(&I))
+      sync |= isStrongerThanMonotonic(S->getOrdering());
+    if (auto *R = dyn_cast<AtomicRMWInst>(&I))
+      sync |= isStrongerThanMonotonic(R->getOrdering());
+    if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I))
+      sync |= isStrongerThanMonotonic(X->getSuccessOrdering()) ||
+              isStrongerThanMonotonic(X->getFailureOrdering());
+    if (auto *CB = dyn_cast<CallBase>(&I))
+      sync |= !CB->hasFnAttr(Attribute::NoSync);
+    if (sync) {
+      errs() << "[pulse-superopt-pass] reject incompatible nosync\n";
+      return false;
+    }
+  }
+
   // Without pointer provenance, conservatively treat every access as potentially
   // through each restricted argument, including accesses via calls or casts.
   const auto effects = TargetF.getMemoryEffects();
@@ -601,8 +643,16 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       Function *Callee = CB->getCalledFunction();
       if (!Callee || !Callee->isIntrinsic())
         return false;
+      if (auto *Existing = M.getNamedValue(Callee->getName())) {
+        auto *Fn = dyn_cast<Function>(Existing);
+        if (!Fn || !Fn->isDeclaration() || Fn->getFunctionType() != Callee->getFunctionType() ||
+            Fn->getAttributes() != Callee->getAttributes()) {
+          errs() << "[pulse-superopt-pass] reject intrinsic declaration mismatch\n";
+          return false;
+        }
+      }
       StageMap[Callee] = StageMod->getOrInsertFunction(
-          Callee->getName(), Callee->getFunctionType()).getCallee();
+          Callee->getName(), Callee->getFunctionType(), Callee->getAttributes()).getCallee();
     }
   }
   auto RhsArgIt = RhsF->arg_begin();
@@ -614,6 +664,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
   SmallVector<ReturnInst *, 8> StageReturns;
   CloneFunctionInto(StagedF, RhsF, StageMap,
                     CloneFunctionChangeType::DifferentModule, StageReturns);
+  StagedF->setAttributes(TargetF.getAttributes());
   if (verifyFunction(*StagedF, &errs())) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name
            << ": staged clone failed IR verification (module untouched)\n";
@@ -639,7 +690,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       Function *Callee = CB->getCalledFunction();
       if (Callee && Callee->isIntrinsic()) {
         CommitMap[Callee] = M.getOrInsertFunction(
-            Callee->getName(), Callee->getFunctionType()).getCallee();
+            Callee->getName(), Callee->getFunctionType(), Callee->getAttributes()).getCallee();
       }
     }
   }

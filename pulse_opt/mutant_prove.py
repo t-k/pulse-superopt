@@ -111,11 +111,31 @@ def _signature(ast: dict, node: dict) -> tuple | None:
             expanded.update(names)
             value = identifier.sub(lambda m: aliases[m[0]] if m[0] in names else m[0], value)
 
-    types = (canonical(node), *(canonical(c) for c in node.get("inner", []) if c.get("kind") == "ParmVarDecl"))
-    # Follow named record references, including cycles through pointers. Clang's
-    # JSON omits some layout attribute payloads, so refuse attributed layouts.
-    attributed = {d["id"] for d in ast.get("inner", []) if d.get("kind") == "TypedefDecl"
-                  and any(c["kind"].endswith("Attr") for c in d.get("inner", []))}
+    # Function return types and pointer types may only expose aliases by name.
+    # Reject any attributed hop since Clang can omit the attribute payload.
+    typedefs = {d["id"]: d for d in ast.get("inner", []) if d.get("kind") == "TypedefDecl"}
+    by_name = {d["name"]: d for d in typedefs.values() if d.get("name")}
+
+    def has_attributes(decl):
+        pending = [decl]
+        seen = set()
+        while pending:
+            ty = pending.pop()["type"]
+            refs = [typedefs.get(ty.get("typeAliasDeclId"))]
+            refs.extend(by_name.get(name) for name in identifier.findall(ty["qualType"]))
+            for ref in refs:
+                if ref is None or ref["id"] in seen:
+                    continue
+                seen.add(ref["id"])
+                if any(c["kind"].endswith("Attr") for c in ref.get("inner", [])):
+                    return True
+                pending.append(ref)
+        return False
+
+    signature = [node, *(c for c in node.get("inner", []) if c.get("kind") == "ParmVarDecl")]
+    if any(has_attributes(d) for d in signature):
+        return None
+    types = tuple(map(canonical, signature))
     pending = list(types)
     records = {}
     while pending:
@@ -146,7 +166,7 @@ def _signature(ast: dict, node: dict) -> tuple | None:
             for field in definitions[0].get("inner", []):
                 if field["kind"] != "FieldDecl" or not field.get("name"):
                     return None
-                if field["type"].get("typeAliasDeclId") in attributed:
+                if has_attributes(field):
                     return None
                 children = field.get("inner", [])
                 width = None
@@ -197,6 +217,9 @@ def prove_mutant_pair(
     mut_p = mutant_source.resolve()
     if not orig_p.is_file() or not mut_p.is_file():
         raise FileNotFoundError("orig or mutant source file not found")
+    if (orig_p.suffix == ".ll") != (mut_p.suffix == ".ll"):
+        return {"schema": MUTANT_SCHEMA, "classification": "unknown", "reason": "mixed_c_and_ir_unsupported",
+                "counterexample": None, "bundle_dir": None}
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
         out_dir = validate_safe_out_dir(out_dir, [orig_source, mutant_source, *(include_dirs or [])])
@@ -340,6 +363,7 @@ def prove_mutant_pair(
         cmd.extend(["--emit-bundle", str(stage)])
 
         expected = {
+            "schema": "pequiv-bundle-v1", "out_param": None, "out_bytes": None, "out_init": None,
             "fn_a": orig_fn, "fn_b": mutant_fn, "bytes": width_bytes,
             "footprint": footprint if width_bytes else "none",
             "a_ll_sha256": hashlib.sha256(a_ll.read_bytes()).hexdigest(),
