@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -126,7 +127,24 @@ def test_generation_binding() -> None:
         tv_key = next(iter(json.loads(cache.index_path.read_text())["tv_records"]))
         proof = f"tv_bundles/{tv_key}.gen-{'a' * 32}"
         (cache.root / proof).mkdir(parents=True)
-        cache.record_tv_result(**context, tv_verified=True, cache_keys={key: new}, tv_bundle_dir=proof)
+        cache.record_tv_result(**context, tv_verified=True, cache_keys={key: new}, tv_bundle_dir=proof, tv_kinds={"f": "bundle"})
+        files = ("manifest.json", "a.ll", "b.ll")
+        bundle = cache.root / proof / "tv_bundle_f"
+        bundle.mkdir()
+        for file in files:
+            (bundle / file).touch()
+        for index, name in enumerate(files):
+            bundle = cache.root / proof / "tv_bundle_f"
+            fresh = proof[:-1] + str(index)
+            shutil.copytree(cache.root / proof, cache.root / fresh)
+            (bundle / name).unlink()
+            cache.record_tv_result(**context, tv_verified=True, tv_bundle_dir=fresh, tv_kinds={"f": "bundle"})
+            assert not (cache.root / proof).exists()
+            proof = fresh
+        redundant = proof[:-1] + "9"
+        shutil.copytree(cache.root / proof, cache.root / redundant)
+        cache.record_tv_result(**context, tv_verified=True, tv_bundle_dir=redundant, tv_kinds={"f": "bundle"})
+        assert not (cache.root / redundant).exists()
         cache.record_tv_result(**context, tv_verified=False, cache_keys={key: old})
         assert (cache.root / proof).is_dir()
         assert json.loads(cache.index_path.read_text())["tv_records"][tv_key]["tv_verified"]
@@ -156,7 +174,11 @@ def test_side_output_collisions() -> None:
         for flag in ("-o", "-MF", "-MJ"):
             with TestCase().assertRaisesRegex(ValueError, "collision"):
                 run_build_driver(["clang", "-c", str(src), flag, str(root / "index.json")], None, cache_dir=root)
+        link = root / "link.json"
+        link.symlink_to(header)
         for args, path, options in [
+            ([], Path(str(header) + ".sig"), {"pgs_cert": link}),
+            *[(["-MMD", opt, str(header), "-c", str(src)], header, {}) for opt in ("-MJ", "--serialize-diagnostics")],
             (["-MJ", str(header), str(src)], header, {}),
             ([], Path(str(header) + ".sig"), {"pgs_cert": header}),
             *[(["-I", str(root), opt, "outer.h", str(src)], header, {}) for opt in ("-include", "-imacros")],
@@ -177,7 +199,46 @@ def test_side_output_collisions() -> None:
         assert header.read_text() == "keep"
 
 
+def test_build_guards() -> None:
+    from pulse_opt import build_driver as bd
+    from unittest import TestCase
+    from unittest.mock import patch
+
+    tc = load_toolchain()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        cc = root / "i686-linux-gnu-clang"
+        cc.symlink_to(tc.clang)
+        src = root / "a.c"
+        src.touch()
+        obj = root / "foo.o"
+        cmd = [str(cc), "-c", str(src), "-o", str(obj)]
+        assert bd._parse_compiler_argv_ex(cmd).driver_path == cc
+        overlay = root / "vfs.yaml"
+        overlay.write_text('{"version":0,"roots":[]}')
+        rc, report = bd.run_build_driver([*cmd, "-ivfsoverlay", str(overlay)], tc, cache_dir=root / "cache")
+        assert rc == 0 and "ivfsoverlay" in report["decisions"][0]["reason"]
+        alias = root / "Foo.o"
+        insensitive = alias.exists()
+        obj.unlink()
+        if insensitive:
+            with TestCase().assertRaisesRegex(ValueError, "collision"):
+                bd._check_side_outputs(cmd, alias, None, cache_root=root / "cache", auxiliary=())
+        report_file = root / "report"
+        run = subprocess.run
+
+        def compile_and_link(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if argv == cmd:
+                os.link(obj, report_file)
+            return result
+
+        with patch("subprocess.run", side_effect=compile_and_link), TestCase().assertRaisesRegex(ValueError, "collision"):
+            bd.run_build_driver(cmd, tc, report_path=report_file, cache_dir=root / "cache")
+
+
 def main() -> int:
+    test_build_guards()
     test_generation_binding()
     test_side_output_collisions()
     tc_m5 = load_toolchain(cpu_override="apple-m5")
@@ -288,6 +349,17 @@ def main() -> int:
                                 assert "-ivfsoverlay" in final_cmd and not any(t.startswith("-iquote") for t in final_cmd)
                             else:
                                 assert final_cmd == cc_row and "fingerprint" in report["decisions"][0]["reason"]
+                        for fresh in (True, False):
+                            dest = tmp / "changed" if fresh else row_cache
+                            with patch.object(build_driver, "_toolchain_fingerprint", side_effect=[fp, "changed"]), patch.object(
+                                build_driver.ProofCache, "store" if fresh else "record_tv_result"
+                            ) as publication:
+                                rc, report = build_driver.run_build_driver(
+                                    cc_row, row_tc, evidence="user-asserted", budget_sec=25,
+                                    target_specs=tgt_args[1::2], objective=obj, cache_dir=dest, passthrough_io=False,
+                                )
+                                publication.assert_not_called()
+                                assert rc == 0 and "fingerprint" in report["decisions"][0]["reason"]
                         checked_apply = True
                 else:
                     assert any(x["status"] == "cache_miss_skipped" for x in d["decisions"]), f"row {idx} tamper not caught: {d['decisions']}"

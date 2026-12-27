@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .reprove import validate_safe_out_dir
+from .span_opt import _CSource
 from .cegis_plug import _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec
 from .ir_pipeline import check_direct_target, compare_artifacts, compile_kernel, outbuf_call_guard, validate_c_identifier, wrapper_macro_guard
@@ -33,7 +35,7 @@ def probe_byte_transform_table(
     width_bytes: int,
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
-    *, original_source: Path | None = None,
+    *, original_source: Path | None = None, quote_dir: Path | None = None,
 ) -> list[int]:
     """Concretely evaluate a trusted local `void fn(const uint8_t *in, uint8_t *out)` on all 256 bytes."""
     if width_bytes not in (16, 32, 64):
@@ -65,7 +67,7 @@ def probe_byte_transform_table(
         src_c = tmp / "probe.c"
         exe = tmp / "probe"
         src_c.write_text(probe_c, encoding="utf-8")
-        inc_flags = [f"-I{(original_source or source_path).resolve().parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
+        inc_flags = [f"-iquote{quote_dir or (original_source or source_path).resolve().parent}"] + [f"-I{d.resolve()}" for d in (include_dirs or [])]
         if original_source is not None:
             inc_flags.extend(["-include", str(original_source.resolve())])
         base = tc.clang_host_flags() + inc_flags + ["-include", str(source_path.resolve())]
@@ -502,8 +504,29 @@ def suggest_transform(
     original_source: Path | None = None,
 ) -> dict:
     """Synthesize and formally prove SIMD output-buffer transformations via F* LRAT (`--out-bytes`)."""
+    if out_dir is not None:
+        inputs = [source_path, *(include_dirs or [])]
+        if original_source is not None:
+            inputs.append(original_source)
+        out_dir = validate_safe_out_dir(out_dir, inputs)
+    with tempfile.TemporaryDirectory(prefix="popt-xform-input-") as directory:
+        snapshot = _CSource(original_source or source_path, Path(directory), tc, include_dirs, out_dir,
+                            adapter=source_path if original_source else None)
+        return _suggest_transform(
+            source_path if original_source else snapshot.path, fn_name, width_bytes, tc,
+            snapshot=snapshot, include_dirs=include_dirs, out_dir=out_dir, force=force,
+            adapter_target=adapter_target, original_source=snapshot.path if original_source else None,
+        )
+
+
+def _suggest_transform(
+    source_path: Path, fn_name: str, width_bytes: int, tc: Toolchain, *,
+    snapshot: _CSource, include_dirs: list[Path] | None, out_dir: Path | None,
+    force: bool, adapter_target: str | None, original_source: Path | None,
+) -> dict:
     table = probe_byte_transform_table(
-        source_path, fn_name, width_bytes, tc, include_dirs=include_dirs, original_source=original_source
+        source_path, fn_name, width_bytes, tc, include_dirs=include_dirs, original_source=original_source,
+        quote_dir=snapshot.original.parent,
     )
     spec = classify_byte_transform(table)
     if spec is None:
@@ -529,7 +552,7 @@ def suggest_transform(
             source_path=original_source or source_path,
             adapter_target=adapter_target,
             # Append the adapter after the driver's source include without adding its directory to -I.
-            extra_flags=["-Xclang", "-include", "-Xclang", str(source_path.resolve())] if original_source else None,
+            extra_flags=[snapshot.quote] + (["-Xclang", "-include", "-Xclang", str(source_path.resolve())] if original_source else []),
             fn_name=fn_name,
             use_site="none",
             out_dir=tmp / "lhs",
@@ -602,8 +625,9 @@ def suggest_transform(
                 staged, Path(lhs_art.ll_path), role="a", fn_name=adapter_target or fn_name, source_path=original_source or source_path
             )
             if original_source is not None:
-                lhs_binding["source_path"] = str(original_source.resolve())
+                lhs_binding["source_path"] = str(snapshot.original)
 
+            snapshot.check()
             pub_path = None
             if out_dir is not None:
                 pub = publish_bundle_dir(staged, out_dir / f"bundle_{idx:02d}_{cand.name}", force=force)

@@ -85,8 +85,13 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def certificate_signatures(cert_path: Path) -> tuple[Path, Path]:
+    """Protect both the supplied name and the name used for verification."""
+    return Path(f"{cert_path}.sig"), Path(f"{cert_path.resolve()}.sig")
+
+
 def _verify_hmac_sig(cert_bytes: bytes, cert_path: Path, key_file: Path) -> None:
-    sig_path = Path(str(cert_path) + ".sig")
+    _, sig_path = certificate_signatures(cert_path)
     if not sig_path.is_file():
         raise PalContractError(f"missing HMAC signature file: {sig_path}")
     if not key_file.is_file():

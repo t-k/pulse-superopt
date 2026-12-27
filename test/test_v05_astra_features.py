@@ -174,6 +174,12 @@ def test_guarded_opt() -> None:
         with mock.patch("pulse_opt.guarded_opt.json.dump", side_effect=OSError), TestCase().assertRaises(OSError):
             synthesize_guarded_opt(divisor=10, max_val=65535, fn_name="div10_fast", tc=tc, out_dir=out1, force=True)
         assert marker.exists() and (out1 / "div10_fast.h").read_text() == r1["header_c"]
+        keep = out1 / "keep.txt"
+        keep.write_text("keep")
+        with TestCase().assertRaises(ValueError):
+            synthesize_guarded_opt(divisor=10, max_val=65535, fn_name="div10_fast", tc=tc, out_dir=out1, force=True)
+        assert keep.read_text() == "keep" and marker.exists()
+        keep.unlink()
         replacement = synthesize_guarded_opt(divisor=10, max_val=65535, fn_name="div10_fast", tc=tc, out_dir=out1, force=True)
         assert not marker.exists() and json.loads((out1 / "guarded_report.json").read_text()) == replacement
         with TestCase().assertRaises(ValueError):
@@ -341,6 +347,35 @@ int main(void) {
         cache = ProofCache(cache_dir)
         b_dir = cache.bundle_for_entry(key, cache.lookup(key))
 
+        manifest = b_dir / "manifest.json"
+        original = manifest.read_bytes()
+        for field, value in (("schema", "other"), ("fn_a", "other"), ("fn_b", "other"),
+                             ("bytes", 32), ("footprint", "lhs-implied")):
+            manifest.write_text(json.dumps({**json.loads(original), field: value}))
+            with mock.patch("pulse_opt.maintain.reprove_bundle") as prove:
+                assert maintain_cache(cache_dir, tc, apply_reprove=True)["summary"]["INVALID"] == 1
+                prove.assert_not_called()
+        manifest.write_bytes(original)
+
+        index = cache.index_path.read_bytes()
+        modified = json.loads(index)
+        modified["entries"][key].update(evidence="lhs-implied", footprint_mode="window")
+        cache.index_path.write_text(json.dumps(modified))
+        assert maintain_cache(cache_dir, tc, apply_reprove=True)["summary"]["INVALID"] == 1
+        cache.index_path.write_bytes(index)
+
+        def mismatched(src, dst, *args, **kwargs):
+            shutil.copytree(src, dst)
+            (dst / "manifest.json").write_text(json.dumps({**json.loads(original), "bytes": 32}))
+            return {"replayed": True, "old_checker_id": "same", "new_checker_id": "same"}
+
+        with mock.patch("pulse_opt.maintain._replay_bundle_nosolver", return_value=(False, "failed")), mock.patch(
+            "pulse_opt.maintain.reprove_bundle", mismatched
+        ):
+            invalid = maintain_cache(cache_dir, tc, apply_reprove=True)
+            assert invalid["summary"]["INVALID"] == 1 and "manifest does not match" in invalid["entries"][0]["reason"], invalid
+            assert cache.bundle_for_entry(key, cache.lookup(key)) == b_dir
+
         # 2. Corrupt proof.lrat -> maintain --apply classifies REPROVE and heals it
         lrat_p = b_dir / "proof.lrat"
         assert lrat_p.is_file()
@@ -364,6 +399,8 @@ int main(void) {
         shutil.copyfile(ret_b / "b.ll", ret_b / "a.ll")
         idx["entries"][retired_key] = {
             "fn_name": "already_optimal",
+            "width_bytes": 16,
+            "evidence": "user-asserted",
             "use_site": "none",
             "candidate": "noop_same",
             "insn_delta": 0,

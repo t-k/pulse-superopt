@@ -198,9 +198,9 @@ def main() -> int:
         f_xf40.write_text("#if __has_include(<blk_wrap.h>)\n#error leaked adapter\n#endif\n" + LEN40_TRANSFORM_H)
         hidden = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "--bytes", "16"])
         assert hidden.returncode == EXIT_BLOCK_ONLY, hidden
-        (tmp / "config.h").write_text("#include <blk_wrap.h>\n")
-        (tmp / "blk_wrap.h").write_text("/* Source directory wins. */\n")
-        (other / "config.h").write_text("#error wrong include order\n")
+        (tmp / "config.h").write_text("#error wrong include order\n")
+        (tmp / "blk_wrap.h").write_text("/* Quoted lookup uses the source directory. */\n")
+        (other / "config.h").write_text("#include \"blk_wrap.h\"\n")
         f_xf40.write_text("#include <config.h>\n" + LEN40_TRANSFORM_H, encoding="utf-8")
         r2 = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "-I", str(other), "--bytes", "16"])
         assert r2.returncode == EXIT_BLOCK_ONLY, f"expected rc={EXIT_BLOCK_ONLY}, got {r2.returncode}: {r2.stdout}{r2.stderr}"

@@ -45,7 +45,7 @@ from .ir_pipeline import (
     validate_c_identifier,
 )
 from .k2_store import pareto_frontier
-from .pal_contract import PalContract, PalContractError, load_pal_contract
+from .pal_contract import PalContract, PalContractError, certificate_signatures, load_pal_contract
 from .pgs_bridge import emit_pgs_derived_cert
 from .toolchain import Toolchain
 from .tv_validate import (
@@ -106,16 +106,9 @@ def _resolve_driver_path(driver_tok: str) -> Path | None:
         return None
     found = shutil.which(driver_tok)
     if found:
-        try:
-            return Path(found).resolve()
-        except OSError:
-            return Path(found)
-    p = Path(driver_tok)
-    if p.is_file():
-        try:
-            return p.resolve()
-        except OSError:
-            return p
+        return Path(found)
+    if Path(driver_tok).is_file():
+        return Path(driver_tok)
     return None
 
 
@@ -478,13 +471,15 @@ def _tv_compiler_flags_hash(
         driver_fp = f"unresolved:{compiler_cmd[d_idx]}".encode("utf-8")
     h = hashlib.sha256()
     h.update(f"driver={driver_kind}\0".encode("utf-8"))
+    if 0 <= d_idx < len(compiler_cmd):
+        h.update(os.fsencode(compiler_cmd[d_idx]) + b"\0")
     h.update(b"driver_fp\0" + driver_fp + b"\0")
     h.update(b"flags\0" + "\0".join(ir_flags).encode("utf-8"))
     return h.hexdigest()
 
 
 def _driver_preprocess_hashes(
-    driver_exe: Path,
+    driver_exe: Path | str,
     src_path: Path | str,
     ir_flags: list[str],
     sdk_path: str | None,
@@ -571,7 +566,7 @@ def _collect_sibling_sources_and_flags(
 
 
 def _sibling_tu_preprocess_hash(
-    driver_exe: Path,
+    driver_exe: Path | str,
     sib_path: str,
     sib_lang: str | None,
     shared_flags: list[str],
@@ -1225,6 +1220,7 @@ _CLANG_VERSION_CACHE: dict[tuple[str, int, int], bytes] = {}
 
 def _clang_fingerprint_bytes(clang_path: Path) -> bytes:
     """Return `clang --version` bytes combined with binary SHA-256 digest (memoized by path/mtime/size)."""
+    clang_path = clang_path.resolve()
     cache_key: tuple[str, int, int] | None = None
     try:
         st = clang_path.stat()
@@ -1434,6 +1430,30 @@ class ProofCache:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
+    def _tv_files_present(self, key: str, record: dict, targets: list[str]) -> bool:
+        kinds = record.get("tv_kinds")
+        if not isinstance(kinds, dict) or not set(targets).issubset(kinds):
+            return False
+        try:
+            live = self.tv_generation(key, record.get("tv_bundle_dir"))
+            if live is None or not live.is_dir():
+                return False
+            for name, kind in kinds.items():
+                if kind == "identical_ir":
+                    continue
+                if kind != "bundle" or "/" in name:
+                    return False
+                bundle = live / f"tv_bundle_{name}"
+                if bundle.is_symlink():
+                    return False
+                for leaf in ("manifest.json", "a.ll", "b.ll"):
+                    file = bundle / leaf
+                    if file.is_symlink() or not file.is_file():
+                        return False
+            return True
+        except (OSError, ValueError):
+            return False
+
     def record_tv_result(
         self,
         *,
@@ -1484,13 +1504,12 @@ class ProofCache:
                 idx = self._read_index_unlocked()
                 previous = idx["tv_records"].get(tv_key)
                 retained = None
-                if isinstance(previous, dict) and previous.get("tv_verified") is True:
-                    live = self.tv_generation(tv_key, previous.get("tv_bundle_dir"))
-                    if live is not None and live.is_dir():
-                        if not tv_verified:
-                            return tv_key
-                        # Keep the first published proof, including its replay metadata.
-                        retained = previous
+                if (isinstance(previous, dict) and previous.get("tv_verified") is True
+                        and self._tv_files_present(tv_key, previous, norm_targets)):
+                    # Keep the first complete proof, including its replay metadata.
+                    if not tv_verified:
+                        return tv_key
+                    retained = previous
                 idx["tv_records"][tv_key] = retained or {
                     "orig_tu_sha256": orig_tu_sha256,
                     "orig_pp_sha256": orig_pp_sha256,
@@ -1515,9 +1534,9 @@ class ProofCache:
                         ent["tv_verified"] = bool(tv_verified)
                         ent["tv_reason"] = str(reason)[:240]
                 self._write_index_unlocked(idx)
-                if retained is None and isinstance(previous, dict) and previous.get("tv_bundle_dir") != tv_bundle_dir:
+                if isinstance(previous, dict) and previous.get("tv_bundle_dir") != tv_bundle_dir:
                     try:
-                        obsolete = self.tv_generation(tv_key, previous.get("tv_bundle_dir"))
+                        obsolete = self.tv_generation(tv_key, tv_bundle_dir if retained else previous.get("tv_bundle_dir"))
                     except (OSError, ValueError):
                         obsolete = None
                     if obsolete:
@@ -1885,6 +1904,19 @@ def _implicit_suffix(args: list[str]) -> str:
     return ".s" if "-S" in args else ".o"
 
 
+def _case_insensitive(path: Path) -> bool:
+    for parent in path.parents:
+        if parent.is_dir():
+            probe = parent.with_name(parent.name.swapcase()) if parent.name else parent
+            if probe != parent:
+                return probe.exists() and parent.samefile(probe)
+            for child in parent.iterdir():
+                if child.name != child.name.swapcase() and child.exists():
+                    probe = child.with_name(child.name.swapcase())
+                    return probe.exists() and child.samefile(probe)
+    return False
+
+
 def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
                         *, cache_root: Path, auxiliary: tuple[Path | None, ...]) -> None:
     args = cmd[_compiler_driver_index(cmd) + 1:]
@@ -1941,7 +1973,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         elif not _PASSTHROUGH_ONLY_FLAGS.intersection(args):
             outputs = [Path("a.out")]
     if not any(t.startswith("-MF") for t in args) and ("-MD" in args or "-MMD" in args):
-        deps = [out.with_suffix(".d") for out in outputs]
+        deps.extend(out.with_suffix(".d") for out in outputs)
     cache = cache_root.resolve()
     for output in outputs + deps:
         resolved = output.resolve()
@@ -1957,8 +1989,13 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             if path is None:
                 continue
             resolved = path.resolve()
+            folded = Path(str(resolved).casefold()) if _case_insensitive(resolved) else None
             for other in protected:
                 target = other.resolve()
+                if folded is not None:
+                    other_folded = Path(str(target).casefold())
+                    if folded == other_folded or folded in other_folded.parents or other_folded in folded.parents:
+                        raise ValueError(f"build output collision: {path} and {other}")
                 if (resolved == target or target in resolved.parents or resolved in target.parents
                         or path.parent.resolve() / path.name == other.parent.resolve() / other.name
                         or (path.exists() and other.exists() and os.path.samefile(path, other))):
@@ -2013,8 +2050,13 @@ def run_build_driver(
             "(refusing to apply cached patches without a persisted TV-pass record)"
         )
     cache_root = cache_dir or (Path.cwd() / ".pulse-opt-cache")
-    _check_side_outputs(compiler_cmd, report_path, emit_pgs_derived_cert_path,
-                        cache_root=cache_root, auxiliary=(pgs_cert, Path(f"{pgs_cert}.sig") if pgs_cert else None, pgs_key_file, profile_path))
+
+    def check_outputs() -> None:
+        signatures = certificate_signatures(pgs_cert) if pgs_cert else ()
+        _check_side_outputs(compiler_cmd, report_path, emit_pgs_derived_cert_path,
+                            cache_root=cache_root, auxiliary=(pgs_cert, *signatures, pgs_key_file, profile_path))
+
+    check_outputs()
     if emit_pgs_derived_cert_path is not None:
         _check_no_symlinks_in_path(emit_pgs_derived_cert_path)
     if report_path is not None:
@@ -2130,10 +2172,12 @@ def run_build_driver(
 
     def prepare(tmp: Path, cache: ProofCache) -> None:
         nonlocal decisions
+        if any(token.startswith("-ivfsoverlay") for token in compiler_cmd):
+            raise ValueError("user -ivfsoverlay cannot be combined with generated overlays")
         tc_fp = _toolchain_fingerprint(tc)
         overlays: dict[int, dict[str, str]] = {}
         approved_pp: dict[int, tuple[Path, Path, list[str], str, str]] = {}
-        overlay_checks: dict[int, tuple[Path, list[str]]] = {}
+        overlay_checks: dict[int, tuple[str, list[str]]] = {}
         extra_iquotes: list[str] = []
         # Refuse response files, unsafe wrappers, non-Clang drivers, multi-directory patching
         # (across ALL source inputs), or multi-TU `-c` without `-o` to preserve exact header
@@ -2514,6 +2558,8 @@ def run_build_driver(
                             )
                             continue
 
+                    if _toolchain_fingerprint(tc) != tc_fp:
+                        raise ValueError("checker fingerprint changed before cache publication")
                     published = cache.store(
                         cache_key,
                         {
@@ -2643,7 +2689,7 @@ def run_build_driver(
                     if (
                         driver_tok != str(tc.clang)
                         or eff_driver is None
-                        or eff_driver != tc_clang_resolved
+                        or eff_driver.resolve() != tc_clang_resolved
                         or _clang_fingerprint_bytes(eff_driver) != _clang_fingerprint_bytes(tc.clang)
                     ):
                         driver_differs_from_tc = True
@@ -2656,7 +2702,7 @@ def run_build_driver(
                             ir_flags_cmp = extract_ir_build_flags(norm_c_cmd, tv_src_set)
                             for path, flags in ((source_name, ir_flags_cmp),
                                                 (source_name, [*tv_overlay, *ir_flags_cmp])):
-                                real_hashes = _driver_preprocess_hashes(eff_driver, path, flags, tc.sdk_path)
+                                real_hashes = _driver_preprocess_hashes(driver_tok, path, flags, tc.sdk_path)
                                 tc_hashes = _driver_preprocess_hashes(tc.clang, path, flags, tc.sdk_path)
                                 if real_hashes is None or real_hashes != tc_hashes:
                                     driver_mismatch = True
@@ -2850,7 +2896,13 @@ def run_build_driver(
                                     tv_relative = generation
                                     tv_kinds = {r.get("bundle_id", r["fn_name"]): ("bundle" if r["bundle_dir"] else "identical_ir")
                                                 for r in tv_rep["functions"]}
+                                else:
+                                    shutil.rmtree(cache.root / generation, ignore_errors=True)
                                 tv_reason = "" if tv_ok else _summarize_tv_failure(tv_rep)
+                            if _toolchain_fingerprint(tc) != tc_fp:
+                                if tv_relative:
+                                    shutil.rmtree(cache.root / tv_relative, ignore_errors=True)
+                                raise ValueError("checker fingerprint changed before TV publication")
                             cache.record_tv_result(
                                 orig_tu_sha256=orig_tu_sha,
                                 orig_pp_sha256=orig_pp_sha,
@@ -2879,7 +2931,7 @@ def run_build_driver(
                         if pre_ok:
                             if driver_differs_from_tc:
                                 assert eff_driver is not None
-                                overlay_checks[arg_idx] = (eff_driver, ir_flags_cmp)
+                                overlay_checks[arg_idx] = (driver_tok, ir_flags_cmp)
                             if validate_tu:
                                 assert orig_pp_sha and patched_pp_sha
                                 approved_pp[arg_idx] = (src_path, patched_src, norm_c_cmd, orig_pp_sha, patched_pp_sha)
@@ -2949,7 +3001,7 @@ def run_build_driver(
                     if driver_path is None:
                         conflict = s_path
                         break
-                    args = (driver_path, compiler_cmd[idx], s_lang, shared_pp_flags)
+                    args = (compiler_cmd[driver_idx], compiler_cmd[idx], s_lang, shared_pp_flags)
                     baseline = []
                     if idx in patched_indices:
                         single = tmp / f"single_{idx}.yaml"
@@ -3166,10 +3218,12 @@ def run_build_driver(
             ):
                 print(f"  [pulse-opt] {d.fn_name}: {d.status} ({d.reason})")
     if emit_pgs_derived_cert_path is not None and evidence == "pal-derived" and c_rc == 0 and require_proof:
+        check_outputs()
         derived_cert = emit_pgs_derived_cert(emit_pgs_derived_cert_path, verified_pal_contracts, report["decisions"])
         report["pgs_derived_cert"] = str(emit_pgs_derived_cert_path)
         report["pgs_derived_functions"] = len(derived_cert["derived_functions"])
     if report_path is not None:
+        check_outputs()
         report_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_rep = tempfile.mkstemp(prefix=f".{report_path.name}.", suffix=".tmp", dir=str(report_path.parent))
         try:

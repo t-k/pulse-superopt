@@ -238,9 +238,6 @@ def _extract_strict_aarch64_disasm(
         r_type = m_rel.group(2)
         r_target = m_rel.group(3).strip()
         cur_sec_norm = _norm_sec_name(cur_sec)
-        if _is_allowed_ro_section(cur_sec, is_elf) or cur_sec_norm in ("__literal16", "__const"):
-            ro_relocs_by_sec.setdefault(cur_sec_norm, []).append(rs)
-            continue
         if cur_sec_norm == target_sec_norm and sym_start_addr <= r_addr < sym_end_addr:
             if r_addr not in insn_addrs:
                 raise UnsupportedAsmInsn(f"relocation outside instruction boundaries: {rs}")
@@ -249,6 +246,8 @@ def _extract_strict_aarch64_disasm(
             if r_addr in code_relocs_by_addr:
                 raise UnsupportedAsmInsn(f"multiple relocations at code address 0x{r_addr:x}: {rs}")
             code_relocs_by_addr[r_addr] = (r_type, r_target)
+        elif _is_allowed_ro_section(cur_sec, is_elf) or cur_sec_norm in ("__literal16", "__const"):
+            ro_relocs_by_sec.setdefault(cur_sec_norm, []).append(rs)
 
     # 3. Resolve constant-pool relocations belonging to this symbol body
     const_pool_relocs: dict[int, tuple[str, str, bytes]] = {}
@@ -1330,7 +1329,7 @@ def verify_asm_from_source(
         elif kind == "match_mask" and width_bytes <= 32:
             body = (
                 f"  uint32_t m = 0U;\n"
-                f"  for (uint32_t i = 0U; i < {width_bytes}U; i++) m |= (LUT[p[i]] << i);\n"
+                f"  for (uint32_t i = 0U; i < {width_bytes}U; i++) m |= (((uint32_t)LUT[p[i]]) << i);\n"
                 f"  return m;\n"
             )
         else:

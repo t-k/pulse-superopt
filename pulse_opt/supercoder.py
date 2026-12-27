@@ -29,7 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .assurance import make_assurance
-from .cegis_plug import prove_expr_pair
+from .cegis_plug import prove_expr_pair, publish_bundle_dir
+from .reprove import validate_safe_out_dir
 from .egraph import C_BV_HELPERS, Expr, _C_KEYWORDS, expr_vars, parse_expr
 from .ir_pipeline import validate_c_identifier
 from .toolchain import Toolchain
@@ -597,6 +598,8 @@ def run_supercode(
 ) -> SupercodeResult:
     """Run Verified SuperCoder (MCMC / LLM / Hybrid) gated by F* LRAT + solver-free replay."""
     t0 = time.monotonic()
+    if out_dir is not None:
+        out_dir = validate_safe_out_dir(out_dir, [tc.clang, tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"])
     if engine not in ("mcmc", "llm", "hybrid"):
         raise ValueError(f"unsupported supercode engine: {engine!r}")
     if engine in ("llm", "hybrid") and not llm_cmd:
@@ -668,7 +671,7 @@ def run_supercode(
 
         # 3. Authoritative F* LRAT proof + solver-free replay
         rhs_c = cand_ast.to_c(width=width, var_map=var_map)
-        cand_out = (out_dir / f"cand_{candidates_proved:02d}") if out_dir is not None else None
+        cand_out = (Path(stage) / f"cand_{candidates_proved:02d}") if out_dir is not None else None
         ok, verdict_str, bdir = prove_expr_pair(
             lhs_c,
             rhs_c,
@@ -676,7 +679,7 @@ def run_supercode(
             tc,
             width=width,
             out_dir=cand_out,
-            force=force,
+            force=False,
         )
         if not ok:
             # Strictly distinguish NotEqual from unsupported/timeout/error
@@ -707,70 +710,74 @@ def run_supercode(
             return True
         return False
 
-    # Phase A: LLM rounds (if engine in llm/hybrid)
-    if engine in ("llm", "hybrid") and llm_cmd:
-        for r in range(llm_rounds):
-            actual_llm_rounds += 1
-            payload = {
-                "round": r,
-                "width": width,
-                "params": params,
-                "lhs_expr": lhs_expr_str,
-                "target_cpu": cpu or tc.arch,
-                "counterexamples": cases[-12:],
-                "best_verified": expr_to_str(best_expr) if best_expr else None,
-                "rejected_recent": rejected_notes[-8:],
-            }
-            raw_cands, err = _query_llm_adapter(llm_cmd, payload)
-            if err:
-                verifier_errors.append({"source": "llm", "round": r, "error": err})
-                break
-            for raw in raw_cands:
-                try:
-                    ast_c = parse_expr(raw)
-                except ValueError as exc:
-                    rejected_notes.append({"expr": raw[:120], "reason": f"ast_rejected:{exc}", "source": "llm"})
+    with tempfile.TemporaryDirectory(prefix="popt-supercode-") as stage:
+        # Phase A: LLM rounds (if engine in llm/hybrid)
+        if engine in ("llm", "hybrid") and llm_cmd:
+            for r in range(llm_rounds):
+                actual_llm_rounds += 1
+                payload = {
+                    "round": r,
+                    "width": width,
+                    "params": params,
+                    "lhs_expr": lhs_expr_str,
+                    "target_cpu": cpu or tc.arch,
+                    "counterexamples": cases[-12:],
+                    "best_verified": expr_to_str(best_expr) if best_expr else None,
+                    "rejected_recent": rejected_notes[-8:],
+                }
+                raw_cands, err = _query_llm_adapter(llm_cmd, payload)
+                if err:
+                    verifier_errors.append({"source": "llm", "round": r, "error": err})
+                    break
+                for raw in raw_cands:
+                    try:
+                        ast_c = parse_expr(raw)
+                    except ValueError as exc:
+                        rejected_notes.append({"expr": raw[:120], "reason": f"ast_rejected:{exc}", "source": "llm"})
+                        continue
+                    if expr_vars(ast_c) - set(params):
+                        rejected_notes.append({"expr": raw[:120], "reason": "undeclared_var", "source": "llm"})
+                        continue
+                    try_verify_candidate(ast_c, "llm")
+
+        # Phase B: Stochastic MCMC (Metropolis-Hastings) search
+        if engine in ("mcmc", "hybrid") and steps > 0:
+            n_params = len(params)
+            n_consts = len(const_pool)
+            cur_insns, cur_out = _rand_program(n_params, max_insns, n_consts, rng)
+            cur_mis, cur_ham = _eval_ssa(cur_insns, cur_out, params, const_pool, cases, expected, width)
+            cur_energy = 10.0 * cur_mis + 0.5 * cur_ham + 0.4 * len(cur_insns)
+
+            restart_interval = max(250, steps // 8)
+            for step in range(steps):
+                actual_mcmc_steps += 1
+                if step > 0 and step % restart_interval == 0:
+                    cur_insns, cur_out = _rand_program(n_params, max_insns, n_consts, rng)
+                    cur_mis, cur_ham = _eval_ssa(cur_insns, cur_out, params, const_pool, cases, expected, width)
+                    cur_energy = 10.0 * cur_mis + 0.5 * cur_ham + 0.4 * len(cur_insns)
                     continue
-                if expr_vars(ast_c) - set(params):
-                    rejected_notes.append({"expr": raw[:120], "reason": "undeclared_var", "source": "llm"})
-                    continue
-                try_verify_candidate(ast_c, "llm")
 
-    # Phase B: Stochastic MCMC (Metropolis-Hastings) search
-    if engine in ("mcmc", "hybrid") and steps > 0:
-        n_params = len(params)
-        n_consts = len(const_pool)
-        cur_insns, cur_out = _rand_program(n_params, max_insns, n_consts, rng)
-        cur_mis, cur_ham = _eval_ssa(cur_insns, cur_out, params, const_pool, cases, expected, width)
-        cur_energy = 10.0 * cur_mis + 0.5 * cur_ham + 0.4 * len(cur_insns)
+                prop_insns, prop_out = _mutate_program(cur_insns, cur_out, n_params, max_insns, n_consts, rng)
+                prop_mis, prop_ham = _eval_ssa(prop_insns, prop_out, params, const_pool, cases, expected, width)
+                prop_energy = 10.0 * prop_mis + 0.5 * prop_ham + 0.4 * len(prop_insns)
 
-        restart_interval = max(250, steps // 8)
-        for step in range(steps):
-            actual_mcmc_steps += 1
-            if step > 0 and step % restart_interval == 0:
-                cur_insns, cur_out = _rand_program(n_params, max_insns, n_consts, rng)
-                cur_mis, cur_ham = _eval_ssa(cur_insns, cur_out, params, const_pool, cases, expected, width)
-                cur_energy = 10.0 * cur_mis + 0.5 * cur_ham + 0.4 * len(cur_insns)
-                continue
+                delta = prop_energy - cur_energy
+                if delta <= 0.0 or rng.random() < math.exp(-beta * delta):
+                    cur_insns, cur_out = prop_insns, prop_out
+                    cur_mis, cur_ham = prop_mis, prop_ham
+                    cur_energy = prop_energy
 
-            prop_insns, prop_out = _mutate_program(cur_insns, cur_out, n_params, max_insns, n_consts, rng)
-            prop_mis, prop_ham = _eval_ssa(prop_insns, prop_out, params, const_pool, cases, expected, width)
-            prop_energy = 10.0 * prop_mis + 0.5 * prop_ham + 0.4 * len(prop_insns)
+                    if cur_mis == 0:
+                        cand_ast, _live = _ssa_to_expr(cur_insns, cur_out, params, const_pool)
+                        c_cost = expr_cost(cand_ast)
+                        if c_cost < best_cost:
+                            try_verify_candidate(cand_ast, "mcmc")
+                            # Re-score current state if CEGIS added a counterexample
+                            cur_mis, cur_ham = _eval_ssa(cur_insns, cur_out, params, const_pool, cases, expected, width)
+                            cur_energy = 10.0 * cur_mis + 0.5 * cur_ham + 0.4 * len(cur_insns)
 
-            delta = prop_energy - cur_energy
-            if delta <= 0.0 or rng.random() < math.exp(-beta * delta):
-                cur_insns, cur_out = prop_insns, prop_out
-                cur_mis, cur_ham = prop_mis, prop_ham
-                cur_energy = prop_energy
-
-                if cur_mis == 0:
-                    cand_ast, _live = _ssa_to_expr(cur_insns, cur_out, params, const_pool)
-                    c_cost = expr_cost(cand_ast)
-                    if c_cost < best_cost:
-                        try_verify_candidate(cand_ast, "mcmc")
-                        # Re-score current state if CEGIS added a counterexample
-                        cur_mis, cur_ham = _eval_ssa(cur_insns, cur_out, params, const_pool, cases, expected, width)
-                        cur_energy = 10.0 * cur_mis + 0.5 * cur_ham + 0.4 * len(cur_insns)
+        if best_bundle is not None and out_dir is not None:
+            best_bundle = publish_bundle_dir(best_bundle, out_dir / best_bundle.name, force=force)
 
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
     verified = best_expr is not None

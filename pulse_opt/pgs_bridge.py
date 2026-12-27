@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from .cegis_plug import _check_no_symlinks_in_path
-from .pal_contract import PalContract
+from .pal_contract import PalContract, certificate_signatures
 
 PGS_BRIDGE_SCHEMA = "popt-pgs-bridge-v1"
 
@@ -30,6 +30,11 @@ def emit_pgs_derived_cert(
     consumers MUST verify upstream PGS HMAC signatures and replay `equiv_bundle_dir` solver-free.
     """
     _check_no_symlinks_in_path(out_path)
+    for contract in contracts_by_key.values():
+        cert = Path(contract.cert_path)
+        for source in (cert, *certificate_signatures(cert)):
+            if out_path.resolve() == source.resolve() or (out_path.exists() and source.exists() and out_path.samefile(source)):
+                raise ValueError(f"derived certificate output collision: {source}")
     entries: list[dict] = []
     for dec in decisions:
         fn = dec.get("fn_name")

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .assurance import make_assurance
+from .reprove import validate_safe_out_dir
 from .cegis_plug import _run_bounded, publish_bundle_dir
 from .g1_synth import _classify_mixed_probe, solve_two_nibble_lut
 from .ir_pipeline import validate_c_identifier
@@ -106,19 +107,24 @@ def _detect_rust_sig(src_text: str, fn_name: str, width_bytes: int = 16) -> tupl
     return param_kind, ret_kind
 
 
-def _rust_call_expr(fn_name: str, param_kind: str, ret_kind: str, width_bytes: int) -> str:
+def _rust_call_expr(fn_name: str, param_kind: str, ret_kind: str, width_bytes: int, *, abi: str = "") -> str:
     if param_kind == "ptr":
         arg = "p"
     elif param_kind == "array_ref":
         arg = f"&*(p as *const [::core::primitive::u8; {width_bytes}])"
     else:
         arg = f"::core::slice::from_raw_parts(p, {width_bytes})"
-    call = f"super::{fn_name}({arg})"
+    byte = "::core::primitive::u8"
+    arg_ty = {"ptr": f"*const {byte}", "array_ref": f"&[{byte}; {width_bytes}]"}.get(param_kind, f"&[{byte}]")
+    ret_ty = ("::core::option::Option<::core::primitive::usize>" if ret_kind == "option_usize"
+              else f"::core::primitive::{ret_kind}")
+    # Safe functions also coerce to unsafe pointers. Use the checked pointer for both builds.
+    call = f"__popt_fn({arg})"
     if ret_kind == "bool":
-        return f"if {call} {{ 1u32 }} else {{ 0u32 }}"
-    if ret_kind == "option_usize":
-        return f"match {call} {{ ::core::option::Option::Some(i) if i < {width_bytes} => i as ::core::primitive::u32, _ => {width_bytes}u32 }}"
-    return call
+        call = f"if {call} {{ 1u32 }} else {{ 0u32 }}"
+    elif ret_kind == "option_usize":
+        call = f"match {call} {{ ::core::option::Option::Some(i) if i < {width_bytes} => i as ::core::primitive::u32, _ => {width_bytes}u32 }}"
+    return f"{{ let __popt_fn: unsafe {abi}fn({arg_ty}) -> {ret_ty} = super::{fn_name}; {call} }}"
 
 
 def _synthesize_rust_candidates(kind: str, hit_set: set[int], width_bytes: int, arch: str) -> list[RustCandidate]:
@@ -565,6 +571,8 @@ def suggest_rust_kernel(
 ) -> dict:
     """Probe, synthesize, and F* LRAT prove a Rust byte-scan kernel via `rustc --emit=llvm-ir`."""
     validate_c_identifier(fn_name, "fn_name")
+    if out_dir is not None:
+        out_dir = validate_safe_out_dir(out_dir, [source_path])
     rustc = shutil.which("rustc")
     if not rustc:
         raise RuntimeError("rustc not found in PATH (required for suggest-rust)")
@@ -575,7 +583,9 @@ def suggest_rust_kernel(
     if not bundle_tool.is_file():
         raise FileNotFoundError(f"pequiv-bundle.py not found: {bundle_tool}")
 
-    src_text = src_resolved.read_text(encoding="utf-8")
+    data = src_resolved.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    src_text = data.decode("utf-8")
     # Reject location-sensitive invocations even with comments between tokens.
     macro = re.search(
         r"\b(line|column|file|module_path|include|include_str|include_bytes|env|option_env)\b"
@@ -588,7 +598,8 @@ def suggest_rust_kernel(
         raise ValueError(f"unsupported location-dependent Rust token: {location.group()}")
     param_kind, ret_kind = _detect_rust_sig(src_text, fn_name, width_bytes=width_bytes)
     proof_flags = _rust_target_flags(rustc, tc)
-    call_expr = _rust_call_expr(fn_name, param_kind, ret_kind, width_bytes)
+    abi = 'extern "C" ' if re.search(rf'extern\s+"C"\s+fn\s+{re.escape(fn_name)}\b', src_text) else ""
+    call_expr = _rust_call_expr(fn_name, param_kind, ret_kind, width_bytes, abi=abi)
 
     with tempfile.TemporaryDirectory(prefix="popt-rust-") as tmp_str:
         tmp = Path(tmp_str)
@@ -754,8 +765,9 @@ def suggest_rust_kernel(
             from .assurance import verify_original_lhs_binding
 
             lhs_binding = verify_original_lhs_binding(
-                b_dir, lhs_ll, role="a", fn_name=fn_name, source_path=src_resolved
+                b_dir, lhs_ll, role="a", fn_name=fn_name
             )
+            lhs_binding["source_sha256"] = digest
             patch_rel = f"candidate_{idx:02d}_{cand.name}.rs"
             (stage / patch_rel).write_text(cand.rust_code, encoding="utf-8")
             verified.append(
@@ -808,5 +820,8 @@ def suggest_rust_kernel(
         }
         if out_dir is not None:
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        if hashlib.sha256(src_resolved.read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"source changed during proof: {src_resolved}")
+        if out_dir is not None:
             publish_bundle_dir(stage, out_dir, force=force)
         return result

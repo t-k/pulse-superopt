@@ -2058,6 +2058,61 @@ def test_r4_tv(tc, tmp: Path) -> None:
         report = validate_tu_patch(src, src, ["f"], [str(tc.clang), *lang, "-I", str(inc), "-O3"], tc)
         assert report["verified"] and "-x" in report["ir_flags"], report
 
+    from pulse_opt.tv_validate import _emit_tu_ir, _observable_globals
+    from pulse_opt.ir_pipeline import compile_kernel
+    cmd = [str(tc.clang), "-xc", "-I", str(inc), "-O3"]
+    for prefix in (["env", "CPATH=."], ["unknown-launcher"]):
+        rep = validate_tu_patch(src, src, ["f"], prefix + cmd, tc)
+        assert not rep["verified"] and "wrapper" in rep["error"]
+    sentinel = tmp / "side.json"
+    sentinel.write_text("protected")
+    for flag in (["-MJ", str(sentinel)], ["--serialize-diagnostics", str(sentinel)], ["-MD", "-MF" + str(sentinel)]):
+        rep = validate_tu_patch(src, src, ["f"], cmd + flag, tc)
+        assert sentinel.read_text() == "protected" and rep["verified"], rep
+    assert not validate_tu_patch(src, src, ["f"], cmd + ["@flags"], tc)["verified"]
+    assert not validate_tu_patch(src, src, ["f"], cmd + ["-Xclang", "-dependency-file"], tc)["verified"]
+    for root in ("llvm.used", "llvm.compiler.used", "alias"):
+        kind = "internal alias" if root == "alias" else "appending global"
+        assert "leaf" in _observable_globals(f"@{root} = {kind} ptr @mid\n@mid = internal global ptr @leaf\n")
+
+    def drift(*args, **kwargs):
+        result = _emit_tu_ir(*args, **kwargs)
+        (inc / "config.h").write_text("// changed\n")
+        return result
+
+    with patch("pulse_opt.tv_validate._emit_tu_ir", side_effect=drift):
+        rep = validate_tu_patch(src, src, ["f"], cmd, tc)
+        assert not rep["verified"] and "source_changed" in rep["unexpected_symbol_diffs"], rep
+
+    def metadata(*args, **kwargs):
+        result = _emit_tu_ir(*args, **kwargs)
+        with args[4].open("a") as stream:
+            stream.write(f'!llvm.linker.options = !{{!900}}\n!900 = !{{!901}}\n!901 = !{{!"{args[4].stem}"}}\n')
+        return result
+
+    with patch("pulse_opt.tv_validate._emit_tu_ir", side_effect=metadata):
+        rep = validate_tu_patch(src, src, ["f"], cmd, tc)
+        assert not rep["verified"] and not rep["unchanged_symbols_preserved"], rep
+    for ext in ("c", "ll", "s", "o"):
+        output = tmp / ("pulse_opt_target." + ext)
+        for link in (os.symlink, os.link):
+            link(sentinel, output)
+            try:
+                compile_kernel(src, "f", "none", tmp, tc)
+            except ValueError as exc:
+                assert "kernel output" in str(exc)
+            else:
+                raise AssertionError(output)
+            output.unlink()
+            assert sentinel.read_text() == "protected"
+
+    existing = tmp / "pulse_opt_target.ll"
+    existing.write_text("protected")
+    src.write_text("unsigned f(unsigned x) { return x; }")
+    first = compile_kernel(src, "f", "none", tmp, tc, sig="u32_u32")
+    second = compile_kernel(src, "f", "none", tmp, tc, sig="u32_u32")
+    assert first.ll_path != second.ll_path and existing.read_text() == "protected"
+
 
 def test_publication_and_outputs(tc, tmp):
     cache = ProofCache(tmp / "generation")

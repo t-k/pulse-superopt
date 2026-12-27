@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import platform
@@ -136,14 +137,16 @@ def inspect_checker_root(root: Path) -> dict:
     }
 
 
-def _managed_files(root: Path) -> list[str]:
-    files = []
+def _managed_files(root: Path) -> dict[str, dict]:
+    files = {}
     for path in root.rglob("*"):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise FileExistsError(f"unmanaged checker path: {path}")
         if path.is_file() and path != root / ".install_meta.json":
-            files.append(path.relative_to(root).as_posix())
-    return sorted(files)
+            files[path.relative_to(root).as_posix()] = {
+                "sha256": sha256_file(path), "execute_bits": path.stat().st_mode & 0o111,
+            }
+    return files
 
 
 def setup_checkers(
@@ -179,31 +182,40 @@ def setup_checkers(
         if not dl_url.startswith("https://"):
             raise ValueError(f"refusing non-HTTPS download URL: {dl_url}")
 
-    if target_dir.exists() and not force:
-        meta_p = target_dir / ".install_meta.json"
-        if meta_p.is_file() and not meta_p.is_symlink():
-            try:
-                meta = json.loads(meta_p.read_text(encoding="utf-8"))
-            except Exception:
-                meta = {}
-            if not (isinstance(meta, dict)
-                    and meta.get("schema") == "popt-checker-install-v1"
-                    and isinstance(meta.get("version"), str) and meta["version"].strip()
-                    and isinstance(meta.get("archive_sha256"), str)
-                    and re.fullmatch(r"[0-9a-fA-F]{64}", meta["archive_sha256"])
-                    and meta.get("managed_files")
-                    and meta["managed_files"] == _managed_files(target_dir)):
-                raise FileExistsError(f"invalid checker installation metadata: {target_dir}")
-            info = inspect_checker_root(target_dir)
-            if info["missing_checkers"]:
-                raise FileExistsError(f"incomplete checker installation: {target_dir}")
-            if meta["archive_sha256"].lower() == want_sha.lower():
-                info["status"] = "already_installed" if info["replay_ready"] else "incomplete_missing_checkers"
-                info["version"] = PINNED_PULSE_EQUIV_VERSION
-                info["archive_sha256"] = meta["archive_sha256"]
-                return info
-        elif any(target_dir.iterdir()):
-            raise FileExistsError(f"unmanaged checker directory (use --force to replace): {target_dir}")
+    def check_destination() -> dict | None:
+        if target_dir.is_symlink() or (target_dir.exists() and not target_dir.is_dir()):
+            raise FileExistsError(f"invalid checker destination: {target_dir}")
+        if target_dir.exists() and not force:
+            meta_p = target_dir / ".install_meta.json"
+            if meta_p.is_file() and not meta_p.is_symlink():
+                try:
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
+                if not (isinstance(meta, dict)
+                        and meta.get("schema") == "popt-checker-install-v1"
+                        and isinstance(meta.get("version"), str) and meta["version"].strip()
+                        and isinstance(meta.get("archive_sha256"), str)
+                        and re.fullmatch(r"[0-9a-fA-F]{64}", meta["archive_sha256"])
+                        and meta.get("managed_files")
+                        and meta["managed_files"] == _managed_files(target_dir)):
+                    raise FileExistsError(f"invalid checker installation metadata: {target_dir}")
+                info = inspect_checker_root(target_dir)
+                if info["missing_checkers"]:
+                    raise FileExistsError(f"incomplete checker installation: {target_dir}")
+                if meta["archive_sha256"].lower() == want_sha.lower():
+                    info["status"] = "already_installed" if info["replay_ready"] else "incomplete_missing_checkers"
+                    info["version"] = PINNED_PULSE_EQUIV_VERSION
+                    info["archive_sha256"] = meta["archive_sha256"]
+                    return info
+            elif any(target_dir.iterdir()):
+                raise FileExistsError(f"unmanaged checker directory (use --force to replace): {target_dir}")
+
+        return None
+
+    existing = check_destination()
+    if existing:
+        return existing
 
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".popt-setup-", dir=str(target_dir.parent)) as tmp_str:
@@ -247,20 +259,30 @@ def setup_checkers(
             encoding="utf-8",
         )
 
-        if target_dir.exists():
-            backup = Path(tempfile.mkdtemp(prefix=".popt-setup-old-", dir=str(target_dir.parent)))
-            backup.rmdir()
-            target_dir.rename(backup)
-            try:
-                shutil.move(str(inner), str(target_dir))
-            except BaseException:
-                backup.rename(target_dir)
-                raise
-            shutil.rmtree(backup, ignore_errors=True)
-        else:
-            shutil.move(str(inner), str(target_dir))
+        # Serialize publishers on a stable inode outside the directory being replaced.
+        lock = target_dir.parent / f".{target_dir.name}.install.lock"
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            existing = check_destination()
+            if existing:
+                return existing
+            if target_dir.exists():
+                backup = Path(tempfile.mkdtemp(prefix=".popt-setup-old-", dir=str(target_dir.parent)))
+                backup.rmdir()
+                target_dir.rename(backup)
+                try:
+                    inner.rename(target_dir)
+                except BaseException:
+                    backup.rename(target_dir)
+                    raise
+                shutil.rmtree(backup, ignore_errors=True)
+            else:
+                inner.rename(target_dir)
+            info = inspect_checker_root(target_dir)
+        finally:
+            os.close(fd)
 
-    info = inspect_checker_root(target_dir)
     info["status"] = "installed" if info["replay_ready"] else "incomplete_missing_checkers"
     info["version"] = PINNED_PULSE_EQUIV_VERSION
     info["archive_sha256"] = actual_sha

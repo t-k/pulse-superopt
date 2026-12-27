@@ -24,6 +24,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
@@ -77,17 +78,57 @@ static std::string serializeFunctionIR(const Function &F) {
 
   // Function::print references identified structs without their layouts.
   SmallVector<Type *> types{F.getFunctionType()};
+  auto addAttributeTypes = [&](AttributeList attrs) {
+    for (AttributeSet set : attrs)
+      for (Attribute attr : set)
+        if (attr.isTypeAttribute())
+          types.push_back(attr.getValueAsType());
+  };
+  addAttributeTypes(F.getAttributes());
+
+  SmallVector<const MDNode *> metadata;
+  auto addAttachments = [&](const auto &value) {
+    SmallVector<std::pair<unsigned, MDNode *>> attachments;
+    value.getAllMetadata(attachments);
+    for (auto [kind, node] : attachments)
+      if (kind != LLVMContext::MD_dbg && kind != LLVMContext::MD_prof &&
+          kind != F.getContext().getMDKindID("srcloc"))
+        metadata.push_back(node);
+  };
+  addAttachments(F);
   SmallVector<const Value *> operands;
   for (const Instruction &I : instructions(F)) {
     types.push_back(I.getType());
     if (auto *AI = dyn_cast<AllocaInst>(&I))
       types.push_back(AI->getAllocatedType());
-    if (auto *CB = dyn_cast<CallBase>(&I))
+    addAttachments(I);
+    if (auto *CB = dyn_cast<CallBase>(&I)) {
       types.push_back(CB->getFunctionType());
+      addAttributeTypes(CB->getAttributes());
+    }
     if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
       types.push_back(GEP->getSourceElementType());
-    for (const Use &U : I.operands())
+    for (const Use &U : I.operands()) {
       operands.push_back(U.get());
+      if (auto *value = dyn_cast<MetadataAsValue>(U.get()))
+        if (auto *node = dyn_cast<MDNode>(value->getMetadata()))
+          metadata.push_back(node);
+    }
+  }
+  if (!metadata.empty()) {
+    ModuleSlotTracker slots(F.getParent());
+    slots.incorporateFunction(F);
+    SmallPtrSet<const MDNode *, 32> seen;
+    while (!metadata.empty()) {
+      const MDNode *node = metadata.pop_back_val();
+      if (!seen.insert(node).second)
+        continue;
+      node->print(os, slots, F.getParent());
+      os << '\n';
+      for (const MDOperand &operand : node->operands())
+        if (auto *child = dyn_cast_or_null<MDNode>(operand.get()))
+          metadata.push_back(child);
+    }
   }
   SmallPtrSet<const Value *, 32> seenValues;
   while (!operands.empty()) {
@@ -209,7 +250,7 @@ static bool hasContextIntrinsic(const Function &F) {
     for (StringRef Prefix : {"llvm.objectsize", "llvm.is.constant", "llvm.returnaddress",
                              "llvm.frameaddress", "llvm.stacksave", "llvm.stackrestore",
                              "llvm.eh.", "llvm.addressofreturnaddress", "llvm.localescape",
-                             "llvm.localrecover"})
+                             "llvm.localrecover", "llvm.preserve.", "llvm.bpf."})
       if (Name.starts_with(Prefix))
         return true;
   }
@@ -534,7 +575,21 @@ public:
     // Dedicated file output for early-pipeline LHS metadata (immune to `#line` stderr spoofing)
     if (const char *dumpFile = std::getenv("PULSE_OPT_DUMP_LHS_FILE")) {
       if (dumpFile[0] != '\0') {
-        if (const char *manifest = std::getenv("PULSE_OPT_MANIFEST")) {
+        if (sys::fs::is_symlink_file(dumpFile)) {
+          errs() << "pulse-opt: refusing metadata symlink\n";
+          return PreservedAnalyses::all();
+        }
+        if (const char *manifest = std::getenv("PULSE_OPT_MANIFEST"); manifest && *manifest) {
+          std::vector<ManifestEntry> entries;
+          bool invalid;
+          if (!loadManifest(manifest, entries, invalid) || invalid)
+            return PreservedAnalyses::all();
+          for (const auto &entry : entries) {
+            if (entry.rhs_ll_path == dumpFile || sys::fs::equivalent(entry.rhs_ll_path, dumpFile)) {
+              errs() << "pulse-opt: metadata path overlaps RHS\n";
+              return PreservedAnalyses::all();
+            }
+          }
           if (StringRef(manifest) == dumpFile || sys::fs::equivalent(manifest, dumpFile)) {
             errs() << "pulse-opt: metadata path overlaps manifest\n";
             return PreservedAnalyses::all();

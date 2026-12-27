@@ -400,7 +400,9 @@ def prove_and_store_rewrite_rule(
             existing_k2 = load_k2_store(store_path, require_exists=False)
             existing_rw = {r.rule_id: r for r in load_rewrite_rules(store_path, require_exists=False)}
             previous = existing_rw.get(rid)
-            b_out = bundles_dir / f"{rid}.gen-{uuid.uuid4().hex}" if bundles_dir is not None else None
+            owner = hashlib.sha256(os.fsencode(store_path.resolve())).hexdigest()[:32]
+            prefix = f"{rid}.{owner}.gen-"
+            b_out = bundles_dir / f"{prefix}{uuid.uuid4().hex}" if bundles_dir is not None else None
             try:
                 status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out, force=False)
                 if status != "equal":
@@ -432,12 +434,20 @@ def prove_and_store_rewrite_rule(
                 save_k2_store(store_path, existing_k2, list(existing_rw.values()))
             except BaseException:
                 if b_out is not None:
-                    shutil.rmtree(b_out, ignore_errors=True)
+                    # A signal can arrive after replace committed but before save returned.
+                    try:
+                        published = load_rewrite_rules(store_path, require_exists=True)
+                        unused = all(r.bundle_dir is None or Path(r.bundle_dir).resolve() != b_out.resolve()
+                                     for r in published)
+                    except Exception:
+                        unused = False
+                    if unused:
+                        shutil.rmtree(b_out, ignore_errors=True)
                 raise
             # Never delete arbitrary paths supplied by the store.
             if previous and isinstance(previous.bundle_dir, str) and bundles_dir is not None:
                 old = Path(previous.bundle_dir)
-                if old.parent == bundles_dir and re.fullmatch(rf"{rid}(?:[.]gen-[0-9a-f]{{32}})?", old.name):
+                if old.parent == bundles_dir and re.fullmatch(rf"{re.escape(prefix)}[0-9a-f]{{32}}", old.name):
                     shutil.rmtree(old, ignore_errors=True)
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)

@@ -12,6 +12,7 @@ Enforces a complete chain of evidence before emitting a manifest entry:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -25,13 +26,13 @@ import tempfile
 from pathlib import Path
 
 from .cegis_plug import _check_no_symlinks_in_path
-from .ir_pipeline import _extract_define_symbol, _strip_llvm_comment, compile_kernel, validate_c_identifier
+from .ir_pipeline import canonical_metadata, unsafe_output_flag, _extract_define_symbol, _strip_llvm_comment, compile_kernel, validate_c_identifier
 from .toolchain import Toolchain, prove_subprocess_env
 
 
 _CONTEXT_INTRINSIC = re.compile(
     r'@"?llvm\.(?:objectsize|is\.constant|returnaddress|frameaddress|stacksave|stackrestore|'
-    r'eh\.|addressofreturnaddress|localescape|localrecover)'
+    r'eh\.|addressofreturnaddress|localescape|localrecover|preserve\.|bpf\.)'
 )
 
 
@@ -54,16 +55,22 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     if not symbol:
         raise ValueError(f"cannot normalize definition of @{fn_sym}")
     header = header[:symbol.start(1)] + "@target(" + header[symbol.end():]
+
+    def strip_annotations(line):
+        return re.sub(r'"(?:\\.|[^"\\])*"|,?\s*!(?:dbg|srcloc|prof)\s+!\d+',
+                      lambda match: match[0] if match[0].startswith('"') else "", _strip_llvm_comment(line)).rstrip()
+
+    header = strip_annotations(header)
     fn_lines = [re.sub(r"\s+#\d+\s*\{$", " {", header)]
     for ln in lines[start + 1:]:
         stripped = ln.strip()
         if _CONTEXT_INTRINSIC.search(_strip_llvm_comment(stripped)):
             raise ValueError(f"context-sensitive intrinsic in @{fn_sym} in {ll_path}")
-        # Strip module-global metadata IDs while keeping all opcodes/types/operands.
-        cleaned = re.sub(r",\s*![a-zA-Z0-9_.]+\s+!\d+", "", stripped)
+        cleaned = strip_annotations(stripped)
         fn_lines.append(re.sub(r"\s+#\d+\b", "", cleaned))
         if stripped == "}":
             break
+    fn_lines = canonical_metadata(fn_lines, lines)
     type_ref = re.compile(r'%(?:"[^"]*"|[-a-zA-Z$._0-9]+)')
     definitions = {}
     for line in lines:
@@ -137,7 +144,8 @@ def _check_dependencies(cmd: list[str], output: Path) -> None:
             raise ValueError(f"out_manifest overlaps or cannot resolve dependency: {path}")
 
 
-def _publish_manifest(output: Path, doc: dict) -> None:
+@contextmanager
+def _manifest_parent(output: Path):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(output.anchor, flags)
     try:
@@ -149,17 +157,26 @@ def _publish_manifest(output: Path, doc: dict) -> None:
                 child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
-        tmp = ".manifest-" + secrets.token_hex(16)
-        raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
-        try:
-            with os.fdopen(raw, "w", encoding="utf-8") as writer:
-                writer.write(json.dumps(doc, indent=2) + "\n")
-            os.replace(tmp, output.name, src_dir_fd=fd, dst_dir_fd=fd)
-        except BaseException:
-            os.unlink(tmp, dir_fd=fd)
-            raise
+        yield fd
     finally:
         os.close(fd)
+
+
+def _publish_manifest(output: Path, doc: dict, fd: int | None = None) -> None:
+    if fd is None:
+        with _manifest_parent(output) as parent:
+            return _publish_manifest(output, doc, parent)
+    if not os.path.samestat(os.fstat(fd), output.parent.lstat()):
+        raise ValueError("out_manifest parent changed")
+    tmp = ".manifest-" + secrets.token_hex(16)
+    raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(raw, "w", encoding="utf-8") as writer:
+            writer.write(json.dumps(doc, indent=2) + "\n")
+        os.replace(tmp, output.name, src_dir_fd=fd, dst_dir_fd=fd)
+    except BaseException:
+        os.unlink(tmp, dir_fd=fd)
+        raise
 
 
 def emit_llvm_manifest(
@@ -184,45 +201,50 @@ def emit_llvm_manifest(
     output = Path(os.path.abspath(out_manifest))
     if sys.platform == "darwin" and output.parts[1:2] in (("tmp",), ("var",), ("etc",)):
         output = Path("/private", *output.parts[1:])
+    for flag in extra_cflags or []:
+        if unsafe_output_flag(flag) or flag.startswith(("-o", "--output", "-Xclang", "-Xpreprocessor", "-Wp,",
+                                                        "-mllvm", "--config", "-fplugin", "-fpass-plugin")):
+            raise ValueError(f"unsupported output flag: {flag}")
     protected = (source_path.resolve(), plugin_path.resolve(), bundle_dir.resolve())
     if any(output == path or path in output.parents or output in path.parents for path in protected):
         raise ValueError("out_manifest overlaps a protected input")
-    # Case-insensitive filesystems can give the same bundle directory multiple spellings.
-    if bundle_dir.is_dir() and any(parent.exists() and parent.samefile(bundle_dir) for parent in output.parents):
-        raise ValueError("out_manifest is inside the bundle")
-    if output.exists():
-        if not output.is_file() or any(output.samefile(path) for path in protected if path.exists()):
-            raise ValueError("invalid or aliased out_manifest")
-        if output.stat().st_nlink > 1 and any(
-            output.samefile(path) for path in bundle_dir.rglob("*") if path.is_file()
-        ):
-            raise ValueError("out_manifest aliases a bundle file")
-    validate_c_identifier(fn_name, "fn_name")
-    if use_site != "none":
-        raise ValueError(
-            f"emit-llvm-manifest refuses use_site={use_site!r}: replacing the function body with a "
-            f"use-site-fused proof would change the return semantics of {fn_name!r}; only use_site='none' is allowed"
-        )
-    bdir = bundle_dir.resolve()
-    src_p = source_path.resolve()
-    plug_p = plugin_path.resolve()
-    if not bdir.is_dir():
-        raise FileNotFoundError(f"bundle directory not found: {bdir}")
-    if not plug_p.is_file():
-        raise FileNotFoundError(f"LLVM PassPlugin not found: {plug_p}")
+    with _manifest_parent(output) as parent_fd:
+        # Case-insensitive filesystems can give the same bundle directory multiple spellings.
+        if bundle_dir.is_dir() and any(parent.exists() and parent.samefile(bundle_dir) for parent in output.parents):
+            raise ValueError("out_manifest is inside the bundle")
+        if output.exists():
+            if not output.is_file() or any(output.samefile(path) for path in protected if path.exists()):
+                raise ValueError("invalid or aliased out_manifest")
+            if output.stat().st_nlink > 1 and any(
+                output.samefile(path) for path in bundle_dir.rglob("*") if path.is_file()
+            ):
+                raise ValueError("out_manifest aliases a bundle file")
+        validate_c_identifier(fn_name, "fn_name")
+        if use_site != "none":
+            raise ValueError(
+                f"emit-llvm-manifest refuses use_site={use_site!r}: replacing the function body with a "
+                f"use-site-fused proof would change the return semantics of {fn_name!r}; only use_site='none' is allowed"
+            )
+        bdir = bundle_dir.resolve()
+        src_p = source_path.resolve()
+        plug_p = plugin_path.resolve()
+        if not bdir.is_dir():
+            raise FileNotFoundError(f"bundle directory not found: {bdir}")
+        if not plug_p.is_file():
+            raise FileNotFoundError(f"LLVM PassPlugin not found: {plug_p}")
 
-    flags = [f"-I{src_p.parent}", *(f"-I{d.resolve()}" for d in include_dirs or []), *(extra_cflags or [])]
-    _check_dependencies([*tc.clang_host_flags(), "-O3", *flags, str(src_p)], output)
-    with tempfile.TemporaryDirectory(prefix="popt-manifest-pair-") as directory:
-        snap = Path(directory)
-        snapshot_pair(bdir, snap)
-        return _emit_snapshot(snap, bdir, src_p, fn_name, plug_p, output, tc,
-                              include_dirs, extra_cflags, allow_window)
+        flags = [f"-I{src_p.parent}", *(f"-I{d.resolve()}" for d in include_dirs or []), *(extra_cflags or [])]
+        _check_dependencies([*tc.clang_host_flags(), "-O3", *flags, str(src_p)], output)
+        with tempfile.TemporaryDirectory(prefix="popt-manifest-pair-") as directory:
+            snap = Path(directory)
+            snapshot_pair(bdir, snap)
+            return _emit_snapshot(snap, bdir, src_p, fn_name, plug_p, output, tc,
+                                  include_dirs, extra_cflags, allow_window, parent_fd)
 
 
 def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Path,
                    out_manifest: Path, tc: Toolchain, include_dirs: list[Path] | None,
-                   extra_cflags: list[str] | None, allow_window: bool) -> dict:
+                   extra_cflags: list[str] | None, allow_window: bool, parent_fd: int) -> dict:
     manifest_p = snap / "manifest.json"
     a_ll = snap / "a.ll"
     b_ll = snap / "b.ll"
@@ -373,5 +395,5 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
         "bundle_digest": bundle_digest,
     }
     doc = {"schema_version": 1, "entries": [entry]}
-    _publish_manifest(out_manifest, doc)
+    _publish_manifest(out_manifest, doc, parent_fd)
     return doc

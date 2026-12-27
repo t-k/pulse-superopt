@@ -81,11 +81,11 @@ def prove_mutant_pair(
         tmp = Path(tmp_str)
         a_ll = tmp / "orig.ll"
         b_ll = tmp / "mutant.ll"
-        for src_p, ll_p in ((orig_p, a_ll), (mut_p, b_ll)):
+        for src_p, ll_p, name in ((orig_p, a_ll, orig_fn), (mut_p, b_ll, mutant_fn)):
             if src_p.suffix == ".ll":
                 ll_p.write_bytes(src_p.read_bytes())
             else:
-                base = tc.clang_base_flags() + [f"-I{src_p.parent}", *inc_flags]
+                base = tc.clang_base_flags() + [f"-iquote{src_p.parent}", *inc_flags]
                 r_cc = _run_bounded(base + ["-S", "-emit-llvm", str(src_p), "-o", str(ll_p)], timeout=20)
                 if r_cc.timed_out or r_cc.returncode != 0:
                     return {
@@ -95,6 +95,22 @@ def prove_mutant_pair(
                         "counterexample": None,
                         "bundle_dir": None,
                     }
+
+                ast = _run_bounded(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", str(src_p)], timeout=20)
+                if ast.timed_out or ast.returncode:
+                    raise ValueError(f"cannot check C symbol {name}: {ast.stderr[:200]}")
+                pending = [json.loads(ast.stdout)]
+                while pending:
+                    node = pending.pop()
+                    children = node.get("inner", [])
+                    pending.extend(children)
+                    if (node.get("kind") == "FunctionDecl"
+                            and name in (node.get("name"), node.get("mangledName"))
+                            and any(child.get("kind") == "AsmLabelAttr" for child in children)):
+                        raise ValueError(f"AsmLabelAttr conflicts with C function {name}")
+                if out_dir is not None:
+                    from .span_opt import _protect_dependencies
+                    _protect_dependencies(out_dir, base, [str(src_p)])
 
         stage = tmp / "bundle"
         cmd = [

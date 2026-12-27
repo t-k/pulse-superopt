@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -496,6 +497,45 @@ def _check_call(ir: str, wrapper_sym: str, fn_name: str, probe: bool) -> None:
         raise ValueError(f"wrapper must directly call the definition of @{fn_name}")
 
 
+def canonical_metadata(roots: list[str], lines: list[str]) -> list[str]:
+    """Number reachable nodes in first-use order, preserving cycles and sharing."""
+    nodes = {}
+    for line in lines:
+        match = re.match(r"^\s*(!\d+)\s*=\s*(.*)", line)
+        if match:
+            nodes[match[1]] = match[2]
+    order = []
+    ids = {}
+
+    def replace(match):
+        token = match[0]
+        if token.startswith('"'):
+            return token
+        if token not in nodes:
+            raise ValueError(f"unresolved LLVM metadata: {token}")
+        if token not in ids:
+            ids[token] = f"!{len(order)}"
+            order.append(token)
+        return ids[token]
+
+    def normalize(line):
+        return re.sub(r'"(?:\\.|[^"\\])*"|!\d+', replace, line)
+
+    result = [normalize(line) for line in roots]
+    for token in order:
+        result.append(ids[token] + " = " + normalize(nodes[token]))
+    return result
+
+
+def unsafe_output_flag(flag: str) -> bool:
+    return flag.startswith(("@", "-MJ", "-MF", "-MT", "-MQ", "-MD", "-MMD",
+                            "--serialize-diagnostics", "-serialize-diagnostics", "-dependency-file",
+                            "-save-temps", "--save-temps", "-ftime-trace", "-fdiagnostics-serialize-file",
+                            "-foptimization-record-file", "-fsave-optimization-record", "-fmodules-cache-path=",
+                            "-fprofile-instr-generate", "-fprofile-generate", "-fprofile-arcs", "--coverage",
+                            "-ftest-coverage", "-fstack-usage", "-fcallgraph-info", "-fcrash-diagnostics-dir="))
+
+
 def compile_kernel(
     source_path: Path,
     fn_name: str,
@@ -527,7 +567,14 @@ def compile_kernel(
     for output in (wrapper_c, ll_path, asm_path, obj_path):
         if output.resolve() == src_resolved or (output.exists() and output.samefile(src_resolved)):
             raise ValueError(f"kernel output overlaps source: {output}")
-    wrapper_c.write_text(wrapper_src, encoding="utf-8")
+        if output.is_symlink() or (output.exists() and (not output.is_file() or output.stat().st_nlink > 1)):
+            raise ValueError(f"unsafe kernel output: {output}")
+    if any(path.exists() for path in (wrapper_c, ll_path, asm_path, obj_path)):
+        # Preserve earlier artifacts when the caller reuses an output directory.
+        fresh = Path(tempfile.mkdtemp(prefix="kernel-", dir=out_dir))
+        wrapper_c, ll_path, asm_path, obj_path = (fresh / path.name for path in (wrapper_c, ll_path, asm_path, obj_path))
+    with wrapper_c.open("x", encoding="utf-8") as writer:
+        writer.write(wrapper_src)
 
     inc_flags = [f"-I{src_resolved.parent}"]
     for d in include_dirs or []:

@@ -442,6 +442,14 @@ def run_cegis_loop(
     prove_timeout: int = 20,
 ) -> CegisResult:
     """Run CEGIS loop: external generator -> AST sanitize -> concrete filter -> F* LRAT proof -> CEX feedback."""
+    if out_dir is not None:
+        from .reprove import validate_safe_out_dir
+
+        # The CLI has already split --generator with shlex.split.
+        inputs = [Path(arg) for arg in generator_cmd if Path(arg).is_file()]
+        if generator_cmd and (executable := shutil.which(generator_cmd[0])):
+            inputs.append(Path(executable))
+        validate_safe_out_dir(out_dir, inputs)
     var_map = validate_params(params)
     internal_params = [var_map[p] for p in params]
     param_set = set(params)

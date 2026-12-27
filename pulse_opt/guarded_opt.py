@@ -106,6 +106,18 @@ def _publish_generation(stage: Path, out: Path, force: bool) -> None:
         raise FileExistsError(f"output directory exists (use --force): {out}")
     if not out.is_dir() or out.is_symlink():
         raise ValueError(f"invalid output directory: {out}")
+    if any(out.iterdir()):
+        report = out / "guarded_report.json"
+        if report.is_symlink() or not report.is_file():
+            raise ValueError(f"unmanaged output directory: {out}")
+        data = json.loads(report.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != GUARDED_SCHEMA:
+            raise ValueError(f"invalid guarded report: {report}")
+        name = data.get("fn_name")
+        header, bundle = out / f"{name}.h", out / f"bundle_{name}"
+        if (set(out.iterdir()) != {report, header, bundle} or header.is_symlink()
+                or bundle.is_symlink() or not header.is_file() or not bundle.is_dir()):
+            raise ValueError(f"unmanaged files in output directory: {out}")
     libc = ctypes.CDLL(None, use_errno=True)
     src, dst = os.fsencode(stage), os.fsencode(out)
     if sys.platform == "darwin":

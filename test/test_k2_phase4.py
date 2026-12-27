@@ -92,8 +92,24 @@ def test_store_transactions() -> None:
             new = Path(register().bundle_dir)
             assert new.is_dir() and not old.exists() and store.load_rewrite_rules(path)[0].bundle_dir == str(new)
 
+            replace = os.replace
+
+            def interrupt(src, dst):
+                replace(src, dst)
+                raise KeyboardInterrupt
+
+            with mock.patch.object(os, "replace", interrupt), check.assertRaises(KeyboardInterrupt):
+                register()
+            published = Path(store.load_rewrite_rules(path)[0].bundle_dir)
+            assert published.is_dir()
+            other = root / "other.json"
+            other.write_bytes(path.read_bytes())
+            store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, [], other, None, bundles_dir=bundles)
+            assert published.is_dir()
+
             # A store path alone cannot authorize deletion outside the managed generations.
-            for unrelated in (root / new.name, bundles / "unrelated"):
+            rid = store.load_rewrite_rules(path)[0].rule_id
+            for unrelated in (root / new.name, bundles / "unrelated", bundles / rid, bundles / f"{rid}.gen-{'0' * 32}"):
                 unrelated.mkdir()
                 payload = json.loads(path.read_text())
                 payload["rewrite_rules"][0]["bundle_dir"] = str(unrelated)

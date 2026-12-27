@@ -94,6 +94,14 @@ def main() -> int:
     from pulse_opt.ir_pipeline import strip_llvm_comments
     from pulse_opt.r1_refine import prove_r1_refinement
 
+    for bad in (good.replace("ret i8 1", 'ret i8 %"a; b"'), good.replace("define", "define range(i8 1, 1)")):
+        try:
+            parse_llvm_scalar_fn(bad, "f")
+        except UnsupportedIR:
+            pass
+        else:
+            raise AssertionError(bad)
+
     quoted = r'"a\22;/*x*/"'
     assert strip_llvm_comments(quoted + "/*x\r\ny*/;z\r") == quoted + "   \r\n     \r"
     assert strip_llvm_comments(r'"a\";x') == r'"a\"  '

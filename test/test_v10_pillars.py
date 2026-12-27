@@ -34,6 +34,17 @@ def main() -> int:
         from unittest import TestCase
 
         check = TestCase()
+        subprocess.run(
+            [str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
+            input='.section __const,"ax"\n.globl kernel\nkernel:\n bl external\n ret\n',
+            text=True, check=True,
+        )
+        with check.assertRaisesRegex(UnsupportedAsmInsn, "unresolved"):
+            _extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")
+        # Check the promotion before shifting into bit 31, even when optimizers fold the LUT.
+        import inspect
+        from pulse_opt.asm_verify import verify_asm_from_source
+        assert "((uint32_t)LUT[p[i]]) << i" in inspect.getsource(verify_asm_from_source)
         ref = Path(td) / "ref.h"
         ref.write_text("#include <stdint.h>\nstatic inline uint32_t ref(const uint8_t *p) { return p[0] != p[1]; }")
         cand = Path(td) / "cand.h"

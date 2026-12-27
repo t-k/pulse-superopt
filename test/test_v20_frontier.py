@@ -67,6 +67,16 @@ def test_track1_supercoder(tc) -> None:
         )
         assert res_llm.verified and res_llm.winning_expr == "(x ^ y)", res_llm
         assert res_llm.bundle_dir is not None and Path(res_llm.bundle_dir).is_dir()
+        marker = Path(res_llm.bundle_dir) / "previous"
+        marker.touch()
+        adapter.write_text("""print('{"rhs_expr": "x + 0"}')""")
+        rejected = run_supercode("x", ["x"], tc, engine="llm", llm_cmd=f"{sys.executable} {adapter}",
+                                 llm_rounds=1, out_dir=Path(d) / "out_llm", force=True)
+        assert rejected.candidates_proved == 1 and rejected.verdict == "NO_IMPROVEMENT", rejected
+        assert marker.exists()
+        from unittest import TestCase
+        with TestCase().assertRaises(ValueError):
+            run_supercode("x", ["x"], tc, steps=0, out_dir=Path.cwd(), force=True)
         print("OK   track1/llm_gate   : malicious AST + undeclared var + wrong expr rejected; valid winner F* LRAT proved")
 
 

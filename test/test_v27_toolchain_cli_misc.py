@@ -561,22 +561,26 @@ def test_pyproject_license_compat() -> None:
 def test_span_cpu_flags() -> None:
     from pulse_opt import span_opt
 
-    for cpu, flag in (("apple-m5", "-mcpu=apple-m5"), ("x86-64-v3", "-march=x86-64-v3")):
-        tc = load_toolchain(cpu_override=cpu)
-        with patch.object(span_opt, "check_direct_target"), patch.object(span_opt, "normalize_ir_source"), patch.object(span_opt.subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 0)
-            span_opt._emit_span_ll(Path("kernel.h"), "kernel", Path("kernel.ll"), tc)
-            probe, emit = run.call_args_list
-            assert flag in probe.args[0] and flag in emit.args[0]
-            run.reset_mock()
-            run.return_value = subprocess.CompletedProcess([], 1, stderr="unsupported cpu")
-            try:
-                span_opt._emit_span_ll(Path("kernel.h"), "kernel", Path("kernel.ll"), tc)
-            except ValueError as exc:
-                assert flag in str(exc), exc
-            else:
-                raise AssertionError("unsupported CPU accepted")
-            assert run.call_count == 1
+    with tempfile.TemporaryDirectory() as td:
+        hdr = Path(td) / "kernel.h"
+        hdr.write_text("static inline int kernel(const unsigned char *p, unsigned long n) { return 0; }\n", encoding="utf-8")
+        out_ll = Path(td) / "kernel.ll"
+        for cpu, flag in (("apple-m5", "-mcpu=apple-m5"), ("x86-64-v3", "-march=x86-64-v3")):
+            tc = load_toolchain(cpu_override=cpu)
+            with patch.object(span_opt, "check_direct_target"), patch.object(span_opt, "normalize_ir_source"), patch.object(span_opt.subprocess, "run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0)
+                span_opt._emit_span_ll(hdr, "kernel", out_ll, tc)
+                probe, emit = run.call_args_list
+                assert flag in probe.args[0] and flag in emit.args[0]
+                run.reset_mock()
+                run.return_value = subprocess.CompletedProcess([], 1, stderr="unsupported cpu")
+                try:
+                    span_opt._emit_span_ll(hdr, "kernel", out_ll, tc)
+                except ValueError as exc:
+                    assert flag in str(exc), exc
+                else:
+                    raise AssertionError("unsupported CPU accepted")
+                assert run.call_count == 1
 
 
 def test_output_boundaries() -> None:
@@ -692,6 +696,33 @@ def test_checker_preservation() -> None:
             assert result["status"] == status and not result["missing_checkers"]
 
 
+        from unittest.mock import patch
+        from pulse_opt import checker_setup
+        binary = empty / "bin/pequiv"
+        original, mode = binary.read_bytes(), binary.stat().st_mode
+        for tamper in ("content", "mode"):
+            if tamper == "content":
+                binary.write_bytes(b"xxxx")
+            else:
+                binary.chmod(mode ^ 0o100)
+            for expected in (sha256_file(archive), "0" * 64):
+                with TestCase().assertRaises(FileExistsError):
+                    setup_checkers(empty, archive, expected_sha256=expected)
+            binary.write_bytes(original)
+            binary.chmod(mode)
+        late = root / "late"
+        extract = checker_setup._safe_extract_tar_gz
+
+        def race(*args):
+            late.mkdir()
+            (late / "keep").touch()
+            return extract(*args)
+
+        with patch.object(checker_setup.fcntl, "flock", wraps=checker_setup.fcntl.flock) as lock:
+            with patch.object(checker_setup, "_safe_extract_tar_gz", race), TestCase().assertRaises(FileExistsError):
+                setup_checkers(late, archive, expected_sha256=sha256_file(archive))
+            assert lock.call_args.args[1] == checker_setup.fcntl.LOCK_EX
+        assert (late / "keep").is_file()
         meta = empty / ".install_meta.json"
         data = json.loads(meta.read_text())
         assert data["schema"] == "popt-checker-install-v1" and data["managed_files"]
@@ -715,7 +746,31 @@ def test_emit_overwrite() -> None:
             path.unlink()
 
 
+def test_output_inputs() -> None:
+    from unittest import TestCase
+    from unittest.mock import patch
+    from pulse_opt.multiversion import synthesize_multiversion
+    with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()) as errors:
+        root = Path(tmp).resolve()
+        out = root / "out"
+        out.mkdir()
+        src = root / "a.c"
+        src.write_text('#include "outer.h"\n')
+        (root / "outer.h").write_text('#include "out/my file.h"\n')
+        (out / "my file.h").touch()
+        with TestCase().assertRaisesRegex(ValueError, "overlap"):
+            synthesize_multiversion(src, "f", ["znver5"], out_dir=out, force=True)
+        assert cli.main(["suggest", str(src), "--fn", "f", "--out", str(out), "--force"]) == 4
+        assert "overlap" in errors.getvalue()
+        link = root / "link"
+        link.symlink_to(out)
+        with patch.object(cli, "run_supercode", side_effect=ValueError) as call:
+            assert cli.main(["supercode", "--expr", "x", "--out", str(link), "--force"]) == 4
+            assert call.call_args.kwargs["out_dir"] == link
+
+
 def main() -> int:
+    test_output_inputs()
     test_emit_overwrite()
     test_force_inputs()
     test_checker_preservation()

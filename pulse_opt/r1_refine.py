@@ -187,6 +187,8 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
             if m_rng:
                 rng_w = _parse_int_width(m_rng.group(1))
                 ret_range = (int(m_rng.group(2)), int(m_rng.group(3)))
+                if (ret_range[1] - ret_range[0]) % (1 << rng_w) == 0:
+                    raise UnsupportedIR("empty return range")
                 before_at = before_at[: m_rng.start()] + " " + before_at[m_rng.end() :]
             else:
                 rng_w = None
@@ -249,6 +251,8 @@ def parse_llvm_scalar_fn(ll_text: str, fn_name: str) -> ParsedFn:
             if body:
                 raise UnsupportedIR(f"multi-block CFG not supported in R1 miter: {s}")
             continue
+        if '%"' in s:
+            raise UnsupportedIR("quoted SSA names are unsupported")
         body.append(s)
     if not closed or not body:
         raise UnsupportedIR(f"malformed or empty function body for @{fn_name}")
@@ -329,7 +333,7 @@ def _encode_fn_smt2(fn: ParsedFn, prefix: str, shared_args: list[tuple[str, int]
     seen_ret = False
 
     for raw_line in fn.body_lines:
-        line = re.split(r";", raw_line, maxsplit=1)[0].strip()
+        line = raw_line.strip()
         line = re.sub(r",\s*![A-Za-z0-9_.]+\s+!\d+", "", line).strip()
         if not line:
             continue
@@ -522,11 +526,10 @@ def _encode_fn_smt2(fn: ParsedFn, prefix: str, shared_args: list[tuple[str, int]
         lo_v, hi_v = fn.ret_range
         mask = (1 << fn.ret_width) - 1
         span = (hi_v - lo_v) & mask
-        if span != 0:
-            lo_bv = _bv_const(lo_v, fn.ret_width)
-            span_bv = _bv_const(span, fn.ret_width)
-            out_of_range = f"(bvuge (bvsub {ret_val} {lo_bv}) {span_bv})"
-            ret_pois = f"(or {ret_pois} {out_of_range})"
+        lo_bv = _bv_const(lo_v, fn.ret_width)
+        span_bv = _bv_const(span, fn.ret_width)
+        out_of_range = f"(bvuge (bvsub {ret_val} {lo_bv}) {span_bv})"
+        ret_pois = f"(or {ret_pois} {out_of_range})"
 
     # Return `noundef` turns returning poison into immediate UB (LLVM LangRef)
     if fn.ret_noundef:

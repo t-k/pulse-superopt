@@ -145,6 +145,26 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
             hashes.append(json.loads(metadata.read_text())[0]["lhs_ir_sha256"])
         assert hashes[0] == hashes[1] != hashes[2], hashes
 
+        def dump_ir(body):
+            numbered.write_text(body)
+            metadata.unlink(missing_ok=True)
+            subprocess.run([str(tc.clang), "-O3", f"-fpass-plugin={plugin}", "-S", "-emit-llvm", str(numbered),
+                            "-o", os.devnull], check=True,
+                           env=dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(metadata)))
+            return json.loads(metadata.read_text())[0]
+
+        ranged = ("define i8 @f(ptr %p) noinline optnone {\n  %v = load i8, ptr %p, !range !0\n"
+                  "  ret i8 %v\n}\n!0 = !{i8 0, i8 4}\n")
+        assert dump_ir(ranged)["lhs_ir_sha256"] != dump_ir(ranged.replace("i8 4", "i8 5"))["lhs_ir_sha256"]
+        typed = "%T = type { i8 }\ndefine void @f(ptr byval(%T) %p) {\n  ret void\n}\n"
+        assert dump_ir(typed)["lhs_ir_sha256"] != dump_ir(typed.replace("i8", "i64"))["lhs_ir_sha256"]
+        preserve = ("%T = type { i8 }\ndeclare ptr @llvm.preserve.struct.access.index.p0.p0(ptr, i32, i32)\n"
+                    "define ptr @f(ptr %p) {\n  %v = call ptr @llvm.preserve.struct.access.index.p0.p0("
+                    "ptr elementtype(%T) %p, i32 0, i32 0)\n  ret ptr %v\n}\n")
+        info = dump_ir(preserve)
+        assert info["context_intrinsic"]
+        assert info["lhs_ir_sha256"] != dump_ir(preserve.replace("i8", "i64"))["lhs_ir_sha256"]
+
         # Build a real F* LRAT proof bundle for `ascii16_fn`
         kern_h = td / "kernels.h"
         kern_h.write_text(
@@ -229,7 +249,30 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
             extra_cflags=cpu_flags,
             allow_window=True,
         )
-        from pulse_opt.llvm_manifest import _publish_manifest
+        from pulse_opt.llvm_manifest import _publish_manifest, _manifest_parent
+        rhs = Path(doc["entries"][0]["rhs_ll_path"])
+        before = rhs.read_bytes()
+        link = td / "metadata-link"
+        link.symlink_to(rhs)
+        for dest in (rhs, link):
+            env = dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(dest))
+            if dest == rhs:
+                env["PULSE_OPT_MANIFEST"] = str(man_p)
+            subprocess.run(tc.clang_host_flags() + ["-O3", f"-fpass-plugin={plugin}", "-S", str(src_c),
+                           "-o", os.devnull], env=env, check=True)
+            assert rhs.read_bytes() == before and link.is_symlink()
+        real = td.resolve() / "real"
+        with _manifest_parent(real / "out") as fd:
+            real.rename(td / "old")
+            real.mkdir()
+            (real / "out").write_text("protected")
+            try:
+                _publish_manifest(real / "out", doc, fd)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("accepted changed parent")
+            assert (real / "out").read_text() == "protected"
         parent = td.resolve() / "parent"
         saved = td / "saved"
         replace = os.replace
@@ -337,9 +380,22 @@ def test_manifest_symbol() -> None:
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "input.ll"
         target = 'define i8 @f() section "@f(" {\n  ret i8 1\n}\n'
+        annotated = target.replace("ret i8 1", "%v = load i8, ptr null, !range !4\n  ret i8 %v") + "!4 = !{i8 0, i8 5}\n"
+        path.write_text(annotated)
+        digest = _extract_fn_ir_sha256(path, "f")
+        path.write_text(annotated.replace("!4", "!9"))
+        assert _extract_fn_ir_sha256(path, "f") == digest
+        path.write_text(annotated.replace("i8 5", "i8 6"))
+        assert _extract_fn_ir_sha256(path, "f") != digest
         decoy = 'define i8 @other() section "@pulse_opt_target ( @f (" {\n  ret i8 0\n}\n'
         layout = 'target datalayout = "e"\n%0 = type { %S }\n%S = type { i8 }\n'
         body = target.replace("ret", "%p = alloca %0\n  ret")
+        for kind in ("alias.scope", "noalias", "tbaa", "align", "nonnull", "noundef", "dereferenceable", "dbg", "srcloc", "prof"):
+            nested = annotated.replace("!range", "!" + kind).replace("!{i8 0, i8 5}", "!{!6}\n!6 = distinct !{!6, i8 5}")
+            path.write_text(nested)
+            digest = _extract_fn_ir_sha256(path, "f")
+            path.write_text(nested.replace("i8 5", "i8 6"))
+            assert (_extract_fn_ir_sha256(path, "f") == digest) == (kind in ("dbg", "srcloc", "prof")), kind
         path.write_text(layout + body)
         digest = _extract_fn_ir_sha256(path, "f")
         for changed in (layout.replace("i8", "i32"), layout.replace('"e"', '"E"')):
@@ -377,6 +433,14 @@ def main() -> int:
         src, plugin, proof = base / "input.c", base / "plugin", bundle / "manifest.json"
         for file in (src, plugin, proof):
             file.write_text("protected")
+        for flag in ("-MJx", "-MD", "-MMD", "-MF", "--serialize-diagnostics", "@rsp"):
+            try:
+                emit_llvm_manifest(bundle_dir=bundle, source_path=src, fn_name="f", plugin_path=plugin,
+                                   out_manifest=base / "out", extra_cflags=[flag], tc=None)
+            except ValueError as exc:
+                assert "flag" in str(exc)
+            else:
+                raise AssertionError(flag)
         (base / "link").symlink_to(base / "missing")
         os.link(proof, base / "alias")
         for output in (src, plugin, bundle, proof, bundle / "new", base / "link", base / "alias"):

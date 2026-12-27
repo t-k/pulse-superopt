@@ -53,7 +53,7 @@ from .outbuf_opt import suggest_transform
 from .pal_contract import PalContract, PalContractError, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .repo_scan import format_scan_text, scan_repository
-from .reprove import reprove_bundle, validate_safe_out_dir
+from .reprove import kernel_dependencies, reprove_bundle, validate_safe_out_dir
 from .rust_frontend import suggest_rust_kernel
 from .span_opt import SPAN_BRIDGE_ASSUMPTION, find_span_bridge, verify_span_bridge_binding
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
@@ -331,6 +331,13 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     inc_dirs = [Path(p) for p in args.include]
     src_path = Path(args.source).resolve()
+    if args.out:
+        try:
+            dependencies = kernel_dependencies(src_path, inc_dirs, tc)
+            validate_safe_out_dir(Path(args.out), [*_suggest_inputs(args), *dependencies])
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_ERROR
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
     if not bundle_tool.is_file():
         print(f"error: pequiv-bundle.py not found at {bundle_tool}", file=sys.stderr)
@@ -491,7 +498,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         out_dir = Path(args.out) if args.out else None
         if out_dir is not None:
             try:
-                out_dir = validate_safe_out_dir(out_dir, _suggest_inputs(args))
+                out_dir = validate_safe_out_dir(out_dir, [*_suggest_inputs(args), *dependencies])
             except (ValueError, OSError, RuntimeError) as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_ERROR
@@ -2663,7 +2670,7 @@ def cmd_verify_asm(args: argparse.Namespace) -> int:
 def cmd_supercode(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     params = [p.strip() for p in args.params.split(",") if p.strip()] if args.params else []
-    out_dir = Path(args.out).resolve() if args.out else None
+    out_dir = Path(args.out) if args.out else None
     try:
         res = run_supercode(
             lhs_expr_str=args.expr,

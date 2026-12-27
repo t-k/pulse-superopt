@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
-from .ir_pipeline import validate_c_identifier, wrapper_macro_guard
+from .ir_pipeline import canonical_metadata, unsafe_output_flag, validate_c_identifier, wrapper_macro_guard
 from .toolchain import Toolchain
 
 TV_REPORT_SCHEMA = "popt-tv-report-v1"
@@ -26,7 +26,7 @@ TV_REPORT_SCHEMA = "popt-tv-report-v1"
 # Compiler flags that take a separate following argument token
 _FLAGS_WITH_ARG = frozenset({
     "-o", "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros",
-    "-D", "-U", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-x", "-Xclang", "-mllvm",
+    "-D", "-U", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-serialize-diagnostics", "-x", "-Xclang", "-mllvm",
 })
 
 # Flags that should NOT be forwarded when emitting LLVM IR (`-S -emit-llvm`)
@@ -158,6 +158,8 @@ def extract_ir_build_flags(compiler_cmd: list[str], source_paths: set[Path] | No
     while stripping `-c`, `-o <file>`, `-x <lang>`, `-std=c++*`/`-std=gnu++*`,
     dependency-generation flags (`-MF`/`-MT`/`-MQ`), and input source/object filenames.
     """
+    if any(arg.startswith("@") for arg in compiler_cmd):
+        raise ValueError("response file unsupported")
     flags: list[str] = []
     norm_srcs = {p.resolve() for p in (source_paths or set())}
     driver_idx = _compiler_driver_index(compiler_cmd) if compiler_cmd else 0
@@ -167,10 +169,10 @@ def extract_ir_build_flags(compiler_cmd: list[str], source_paths: set[Path] | No
         if tok in _DROP_FOR_IR:
             i += 1
             continue
-        if tok in ("-o", "-MF", "-MT", "-MQ", "-x") and i + 1 < len(compiler_cmd):
+        if tok in ("-o", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-serialize-diagnostics", "-x") and i + 1 < len(compiler_cmd):
             i += 2
             continue
-        if tok.startswith(("-o", "-MF", "-MT", "-MQ", "-x")) and len(tok) > 2:
+        if unsafe_output_flag(tok) or (tok.startswith(("-o", "-x")) and len(tok) > 2):
             i += 1
             continue
         if _is_cpp_std_flag(tok):
@@ -247,12 +249,26 @@ def _extract_ir_declares(ll_text: str) -> list[str]:
 
 def _observable_globals(ir: str) -> set[str]:
     result = set()
+    edges = {}
     for match in re.finditer(r'^@("[^"]*"|[-\w.$]+) = (.*)$', ir, re.M):
         name, body = match[1].strip('"'), match[2]
-        if (name in ("llvm.used", "llvm.compiler.used") or 'section "' in body
+        edges[name] = {ref.strip('"') for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', body)}
+        if (re.search(r"\balias\b", body) or name in ("llvm.used", "llvm.compiler.used") or 'section "' in body
                 or not body.startswith(("internal ", "private "))):
             result.add(name)
+    pending = list(result)
+    while pending:
+        for child in edges.get(pending.pop(), set()) - result:
+            result.add(child)
+            pending.append(child)
     return result
+
+
+def _module_metadata(ir: str) -> list[str]:
+    lines = ir.splitlines()
+    roots = sorted(line for line in lines if re.match(r"^![^0-9].*? =", line)
+                   and not line.startswith(("!llvm.ident =", "!llvm.dbg.")))
+    return canonical_metadata(roots, lines)
 
 
 def _extract_attr_groups(ll_text: str) -> dict[str, str]:
@@ -624,6 +640,17 @@ def validate_tu_patch(
     4. Records cryptographic hashes of `orig_src`, `patched_src`, normalized build flags,
        proof bundle manifests, and (if provided) the final compiled object/binary.
     """
+    reason = _detect_unsafe_wrapper(compiler_cmd)
+    driver = Path(compiler_cmd[_compiler_driver_index(compiler_cmd)]).name if compiler_cmd else ""
+    if not re.fullmatch(r"(?:clang|gcc|cc)(?:-[0-9.]+)?", driver):
+        reason = reason or f"unsupported_wrapper_or_driver:{driver}"
+    if any(arg.startswith("@") for arg in compiler_cmd):
+        reason = "response file unsupported"
+    if any(arg.startswith(("-Xclang", "-Xpreprocessor", "-Wp,", "-mllvm", "--config",
+                           "-dependency-file", "--output", "-fplugin", "-fpass-plugin")) for arg in compiler_cmd):
+        reason = "unsupported compiler forwarding or output flag"
+    if reason:
+        return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": reason, "functions": []}
     source_name = source_name or str(orig_src)
     inputs = (orig_src.absolute(), patched_src.absolute())
     orig_src = orig_src.resolve()
@@ -692,6 +719,24 @@ def validate_tu_patch(
         patched.write_bytes(data[1])
         orig_ll = tmp / "orig.ll"
         patched_ll = tmp / "patched.ll"
+
+        dependencies = {}
+        sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path and "-isysroot" not in ir_flags else []
+        try:
+            for snapshot in (original, patched):
+                overlay = _source_overlay(snapshot.with_suffix(".deps.yaml"), source_name, snapshot)
+                deps = _run_bounded([str(tc.clang), *sdk, *ir_flags, *overlay, "-M", "-MT", "inputs",
+                                     "-MF", "-", source_name], timeout=timeout)
+                if deps.timed_out or deps.returncode or not deps.stdout.startswith("inputs:"):
+                    raise ValueError(deps.stderr[:300] or "invalid dependency list")
+                paths = deps.stdout[7:].replace("\\\n", " ")
+                for token in re.findall(r"(?:\\.|[^\s\\])+", paths):
+                    path = Path(re.sub(r"\\([ #\t])", r"\1", token).replace("$$", "$"))
+                    if path not in dependencies:
+                        dependencies[path] = _sha256_file(path)
+        except (OSError, ValueError) as exc:
+            return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": f"dependency scan failed: {exc}",
+                    "functions": [], "ir_flags": ir_flags, "ir_flags_sha256": flags_sha}
 
         ok_o, note_o = _emit_tu_ir(original, orig_src.parent, ir_flags, tc, orig_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
         if not ok_o:
@@ -827,6 +872,9 @@ def validate_tu_patch(
             if sym not in orig_globals:
                 raw_global_diffs.append(f"added_global:{sym}")
 
+        if _module_metadata(orig_ll_text) != _module_metadata(patched_ll_text):
+            unchanged_preserved = False
+            unexpected_diffs.append("module_metadata")
         for sym in sorted(_observable_globals(orig_ll_text) | _observable_globals(patched_ll_text)):
             if orig_globals.get(sym) != patched_globals.get(sym):
                 unchanged_preserved = False
@@ -1071,7 +1119,8 @@ def validate_tu_patch(
 
         def sources_match():
             try:
-                return tuple(_sha256_file(path) for path in inputs) == hashes
+                return (tuple(_sha256_file(path) for path in inputs) == hashes
+                        and all(_sha256_file(path) == digest for path, digest in dependencies.items()))
             except OSError:
                 return False
 

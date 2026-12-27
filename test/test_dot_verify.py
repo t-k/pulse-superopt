@@ -57,6 +57,9 @@ class DotVerifyTest(unittest.TestCase):
   ret i32 %r
 }"""
         self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 1).status, "VERIFIED_RING")
+        for op in ("start", "end"):
+            bad = ir.replace("%x =", f"call void @llvm.lifetime.{op}.p0(ptr %a)\n  %x =")
+            self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         for bad in ('source_filename = "\n' + ir + '\n"', ir + '\n"open'):
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         layout = 'target datalayout = "e-i8:32:32"\n'

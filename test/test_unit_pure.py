@@ -840,7 +840,41 @@ def test_publish_boundaries() -> None:
             publish_bundle_dir(root / "missing", Path.cwd(), True)
 
 
+def test_protected_inputs() -> None:
+    import os
+    import tempfile
+    from types import SimpleNamespace
+    from unittest import TestCase
+    from pulse_opt.cegis_plug import run_cegis_loop
+    from pulse_opt.pgs_bridge import emit_pgs_derived_cert
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        cert = root / "cert"
+        cert.touch()
+        link = root / "link"
+        link.symlink_to(cert)
+        hardlink = root / "hardlink"
+        os.link(cert, hardlink)
+        contracts = {("a", "f"): SimpleNamespace(cert_path=str(link))}
+        for out in (cert, root / "cert.sig", root / "link.sig", hardlink):
+            with TestCase().assertRaises(ValueError):
+                emit_pgs_derived_cert(out, contracts, [])
+        safe = root / "derived.json"
+        safe.touch()
+        assert emit_pgs_derived_cert(safe, contracts, [])["derived_functions"] == []
+        run_cegis_loop("x", ["x"], [], None, out_dir=root, force=True, max_rounds=0)
+        from unittest.mock import patch
+        with patch.dict("os.environ", PATH=str(root)), TestCase().assertRaisesRegex(ValueError, "overlap"):
+            cert.chmod(0o755)
+            run_cegis_loop("x", ["x"], ["cert"], None, out_dir=root, force=True, max_rounds=0)
+        for cmd in ([sys.executable, str(cert)], [str(cert)]):
+            with TestCase().assertRaisesRegex(ValueError, "overlap"):
+                run_cegis_loop("x", ["x"], cmd, None, out_dir=root, force=True, max_rounds=0)
+
+
 def main() -> int:
+    test_protected_inputs()
     test_publish_boundaries()
     test_compute_preservation()
     test_malformed_relocation_header()

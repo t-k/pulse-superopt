@@ -80,6 +80,22 @@ def _load_compdb_files(compdb_path: Path) -> set[str]:
     return files
 
 
+def _check_manifest(path: Path, entry: dict) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("missing or symlinked manifest")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    evidence = entry.get("evidence")
+    if evidence not in ("lhs-implied", "user-asserted", "pal-derived"):
+        raise ValueError("unknown cache evidence")
+    mode = entry.get("footprint_mode", "lhs-implied" if evidence == "lhs-implied" else "window")
+    if (not isinstance(manifest, dict) or manifest.get("schema") != "pequiv-bundle-v1"
+            or manifest.get("fn_a") != "pulse_opt_target" or manifest.get("fn_b") != "pulse_opt_target"
+            or type(entry.get("width_bytes")) is not int or type(manifest.get("bytes")) is not int
+            or manifest["bytes"] != entry["width_bytes"] or mode not in ("lhs-implied", "window")
+            or (evidence == "lhs-implied" and mode != "lhs-implied") or manifest.get("footprint") != mode):
+        raise ValueError("manifest does not match cache proof conditions")
+
+
 def _reproved_key(cache: ProofCache, key: str, entry: dict, proof: dict, tc: Toolchain) -> str | None:
     old = proof.get("old_checker_id")
     if old and old == proof.get("new_checker_id"):
@@ -197,9 +213,8 @@ def maintain_cache(
                 continue
 
             try:
-                manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
-                a_sym = str(manifest.get("fn_a") or manifest.get("a_fn") or "pulse_opt_target")
-                b_sym = str(manifest.get("fn_b") or manifest.get("b_fn") or "pulse_opt_target")
+                _check_manifest(manifest_p, entry)
+                a_sym = b_sym = "pulse_opt_target"
             except Exception as exc:
                 counts["INVALID"] += 1
                 report_entries.append(
@@ -288,6 +303,7 @@ def maintain_cache(
                     rp_res = reprove_bundle(b_dir, reproved_dir, tc, force=True)
                     if not isinstance(rp_res, dict) or not rp_res.get("replayed"):
                         raise RuntimeError(f"reprove did not confirm solver-free replay: {rp_res}")
+                    _check_manifest(reproved_dir / "manifest.json", entry)
                     if not still_improves:
                         status = "RETIRE"
                         reason = "backend_undo_or_non_improving_after_reprove"

@@ -173,8 +173,10 @@ def test_rust_signatures_and_e2e() -> None:
         "bool",
     )
     assert _detect_rust_sig("pub unsafe extern \"C\" fn f(p: *const u8) -> u32 { 0 }", "f") == ("ptr", "u32")
-    assert _rust_call_expr("f", "array_ref", "bool", 16) == "if super::f(&*(p as *const [::core::primitive::u8; 16])) { 1u32 } else { 0u32 }"
-    assert _rust_call_expr("f", "ptr", "u32", 16) == "super::f(p)"
+    array = _rust_call_expr("f", "array_ref", "bool", 16)
+    assert "fn(&[::core::primitive::u8; 16]) -> ::core::primitive::bool = super::f;" in array
+    assert "if __popt_fn(&*(p as *const [::core::primitive::u8; 16]))" in array
+    assert "fn(*const ::core::primitive::u8) -> ::core::primitive::u32 = super::f; __popt_fn(p)" in _rust_call_expr("f", "ptr", "u32", 16)
 
     for src, fn, msg_hint in [
         ("pub fn f(s: &str) -> bool { false }", "f", "from_utf8_unchecked"),
@@ -498,6 +500,42 @@ def test_span_opt_fixes() -> None:
     print("OK   span_opt/fixes")
 
 
+def test_source_changed_before_publication() -> None:
+    import hashlib
+    from unittest import TestCase
+    from pulse_opt.assurance import verify_original_lhs_binding
+    from pulse_opt.outbuf_opt import suggest_transform
+    from pulse_opt.rust_frontend import suggest_rust_kernel
+    from pulse_opt.span_opt import suggest_span_loop
+
+    tc = load_toolchain()
+    with tempfile.TemporaryDirectory() as directory:
+        out = Path(directory) / "proof"
+        for filename, code, suggest, args in (
+            ("scan.rs", "fn f(s: &[u8]) -> bool { s.iter().any(|&b| b >= 128) }", suggest_rust_kernel, (tc,)),
+            ("scan.c", "#include <stddef.h>\n#include <stdint.h>\n"
+             "static inline _Bool f(const uint8_t *p, size_t n) {"
+             "for (size_t i = 0; i < n; i++) if (p[i] >= 128) return 0; return 1; }", suggest_span_loop, (tc,)),
+            ("transform.c", "#include <stdint.h>\n"
+             "static inline void f(const uint8_t *p, uint8_t *q) {"
+             "for (int i = 0; i < 16; ++i) q[i] = p[i] ^ 32; }", suggest_transform, (16, tc)),
+        ):
+            src = Path(directory) / filename
+            src.write_text(code)
+
+            def edit_then_bind(*params, **kwargs):
+                src.write_text(code + "\n")
+                binding = verify_original_lhs_binding(*params, **kwargs)
+                if kwargs.get("source_path"):
+                    assert binding["source_sha256"] == hashlib.sha256(code.encode()).hexdigest()
+                return binding
+
+            with mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=edit_then_bind):
+                with TestCase().assertRaisesRegex(RuntimeError, "source changed"):
+                    suggest(src, "f", *args, out_dir=out)
+            assert not out.exists(), filename
+
+
 def test_rust_proof_inputs() -> None:
     from pulse_opt import rust_frontend as rust
     from unittest import TestCase
@@ -514,6 +552,16 @@ def test_rust_proof_inputs() -> None:
             src.write_text(f"pub fn f(s: &[u8]) -> bool {{ let _ = {token}; true }}")
             with checks.assertRaisesRegex(ValueError, "location-dependent"):
                 rust.suggest_rust_kernel(src, "f", tc)
+        src.write_text("type usize = i64; fn f(_: &[u8]) -> Option<usize> { Some(-4294967296i64) }")
+        with checks.assertRaisesRegex(ValueError, "overlap"):
+            rust.suggest_rust_kernel(src, "f", tc, out_dir=src.parent, force=True)
+        with checks.assertRaisesRegex(ValueError, "failed to compile Rust probe"):
+            rust.suggest_rust_kernel(src, "f", tc)
+        src.write_text("type Option<T> = ::core::option::Option<<T as Item>::Value>; "
+                       "trait Item { type Value; } impl Item for usize { type Value = i64; } "
+                       "fn f(_: &[u8]) -> Option<usize> { Some(-4294967296i64) }")
+        with checks.assertRaisesRegex(ValueError, "mismatched types"):
+            rust.suggest_rust_kernel(src, "f", tc)
         expr = _rust_call_expr("f", "slice", "option_usize", 16)
         assert "::core::option::Option::Some" in expr
         flags = rust._rust_target_flags("rustc", tc)
@@ -536,7 +584,7 @@ def test_rust_proof_inputs() -> None:
             if "-o" in cmd:
                 source = Path(cmd[-3])
                 assert source.name == src.name
-                assert "super::f(::core::slice::from_raw_parts" in source.read_text()
+                assert "__popt_fn(::core::slice::from_raw_parts" in source.read_text()
             if "--emit=llvm-ir" in cmd:
                 emitted.append(Path(cmd[-3]).name)
                 assert cmd[1:1 + len(flags)] == flags
@@ -553,6 +601,7 @@ def test_rust_proof_inputs() -> None:
 
 def main() -> int:
     test_rust_proof_inputs()
+    test_source_changed_before_publication()
     test_sanitize_rustc_ll()
     test_rust_signatures_and_e2e()
     test_span_opt_fixes()

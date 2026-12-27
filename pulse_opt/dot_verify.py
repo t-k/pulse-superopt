@@ -464,8 +464,8 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 _check_sdot_attrs(group.group(1), lines)
                 stmt = stmt[:group.start()]
 
-            # Ignore debug/lifetime metadata calls
-            if re.fullmatch(r"call void @llvm\.(?:dbg|lifetime)\.[\w.]+\([^()]*\)", stmt):
+            # Ignore only debug calls
+            if re.fullmatch(r"call void @llvm\.dbg\.[\w.]+\([^()]*\)", stmt):
                 continue
 
             # ret i32 %val
