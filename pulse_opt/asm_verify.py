@@ -485,6 +485,13 @@ def _extract_strict_aarch64_disasm(
                 raise UnsupportedAsmInsn(f"unresolved code relocation in {obj_path.name} (not supported by verify-asm): {rs}")
             if r_addr in code_relocs_by_addr:
                 raise UnsupportedAsmInsn(f"multiple relocations at code address 0x{r_addr:x}: {rs}")
+            # Mach-O includes the encoded immediate in the relocation addend.
+            if not is_elf:
+                offset = r_addr - sym_start_addr
+                word = int.from_bytes(raw_bytes[offset:offset + 4], "little")
+                mask = 0x60FFFFE0 if r_type == "ARM64_RELOC_PAGE21" else 0x003FFC00
+                if word & mask:
+                    raise UnsupportedAsmInsn(f"nonzero embedded immediate at 0x{r_addr:x} for {r_type}")
             code_relocs_by_addr[r_addr] = (r_type, r_target)
         elif _is_allowed_ro_section(cur_sec, is_elf) or cur_sec_norm in ("__literal16", "__const"):
             ro_relocs_by_sec.setdefault(cur_sec_norm, []).append(rs)
@@ -868,11 +875,15 @@ def lift_aarch64_to_smt2(
         op = parts[0].lower()
         ops = _split_operands(parts[1]) if len(parts) > 1 else []
 
+        if saw_ret:
+            if line.lower() not in ("nop", "udf #0", "brk #0x1", "hint #0"):
+                raise UnsupportedAsmInsn(f"unsupported instruction after ret: {line}")
+            continue
         if op == "ret":
             if ops:
                 raise UnsupportedAsmInsn(f"ret with explicit target register is not supported: {line}")
             saw_ret = True
-            break
+            continue
         elif op == "nop" and not ops:
             continue
         elif op == "adrp" and len(ops) == 2:

@@ -322,39 +322,27 @@ static bool hasExternalDependency(const Function &F) {
   return false;
 }
 
-static std::set<std::string> extractTargetFeatures(const Function &F, bool enabled) {
-  std::set<std::string> feats;
-  if (!F.hasFnAttribute("target-features"))
-    return feats;
-  StringRef raw = F.getFnAttribute("target-features").getValueAsString();
+static SmallVector<StringRef, 32> targetFeatures(const Function &F) {
   SmallVector<StringRef, 32> parts;
-  raw.split(parts, ',', -1, /*KeepEmpty=*/false);
-  for (StringRef p : parts) {
-    p = p.trim();
-    if (p.starts_with(enabled ? "+" : "-"))
-      feats.insert(p.drop_front().str());
-    else if (p.starts_with(enabled ? "-" : "+"))
-      feats.erase(p.drop_front().str());
-  }
-  return feats;
+  if (F.hasFnAttribute("target-features"))
+    F.getFnAttribute("target-features").getValueAsString().split(parts, ',', -1, false);
+  for (StringRef &part : parts)
+    part = part.trim();
+  return parts;
 }
 
 static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
+  auto lhs = targetFeatures(LhsF);
+  auto rhs = targetFeatures(RhsF);
+  // Feature implications make disables order-sensitive, even across different keys.
+  auto disabled = [](StringRef part) { return part.starts_with("-"); };
+  if (llvm::any_of(lhs, disabled) || llvm::any_of(rhs, disabled))
+    return lhs == rhs && LhsF.getFnAttribute("target-cpu") == RhsF.getFnAttribute("target-cpu");
   StringRef cpu = RhsF.hasFnAttribute("target-cpu") ? RhsF.getFnAttribute("target-cpu").getValueAsString() : StringRef();
   if (!cpu.empty() && cpu != "generic" &&
       (!LhsF.hasFnAttribute("target-cpu") || cpu != LhsF.getFnAttribute("target-cpu").getValueAsString()))
     return false;
-  auto lhsFeats = extractTargetFeatures(LhsF, true);
-  auto rhsFeats = extractTargetFeatures(RhsF, true);
-  auto rhsDisabled = extractTargetFeatures(RhsF, false);
-  for (const auto &f : extractTargetFeatures(LhsF, false))
-    if (!rhsDisabled.count(f))
-      return false;
-  for (const auto &f : rhsFeats) {
-    if (lhsFeats.find(f) == lhsFeats.end())
-      return false;
-  }
-  return true;
+  return llvm::all_of(rhs, [&](StringRef part) { return llvm::is_contained(lhs, part); });
 }
 
 static bool matchesBundle(ManifestEntry &E) {
@@ -584,7 +572,11 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
            << ": RHS FunctionType/CallingConv/ABI ext attribute mismatch\n";
     return false;
   }
-  if (TargetF.getFnAttribute(Attribute::VScaleRange) != RhsF->getFnAttribute(Attribute::VScaleRange) ||
+  if (TargetF.hasFnAttribute(Attribute::NullPointerIsValid) != RhsF->hasFnAttribute(Attribute::NullPointerIsValid) ||
+      TargetF.hasFnAttribute(Attribute::StrictFP) != RhsF->hasFnAttribute(Attribute::StrictFP) ||
+      TargetF.hasFnAttribute(Attribute::Convergent) != RhsF->hasFnAttribute(Attribute::Convergent) ||
+      TargetF.hasFnAttribute(Attribute::Speculatable) != RhsF->hasFnAttribute(Attribute::Speculatable) ||
+      TargetF.getFnAttribute(Attribute::VScaleRange) != RhsF->getFnAttribute(Attribute::VScaleRange) ||
       TargetF.getFnAttribute("denormal-fp-math") != RhsF->getFnAttribute("denormal-fp-math") ||
       TargetF.getFnAttribute("denormal-fp-math-f32") != RhsF->getFnAttribute("denormal-fp-math-f32")) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name << ": semantic attribute mismatch\n";

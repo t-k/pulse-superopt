@@ -706,6 +706,25 @@ def test_relocation_overlap() -> None:
             "    Size: 24\n    EntrySize: 24\n  }")
     macho = ("  Section {\n    Name: __text (1)\n    Segment: __TEXT (2)\n    Alignment: 2\n"
              "    Type: Regular (0x0)\n    Attributes [ (0x4)\n    ]\n  }")
+    for kind, base_word, mnemonic, bits in (
+        ("ARM64_RELOC_PAGE21", 0x90000008, "adrp x8, 0", [*range(5, 24), 29, 30]),
+        ("ARM64_RELOC_PAGEOFF12", 0x3DC00101, "ldr q1, [x8]", range(10, 22)),
+    ):
+        reloc = f"RELOCATION RECORDS FOR [__text]:\n4 {kind} c"
+        for word in ("", "zzzzzzzz", f"{base_word:08x}", *(f"{base_word | (1 << bit):08x}" for bit in bits)):
+            body = f"Disassembly of section __TEXT,__text:\n4 <_f>:\n4: {word} {mnemonic}"
+            outputs = (body, reloc, "1 __text 8 0 TEXT", macho)
+            responses = [subprocess.CompletedProcess([], 0, out) for out in outputs]
+            with (patch.object(asm, "_validate_object_header", return_value=False),
+                  patch.object(subprocess, "run", side_effect=responses),
+                  patch.object(asm, "_indexed_constants", return_value={4: ("__const", 0, 0, False)}),
+                  patch.object(asm, "_extract_section_bytes", return_value=(0, bytes(16)))):
+                if word == f"{base_word:08x}":
+                    assert 0 in asm._extract_strict_aarch64_disasm(*args)[2]
+                else:
+                    with TestCase().assertRaisesRegex(asm.UnsupportedAsmInsn, "unparsed disassembly|embedded immediate"):
+                        asm._extract_strict_aarch64_disasm(*args)
+
     for elf, metadata in ((True, sections + rela), (True, sections + rela.replace("RELA", "REL")),
                           (False, macho), (False, macho.replace("  }", "    RelocationCount: 1\n  }"))):
         body = dis if elf else dis.replace(".text", "__TEXT,__text").replace("<f>", "<_f>")

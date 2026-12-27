@@ -64,6 +64,15 @@ class DotVerifyTest(unittest.TestCase):
         for stmt in ("%p = mul nsw i16 %u, %v", "ret i32 %r", "%x = load i8, ptr %a"):
             bad = ir.replace(stmt, stmt + " #0") + "\nattributes #0 = { nounwind }"
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
+        for tag in ("dbg", "tbaa", "prof", "loop", "llvm.loop", "alias.scope", "noalias", "custom"):
+            attached = ir.replace("ptr %a\n", f"ptr %a, !{tag} !999\n")
+            self.assertEqual(verify_sdot_llvm_ir(attached, "dot", 1).status, "UNSUPPORTED_IR")
+            result = verify_sdot_llvm_ir(attached + "\n!999 = !{}", "dot", 1)
+            self.assertEqual(result.verified, tag in ("dbg", "tbaa", "prof", "loop", "llvm.loop"), tag)
+        for bad in (ir.replace("{", "{\nentry:").replace("%x", "%entry"),
+                    ir.replace("{", "{\na:"), ir.replace("%x", "%0"),
+                    ir.replace("%a", "%0").replace("%b", "%1").replace("%x", "%2")):
+            self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         debug = ir.replace("ret i32", "call void @llvm.dbg.label(metadata !0)\n  ret i32")
         debug += "\ndeclare void @llvm.dbg.label(metadata)\n!0 = !{}"
         self.assertTrue(verify_sdot_llvm_ir(debug, "dot", 1).verified)
@@ -265,7 +274,7 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
         }.items():
             with self.subTest(case=case):
                 self.assertEqual(verify_sdot_llvm_ir(ir, "dot16", 16).status, "UNSUPPORTED_IR")
-        inline = ir_good.replace("{\n", "{ ", 1).replace("align 1", "align 1, !dbg !1")
+        inline = ir_good.replace("{\n", "{ ", 1).replace("align 1", "align 1, !dbg !1") + "\n!1 = !{}"
         self.assertTrue(verify_sdot_llvm_ir(inline, "dot16", 16).verified)
 
         alias = ir_good.replace("  %3 =", "  %a = getelementptr i8, ptr %0, i64 0\n  %a. = getelementptr i8, ptr %1, i64 0\n  %3 =").replace("ptr %0, align", "ptr %a., align")

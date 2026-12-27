@@ -402,6 +402,10 @@ def test_v10_p0_p1_negative_guards() -> None:
     from pulse_opt.repo_scan import scan_repository
     from pulse_opt.rust_frontend import _detect_rust_sig, _sanitize_rustc_ll
 
+    returned = ["mov w0, #0", "ret"]
+    padded = returned + ["nop", "udf #0", "brk #0x1", "hint #0"]
+    assert lift_aarch64_to_smt2(padded, 16) == lift_aarch64_to_smt2(returned, 16)
+
     # P0-1: uninitialized register, uninitialized NZCV flag, uninitialized movk MUST fail closed
     for bad_seq in (
         ["mov w0, #0", "", "ret"],
@@ -411,6 +415,12 @@ def test_v10_p0_p1_negative_guards() -> None:
         ["movk w0, #1", "ret"],
         ["mov x0, #0", "ldrb w0, [x0]", "ret"],  # P0-2: overwritten x0 base pointer
         ["mov x19, #0", "mov w0, #0", "ret"],  # callee-saved clobber
+        returned + ["str w0, [x0]"],
+        padded + ["mov w0, #1"],
+        returned + ["ret"],
+        returned + ["brk #0x2"],
+        returned + ["udf #1"],
+        returned + ["hint #1"],
         ["mov w0, #0", "ret x8"],  # explicit ret target
         ["mov w8, #1", "orr w0, w8, #1, lsl #12", "ret"],  # illegal imm shift on orr
         ["movz w0, #1, lsl #32", "ret"],  # invalid shift for 32-bit movz

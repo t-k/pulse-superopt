@@ -86,6 +86,7 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         raise AssertionError(bad)
     plugin = _build_pass_plugin(tc, td)
     opt = [str(tc.clang.parent / "opt"), f"-load-pass-plugin={plugin}", "-passes=pulse-superopt", "-disable-output", "-"]
+    semantic = ("null_pointer_is_valid", "strictfp", "convergent", "speculatable")
     volatile_ops = {
         "volatile_load": "%v = load volatile i8, ptr %p",
         "volatile_store": "store volatile i8 1, ptr %p",
@@ -102,9 +103,12 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         ("", "", "indirect"), ("", "", "triple"), ("", "", "features"), ("", "", "blockaddress"),
         ("", "", "cpu"), ("", "", "prefix"), ("", "", "prologue"), ("", "", "metadata"),
         ("", "", "bad_lhs"), ("", "", "bad_files_lhs"), ("", "", "bad_files_rhs"),
+        *(("", "", attr) for attr in semantic), ("", "", "ordered"),
         ("", "", "vscale"), ("", "", "vscale_range"), ("", "", "denormal-fp-math"), ("", "", "denormal-fp-math-f32"),
     )):
         lhs = f"define void @f(ptr {param} %p) {effect} {{\n br label %exit\nexit:\n ret void\n}}\n"
+        if access == "ordered":
+            lhs = lhs.replace(")  {", ') "target-features"="+avx2,-avx" {')
         if access == "disabled":
             lhs = lhs.replace(")  {", ') "target-cpu"="haswell" "target-features"="-avx2" {')
         if access == "intrinsic_collision":
@@ -128,6 +132,10 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         rhs = td / "memory.ll"
         op = "store i8 1, ptr %p" if access == "store" else "%v = load i8, ptr %p"
         rhs.write_text(f"define void @g(ptr %p) {{\n {op}\n ret void\n}}\n")
+        if access == "ordered":
+            rhs.write_text(rhs.read_text().replace(") {", ') "target-features"="-avx,+avx2" {'))
+        if access in semantic:
+            rhs.write_text(rhs.read_text().replace(") {", f") {access} {{"))
         if access in volatile_ops:
             rhs.write_text(rhs.read_text().replace(op, volatile_ops[access]))
             if access == "volatile_set":
@@ -174,7 +182,8 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         manifest.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
         result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
                                 env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
-        reason = {**dict.fromkeys(volatile_ops, "nosync"), "disabled": "SIGILL guard", "acquire": "nosync", "fence": "nosync",
+        reason = {**dict.fromkeys(semantic, "semantic attribute mismatch"), "ordered": "SIGILL guard",
+                  **dict.fromkeys(volatile_ops, "nosync"), "disabled": "SIGILL guard", "acquire": "nosync", "fence": "nosync",
                   "intrinsic_collision": "intrinsic declaration mismatch", "bad_lhs": "invalid bundle binding", "bad_files_lhs": "invalid bundle binding",
                   "bad_files_rhs": "invalid bundle binding", "vscale": "context-sensitive intrinsic",
                   "vscale_range": "semantic attribute mismatch", "denormal-fp-math": "semantic attribute mismatch",
@@ -770,8 +779,28 @@ def test_multiline_ir():
     for clause in ("prefix", "prologue", "personality"):
         with TestCase().assertRaises(ValueError):
             _extract_defined_ir_functions("define i32 @f() " + clause + " { i32 }\n { i32 7 } {\n ret i32 1\n}")
+    from pulse_opt.tv_validate import _observable_globals, _ast_has_inline_context_dep
+    ir = '@pub = global { [1 x i8], ptr } { [1 x i8] c"@", ptr @"hidden x" } ; @fake'
+    assert _observable_globals(ir) == {"pub", "hidden x"}
+    ref = {"kind": "DeclRefExpr", "referencedDecl": {"name": "__builtin_constant_p"}}
+    for field, value in (("array_filler", ref), ("array_filler", [ref]), ("cond", ref), ("lhs", ref)):
+        stmt = {"kind": "CompoundStmt", "inner": [{"kind": "InitListExpr", field: value}]}
+        assert _ast_has_inline_context_dep([{"kind": "FunctionDecl", "name": "f", "inner": [stmt]}], ["f"])
+    def signature(args):
+        return _external_calls("define i32 @g(i32 %a, i32 %b) {\n " + args + "\n ret i32 %a\n}", set(), {})
+    sink = "call void @sink(i32 %a, i32 %a)"
+    for other in (sink.replace(", i32 %a", ", i32 %b"), sink.replace("void", "fastcc void"),
+                  sink.replace("void", "zeroext i8"), sink + "\n br label %exit\nexit:"):
+        assert signature(sink) != signature(other)
+    body = "define i32 @g(i32 %a, i32 %b) {\n " + sink + "\n ret i32 %a\n}"
+    assert signature(sink) == _external_calls(body.replace("%a", "%x"), set(), {})
+    assert signature(sink) != _external_calls(body.replace("ret i32 %a", "ret i32 %b"), set(), {})
+    assert signature("call i8 @read()") != signature("call zeroext i8 @read()")
+    branch = sink + "\n br i1 true, label %left, label %right\nleft:\n ret i32 0\nright:"
+    assert signature(branch) != signature(branch.replace("%left, label %right", "%right, label %left"))
+    assert _external_calls("call void @sink(i32 %0)", set(), {}) != _external_calls("call void @sink(i32 %1)", set(), {})
     call = "call void @emit(i32 1)"
-    assert _external_calls(call + " #1", set(), {"#1": "same"}) == [("@emit", "(i32 1) same")]
+    assert _external_calls(call + " #1", set(), {"#1": "same"}) == [("@emit", call + " same")]
     for other in (call.replace("1", "2"), call.replace("emit", "send")):
         assert _external_calls(call, set(), {}) != _external_calls(other, set(), {})
     for extract, bad in ((_extract_named_types, "%T =\n type { i32 }"),

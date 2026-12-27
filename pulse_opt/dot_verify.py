@@ -309,13 +309,12 @@ def _check_sdot_attrs(trailing: str, lines: list[str]) -> None:
             raise ValueError(f"Unsupported or missing attribute group: {token}")
 
 
-def _check_intrinsic_declarations(lines, body):
-    from .llvm_manifest import _module_records, _DECLARE
+def _check_intrinsic_declarations(records, body):
+    from .llvm_manifest import _DECLARE
 
     used = set(re.findall(r'@(llvm\.[\w.]+)\(', "\n".join(body)))
     if not used:
         return
-    records = list(_module_records(lines))
     allowed = r'mustprogress|nocallback|nocreateundeforpoison|nofree|nosync|nounwind|speculatable|willreturn|memory\(none\)'
     seen = set()
     for line in records:
@@ -392,6 +391,14 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
     if start is None:
         return None
     params: list[tuple[str, str, int, tuple[int, ...]]] = []
+    defined_locals = set()
+
+    def define(name):
+        key = "%" + str(int(name[1:])) if name[1:].isdigit() else name
+        if key in defined_locals:
+            raise ValueError(f"Duplicate local definition: {name}")
+        defined_locals.add(key)
+
     # Split only at top-level commas, preserving implicit LLVM slot numbers.
     depth = slot = begin = 0
     for end, ch in enumerate(params_raw + ","):
@@ -406,6 +413,7 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
                 raise ValueError("Missing parameter")
             pm = re.search(r"\s(%[A-Za-z0-9_.$]+)$", part)
             name = pm.group(1) if pm else f"%{slot}"
+            define(name)
             if name[1:].isdigit():
                 slot = int(name[1:]) + 1
             decl = part[:pm.start()] if pm else part
@@ -433,10 +441,17 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
                 raise ValueError(f"Invalid label: {s}")
             if body or seen_label:
                 raise ValueError("Multiple basic blocks")
+            if "\\" in s:
+                raise ValueError("Escaped labels are unsupported")
+            define("%" + s[:-1].strip('"'))
             seen_label = True
             continue
         if body and re.match(r"ret\b", body[-1]):
             raise ValueError("Instruction after return")
+        if not seen_label and not body:
+            define(f"%{slot}")
+        if assignment := re.match(r"(%[A-Za-z0-9_.$]+)\s*=", s):
+            define(assignment[1])
         body.append(s)
     else:
         raise ValueError("Unterminated function")
@@ -477,7 +492,10 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
         if extracted is None:
             raise ValueError(f"Function @{fn_name} not found in LLVM IR")
         params, body = extracted
-        _check_intrinsic_declarations(lines, body)
+        from .llvm_manifest import _module_records
+        records = list(_module_records(lines))
+        _check_intrinsic_declarations(records, body)
+        metadata = {m[1] for line in records if (m := re.match(r"^!(\d+)\s*=\s*\S", line))}
         if any(not 0 < size <= n_elems for _, _, _, sizes in params for size in sizes):
             raise ValueError("Invalid dereferenceable byte count for i8 input")
         if [ty for ty, _, _, _ in params] != ["ptr", "ptr"] or params[0][1] == params[1][1]:
@@ -532,9 +550,12 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
     ret_poly: Poly32 | None = None
 
     try:
+        attachment = re.compile(r",\s*!(?:dbg|tbaa|prof|loop|llvm\.loop)\s+!(\d+)\s*$")
         for stmt in body:
-            # Unknown attachments may impose poison or definedness constraints.
-            stmt = re.sub(r"(?:,\s*!(?:dbg|tbaa|alias\.scope|noalias|llvm\.loop)\s+!\d+)+\s*$", "", stmt).strip()
+            while match := attachment.search(stmt):
+                if match[1] not in metadata:
+                    raise ValueError(f"Undefined metadata: !{match[1]}")
+                stmt = stmt[:match.start()].strip()
             if re.search(r",\s*![A-Za-z_]", stmt):
                 raise ValueError(f"Unsupported metadata: {stmt}")
             if (re.match(r"^(?:%[\w.$]+\s*=\s*)?(?:tail\s+)?call\s", stmt)
@@ -560,8 +581,6 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
             if not m_asn:
                 raise ValueError(f"Unsupported statement: {stmt}")
             dst, rhs = m_asn.group(1), m_asn.group(2)
-            if dst in env:
-                raise ValueError(f"Duplicate SSA definition: {dst}")
 
             # getelementptr [inbounds] [nuw] i8, ptr %base, i64 <offset>
             m_gep = re.match(

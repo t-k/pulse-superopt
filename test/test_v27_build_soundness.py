@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Regression tests for v2.7 build soundness & UX fixes.
 
+Round 16 coverage ledger and work log (2026-12-28)
+## 対象ファイル
+pulse_opt/build_driver.py, pulse_opt/mutant_prove.py
+## PICT
+not_applicable: independent forwarded modes, PAL flags, compile-only shadow and alias position checks supplement persistent shadow and leaf symlink tests.
+必須の組み合わせ: なし: direct enumeration.
+## TLA+
+not_applicable: static compiler arguments and input identity checks.
+
 Round 15 coverage ledger and work log (2026-12-28)
 ## 対象ファイル
 pulse_opt/build_driver.py, pulse_opt/mutant_prove.py
@@ -2066,6 +2075,23 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     assert app.read_text() == "/* protected header */"
     scan = build_driver._check_side_outputs
     early = root / "row.h"
+    run = subprocess.run
+    final_calls = []
+
+    def transient_compile(command, *args, **kwargs):
+        if "-o" in command and str(app) in command and "-M" not in command:
+            final_calls.append(command)
+            if "-ivfsoverlay" in command:
+                early.write_bytes(header.read_bytes() + b"/* shadow */")
+                try:
+                    return run(command, *args, **kwargs)
+                finally:
+                    early.unlink()
+        return run(command, *args, **kwargs)
+
+    with patch.object(subprocess, "run", transient_compile):
+        assert build(cached_only=True) == "optimization_skipped"
+    assert len(final_calls) == 2 and final_calls[-1] == cmd
     original = header.read_bytes()
     for change_at, target in ((2, early), (3, early), (2, header)):
         scans = 0
@@ -2748,10 +2774,35 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
             assert any(r["ir_symbol"] == "g" and not r["verified"] for r in report["functions"]), report
 
 
+def test_round16_flags(tc, tmp):
+    from pulse_opt import build_driver as bd
+    from unittest import TestCase
+    src = tmp / "flags.c"
+    src.write_text("int main(void){return 0;}")
+    base = [str(tc.clang), *(["-isysroot", tc.sdk_path] if tc.sdk_path else []), str(src)]
+    for mode in ("-S", "-c", "-E", "-fsyntax-only"):
+        with TestCase().assertRaises(bd._OutputCollision):
+            bd._check_side_outputs(base + ["-Xlinker", mode], Path("a.out"), None,
+                                   cache_root=tmp / "cache", auxiliary=())
+    for forward in ("-Xlinker", "-Xassembler", "-Xpreprocessor", "-Xclang"):
+        for mode in ("-S", "-c", "-E", "-fsyntax-only", "-o", "-MD", "-MMD"):
+            assert mode not in bd._driver_options([forward, mode])
+    cwd = Path.cwd()
+    try:
+        os.chdir(tmp)
+        rc, report = bd.run_build_driver(base + ["-Xlinker", "-S"], tc, cache_dir=tmp / "flags-cache")
+        assert rc == 0 and report["output_artifact"] == "a.out" and report["output_sha256"], report
+    finally:
+        os.chdir(cwd)
+    for flag in ("-Wp,-DSHORT", "-undef"):
+        assert flag in bd._parse_compiler_argv_ex(base + [flag]).pp_flags
+
+
 def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
         tmp = Path(tmp_str)
+        test_round16_flags(tc, tmp)
         test_round6(tc, tmp)
         test_round5(tc, tmp)
         test_p0_tv_ir(tc, tmp)

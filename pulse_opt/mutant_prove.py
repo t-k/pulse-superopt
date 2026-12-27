@@ -209,7 +209,10 @@ def prove_mutant_pair(
     if width_bytes < 0 or width_bytes > 64:
         raise ValueError(f"width_bytes must be in [0, 64], got {width_bytes}")
 
-    if orig_source.is_symlink() or mutant_source.is_symlink():
+    try:
+        _check_no_symlinks_in_path(orig_source)
+        _check_no_symlinks_in_path(mutant_source)
+    except ValueError:
         return {"schema": MUTANT_SCHEMA, "classification": "unknown", "reason": "symlink_input_unsupported",
                 "counterexample": None, "bundle_dir": None}
     orig_p = orig_source.resolve()
@@ -260,6 +263,9 @@ def prove_mutant_pair(
                 mapping = frozen.copy()
                 if dest == mutant_overlay and in_place:
                     mapping[orig_p] = frozen[mut_p]
+                # Include logical spellings under macOS system aliases such as /var.
+                for source, resolved in ((orig_source, orig_p), (mutant_source, mut_p)):
+                    mapping[Path(os.path.abspath(source))] = mapping[resolved]
                 dest.write_text(json.dumps({
                     "version": 0, "use-external-names": False,
                     "roots": [{"type": "file", "name": str(path), "external-contents": str(copy)}

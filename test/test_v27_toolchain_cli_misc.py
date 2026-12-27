@@ -1040,7 +1040,9 @@ def test_mutant_inputs():
 
         alias = root / "alias.ll"
         alias.symlink_to(a)
-        for lhs, rhs in ((alias, b), (a, alias)):
+        parent = root / "linked"
+        parent.symlink_to(root, target_is_directory=True)
+        for lhs, rhs in ((alias, b), (a, alias), (parent / a.name, b), (a, parent / b.name)):
             result = mp.prove_mutant_pair(lhs, "f", rhs, "g", tc)
             assert result["classification"] == "unknown" and result["reason"] == "symlink_input_unsupported"
 

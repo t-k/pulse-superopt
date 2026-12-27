@@ -64,7 +64,7 @@ REPORT_SCHEMA = "popt-build-report-v1"
 
 # Compiler flags that consume the next argv token (so a following `.c` filename is NOT a source input)
 _FLAGS_WITH_ARG = frozenset({
-    "--config", "--sysroot", "-Xlinker", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
+    "--config", "--sysroot", "-Xlinker", "-Xassembler", "-Xpreprocessor", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
     "-o", "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros", "-ivfsoverlay",
     "-D", "-U", "-arch", "--target", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-x", "-Xclang", "-mllvm",
 })
@@ -1835,7 +1835,7 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
         if _auxiliary_flag(tok):
             i += 1
             continue
-        if (tok.startswith(("-O", "-g", "-m", "-f", "--target=", "-target=")) or tok == "-pthread"
+        if (tok.startswith(("-O", "-g", "-m", "-f", "--target=", "-target=", "-Wp,")) or tok in ("-pthread", "-undef")
                 or (tok.startswith("-std=") and not _is_cpp_std_flag(tok))):
             pp_flags.append(tok)
             i += 1
@@ -1951,6 +1951,22 @@ def _without_auxiliary_outputs(cmd: list[str]) -> list[str]:
     return result
 
 
+def _driver_options(args: list[str]) -> list[str]:
+    """Keep driver options, joining output operands and excluding forwarded arguments."""
+    options = []
+    tokens = iter(args)
+    for token in tokens:
+        if token == "--":
+            break
+        if token in _FLAGS_WITH_ARG or token in ("-L", "-l"):
+            value = next(tokens, "")
+            if token in ("-o", "-MF"):
+                options.append(token + value)
+        elif token.startswith("-"):
+            options.append(token)
+    return options
+
+
 def _implicit_suffix(args: list[str]) -> str:
     if "-emit-llvm" in args:
         return ".ll" if "-S" in args else ".bc"
@@ -1975,7 +1991,7 @@ class _OutputCollision(ValueError):
 
 
 def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
-                        *, cache_root: Path, auxiliary: tuple[Path | None, ...]) -> list[Path]:
+                        *, cache_root: Path, auxiliary: tuple[Path | None, ...], user_only: bool = False) -> list[Path]:
     prefix = cmd[:_compiler_driver_index(cmd) + 1]
     args = cmd[len(prefix):]
     if any(token.startswith("@") for token in args):
@@ -2025,7 +2041,10 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
                             if token.startswith(f)), None)
         if output_flag:
             explicit_output |= output_flag == "-o"
-            value = token[len(output_flag):].lstrip("=") or next(tokens, None)
+            value = token[len(output_flag):]
+            if output_flag == "--serialize-diagnostics":
+                value = value.lstrip("=")
+            value = value or next(tokens, None)
             if value and value != "-":
                 (outputs if output_flag == "-o" else deps).append(Path(value))
             continue
@@ -2083,18 +2102,19 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             continue
         if value and value != "-":
             deps.append(Path(value))
+    modes = _driver_options(args)
     if not explicit_output and inputs:
-        if "-c" in args or "-S" in args:
-            suffix = _implicit_suffix(args)
+        if "-c" in modes or "-S" in modes:
+            suffix = _implicit_suffix(modes)
             outputs = [Path(src.stem + suffix) for src in inputs]
-        elif not _PASSTHROUGH_ONLY_FLAGS.intersection(args):
+        elif not _PASSTHROUGH_ONLY_FLAGS.intersection(modes):
             outputs = [Path("a.out")]
-    if not any(t.startswith("-MF") for t in args) and ("-MD" in args or "-MMD" in args):
+    if not any(t.startswith("-MF") for t in modes) and ("-MD" in modes or "-MMD" in modes):
         # Without -o, Clang names depfiles after sources even for preprocessing,
         # syntax checks and implicit a.out links.
         bases = (outputs or [Path("-")]) if explicit_output else [Path(src.name) for src in inputs]
         deps.extend(out.with_suffix(".d") for out in bases)
-    if any(flag in args for flag in ("--coverage", "-ftest-coverage", "-fprofile-arcs")):
+    if any(flag in modes for flag in ("--coverage", "-ftest-coverage", "-fprofile-arcs")):
         deps.extend(out.with_suffix(".gcno") for out in outputs)
     for flag in auxiliary_flags:
         bases = [*outputs, *(Path(src.name) for src in inputs)]
@@ -2153,7 +2173,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         # Ask the actual driver to resolve forced includes and transitive dependencies.
         # Keep launcher options and the driver together.
         pos = scan.index("--") if "--" in scan else len(scan)
-        scan[pos:pos] = ["-M", "-MT", "popt", "-MF", "-"]
+        scan[pos:pos] = ["-MM" if user_only else "-M", "-MT", "popt", "-MF", "-"]
         result = subprocess.run([*prefix, *scan],
                                 capture_output=True, text=True, check=False)
         if result.returncode:
@@ -3393,14 +3413,17 @@ def run_build_driver(
         tv_reports.clear()
         verified_pal_contracts.clear()
 
-    def compile_command():
+    modes = _driver_options(compiler_cmd[driver_idx + 1:])
+    explicit = next((f[2:] for f in reversed(modes) if f.startswith("-o")), None)
+
+    def compile_command(command, dep_stream=None):
         # Execute the wrapped user compiler command without arbitrary short timeout
         if passthrough_io:
-            c_proc = subprocess.run(patched_cmd, check=False)
+            c_proc = subprocess.run(command, stdout=dep_stream, check=False)
             c_rc = c_proc.returncode
             c_stderr = ""
         else:
-            c_proc = subprocess.run(patched_cmd, capture_output=True, text=True, errors="replace", check=False)
+            c_proc = subprocess.run(command, stdout=dep_stream or subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", check=False)
             c_rc = c_proc.returncode
             c_stderr = c_proc.stderr.strip()[:500]
         return c_rc, c_stderr
@@ -3427,31 +3450,60 @@ def run_build_driver(
             except (OSError, ValueError) as exc:
                 fallback(exc)
 
-        c_rc, c_stderr = compile_command()
-        if patched_cmd != compiler_cmd:
+        if patched_cmd == compiler_cmd:
+            c_rc, c_stderr = compile_command(compiler_cmd)
+        else:
             try:
+                expected = real_scans[-1][1]
+                depfile = Path(tmp_str) / "final.d"
+                command = patched_cmd.copy()
+                dep_mode = next((f for f in reversed(modes) if f in ("-MD", "-MMD")), None)
+                mf = next((f[3:] for f in reversed(modes) if f.startswith("-MF")), None)
+                if dep_mode or mf:
+                    if total_source_inputs != 1:
+                        raise ValueError("cannot verify shared multi-source depfile")
+                    base = Path(explicit) if explicit else Path(compiler_cmd[c_indices[0][0]]).name
+                    depfile = Path(mf) if mf else Path(base).with_suffix(".d")
+                    if not dep_mode:
+                        command.insert(driver_idx + 1, "-MD")
+                    if dep_mode == "-MMD":
+                        expected = set(_check_side_outputs(patched_cmd, None, None, cache_root=cache_root,
+                                                           auxiliary=(), user_only=True))
+                        if not expected <= real_scans[-1][1]:
+                            raise ValueError("unexpected user dependencies")
+                else:
+                    # Multiple cc1 jobs would overwrite a shared -MF file. Collect
+                    # their rules on one inherited stream instead.
+                    command[driver_idx + 1:driver_idx + 1] = ["-MD", "-MF", "-" if total_source_inputs > 1 else str(depfile)]
+                previous = depfile.stat() if depfile.exists() else None
+                if total_source_inputs > 1:
+                    with depfile.open("wb") as stream:
+                        c_rc, c_stderr = compile_command(command, stream)
+                else:
+                    c_rc, c_stderr = compile_command(command)
+                if previous is not None and previous.st_mtime_ns == depfile.stat().st_mtime_ns:
+                    raise ValueError("final compilation did not refresh dependency file")
+                rules = depfile.read_text().replace("\\\n", " ").splitlines()
+                actual = set(decode_make_dependencies("\n".join(
+                    "popt:" + rule.partition(":")[2] for rule in rules if ":" in rule)))
+                if actual != expected:
+                    raise ValueError("dependency set changed during final compilation")
                 verify_snapshot()
             except (OSError, ValueError) as exc:
                 fallback(exc)
-                c_rc, c_stderr = compile_command()
+                c_rc, c_stderr = compile_command(compiler_cmd)
 
     # Record SHA-256 of the final compiled artifact if determinable and present
     output_artifact_path: Path | None = None
     output_sha256: str | None = None
-    if c_rc == 0 and not _PASSTHROUGH_ONLY_FLAGS.intersection(compiler_cmd):
-        tokens = iter(patched_cmd[driver_idx + 1:])
-        for tok in tokens:
-            if tok == "--":
-                break
-            if tok == "-o":
-                output_artifact_path = Path(next(tokens, "-"))
-            elif tok.startswith("-o") and len(tok) > 2:
-                output_artifact_path = Path(tok[2:])
-            elif tok in _FLAGS_WITH_ARG:
-                next(tokens, None)
-        if output_artifact_path is None and (has_compile_only or "-S" in compiler_cmd) and total_source_inputs == 1 and len(c_indices) == 1:
-            suffix = _implicit_suffix(compiler_cmd)
+    if c_rc == 0 and not _PASSTHROUGH_ONLY_FLAGS.intersection(modes):
+        if explicit:
+            output_artifact_path = Path(explicit)
+        if output_artifact_path is None and (has_compile_only or "-S" in modes) and total_source_inputs == 1 and len(c_indices) == 1:
+            suffix = _implicit_suffix(modes)
             output_artifact_path = Path(Path(compiler_cmd[c_indices[0][0]]).with_suffix(suffix).name)
+        if output_artifact_path is None and not has_compile_only and "-S" not in modes and total_source_inputs:
+            output_artifact_path = Path("a.out")
         if output_artifact_path is not None and output_artifact_path.is_file() and not output_artifact_path.is_symlink():
             output_sha256 = hashlib.sha256(output_artifact_path.read_bytes()).hexdigest()
 

@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
-from .ir_pipeline import _extract_non_intrinsic_call_callee, _strip_llvm_comment, canonical_metadata, unsafe_output_flag, validate_c_identifier, wrapper_macro_guard
+from .ir_pipeline import _extract_non_intrinsic_call_callee, _strip_llvm_comment, canonical_metadata, strip_llvm_comments, unsafe_output_flag, validate_c_identifier, wrapper_macro_guard
 from .llvm_manifest import _module_records
 from .toolchain import Toolchain
 
@@ -315,12 +315,18 @@ def _extract_ir_declares(ll_text: str) -> list[str]:
     return sorted(declarations)
 
 
+def _global_refs(text):
+    # Consume whole quoted tokens before looking for the next symbol.
+    tokens = re.finditer(r'@("[^"]*"|[-\w.$]+)|"[^"]*"', strip_llvm_comments(text))
+    return {_global_key(m[1]) for m in tokens if m[1] is not None}
+
+
 def _observable_globals(ir: str, roots: set[str] | None = None, *, public=True) -> set[str]:
     result = set(roots or ())
     edges = {}
     for name, line in _global_definitions(ir):
-        body = re.split(r'\s+=\s*', line, maxsplit=1)[-1]
-        edges[name] = {_global_key(ref) for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', body)}
+        body = re.sub(r'^\s*@(?:"[^"]*"|[-\w.$]+)\s*=\s*', '', line)
+        edges[name] = _global_refs(body)
         if public and (re.search(r"\balias\b", body) or name in ("llvm.used", "llvm.compiler.used") or 'section "' in body
                 or not body.startswith(("internal ", "private "))):
             result.add(name)
@@ -504,10 +510,18 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str], data: by
     fn_defs: dict[str, list[dict]] = {}
     aliases = {}
     labels = {}
+
+    def children(node):
+        for value in node.values():
+            if isinstance(value, dict):
+                yield value
+            elif isinstance(value, list):
+                yield from (item for item in value if isinstance(item, dict))
+
     pending = list(nodes)
     while pending:
         n = pending.pop()
-        pending.extend(n.get("inner", []))
+        pending.extend(children(n))
         if n.get("kind") == "FunctionDecl":
             for attr in n.get("inner", []):
                 if attr.get("kind") == "AsmLabelAttr":
@@ -585,9 +599,7 @@ def _ast_has_inline_context_dep(nodes: list[dict], fn_names: list[str], data: by
                     return True
                 if reachable and isinstance(rname, str) and (rname in fn_defs or rname in aliases) and rname not in visited:
                     queue.append(rname)
-            for child in node.get("inner", []):
-                if isinstance(child, dict):
-                    stack.append(child)
+            stack.extend(children(node))
     return False
 
 
@@ -652,24 +664,41 @@ def _direct_callees(body):
 
 
 def _external_calls(body, defined, attrs):
-    """Compare direct external calls in order, ignoring only local SSA names."""
-    calls = []
+    """Compare external calls with their SSA definitions and control flow."""
+    body = strip_llvm_comments(body)
+    # Anchor branch destinations to block order, not first use in a branch.
+    labels = re.findall(r'^\s*("[^"]*"|[-\w.$]+):', body, re.M)
+    names = {"%" + label: f"%bb{i}" for i, label in enumerate(labels)}
+    has_header = body.lstrip().startswith("define ")
+
+    def rename(match):
+        token = match[0]
+        if not token.startswith("%") or (not has_header and token[1:].isdigit()):
+            return token
+        return names.setdefault(token, f"%v{len(names)}")
+
+    external = False
+    context = []
     for line in body.splitlines():
-        code = _strip_llvm_comment(line)
+        code = line.strip()
+        if not code:
+            continue
+        canonical = re.sub(r'%(?:"[^"]*"|[-\w.$]+)|"[^"]*"', rename, _expand_attrs(code, attrs))
         if not re.search(r"\b(?:call|invoke|callbr)\b", code):
+            context.append(("", canonical))
             continue
         callee = _extract_non_intrinsic_call_callee(code)
         if not callee:
             if re.search(r'@llvm\.[\w.]+\(', code):
+                context.append(("", canonical))
                 continue
             return None
         if not callee.startswith("@") or not re.search(r"\)(?:\s+#\d+)?\s*$", code):
             return None
         if callee[1:] not in defined:
-            args = _expand_attrs(code.split(callee, 1)[1], attrs)
-            calls.append((callee, re.sub(r'"(?:\\.|[^"\\])*"|%[-\w.$]+',
-                                         lambda m: "%" if m[0].startswith("%") else m[0], args)))
-    return calls
+            external = True
+        context.append((callee, canonical))
+    return context if external else []
 
 
 def _canonical_return_type(node, nodes):
@@ -1319,9 +1348,9 @@ def validate_tu_patch(
                 raw_global_diffs.append(f"added_global:{sym}")
 
         # Stubbing a target can erase static storage still read by an inlined caller.
-        roots = {_global_key(ref) for defs in (orig_defs, patched_defs)
+        roots = {ref for defs in (orig_defs, patched_defs)
                  for sym, (_, body) in defs.items() if sym not in allowed_changed
-                 for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', body)}
+                 for ref in _global_refs(body)}
         try:
             observable = _observable_globals(orig_ll_text, roots) | _observable_globals(patched_ll_text, roots)
         except ValueError as exc:
@@ -1331,7 +1360,7 @@ def validate_tu_patch(
             for fn in fn_names:
                 for ir, defs in ((orig_ll_text, orig_defs), (patched_ll_text, patched_defs)):
                     if fn in defs:
-                        refs = {_global_key(ref) for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', defs[fn][1])}
+                        refs = _global_refs(defs[fn][1])
                         if any(orig_globals.get(g) != patched_globals.get(g)
                                for g in _observable_globals(ir, refs, public=False)):
                             changed_storage.add(fn)
