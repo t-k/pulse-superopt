@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .reprove import validate_safe_out_dir
+from .build_driver import _check_proof_bundle
 from .span_opt import _CSource
 from .cegis_plug import _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec
@@ -623,6 +624,9 @@ def _suggest_transform(
 
             from .assurance import verify_original_lhs_binding
 
+            _check_proof_bundle(staged, lhs_art.ll_path, rhs_art.ll_path, lhs_art.wrapper_symbol,
+                                rhs_art.wrapper_symbol, width_bytes, "none", 1, width_bytes, "poison")
+            snapshot.check_candidate_macros(tc, cand.c_code)
             assert lhs_art.ll_path is not None
             lhs_binding = verify_original_lhs_binding(
                 staged, Path(lhs_art.ll_path), role="a", fn_name=adapter_target or fn_name, source_path=snapshot.frozen

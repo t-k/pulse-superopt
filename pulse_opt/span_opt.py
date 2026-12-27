@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from .assurance import make_assurance
-from .build_driver import _mask_c_comments_and_strings
+from .build_driver import _check_proof_bundle, _mask_c_comments_and_strings
 from .g1_synth import CandidateSpec, synthesize_candidates
 from .ir_pipeline import check_direct_target, missing_target_headers, normalize_ir_source, target_call_guard, validate_c_identifier, wrapper_macro_guard
 from .repo_scan import _extract_feature_test_macros, _strip_if0_lines
@@ -120,7 +120,7 @@ class _CSource:
         self.overlay_path = tmp / "source.json"
         self.copies = {self.original: self.frozen}
         self.write_overlay()
-        self.overlay = ["-ivfsoverlay", str(self.overlay_path)]
+        self.overlay = ["-Werror=date-time", "-ivfsoverlay", str(self.overlay_path)]
         # compile_kernel adds its input directory to -I. Keep that directory isolated
         # and force-include the logical source first, at depth one.
         kernel_dir = tmp / "kernel-input"
@@ -138,6 +138,26 @@ class _CSource:
             self.capture(out_dir, base + self.flags, [*inputs, "-x", "c", "/dev/null"], Path("/dev/null"))
             self.check_context(base + self.flags)
         self.check()
+
+    def check_candidate_macros(self, tc: Toolchain, code: str) -> None:
+        """Compare candidate identifiers with the clean target header environment."""
+        headers = "\n".join(re.findall(r"(?m)^\s*#\s*include\s*<[^>]+>", code))
+        # The wrapper guard handles stdbool.h and tests for macro presence itself.
+        body = code.replace(_span_wrapper_guard(), "")
+        names = set(re.findall(r"\b[A-Za-z_]\w*\b", _mask_c_comments_and_strings(body)))
+
+        def definitions(extra):
+            cmd = tc.clang_base_flags() + extra + ["-dM", "-E", "-x", "c", "-"]
+            result = subprocess.run(cmd, input=headers + "\n", capture_output=True, text=True, timeout=30)
+            if result.returncode:
+                raise ValueError(f"cannot check candidate macros: {result.stderr[:200]}")
+            return dict(re.findall(r"(?m)^#define (\w+)(.*)$", result.stdout))
+
+        clean = definitions([])
+        actual = definitions([*self.flags, "-include", str(self.original)])
+        for name in names:
+            if actual.get(name) != clean.get(name):
+                raise ValueError(f"source macro interferes with candidate: {name}")
 
     def write_overlay(self) -> None:
         self.overlay_path.write_text(json.dumps({
@@ -501,6 +521,7 @@ def extract_span_loop_truth_table(
             inc_flags.append(f"-I{d.resolve()}")
         cmd = tc.clang_host_flags() + [
             "-std=gnu11",
+            "-Werror=date-time",
             "-Wno-parentheses-equality",
             "-Wno-pointer-sign",
             *inc_flags,
@@ -736,6 +757,7 @@ def _emit_span_ll(
         triple,
         *arch_flags,
         "-O2",
+        "-Werror=date-time",
         "-Wno-parentheses-equality",
         "-Wno-pointer-sign",
         "-fno-strict-aliasing",
@@ -905,6 +927,7 @@ def suggest_span_loop(
                 bridge_err = f"1-loop LHS bridge replay failed: {_err_summary(br_res)}"
                 shutil.rmtree(bridge_dir, ignore_errors=True)
                 return False
+            _check_proof_bundle(bridge_dir, s1_ll, lhs_ll, "pequiv_entry", "pequiv_entry", None, None)
             s2_h = tmp / "scalar2.h"
             s2_h.write_text(
                 _build_scalar_2loop_ref_c(empty_ret, hit_set, width_bytes=width_bytes),
@@ -1033,6 +1056,9 @@ def suggest_span_loop(
 
             from .assurance import verify_original_lhs_binding
 
+            _check_proof_bundle(b_dir, rhs_ll, scalar2_ll if used_bridge else lhs_ll,
+                                "pequiv_entry", "pequiv_entry", None, None)
+            snapshot.check_candidate_macros(tc, cand_c)
             if used_bridge:
                 lhs_binding = verify_original_lhs_binding(
                     stage_dir / bridge_b_rel, lhs_ll, role="b", fn_name=fn_name, source_path=snapshot.frozen
@@ -1302,6 +1328,8 @@ def suggest_span_index(
 
             from .assurance import verify_original_lhs_binding
 
+            _check_proof_bundle(b_stage, lhs_blk.ll_path, rhs_blk.ll_path, "pulse_opt_target",
+                                "pulse_opt_target", width_bytes, "window")
             assert lhs_blk.ll_path is not None
             lhs_binding = verify_original_lhs_binding(
                 b_stage, Path(lhs_blk.ll_path), role="a", fn_name=fn_name, source_path=snapshot.frozen
@@ -1327,6 +1355,7 @@ def suggest_span_index(
                 "}\n"
             )
             patch_rel = f"span_index_{idx:02d}_{cand.name}.h"
+            snapshot.check_candidate_macros(tc, span_c)
             (stage / patch_rel).write_text(span_c, encoding="utf-8")
             block_verified.append(
                 {
@@ -1603,6 +1632,8 @@ def suggest_span_transform(
                         if (not r_sep.timed_out) and r_sep.returncode == 0 and "verdict: Equal (replayed)" in r_sep.stdout:
                             from .assurance import verify_original_lhs_binding
 
+                            _check_proof_bundle(sep_bundle, lhs_2w_ll, rhs_2w_ll, "pulse_opt_sep",
+                                                "pulse_opt_sep", two_w, "none", 1, two_w, "poison")
                             verify_original_lhs_binding(
                                 sep_bundle, lhs_2w_ll, role="a", fn_name=fn_name, source_path=snapshot.frozen
                             )
@@ -1612,16 +1643,16 @@ def suggest_span_transform(
                             shutil.rmtree(sep_bundle, ignore_errors=True)
                             sep_verdict = "replay_failed"
                     elif "verdict: NotEqual" in (p_sep.stdout + "\n" + p_sep.stderr):
-                        # Counterexample found at 2*W: source is NOT separable; refuse to publish this candidate!
+                        # A counterexample refutes separability for every candidate of this width.
                         shutil.rmtree(sep_bundle, ignore_errors=True)
-                        sep_verdict = "NotEqual (counterexample at 2*W; rejected)"
-                        continue
+                        break
                     else:
                         shutil.rmtree(sep_bundle, ignore_errors=True)
                         sep_verdict = "not_proved"
 
             # Only emit patch AFTER 2-block separability check passes (prevents leaking rejected patches).
             patch_rel = f"span_transform_{idx:02d}_{cand['name']}.h"
+            snapshot.check_candidate_macros(tc, span_c)
             (stage / patch_rel).write_text(span_c, encoding="utf-8")
             proved_lengths = [width_bytes, 2 * width_bytes] if sep_proved else [width_bytes]
             block_verified.append(
@@ -1877,6 +1908,11 @@ def suggest_span_count(
                         "detail": (p_add.stderr or p_add.stdout).strip()[-160:] or "2-block additivity proof/replay failed",
                     }
                 )
+                if "verdict: NotEqual" in (p_add.stdout + "\n" + p_add.stderr):
+                    for patch in stage.glob("span_count_*.h"):
+                        patch.unlink()
+                    verified.clear()
+                    break
                 continue
 
             span_c = (
@@ -1928,6 +1964,8 @@ def suggest_span_count(
 
             from .assurance import verify_original_lhs_binding
 
+            _check_proof_bundle(blk_bundle, lhs_w_ll, rhs_w_ll, "pulse_opt_cnt", "pulse_opt_cnt", width_bytes, "none")
+            _check_proof_bundle(add_bundle, lhs_2w_ll, rhs_2w_ll, "pulse_opt_cnt2", "pulse_opt_cnt2", two_w, "none")
             lhs_binding = verify_original_lhs_binding(
                 blk_bundle, lhs_w_ll, role="a", fn_name=fn_name, source_path=snapshot.frozen
             )
@@ -1937,6 +1975,7 @@ def suggest_span_count(
                 )
 
             patch_rel = f"span_count_{idx:02d}_{cand.name}.h"
+            snapshot.check_candidate_macros(tc, span_c)
             (stage / patch_rel).write_text(span_c, encoding="utf-8")
             verified.append(
                 {

@@ -19,7 +19,8 @@ from pathlib import Path
 
 from .assurance import make_assurance
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
-from .ir_pipeline import canonical_metadata, unsafe_output_flag, validate_c_identifier, wrapper_macro_guard
+from .ir_pipeline import _strip_llvm_comment, canonical_metadata, unsafe_output_flag, validate_c_identifier, wrapper_macro_guard
+from .llvm_manifest import _ir_definition
 from .toolchain import Toolchain
 
 TV_REPORT_SCHEMA = "popt-tv-report-v1"
@@ -206,29 +207,31 @@ def _extract_defined_ir_functions(ll_text: str) -> dict[str, tuple[str, str]]:
         m = def_re.match(lines[i])
         if m:
             sym = m.group(1) or m.group(2)
-            stripped_line = lines[i].rstrip()
             if sym in out:
                 raise ValueError(f"invalid or duplicate define: {sym}")
-            if "{" in stripped_line and stripped_line.endswith("}"):
-                body_text = lines[i]
-                out[sym] = (hashlib.sha256(body_text.encode("utf-8")).hexdigest(), body_text)
-                i += 1
-                continue
-            if not stripped_line.endswith("{"):
-                raise ValueError(f"invalid or duplicate define: {sym}")
-            body_lines = [lines[i]]
-            i += 1
+            start = i
+            depth = 0
             while i < len(lines):
-                if re.match(r"^\s*define\b", lines[i]):
+                if i > start and re.match(r"^\s*define\b", lines[i]):
                     raise ValueError(f"unterminated define: {sym}")
-                body_lines.append(lines[i])
-                if lines[i].strip() == "}":
-                    i += 1
-                    break
+                code = _strip_llvm_comment(lines[i])
+                if i == start:
+                    code = code[m.end():]
+                bare = re.sub(r'"(?:\\.|[^"\\])*"', "", code)
+                if i == start and "{" not in bare:
+                    raise ValueError(f"missing function body: {sym}")
+                for char in bare:
+                    depth += (char == "{") - (char == "}")
+                    if depth < 0:
+                        raise ValueError(f"unbalanced define: {sym}")
                 i += 1
+                if not depth:
+                    if not bare.rstrip().endswith("}"):
+                        raise ValueError(f"invalid define: {sym}")
+                    break
             else:
                 raise ValueError(f"unterminated define: {sym}")
-            body_text = "\n".join(body_lines)
+            body_text = "\n".join(lines[start:i])
             out[sym] = (hashlib.sha256(body_text.encode("utf-8")).hexdigest(), body_text)
         elif re.match(r"^\s*define\b", lines[i]):
             raise ValueError(f"unparsed define: {lines[i]}")
@@ -239,7 +242,23 @@ def _extract_defined_ir_functions(ll_text: str) -> dict[str, tuple[str, str]]:
 
 def _extract_named_types(ll_text: str) -> dict[str, str]:
     """Extract module-level named LLVM type definitions (`%name = type ...`)."""
-    return dict(re.findall(r'^%("[^"\n]*"|[-\w.$]+)\s*=\s*type\s+(.+)$', ll_text, re.M))
+    out = {}
+    lines = ll_text.splitlines()
+    for i, line in enumerate(lines):
+        match = re.match(r'^%("(?:\\.|[^"\\])*"|[-\w.$]+)\s*=\s*type\b', line.lstrip())
+        if match:
+            if match[1] in out:
+                raise ValueError("duplicate named type")
+            out[match[1]] = " ".join(_ir_definition(lines, i, named_type=True))[match.end():].strip()
+    return out
+
+
+def _global_definitions(ir):
+    lines = ir.splitlines()
+    for i, line in enumerate(lines):
+        match = re.match(r'^\s*@("(?:\\.|[^"\\])*"|[-\w.$]+)\s*=', line)
+        if match:
+            yield _global_key(match[1]), " ".join(_ir_definition(lines, i))
 
 
 def _expand_attrs(text, attrs):
@@ -263,14 +282,10 @@ def _extract_module_globals(ll_text: str) -> dict[str, str]:
     including private string literals (`@.str*`) and constant pools (`@__const.*`)."""
     out: dict[str, str] = {}
     attrs = _extract_attr_groups(ll_text)
-    glob_re = re.compile(r'^[ \t]*@("(?:\\.|[^"\\])*"|[-A-Za-z0-9_.$]+)\s*=')
-    for line in ll_text.splitlines():
-        m = glob_re.match(line)
-        if m:
-            sym = _global_key(m[1])
-            if sym in out:
-                raise ValueError(f"duplicate global: {sym!r}")
-            out[sym] = hashlib.sha256(_expand_attrs(line, attrs).encode("utf-8")).hexdigest()
+    for sym, line in _global_definitions(ll_text):
+        if sym in out:
+            raise ValueError(f"duplicate global: {sym!r}")
+        out[sym] = hashlib.sha256(_expand_attrs(line, attrs).encode("utf-8")).hexdigest()
     return out
 
 
@@ -286,8 +301,8 @@ def _extract_ir_declares(ll_text: str) -> list[str]:
 def _observable_globals(ir: str, roots: set[str] | None = None) -> set[str]:
     result = set(roots or ())
     edges = {}
-    for match in re.finditer(r'^@("[^"]*"|[-\w.$]+) = (.*)$', ir, re.M):
-        name, body = _global_key(match[1]), match[2]
+    for name, line in _global_definitions(ir):
+        body = re.split(r'\s+=\s*', line, maxsplit=1)[-1]
         edges[name] = {_global_key(ref) for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', body)}
         if (re.search(r"\balias\b", body) or name in ("llvm.used", "llvm.compiler.used") or 'section "' in body
                 or not body.startswith(("internal ", "private "))):
@@ -405,10 +420,14 @@ def _stub_functions_in_c(src_text: str, definitions: list[dict]) -> str:
         brace = body["range"]["begin"]["offset"]
         if not name < brace < end or data[brace:brace+1] != b"{":
             raise ValueError("unsupported stub body")
-        masked = _mask_c_comments_and_strings(data[brace:end].decode())
+        signature = _mask_c_comments_and_strings(data[start:brace].decode())
+        if "{" in signature or "<%" in signature:
+            raise ValueError("unsupported tag definition in target declaration")
+        masked = _mask_c_comments_and_strings(re.sub(r"\\\r?\n", "", data[brace:end].decode()))
         if re.search(r"^\s*#|%:|\?\?=|\b_Pragma\b", masked, re.M):
             raise ValueError("function body contains preprocessor directives")
-        decl = b"extern " + ret.encode() + b" " + data[name:brace] + b";"
+        storage = b"static " if node.get("storageClass") == "static" else b"extern "
+        decl = storage + ret.encode() + b" " + data[name:brace] + b";"
         data = data[:start] + decl + b"\n" * (data[start:end].count(b"\n") - decl.count(b"\n")) + data[end:]
     return data.decode()
 
@@ -432,6 +451,8 @@ _CONTEXT_DEP_AST_KINDS = frozenset({
     "DiagnoseIfAttr",
     "OverloadableAttr",
     "ExpressionTraitExpr",
+    "TypeTraitExpr",
+    "GenericSelectionExpr",
 })
 _CONTEXT_DEP_BUILTINS = frozenset({
     "__builtin_constant_p",
@@ -523,6 +544,7 @@ def _emit_tu_ir_in(
     stub_fns: list[str] | None = None,
     source_name: str | None = None,
     context_dep_out: list[bool] | None = None,
+    abi_out: dict | None = None,
     aux: Path,
     depfile_out: list[str] | None = None,
 ) -> tuple[bool, str]:
@@ -570,6 +592,11 @@ def _emit_tu_ir_in(
                 if len(matches) != 1 or matches[0].get("variadic"):
                     return False, f"ambiguous_or_unsupported_definition: {fn}"
                 node = matches[0]
+                if abi_out is not None:
+                    # Internal functions may disappear entirely after inlining.
+                    attrs = tuple((c["kind"], c.get("visibility")) for c in node["inner"] if c["kind"] in
+                                  ("VisibilityAttr", "DLLImportAttr", "DLLExportAttr", "WeakAttr"))
+                    abi_out[fn] = (node.get("storageClass"), node["type"]["qualType"], attrs)
                 if stub_fns:
                     if "includedFrom" in node["loc"]:
                         return False, f"header_definition: {fn}"
@@ -641,7 +668,10 @@ def _compare_pp(cmd, src, source_name, scratch, targets, timeout, trusted):
             return None
         data = pp.read_bytes()
         ranges = {}
-        for node in json.loads(ast.stdout)["inner"]:
+        nodes = json.loads(ast.stdout)["inner"]
+        tags = [n["range"]["begin"]["offset"] for n in nodes if n["kind"] in ("EnumDecl", "RecordDecl")
+                and "offset" in n.get("range", {}).get("begin", {})]
+        for node in nodes:
             name = node.get("name")
             if node["kind"] != "FunctionDecl" or name not in targets:
                 continue
@@ -653,13 +683,19 @@ def _compare_pp(cmd, src, source_name, scratch, targets, timeout, trusted):
             if (name in ranges or not 0 <= start <= pos < end <= len(data)
                     or not data.startswith(name.encode(), pos) or data[end-1:end] != b"}"):
                 return None
+            body = next(c for c in node["inner"] if c["kind"] == "CompoundStmt")
+            brace = body["range"]["begin"]["offset"]
+            # Parameter tags need not appear among the top-level AST siblings.
+            if any(start <= offset < brace for offset in tags) or re.search(rb"\{|<%", data[start:brace]):
+                return None
             ranges[name] = (start, end)
         if set(ranges) != set(targets):
             return None
         parts = []
         cursor = 0
         for start, end in sorted(ranges.values()):
-            if start < cursor or re.search(rb"^\s*#\s*pragma\b|\b_Pragma\b", data[start:end], re.M):
+            spliced = re.sub(rb"\\\r?\n", b"", data[start:end])
+            if start < cursor or re.search(rb"^\s*#\s*pragma\b|\b_Pragma\b", spliced, re.M):
                 return None
             parts.append(data[cursor:start])
             # Keep newline count of elided target definitions so subsequent line numbers stay aligned.
@@ -795,7 +831,9 @@ def validate_tu_patch(
     hashes = tuple(hashlib.sha256(raw).hexdigest() for raw in data)
 
     # Mixed-language builds select the C invocation before entering standalone TV.
-    force_c = False
+    active_lang = None
+    input_lang = None
+    seen_input = False
     i = _compiler_driver_index(compiler_cmd) + 1
     while i < len(compiler_cmd):
         tok = compiler_cmd[i]
@@ -804,23 +842,30 @@ def validate_tu_patch(
                 return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": "source_name_mismatch",
                         "reason": "source_name_mismatch", "source_name": source_name, "functions": []}
             source_name = tok
+            input_lang = active_lang
+            seen_input = True
         if tok.startswith("-x"):
-            force_c = True
             lang = tok[2:]
             if tok == "-x" and i + 1 < len(compiler_cmd):
                 lang = compiler_cmd[i + 1]
-            if lang != "c":
-                raise ValueError(f"TV supports only C, got -x {lang}")
+            active_lang = None if lang == "none" else lang
         if _is_cpp_std_flag(tok) or tok == "-P":
             raise ValueError(f"unsupported C TV flag: {tok}")
         i += 2 if tok in _FLAGS_WITH_ARG else 1
 
     source_name = source_name or default_name
+    effective = input_lang if seen_input else active_lang
+    force_c = effective == "c"
+    if effective is not None and not force_c:
+        raise ValueError(f"TV supports only C, got -x {effective}")
+    if not force_c and (Path(source_name).suffix != ".c" or "++" in Path(executable).name):
+        return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": "TV supports only C", "functions": []}
     norm_cmd = normalize_single_c_compiler_cmd(compiler_cmd, {orig_src, patched_src})
     ir_flags = extract_ir_build_flags(norm_cmd, {orig_src, patched_src})
     if force_c:
         ir_flags.extend(["-x", "c"])
-    flags_sha = hashlib.sha256("\0".join([source_name, *ir_flags]).encode("utf-8")).hexdigest()
+    sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path and "-isysroot" not in ir_flags else []
+    flags_sha = hashlib.sha256("\0".join([source_name, *sdk, *ir_flags]).encode("utf-8")).hexdigest()
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
 
     results: list[dict] = []
@@ -838,7 +883,7 @@ def validate_tu_patch(
         orig_ll = tmp / "orig.ll"
         patched_ll = tmp / "patched.ll"
 
-        def dependency_paths(contents):
+        def dependency_paths(contents, main=source_name):
             if not contents.startswith("inputs:"):
                 raise ValueError("invalid depfile")
             paths_seen = set()
@@ -846,14 +891,13 @@ def validate_tu_patch(
             for token in re.findall(r"(?:\\.|[^\s\\])+", paths):
                 path = Path(re.sub(r"\\([ #\t])", r"\1", token).replace("$$", "$"))
                 paths_seen.add(path)
-            if Path(source_name) not in paths_seen:
+            if Path(main) not in paths_seen:
                 raise ValueError("missing main input in depfile")
-            return paths_seen - {Path(source_name)}
+            return paths_seen - {Path(main)}
 
         scanned = {}
         header_roots = []
         snapshots = {}
-        sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path and "-isysroot" not in ir_flags else []
         try:
             for snapshot in (original, patched):
                 overlay = _source_overlay(snapshot.with_suffix(".deps.yaml"), source_name, snapshot)
@@ -889,29 +933,46 @@ def validate_tu_patch(
             for name in fn_names:
                 check_destination(name)
 
-        def sources_match():
+        def sources_match(*, rescan=True):
             try:
+                if rescan:
+                    for snapshot, main in ((original, source_name), (patched, str(inputs[1]))):
+                        if snapshot == patched and inputs[0] == inputs[1]:
+                            continue
+                        # Build stages patched inputs outside the original quote-search directory.
+                        quote = []
+                        if snapshot == patched and inputs[1].parent != inputs[0].parent:
+                            quote = ["-iquote", str(Path(source_name).parent)]
+                        deps = _run_bounded([str(tc.clang), *sdk, *quote, *ir_flags, "-x", "c", "-M", "-MT",
+                                             "inputs", "-MF", "-", main], timeout=timeout)
+                        if deps.timed_out or deps.returncode:
+                            return False
+                        paths = dependency_paths(deps.stdout, main)
+                        if {p.absolute() for p in paths} != {p.absolute() for p in scanned[snapshot]}:
+                            return False
                 return (tuple(_sha256_file(path) for path in inputs) == hashes
                         and all(_sha256_file(path) == digest for path, digest in dependencies.items())
                         and all(path.stat().st_mtime_ns == stamp for path, stamp in mtimes.items()))
-            except OSError:
+            except (OSError, ValueError):
                 return False
 
+        target_abi = {original: {}, patched: {}}
+
         def compile_checked(snapshot, ll):
-            if not sources_match():
+            if not sources_match(rescan=False):
                 return False, "source_changed"
             depfiles = []
             try:
                 ok, note = _emit_tu_ir(snapshot, orig_src.parent, build_flags, tc, ll,
                                        force_keep_fns=fn_names, timeout=timeout, source_name=source_name,
-                                       depfile_out=depfiles)
+                                       depfile_out=depfiles, abi_out=target_abi[snapshot])
                 if not ok:
                     return ok, note
                 if not depfiles or dependency_paths(depfiles[0]) != scanned[snapshot]:
                     return False, "dependency set changed"
             except (OSError, ValueError) as exc:
                 return False, f"invalid depfile: {exc}"
-            return (True, note) if sources_match() else (False, "source_changed")
+            return (True, note) if sources_match(rescan=False) else (False, "source_changed")
 
         for label, snapshot, ll in (("orig", original, orig_ll), ("patched", patched, patched_ll)):
             ok, note = compile_checked(snapshot, ll)
@@ -998,7 +1059,12 @@ def validate_tu_patch(
             if _extract_ir_declares(before) != _extract_ir_declares(after):
                 unchanged_preserved = False
                 unexpected_diffs.append("declare")
-            left, right = _extract_named_types(before), _extract_named_types(after)
+            try:
+                left, right = _extract_named_types(before), _extract_named_types(after)
+            except ValueError:
+                unchanged_preserved = False
+                unexpected_diffs.append("invalid_named_type")
+                return
             for name in sorted(left.keys() | right.keys()):
                 if left.get(name) != right.get(name):
                     unchanged_preserved = False
@@ -1024,7 +1090,8 @@ def validate_tu_patch(
             return _expand_attrs(header, attrs)
 
         for fn in fn_names:
-            if target_signature(orig_defs, fn, orig_attrs) != target_signature(patched_defs, fn, patched_attrs):
+            if (target_abi[original].get(fn) != target_abi[patched].get(fn)
+                    or target_signature(orig_defs, fn, orig_attrs) != target_signature(patched_defs, fn, patched_attrs)):
                 unchanged_preserved = False
                 unexpected_diffs.append(f"target_abi:{fn}")
         non_target_fn_diffs: dict[str, str] = {}

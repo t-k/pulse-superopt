@@ -76,8 +76,11 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         ("readnone", "", "load"), ("readonly", "", "store"), ("writeonly", "", "load"),
         ("", "memory(inaccessiblemem: read)", "load"), ("", "memory(argmem: read, inaccessiblemem: write)", "store"),
         ("", "", "indirect"), ("", "", "triple"), ("", "", "features"), ("", "", "blockaddress"),
+        ("", "", "cpu"), ("", "", "prefix"), ("", "", "prologue"), ("", "", "metadata"),
     )):
         lhs = f"define void @f(ptr {param} %p) {effect} {{\n br label %exit\nexit:\n ret void\n}}\n"
+        if access == "metadata":
+            lhs = lhs.replace(")  {", ") !type !0 {") + '!0 = !{i64 0, !"tag"}\n'
         if access == "blockaddress":
             lhs += "@addr = global ptr blockaddress(@f, %exit)\n"
         if access == "triple":
@@ -90,6 +93,10 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         rhs = td / "memory.ll"
         op = "store i8 1, ptr %p" if access == "store" else "%v = load i8, ptr %p"
         rhs.write_text(f"define void @g(ptr %p) {{\n {op}\n ret void\n}}\n")
+        if access == "cpu":
+            rhs.write_text(rhs.read_text().replace(") {", ') "target-cpu"="haswell" {'))
+        if access in ("prefix", "prologue"):
+            rhs.write_text(rhs.read_text().replace(") {", ") " + access + " i32 1 {"))
         if access == "indirect":
             rhs.write_text(rhs.read_text().replace(op, "call void %p()"))
         if access == "triple":
@@ -103,12 +110,17 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         (td / "manifest.json").write_bytes(binding)
         (td / "a.ll").write_text(lhs)
         entry.update(window_bytes=16, bundle_dir=str(td),
-                     bundle_digest=hashlib.sha256(binding + lhs.encode() + rhs.read_bytes()).hexdigest())
+                     bundle_digest=hashlib.sha256(
+                         binding + lhs.encode() + rhs.read_bytes()
+                         + entry["lhs_ir_sha256"].encode("ascii") + entry["fn_name"].encode("utf-8")
+                     ).hexdigest())
         manifest = td / "memory.json"
         manifest.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
         result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
                                 env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
-        reason = {"blockaddress": "address-taken block", "indirect": "non-intrinsic function",
+        reason = {"cpu": "SIGILL guard", "prefix": "RHS function missing or invalid",
+                  "prologue": "RHS function missing or invalid", "metadata": "unsupported ABI attributes",
+                  "blockaddress": "address-taken block", "indirect": "non-intrinsic function",
                   "triple": "target triple", "features": "SIGILL guard"}.get(access, "incompatible memory effects")
         assert reason in result.stderr, result.stderr
     hashes = []
@@ -308,7 +320,8 @@ define ptr @field(ptr %p) {{
     )
     assert "APPLIED verified replacement for lim_scan" in r_allow.stderr, r_allow.stderr
 
-    for key, value in (("use_site", "ne16"), ("rhs_fn_name", "other"), ("window_bytes", 17),
+    for key, value in (("lhs_ir_sha256", "0" * 64), ("fn_name", "other"),
+                       ("use_site", "ne16"), ("rhs_fn_name", "other"), ("window_bytes", 17),
                        ("window_bytes", 8), ("bundle_dir", ""), ("bundle_digest", "0" * 64),
                        ("footprint", "lhs-implied"), ("rhs_ir_sha256", "0" * 64)):
         invalid = td / "invalid.json"
@@ -322,6 +335,11 @@ define ptr @field(ptr %p) {{
     bad_doc = json.loads(man_ok.read_text(encoding="utf-8"))
     del bad_doc["schema_version"]
     bad_man.write_text(json.dumps(bad_doc), encoding="utf-8")
+    dump_bad = td / "invalid_dump.json"
+    strict_dump = subprocess.run(opt, input=lhs, text=True, capture_output=True,
+                                 env={**env_win, "PULSE_OPT_MANIFEST": str(bad_man),
+                                      "PULSE_OPT_DUMP_LHS_FILE": str(dump_bad)})
+    assert strict_dump.returncode and "PULSE_OPT_STRICT=1" in strict_dump.stderr and not dump_bad.exists()
     r_nosv = subprocess.run(
         tc.clang_host_flags() + ["-O3", *cpu_flags, f"-I{td}", f"-fpass-plugin={plugin}", "-c", str(app_c), "-o", str(td / "nosv.o")],
         env={**env_win, "PULSE_OPT_MANIFEST": str(bad_man)},
@@ -675,7 +693,27 @@ def test_pict_table_executed() -> None:
     print(f"OK   pict/audit        : executed and verified all {len(rows)} PICT rows")
 
 
+def test_multiline_ir():
+    from pulse_opt.tv_validate import _extract_defined_ir_functions, _extract_module_globals, _extract_named_types
+    from pulse_opt.llvm_manifest import _extract_fn_ir_sha256
+
+    body = "define i32 @f() { %p = alloca { i32 } ; }\n ret i32 1\n}"
+    assert _extract_defined_ir_functions(body)["f"][1] == body
+    glob = "@g = constant [1 x i32] [\n i32 1\n]"
+    assert _extract_module_globals(glob) != _extract_module_globals(glob.replace("32 1", "32 2"))
+    ty = "%T = type\n{\n i32\n}"
+    assert _extract_named_types(ty) != _extract_named_types(ty.replace("32", "64"))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "test.ll"
+        def digest(t):
+            path.write_text(t + "\ndefine ptr @f() {\n %p = alloca %T\n ret ptr %p\n}")
+            return _extract_fn_ir_sha256(path, "f")
+        assert digest(ty) != digest(ty.replace("32", "64"))
+        assert digest("%T = type\nopaque") != digest(ty)
+
+
 def main() -> int:
+    test_multiline_ir()
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-audit-") as tmp_str:
         td = Path(tmp_str)

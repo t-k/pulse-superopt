@@ -17,7 +17,7 @@ from . import __version__
 from .asm_verify import verify_asm_from_source
 from .assurance import EXIT_ERROR, EXIT_UNPROVED, make_assurance
 from .bench import confirm_bench_dir
-from .build_driver import _canonical_ir_sha256, _preprocessed_source_hash, discover_ptr16_functions, parse_duration, run_build_driver
+from .build_driver import _check_proof_bundle, _canonical_ir_sha256, _preprocessed_source_hash, discover_ptr16_functions, parse_duration, run_build_driver
 from .caller_harness import build_caller_checklist, render_caller_cbmc_harness
 from .cegis_plug import _check_no_symlinks_in_path, prove_expr_pair, run_cegis_loop, validate_params
 from .checker_setup import inspect_checker_root, setup_checkers
@@ -646,6 +646,13 @@ def cmd_suggest(args: argparse.Namespace) -> int:
 
             from .assurance import verify_original_lhs_binding
 
+            try:
+                _check_proof_bundle(b_dir, Path(lhs_ll_used), Path(art.ll_path), "pulse_opt_target",
+                                    "pulse_opt_target", args.bytes, footprint_mode)
+            except (ValueError, OSError) as exc:
+                verifier_errors.append(f"{cand.name} binding: {exc}")
+                shutil.rmtree(b_dir, ignore_errors=True)
+                continue
             lhs_binding = verify_original_lhs_binding(
                 b_dir, Path(lhs_ll_used), role="a", fn_name=args.fn, source_path=Path(args.source)
             )
@@ -1397,8 +1404,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         print("error: pulse-opt build requires a compiler command after '--'", file=sys.stderr)
         return 4
     try:
-        emits_stdout = any(t in ("-E", "-M", "-MM", "-o-") or
-                           (t == "-o" and cmd[i + 1:i + 2] == ["-"]) for i, t in enumerate(cmd))
+        emits_stdout = any(t.startswith("@") or t in ("-E", "-M", "-MM", "-o-", "-MF-") or
+                           (t in ("-o", "-MF") and cmd[i + 1:i + 2] == ["-"]) for i, t in enumerate(cmd))
         if args.json and emits_stdout:
             raise ValueError("--json conflicts with compiler stdout")
         summary = sys.stderr if emits_stdout or "-fsyntax-only" in cmd else sys.stdout
@@ -2255,6 +2262,13 @@ def cmd_replay(args: argparse.Namespace) -> int:
                         check=False,
                     )
                     if r_drift.returncode == 0 and "verdict: Equal (replayed)" in r_drift.stdout:
+                        try:
+                            _check_proof_bundle(drift_bnd, drift_a, drift_b, target_sym, target_sym,
+                                                int(contract_flags[1]), contract_flags[5],
+                                                *(orig_manifest.get(k) for k in ("out_param", "out_bytes", "out_init")))
+                        except (ValueError, OSError) as exc:
+                            print(f"error: drift proof binding failed: {exc}", file=sys.stderr)
+                            return EXIT_ERROR
                         source_bound = True
                         source_bound_mode = "semantic_lrat"
                         try:

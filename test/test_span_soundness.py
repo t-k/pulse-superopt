@@ -143,7 +143,47 @@ def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def test_proof_inputs() -> None:
+    import hashlib
+    from pulse_opt.build_driver import _check_proof_bundle
+    from pulse_opt.mutant_prove import _signature
+    from pulse_opt.toolchain import load_toolchain
+    from unittest import TestCase
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        a, b = root / "lhs.ll", root / "rhs.ll"
+        manifest = dict(schema="pequiv-bundle-v1", fn_a="f", fn_b="g", bytes=16, footprint="window",
+                        out_param=1, out_bytes=16, out_init="poison")
+        for side, path in zip("ab", (a, b)):
+            path.write_text(side)
+            (root / f"{side}.ll").write_text(side)
+            manifest[f"{side}_ll_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def check(**updates):
+            (root / "manifest.json").write_text(json.dumps(manifest | updates))
+            _check_proof_bundle(root, a, b, "f", "g", 16, "window", 1, 16, "poison")
+
+        check()
+        for key in manifest:
+            with TestCase().assertRaises(ValueError):
+                check(**{key: True})
+        (root / "b.ll").write_text("changed")
+        with TestCase().assertRaises(ValueError):
+            check()
+
+    def signature(field):
+        tree = json.loads(subprocess.check_output(
+            [*load_toolchain().clang_host_flags(), "-x", "c", "-Xclang", "-ast-dump=json", "-fsyntax-only", "-"],
+            input=f"typedef struct {{ {field} x; }} P; int f(P *p) {{ return 0; }}", text=True))
+        return _signature(tree, tree["inner"][-1])
+
+    assert signature("int") is not None
+    assert signature("int") != signature("long")
+
+
 def main() -> int:
+    test_proof_inputs()
     from pulse_opt.assurance import EXIT_BLOCK_ONLY, verify_original_lhs_binding
 
     with tempfile.TemporaryDirectory(prefix="popt-span-sound-") as td:
@@ -184,8 +224,14 @@ def main() -> int:
             work.mkdir()
             with TestCase().assertRaisesRegex(ValueError, macro):
                 _CSource(src, work, tc, None, None)
+        dep.write_text("#define veorq_u8 vorrq_u8")
+        macro_work = root / "simd"
+        macro_work.mkdir()
+        shadowed = _CSource(src, macro_work, tc, None, None)
+        with TestCase().assertRaisesRegex(ValueError, "veorq_u8"):
+            shadowed.check_candidate_macros(tc, "return veorq_u8(a, b);")
         dep.write_text("#define N 1")
-        for i, macro in enumerate(("__FILE__", "__BASE_FILE__", "CAT(__BASE_,FILE__)", "CAT(__FI,LE__)")):
+        for i, macro in enumerate(("__FILE__", "__BASE_FILE__", "CAT(__BASE_,FILE__)", "CAT(__FI,LE__)", "CAT(__TI,ME__)")):
             work = root / f"macro{i}"
             work.mkdir()
             header.write_text(f"#define CAT(a,b) a##b\nconst char *path = {macro};")

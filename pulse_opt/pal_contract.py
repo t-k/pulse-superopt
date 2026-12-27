@@ -116,9 +116,7 @@ def _parse_scalar_preconds(raw_list: object, param_count: int | None) -> list[Sc
         if not isinstance(item, dict):
             raise PalContractError("scalar_preconds entry must be an object")
         rhs_kind = item.get("rhs_kind")
-        if rhs_kind == "param":
-            continue
-        if rhs_kind != "const":
+        if rhs_kind not in ("param", "const"):
             raise PalContractError(f"unsupported scalar_preconds rhs_kind: {rhs_kind!r}")
         param = item.get("lhs_param")
         op = item.get("op")
@@ -128,6 +126,13 @@ def _parse_scalar_preconds(raw_list: object, param_count: int | None) -> list[Sc
             raise PalContractError(f"invalid lhs_param in scalar_preconds: {param!r}")
         if param_count is not None and param >= param_count:
             raise PalContractError(f"lhs_param {param} out of range (param_count={param_count})")
+        if rhs_kind == "param":
+            rhs = item.get("rhs_param")
+            if (param_count is None or not _is_strict_int(rhs) or not 0 <= rhs < param_count
+                    or op not in ("eq", "ne", "ult", "ule", "ugt", "uge")):
+                raise PalContractError("invalid parameter comparison in scalar_preconds")
+            # Relational facts cannot be projected onto a single scalar range.
+            continue
         if not _is_strict_int(val) or val < 0 or val > MAX_UINT64:
             raise PalContractError(f"invalid rhs_const in scalar_preconds: {val!r}")
         if op == "ne" and val == 0:

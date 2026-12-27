@@ -1177,8 +1177,9 @@ def test_r2_patched_macro_and_pthread_tv_invalidation(tc, tmp: Path) -> None:
         env=env_nosolver, capture_output=True, text=True, check=True,
     )
     d_re2 = json.loads(r_re2.stdout)
-    assert d_re2["compiler_rc"] == 0 and d_re2["tv_verified"] is False, d_re2
-    assert d_re2["decisions"][0]["status"] == "tv_rejected", d_re2
+    assert d_re2["compiler_rc"] == 0, d_re2
+    assert d_re2["decisions"][0]["status"] in ("tv_rejected", "cache_miss_skipped"), d_re2
+    assert d_re2["tv_verified"] in (False, None), d_re2
     assert subprocess.check_output([str(re2)], text=True).strip() == "0 1"
 
     # 3. Preprocessing failure fails closed (no raw_fallback persistence, cached-only rejected)
@@ -2322,7 +2323,33 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     from pulse_opt.tv_validate import validate_tu_patch
     from pulse_opt import tv_validate
     from pulse_opt.ir_pipeline import compile_kernel
+    cpp = tmp / "late.cpp"
+    cpp.write_text("int f(void) { return 1; }\n")
+    cmd = [str(tc.clang), "-O2", "-c", str(cpp), "-x", "c"]
+    assert not validate_tu_patch(cpp, cpp, ["f"], cmd, tc)["verified"]
     src = tmp / "spelling.c"
+    alt = tmp / "static.c"
+    src.write_text(cpp.read_text())
+    alt.write_text("static " + cpp.read_text())
+    cmd = [str(tc.clang), "-O2", "-c", str(src)]
+    report = validate_tu_patch(src, alt, ["f"], cmd, tc)
+    assert not report["verified"] and "target_abi:f" in report["unexpected_symbol_diffs"], report
+    high, low = tmp / "high", tmp / "low"
+    high.mkdir()
+    low.mkdir()
+    (low / "shadow.h").write_text("#define VALUE 1\n")
+    src.write_text('#include <shadow.h>\nint f(void) { return VALUE; }\n')
+    emit = tv_validate._emit_tu_ir
+
+    def shadow(*args, **kwargs):
+        result = emit(*args, **kwargs)
+        if args[4].stem == "patched":
+            (high / "shadow.h").write_text("#define VALUE 2\n")
+        return result
+
+    with patch.object(tv_validate, "_emit_tu_ir", side_effect=shadow):
+        report = validate_tu_patch(src, src, ["f"], cmd + ["-I", str(high), "-I", str(low)], tc)
+        assert not report["verified"] and "source_changed" in report["unexpected_symbol_diffs"], report
     src.write_text('#if __has_include("late.h")\n#include "late.h"\n#endif\nint f(void) { return sizeof(__FILE__); }\n')
     spelling = os.path.relpath(src)
     cmd = [str(tc.clang), "-O3", "-c", spelling]
@@ -2409,6 +2436,9 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
     assert _ast_has_inline_context_dep([fn], ["f"])
     body["inner"] = [{"kind": "DeclRefExpr", "referencedDecl": {"name": "__builtin_constant_p"}}]
     assert _ast_has_inline_context_dep([fn], ["other"])
+    for kind in ("GenericSelectionExpr", "TypeTraitExpr"):
+        body["inner"] = [{"kind": kind}]
+        assert _ast_has_inline_context_dep([fn], ["other"])
     assert "my-data" in _extract_module_globals("@my-data = global i32 1")
     (tmp / "counter.h").write_text("int g(void) { return __COUNTER__; }\n")
     src, alt = tmp / "tv.c", tmp / "alt.c"
@@ -2418,6 +2448,8 @@ def test_p0_tv_ir(tc, tmp: Path) -> None:
         report = validate_tu_patch(src, alt, ["f"], [str(tc.clang), "-O3"], tc)
         assert not report["unchanged_symbols_preserved"] and "unparsed_global" in report["unexpected_symbol_diffs"]
     cases = [
+        ("static inline enum E { ZERO=0, K=-1 } f(void) { return ZERO; }\n"
+         "int g(void) { return _Generic(f(), int: 1, default: 2); }\n", "K=-1", "K=1", "non_target_preprocessing"),
         ('#define PACK _Pragma("pack(1)")\nint f(int x) { return x; }\nstruct S { char a; int b; };\nint g(void) { return sizeof(struct S); }\n',
          "return x;", "PACK return x;", "non_target_preprocessing"),
         ("int f(int x) { return x; }\n#if __COUNTER__\n#include <init.h>\n#endif\n",

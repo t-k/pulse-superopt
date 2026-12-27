@@ -886,7 +886,7 @@ def test_build_streams():
         src = Path(directory) / "probe.c"
         src.write_text("int item;")
         base = ["build", "--cache-dir", str(src.parent / "cache")]
-        for flags in (["-E"], ["-M"], ["-MM"], ["-S", "-o", "-"]):
+        for flags in (["-E"], ["-M"], ["-MM"], ["-S", "-o", "-"], ["-MF", "-"], ["-MF-"], ["@args.rsp"]):
             cmd = ["--", "clang", *flags, str(src)]
             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 assert cli.main([*base, "--json", *cmd]) != 0
@@ -955,6 +955,16 @@ def test_mutant_inputs():
         higher.mkdir()
         b = higher / "b.c"
         b.write_bytes(original)
+
+        def shadow_before_refutation(cmd, **kwargs):
+            if "prove-pair" in cmd:
+                (higher / "dep.h").write_text("typedef unsigned R;")
+                return _ProcResult(1, "verdict: NotEqual", "")
+            return run(cmd, **kwargs)
+
+        with patch.object(mp, "_run_bounded", shadow_before_refutation), TestCase().assertRaisesRegex(ValueError, "dependency set changed"):
+            mp.prove_mutant_pair(a, "f", b, "f", tc, include_dirs=[root])
+        (higher / "dep.h").unlink()
 
         def shadow(cmd, **kwargs):
             if "replay-pair" in cmd:

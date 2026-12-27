@@ -66,19 +66,9 @@ REPORT_SCHEMA = "popt-build-report-v1"
 # Compiler flags that consume the next argv token (so a following `.c` filename is NOT a source input)
 _FLAGS_WITH_ARG = frozenset({
     "-o", "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros", "-ivfsoverlay",
-    "-D", "-U", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-x", "-Xclang", "-mllvm",
+    "-D", "-U", "-arch", "--target", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-x", "-Xclang", "-mllvm",
 })
 _PASSTHROUGH_ONLY_FLAGS = frozenset({"-E", "-M", "-MM", "-fsyntax-only"})
-_SEMANTIC_FLAGS = frozenset({
-    "-funsigned-char",
-    "-fsigned-char",
-    "-fwrapv",
-    "-fno-wrapv",
-    "-fstrict-aliasing",
-    "-fno-strict-aliasing",
-    "-fshort-enums",
-    "-fshort-wchar",
-})
 _C_LANG_MODES = frozenset({"c", "c-header", "c-cpp-output"})
 _CPP_LANG_MODES = frozenset({
     "c++",
@@ -305,6 +295,20 @@ def _preprocessed_source_text(
     return None
 
 
+def _host_probe_flags(flags: list[str]) -> list[str]:
+    """Keep target ISA options out of the executable used only for candidate discovery."""
+    result = []
+    tokens = iter(flags)
+    for token in tokens:
+        if token in ("-arch", "-target", "--target", "-mllvm"):
+            next(tokens, None)
+        elif not token.startswith(("-m", "--target=", "-target=")):
+            result.append(token)
+            if token in _FLAGS_WITH_ARG:
+                result.append(next(tokens, ""))
+    return result
+
+
 def _extract_truth_table_for_build(
     src_shadow: Path,
     fn_name: str,
@@ -399,7 +403,7 @@ def _extract_truth_table_for_build(
         cmd = (
             tc.clang_host_flags()
             + inc_flags
-            + extra_flags
+            + _host_probe_flags(extra_flags)
             + gc_flags
             + ["-include", str(src_shadow.resolve()), str(src_c), "-o", str(bin_p)]
         )
@@ -432,6 +436,16 @@ def _extract_truth_table_for_build(
                 raise RuntimeError(f"probe_run_failed: exit={ir_r_res.returncode}")
 
         raise RuntimeError(f"probe_link_failed: {first_err}")
+
+
+def _tv_footprint(mode: str, source: Path, callers: list[str], width: int,
+                  contracts: dict[tuple[str, str], PalContract]) -> str:
+    """TV has one mode per batch. A callee's window never licenses a caller read."""
+    for caller in callers:
+        contract = contracts.get((str(source.resolve()), caller))
+        if contract is None or contract.read_window_bytes < width:
+            return "lhs-implied"
+    return mode
 
 
 def _summarize_tv_failure(tv_rep: dict) -> str:
@@ -1577,6 +1591,27 @@ def _canonical_ir_sha256(ll_path: Path) -> str:
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
+def _check_proof_bundle(bundle: Path, a: Path, b: Path, fn_a: str, fn_b: str,
+                        width: int | None, footprint: str | None, out_param=None, out_bytes=None, out_init=None) -> None:
+    """Bind a newly replayed proof to both requested inputs and its exact contract."""
+    manifest = json.loads((bundle / "manifest.json").read_bytes())
+    expected = dict(fn_a=fn_a, fn_b=fn_b, bytes=width, footprint=footprint,
+                    out_param=out_param, out_bytes=out_bytes, out_init=out_init)
+    if width is None:
+        expected.update(schema="pequiv-span-bundle-v1", length_contract="len < 2^63 (initialized buffer)")
+    else:
+        expected.update(schema="pequiv-bundle-v1")
+    for side, path in (("a", a), ("b", b)):
+        ir = bundle / f"{side}.ll"
+        digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        if ir.is_symlink() or hashlib.sha256(ir.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"bundle {side}.ll mismatch")
+        expected[f"{side}_ll_sha256"] = digest
+    if not isinstance(manifest, dict) or any(type(manifest.get(k)) is not type(v) or manifest.get(k) != v
+                                             for k, v in expected.items()):
+        raise ValueError("bundle does not match requested proof")
+
+
 def _replay_and_bind_bundle(
     bundle_dir: Path,
     lhs_ll_path: Path,
@@ -1796,7 +1831,7 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             include_dirs.append(Path(tok[2:]).resolve())
             i += 1
             continue
-        if tok in ("-D", "-U", "-include", "-imacros", "-idirafter", "-isysroot") and i + 1 < len(compiler_cmd):
+        if tok in ("-D", "-U", "-include", "-imacros", "-idirafter", "-isysroot", "-arch", "-target", "--target", "-mllvm") and i + 1 < len(compiler_cmd):
             pp_flags.extend([tok, compiler_cmd[i + 1]])
             i += 2
             continue
@@ -1804,7 +1839,11 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             pp_flags.append(tok)
             i += 1
             continue
-        if tok.startswith(("-O", "-g")) or tok in _SEMANTIC_FLAGS or (tok.startswith("-std=") and not _is_cpp_std_flag(tok)):
+        if _auxiliary_flag(tok):
+            i += 1
+            continue
+        if (tok.startswith(("-O", "-g", "-m", "-f", "--target=", "-target=")) or tok == "-pthread"
+                or (tok.startswith("-std=") and not _is_cpp_std_flag(tok))):
             pp_flags.append(tok)
             i += 1
             continue
@@ -2331,6 +2370,8 @@ def run_build_driver(
                     )
                     src_shadow = fn_tmp / f"shadow_{src_path.name}"
                     escaped_orig_s = source_name.replace("\\", "\\\\").replace('"', '\\"')
+                    proof_src = fn_tmp / f"proof_{src_path.name}"
+                    proof_src.write_text(f'#line 1 "{escaped_orig_s}"\n' + shadow_src, encoding="utf-8")
                     src_shadow.write_text(
                         f'#define main _popt_shadowed_main\n#line 1 "{escaped_orig_s}"\n' + shadow_src + "\n#undef main\n",
                         encoding="utf-8",
@@ -2347,7 +2388,7 @@ def run_build_driver(
                         if proof_ok and require_proof:
                             try:
                                 lhs_art = compile_kernel(
-                                    source_path=src_shadow,
+                                    source_path=proof_src,
                                     fn_name=fn_name,
                                     use_site=use_site,
                                     out_dir=fn_tmp / "cache_lhs",
@@ -2456,7 +2497,7 @@ def run_build_driver(
 
                     try:
                         lhs_art = compile_kernel(
-                            source_path=src_shadow,
+                            source_path=proof_src,
                             fn_name=fn_name,
                             use_site=use_site,
                             out_dir=fn_tmp / "lhs",
@@ -2728,6 +2769,7 @@ def run_build_driver(
                     norm_c_cmd[norm_driver + 1:norm_driver + 1] = sdk_flags
                     flags_hash = _tv_compiler_flags_hash(norm_c_cmd, src_path, patched_src, driver_path=driver_path)
                     tv_targets = list(dict.fromkeys(patched_body_fns + patched_caller_fns))
+                    tv_mode = _tv_footprint(fp_mode, src_path, patched_caller_fns, width_bytes, verified_pal_contracts)
                     norm_tv_targets = sorted(set(tv_targets))
                     patched_pp_sha = None
                     tv_ok = True
@@ -2875,7 +2917,7 @@ def run_build_driver(
                                     patched_pp_sha,
                                     flags_hash,
                                     tc_fp,
-                                    fp_mode,
+                                    tv_mode,
                                     evidence,
                                     width_bytes,
                                     norm_tv_targets,
@@ -2892,7 +2934,7 @@ def run_build_driver(
                                     and not str(tv_rec.get("patched_pp_sha256", "")).startswith("raw_fallback:")
                                     and tv_rec.get("compiler_flags_hash") == flags_hash
                                     and tv_rec.get("checker_digest") == tc_fp
-                                    and tv_rec.get("fp_mode") == fp_mode
+                                    and tv_rec.get("fp_mode") == tv_mode
                                     and tv_rec.get("evidence") == evidence
                                     and tv_rec.get("width_bytes") == int(width_bytes)
                                     and tv_rec.get("tv_targets") == norm_tv_targets
@@ -2908,7 +2950,7 @@ def run_build_driver(
                                                 replay = validate_tu_patch(
                                                     orig_src=src_path, source_name=source_name, patched_src=patched_src,
                                                     fn_names=tv_targets, compiler_cmd=norm_c_cmd, tc=tv_tc,
-                                                    width_bytes=width_bytes, fp_mode=fp_mode,
+                                                    width_bytes=width_bytes, fp_mode=tv_mode,
                                                     replay_dir=directory, replay_kinds=kinds,
                                                 )
                                         except (OSError, ValueError):
@@ -2917,7 +2959,7 @@ def run_build_driver(
                                     tv_reports.append(dict(
                                         replay, mode="cached_only_tv_record_matched", tv_record_key=tv_key,
                                         tu_tv_skipped=False, orig_pp_sha256=orig_pp_sha, patched_pp_sha256=patched_pp_sha,
-                                        compiler_flags_hash=flags_hash, checker_digest=tc_fp, fp_mode=fp_mode,
+                                        compiler_flags_hash=flags_hash, checker_digest=tc_fp, fp_mode=tv_mode,
                                         evidence=evidence, tv_targets=norm_tv_targets,
                                     ))
                                     tv_ok = True
@@ -2956,7 +2998,7 @@ def run_build_driver(
                             else:
                                 tv_key = cache.make_tv_key(
                                     orig_tu_sha, orig_pp_sha, patched_tu_sha, patched_pp_sha, flags_hash,
-                                    tc_fp, fp_mode, evidence, width_bytes, norm_tv_targets,
+                                    tc_fp, tv_mode, evidence, width_bytes, norm_tv_targets,
                                 )
                                 generation = f"tv_bundles/{tv_key}.gen-{uuid.uuid4().hex}"
                                 tv_rep = validate_tu_patch(
@@ -2968,7 +3010,7 @@ def run_build_driver(
                                     compiler_cmd=norm_c_cmd,
                                     tc=tv_tc,
                                     width_bytes=width_bytes,
-                                    fp_mode=fp_mode,
+                                    fp_mode=tv_mode,
                                 )
                                 tv_reports.append(tv_rep)
                                 tv_ok = bool(tv_rep.get("verified"))
@@ -2990,7 +3032,7 @@ def run_build_driver(
                                 patched_pp_sha256=patched_pp_sha,
                                 compiler_flags_hash=flags_hash,
                                 checker_digest=tc_fp,
-                                fp_mode=fp_mode,
+                                fp_mode=tv_mode,
                                 evidence=evidence,
                                 width_bytes=width_bytes,
                                 tv_targets=norm_tv_targets,
@@ -3236,7 +3278,7 @@ def run_build_driver(
                 break
         if output_artifact_path is None and (has_compile_only or "-S" in compiler_cmd) and total_source_inputs == 1 and len(c_indices) == 1:
             suffix = _implicit_suffix(compiler_cmd)
-            output_artifact_path = Path(c_indices[0][1].stem + suffix)
+            output_artifact_path = Path(Path(compiler_cmd[c_indices[0][0]]).with_suffix(suffix).name)
         if output_artifact_path is not None and output_artifact_path.is_file() and not output_artifact_path.is_symlink():
             output_sha256 = hashlib.sha256(output_artifact_path.read_bytes()).hexdigest()
 

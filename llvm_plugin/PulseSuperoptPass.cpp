@@ -191,6 +191,13 @@ static std::string serializeFunctionIR(const Function &F) {
 }
 
 static bool hasUnsupportedAbiAttrs(const Function &F) {
+  if (F.hasPrefixData() || F.hasPrologueData() || F.hasPersonalityFn())
+    return true;
+  SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
+  F.getAllMetadata(MDs);
+  for (const auto &MD : MDs)
+    if (MD.first != LLVMContext::MD_dbg && MD.first != LLVMContext::MD_prof)
+      return true;
   auto checkAttrs = [](const AttributeSet &AS) {
     return AS.hasAttribute(Attribute::StructRet) ||
            AS.hasAttribute(Attribute::ByVal) ||
@@ -299,6 +306,10 @@ static std::set<std::string> extractEnabledTargetFeatures(const Function &F) {
 }
 
 static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
+  StringRef cpu = RhsF.hasFnAttribute("target-cpu") ? RhsF.getFnAttribute("target-cpu").getValueAsString() : StringRef();
+  if (!cpu.empty() && cpu != "generic" &&
+      (!LhsF.hasFnAttribute("target-cpu") || cpu != LhsF.getFnAttribute("target-cpu").getValueAsString()))
+    return false;
   auto lhsFeats = extractEnabledTargetFeatures(LhsF);
   auto rhsFeats = extractEnabledTargetFeatures(RhsF);
   for (const auto &f : rhsFeats) {
@@ -323,7 +334,8 @@ static bool matchesBundle(ManifestEntry &E) {
   if (!file || !lhs)
     return false;
   std::string bytes = (*file)->getBuffer().str();
-  if (sha256Hex(bytes + (*lhs)->getBuffer().str() + E.rhs_bytes) != E.bundle_digest)
+  if (sha256Hex(bytes + (*lhs)->getBuffer().str() + E.rhs_bytes +
+                E.lhs_ir_sha256 + E.fn_name) != E.bundle_digest)
     return false;
   auto parsed = json::parse(bytes);
   if (!parsed) {
@@ -635,6 +647,18 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
 class PulseSuperoptPass : public PassInfoMixin<PulseSuperoptPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    const char *manifestPath = std::getenv("PULSE_OPT_MANIFEST");
+    const bool hasManifest = manifestPath && *manifestPath;
+
+    const char *strictEnv = std::getenv("PULSE_OPT_STRICT");
+    const bool strictMode = (strictEnv && StringRef(strictEnv) == "1");
+
+    std::vector<ManifestEntry> entries;
+    bool hadInvalidEntry = false;
+    const bool loaded = hasManifest && loadManifest(manifestPath, entries, hadInvalidEntry) && !entries.empty();
+    if (strictMode && hasManifest && (!loaded || hadInvalidEntry))
+      report_fatal_error("[pulse-superopt-pass] PULSE_OPT_STRICT=1: failed to load manifest or encountered invalid entry");
+
     // Dedicated file output for early-pipeline LHS metadata (immune to `#line` stderr spoofing)
     if (const char *dumpFile = std::getenv("PULSE_OPT_DUMP_LHS_FILE")) {
       if (dumpFile[0] != '\0') {
@@ -651,10 +675,9 @@ public:
           errs() << "pulse-opt: refusing metadata symlink\n";
           return PreservedAnalyses::all();
         }
-        if (const char *manifest = std::getenv("PULSE_OPT_MANIFEST"); manifest && *manifest) {
-          std::vector<ManifestEntry> entries;
-          bool invalid;
-          if (!loadManifest(manifest, entries, invalid) || invalid)
+        if (hasManifest) {
+          const char *manifest = manifestPath;
+          if (!loaded || hadInvalidEntry)
             return PreservedAnalyses::all();
           for (const auto &entry : entries) {
             if (!entry.bundle_dir.empty()) {
@@ -737,21 +760,8 @@ public:
       }
     }
 
-    const char *manifestPath = std::getenv("PULSE_OPT_MANIFEST");
-    if (!manifestPath || manifestPath[0] == '\0')
+    if (!loaded)
       return PreservedAnalyses::all();
-
-    const char *strictEnv = std::getenv("PULSE_OPT_STRICT");
-    const bool strictMode = (strictEnv && StringRef(strictEnv) == "1");
-
-    std::vector<ManifestEntry> entries;
-    bool hadInvalidEntry = false;
-    if (!loadManifest(manifestPath, entries, hadInvalidEntry) || entries.empty() ||
-        (strictMode && hadInvalidEntry)) {
-      if (strictMode)
-        report_fatal_error("[pulse-superopt-pass] PULSE_OPT_STRICT=1: failed to load manifest or encountered invalid entry");
-      return PreservedAnalyses::all();
-    }
 
     bool changed = false;
     for (const auto &E : entries) {

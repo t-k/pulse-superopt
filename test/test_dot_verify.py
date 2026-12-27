@@ -56,6 +56,27 @@ class DotVerifyTest(unittest.TestCase):
   %r = sext i16 %p to i32
   ret i32 %r
 }"""
+        from unittest.mock import patch
+        from pulse_opt.dot_verify import Poly32
+
+        with patch("pulse_opt.dot_verify.verify_i8_mul_widening_lemma", return_value=False):
+            self.assertFalse(verify_sdot_llvm_ir(ir, "dot", 1).verified)
+        square = ir.replace("mul nsw i16 %u, %v", "mul nsw i16 %u, %u")
+        self.assertEqual(verify_sdot_llvm_ir(square, "dot", 1).status, "UNSUPPORTED_IR")
+        # r*(r+1) is even for every input, despite its nonzero formal coefficients.
+        null_term = ir.replace("ret i32 %r", """%next = add i32 %r, 1
+  %pair = mul i32 %r, %next
+  %zero = mul i32 %pair, -2147483648
+  %sum = add i32 %r, %zero
+  ret i32 %sum""")
+        result = verify_sdot_llvm_ir(null_term, "dot", 1)
+        self.assertEqual(result.status, "UNSUPPORTED_IR")
+        self.assertIn("Non-multilinear", result.detail)
+        self.assertEqual(verify_sdot_llvm_ir(ir, "dot", 65537).status, "UNSUPPORTED_IR")
+        x = Poly32.var("x")
+        with self.assertRaises(ValueError):
+            for _ in range(4):
+                x = x * x
         for name in ("value", "declare", "addr", "assign", "label", "unknown", "value.extra"):
             debug = ir.replace("  ret", f"  call void @llvm.dbg.{name}()\n  ret")
             expected = "UNSUPPORTED_IR" if name in ("unknown", "value.extra") else "VERIFIED_RING"
@@ -98,11 +119,11 @@ class DotVerifyTest(unittest.TestCase):
                 self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         self.assertTrue(verify_sdot_llvm_ir(round_trip.replace("i64 2", "i64 1").replace("-2", "-1"), "dot", 1).verified)
         alias = ir.replace("  %x =", "  %a. = getelementptr i8, ptr %b, i64 0\n  %x =").replace("ptr %a\n", "ptr %a.\n")
-        self.assertEqual(verify_sdot_llvm_ir(alias, "dot", 1).status, "REFUTED_RING")
+        self.assertEqual(verify_sdot_llvm_ir(alias, "dot", 1).status, "UNSUPPORTED_IR")
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "alias.ll"
             path.write_text(alias)
-            self.assertEqual(cli_main(["verify-dot-sdot", "--ir", str(path), "--fn", "dot", "--elems", "1"]), 2)
+            self.assertEqual(cli_main(["verify-dot-sdot", "--ir", str(path), "--fn", "dot", "--elems", "1"]), 4)
         for op in ("mul nuw i16", "mul nuw nsw i16"):
             self.assertEqual(verify_sdot_llvm_ir(ir.replace("mul nsw i16", op), "dot", 1).status, "UNSUPPORTED_IR")
         for flag in ("nsw", "nuw"):
@@ -218,7 +239,7 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
         self.assertTrue(verify_sdot_llvm_ir(inline, "dot16", 16).verified)
 
         alias = ir_good.replace("  %3 =", "  %a = getelementptr i8, ptr %0, i64 0\n  %a. = getelementptr i8, ptr %1, i64 0\n  %3 =").replace("ptr %0, align", "ptr %a., align")
-        self.assertEqual(verify_sdot_llvm_ir(alias, "dot16", 16).status, "REFUTED_RING")
+        self.assertEqual(verify_sdot_llvm_ir(alias, "dot16", 16).status, "UNSUPPORTED_IR")
         for flag in ("nsw", "nuw"):
             bad = ir_good.replace("  %6 =", f"  %q = add {flag} <4 x i32> %5, %5\n  %6 =")
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot16", 16).status, "UNSUPPORTED_IR")

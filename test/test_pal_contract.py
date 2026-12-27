@@ -65,7 +65,34 @@ def make_cert(
     return {"schema_version": schema_version, "files": {str(source_path.resolve()): fentry}}
 
 
+def test_contract_inputs() -> None:
+    from types import SimpleNamespace
+    from unittest import TestCase
+    from pulse_opt.build_driver import _host_probe_flags, _parse_compiler_argv_ex, _tv_footprint
+    from pulse_opt.pal_contract import _parse_scalar_preconds
+
+    flags = ["-target", "x86_64-linux-gnu", "-mavx2", "-arch", "x86_64", "-pthread",
+             "--target=x86_64-linux-gnu", "-funsigned-char", "-march=native", "-fshort-enums"]
+    assert _parse_compiler_argv_ex(["clang", *flags, "-c", "x.c"]).pp_flags == flags
+    assert _host_probe_flags(flags + ["-include", "-machine.h"]) == [
+        "-pthread", "-funsigned-char", "-fshort-enums", "-include", "-machine.h"]
+    source = str(SPIKE_H.resolve())
+    contracts = {(source, "f"): SimpleNamespace(read_window_bytes=16)}
+    assert _tv_footprint("window", SPIKE_H, ["g"], 16, contracts) == "lhs-implied"
+    contracts[source, "g"] = SimpleNamespace(read_window_bytes=1)
+    assert _tv_footprint("window", SPIKE_H, ["f", "g"], 16, contracts) == "lhs-implied"
+    assert _tv_footprint("window", SPIKE_H, ["f"], 16, contracts) == "window"
+    entry = dict(lhs_param=0, rhs_param=1, rhs_kind="param", op="ule")
+    assert _parse_scalar_preconds([entry, entry | dict(rhs_param=0)], 2) == []
+    with TestCase().assertRaises(PalContractError):
+        _parse_scalar_preconds([entry], None)
+    for update in (dict(lhs_param=-1), dict(rhs_param=True), dict(rhs_param=2), dict(op="invalid")):
+        with TestCase().assertRaises(PalContractError):
+            _parse_scalar_preconds([entry | update], 2)
+
+
 def main() -> int:
+    test_contract_inputs()
     # 1. Verify PGS real certificate from ~/work/proof-guided-sanitizer/build/kernels.cert.json parses scalar preconds
     real_cert = Path("/Users/tk/work/proof-guided-sanitizer/build/kernels.cert.json")
     real_src = Path("/Users/tk/work/proof-guided-sanitizer/examples/kernels.c")

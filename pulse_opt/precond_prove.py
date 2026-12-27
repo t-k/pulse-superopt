@@ -209,6 +209,7 @@ def prove_guarded_u32_pair(
 
         freeze([source_path.resolve(), src_c])
         vfs = ["-ivfsoverlay", str(overlay)]
+        real_base = base.copy()
         base.extend(vfs)
         freeze(_protect_dependencies(bundle_dir, base, [str(src_c)]))
         if {p.absolute() for p in _protect_dependencies(bundle_dir, base, [str(src_c)])} != frozen.keys():
@@ -290,7 +291,11 @@ def prove_guarded_u32_pair(
             env=prove_subprocess_env(),
         )
         out = (p_res.stdout + "\n" + p_res.stderr).strip()
-        if p_res.returncode == 0 and "verdict: Equal (checked)" in out:
+
+        def verdict(stdout, expected):
+            return [line for line in stdout.split("\n") if line.strip().startswith("verdict:")] == [expected]
+
+        if p_res.returncode == 0 and verdict(p_res.stdout, "verdict: Equal (checked)"):
             r_res = subprocess.run(
                 [
                     sys.executable,
@@ -305,7 +310,10 @@ def prove_guarded_u32_pair(
                 text=True,
                 check=False,
             )
-            if r_res.returncode == 0 and "verdict: Equal (replayed)" in r_res.stdout:
+            if r_res.returncode == 0 and verdict(r_res.stdout, "verdict: Equal (replayed)"):
+                resolved = _protect_dependencies(bundle_dir, real_base, [str(src_c)])
+                if {p.absolute() for p in resolved} != frozen.keys():
+                    raise ValueError("dependency set changed before publication")
                 verify_inputs(digests)
                 validate_safe_out_dir(bundle_dir, list(digests))
                 publish_bundle_dir(staged, bundle_dir, force=force)

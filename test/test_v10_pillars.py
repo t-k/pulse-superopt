@@ -62,8 +62,8 @@ kernel:
 
                 def duplicate_symbol(cmd, **kwargs):
                     result = run(cmd, **kwargs)
-                    if "-t" in cmd:
-                        result.stdout += "\n0000000000000010 l     O .rodata.cst16.test .rodata.cst16.test\n"
+                    if "--symbols" in cmd:
+                        result.stdout += "\n  Symbol {\n    Name: .rodata.cst16.test (1)\n  }\n"
                     return result
 
                 with mock.patch.object(subprocess, "run", duplicate_symbol), check.assertRaisesRegex(UnsupportedAsmInsn, "ambiguous"):
@@ -118,7 +118,7 @@ kernel:
 
         def change_header(**kwargs):
             art = compile_kernel(**kwargs)
-            if kwargs["source_path"] == ref:
+            if kwargs["source_path"] == ref.resolve():
                 dep.write_text("#define VALUE 1\n")
             return art
 

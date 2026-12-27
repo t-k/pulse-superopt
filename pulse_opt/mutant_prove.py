@@ -78,6 +78,26 @@ def _signature(ast: dict, node: dict) -> tuple | None:
     aliases = {d["name"]: spelling(d) for d in ast.get("inner", [])
                if d.get("kind") == "TypedefDecl" and d.get("name")}
 
+    # Clang may spell an anonymous record as its own typedef even after desugaring.
+    anonymous = {d["id"]: d for d in ast.get("inner", [])
+                 if d.get("kind") == "RecordDecl" and not d.get("name")}
+    anonymous_tags = {}
+    for typedef in ast.get("inner", []):
+        if typedef.get("kind") != "TypedefDecl" or not typedef.get("name"):
+            continue
+        children = typedef.get("inner", [])
+        while len(children) == 1 and children[0]["kind"] in ("ElaboratedType", "RecordType"):
+            child = children[0]
+            ref = child.get("ownedTagDecl") or child.get("decl", {})
+            record = anonymous.get(ref.get("id"))
+            if record:
+                name = typedef["name"]
+                kind = record["tagUsed"]
+                anonymous_tags[kind, name] = record
+                aliases[name] = f"{kind} {name}"
+                break
+            children = child.get("inner", [])
+
     # Tags and typedefs occupy separate namespaces, even in "typedef struct R R".
     identifier = re.compile(r"(?<!struct )(?<!union )(?<!enum )\b[A-Za-z_]\w*\b")
 
@@ -105,11 +125,20 @@ def _signature(ast: dict, node: dict) -> tuple | None:
         refs = re.findall(r"\b(struct|union)\s+(\w+)", value)
         if len(refs) != len(re.findall(r"\b(?:struct|union)\b", value)):
             return None
+        plain = re.sub(r"\b(?:struct|union|enum)\s+\w+", "", value)
+        primitives = {"void", "_Bool", "bool", "char", "short", "int", "long", "signed", "unsigned",
+                      "float", "double", "__int128", "const", "volatile", "restrict", "_Atomic", "_Complex"}
+        if set(identifier.findall(plain)) - primitives:
+            return None
         for kind, tag in refs:
             if (kind, tag) in records:
                 continue
             declarations = [d for d in ast.get("inner", []) if d.get("kind") == "RecordDecl"
                             and d.get("tagUsed") == kind and d.get("name") == tag]
+            if (kind, tag) in anonymous_tags:
+                if declarations:
+                    return None
+                declarations = [anonymous_tags[kind, tag]]
             definitions = [d for d in declarations if d.get("completeDefinition")]
             if len(definitions) != 1 or any(c["kind"].endswith("Attr") for d in declarations for c in d.get("inner", [])):
                 return None
@@ -208,7 +237,7 @@ def prove_mutant_pair(
 
         freeze([orig_p, mut_p])
         checks.callback(verify_inputs, digests)
-        base = tc.clang_base_flags() + inc_flags + ["-ivfsoverlay", str(overlay)]
+        base = tc.clang_base_flags() + inc_flags + ["-Werror=date-time", "-ivfsoverlay", str(overlay)]
         sources = [src for src in (orig_p, mut_p) if src.suffix != ".ll"]
         dependencies = {}
         for src in sources:
@@ -346,6 +375,7 @@ def prove_mutant_pair(
             }
 
         if p_res.returncode == 1 and re.search(r"(?m)^verdict:\s*NotEqual\b", p_res.stdout):
+            check_dependencies()
             return {
                 "schema": MUTANT_SCHEMA,
                 "classification": "non_equivalent",

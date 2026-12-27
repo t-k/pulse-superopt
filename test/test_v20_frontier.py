@@ -374,7 +374,10 @@ def test_track4_integrations(tc) -> None:
                             {
                                 **meta,
                                 "bundle_dir": str(td),
-                                "bundle_digest": hashlib.sha256(binding + lhs + rhs_ll.read_bytes()).hexdigest(),
+                                "bundle_digest": hashlib.sha256(
+                                    binding + lhs + rhs_ll.read_bytes()
+                                    + meta["lhs_ir_sha256"].encode("ascii") + meta["fn_name"].encode("utf-8")
+                                ).hexdigest(),
                                 "rhs_ll_path": str(rhs_ll),
                                 "rhs_fn_name": "rhs_f",
                                 "rhs_ir_sha256": rhs_sha,

@@ -307,6 +307,25 @@ def test_build_guards() -> None:
         broken.index_path.write_text(json.dumps({"schema": bd.CACHE_SCHEMA, "entries": {"bad": 5}}))
         with TestCase().assertRaises(ValueError):
             broken.lookup("bad")
+        linked = root / "alias.c"
+        linked.symlink_to(src)
+        src.write_text("int f(const unsigned char *p) { return p[0]; }\nint main(void) { return 0; }")
+        proof_inputs = []
+
+        def inspect_lhs(**kwargs):
+            proof_inputs.append(kwargs["source_path"].read_text())
+            raise ValueError("stop after LHS")
+
+        cwd = Path.cwd()
+        try:
+            os.chdir(root)
+            with patch.object(bd, "compile_kernel", inspect_lhs):
+                rc, report = bd.run_build_driver([str(tc.clang), "-c", str(linked)], tc, target_specs=["f"],
+                                                 validate_tu=False, cache_dir=root / "cache")
+            assert rc == 0 and report["output_artifact"] == "alias.o" and report["output_sha256"], report
+            assert proof_inputs and "#define main" not in proof_inputs[0]
+        finally:
+            os.chdir(cwd)
         pal_src = root / "pal.c"
         pal_src.write_text("int f(const unsigned char *p) { return p[SIZE-1]; }")
         cert = root / "pal.json"

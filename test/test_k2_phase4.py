@@ -67,6 +67,22 @@ def test_store_transactions() -> None:
             lock.assert_any_call(mock.ANY, store.fcntl.LOCK_EX)
         regular = store.K2Rule("aarch64:any_true:general:t:r", "aarch64", "any_true", "t", "r", "general", "f", -1)
         rw = store.ProvedRewriteRule("rw_0d042440d89c14b7", "x", "x", ["x"], 32, [], None, None)
+        for name in (".store.json.lock", "rules.LOCK", "rules.Tmp", ".hidden"):
+            with mock.patch.object(store.fcntl, "flock") as lock:
+                with check.assertRaises(ValueError):
+                    store.save_k2_store(root / name, [])
+                lock.assert_not_called()
+        assert store._rewrite_id(32, ["x"], ["x==0", "y==1"], "x", "x") != store._rewrite_id(
+            32, ["x"], ["x==0;y==1"], "x", "x")
+        legacy = root / "legacy"
+        legacy.write_text(json.dumps({**json.loads(path.read_text()), "rewrite_rules": [rw.to_dict()]}))
+        assert store.load_rewrite_rules(legacy)[0].rule_id == store._rewrite_id(32, ["x"], [], "x", "x")
+        import hashlib
+        old_id = "rw_" + hashlib.sha256(b"32|x,y|x==0;y==1|x=>x").hexdigest()[:16]
+        old_rule = changed(rw, rule_id=old_id, params=["x", "y"], preconds=["x==0", "y==1"])
+        assert store._validate_rewrite_rules([old_rule.to_dict()])[0].preconds == old_rule.preconds
+        with check.assertRaises(ValueError):
+            store._validate_rewrite_rules([changed(old_rule, preconds=["x==0;y==1"]).to_dict()])
         original = path.read_bytes()
         for rules, rewrites in (([changed(regular, template="other")], []), ([regular, regular], []), ([], [changed(rw, width=64)]), ([], [rw, rw]), ([], [changed(rw, width=16)]),
                                 ([], [changed(rw, params=["x", "x"])]), ([], [changed(rw, lhs_expr=" ")])):
@@ -107,6 +123,13 @@ def test_store_transactions() -> None:
                 os.chdir(cwd)
             assert old.is_absolute() and old.is_dir()
             assert store.load_rewrite_rules(path)[0].bundle_dir == str(old)
+            with mock.patch.object(store, "_prove_conditional_expr_pair", return_value=("equal", None)):
+                assert register(None).bundle_dir == str(old)
+                assert store.load_rewrite_rules(path)[0].bundle_digest == "digest"
+                guarded = root / "guarded"
+                with mock.patch.object(store, "_prove_conditional_expr_pair", side_effect=[("equal", None), ("not_equal", None)]):
+                    store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, ["x==0"], guarded, None, verify_precond_necessity=True)
+                assert store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, ["x==0"], guarded, None).preconds_necessary
             before = path.read_bytes()
             with mock.patch.object(store, "_save_k2_store_unlocked", side_effect=OSError), check.assertRaises(OSError):
                 register()

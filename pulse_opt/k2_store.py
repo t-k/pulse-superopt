@@ -179,7 +179,13 @@ def _validate_rule_dict(item: object) -> K2Rule:
     )
 
 
+def _check_store_name(path: Path) -> None:
+    if not path.name or path.name.startswith(".") or path.name.lower().endswith((".lock", ".tmp")):
+        raise ValueError(f"reserved K2 store name: {path.name}")
+
+
 def _store_bytes(store_path: Path, require_exists: bool, dir_fd: int | None) -> bytes | None:
+    _check_store_name(store_path)
     try:
         info = os.stat(store_path if dir_fd is None else store_path.name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -237,6 +243,7 @@ def _bundle_path(value: str | None) -> str | None:
 
 @contextmanager
 def _locked_store(path: Path):
+    _check_store_name(path)
     # Resolve only the parent. A symlink at the store itself must still be rejected.
     target = path.parent.resolve() / path.name
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -320,6 +327,14 @@ def load_rewrite_rules(store_path: Path, require_exists: bool = False, *, dir_fd
 
 
 def _rewrite_id(width: int, params: list[str], preconds: list[str], lhs: str, rhs: str) -> str:
+    raw = json.dumps([width, params, preconds, lhs, rhs], separators=(",", ":"))
+    return "rw_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _legacy_rewrite_id(width: int, params: list[str], preconds: list[str], lhs: str, rhs: str) -> str | None:
+    # Valid guards cannot contain either delimiter. Bitwise OR is legal in expressions.
+    if any(not _PRECOND_RE.fullmatch(cond) for cond in preconds) or "=>" in lhs or "=>" in rhs:
+        return None
     raw = f"{width}|{','.join(params)}|{';'.join(preconds)}|{lhs}=>{rhs}"
     return "rw_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -340,9 +355,6 @@ def _validate_rewrite_rules(items: object) -> list[ProvedRewriteRule]:
             not isinstance(item.get(key), str) or not item[key].strip() for key in ("rule_id", "lhs_expr", "rhs_expr")
         ):
             raise ValueError("invalid K2 rewrite rule or missing rule_id/lhs_expr/rhs_expr")
-        if item["rule_id"] in seen:
-            raise ValueError(f"duplicate K2 rewrite rule: {item['rule_id']}")
-        seen.add(item["rule_id"])
         params = item.get("params")
         preconds = item.get("preconds", [])
         if (not isinstance(params, list) or not isinstance(preconds, list)
@@ -352,10 +364,15 @@ def _validate_rewrite_rules(items: object) -> list[ProvedRewriteRule]:
                 or (item.get("bundle_digest") is not None and not isinstance(item["bundle_digest"], str))):
             raise ValueError("invalid K2 rewrite rule fields")
         validate_params(params)
-        if item["rule_id"] != _rewrite_id(item["width"], params, preconds, item["lhs_expr"], item["rhs_expr"]):
+        fields = (item["width"], params, preconds, item["lhs_expr"], item["rhs_expr"])
+        rid = _rewrite_id(*fields)
+        if item["rule_id"] != rid and item["rule_id"] != _legacy_rewrite_id(*fields):
             raise ValueError("mismatched K2 rewrite rule ID")
+        if rid in seen:
+            raise ValueError(f"duplicate K2 rewrite rule: {rid}")
+        seen.add(rid)
         out.append(ProvedRewriteRule(
-            rule_id=item["rule_id"], lhs_expr=item["lhs_expr"], rhs_expr=item["rhs_expr"],
+            rule_id=rid, lhs_expr=item["lhs_expr"], rhs_expr=item["rhs_expr"],
             params=params, width=item["width"], preconds=preconds,
             bundle_dir=_bundle_path(item.get("bundle_dir")), bundle_digest=item.get("bundle_digest"),
             preconds_necessary=item.get("preconds_necessary", False),
@@ -541,7 +558,8 @@ def prove_and_store_rewrite_rule(
             if status != "equal":
                 raise ValueError(f"rewrite rule could not be proved equal under F* LRAT ({status}): {lhs_str} => {rhs_str}")
 
-            necessary = False
+            previous = existing_rw.get(rid)
+            necessary = previous.preconds_necessary if previous else False
             if verify_precond_necessity and preconds:
                 necessary = True
                 for i in range(len(preconds)):
@@ -558,8 +576,8 @@ def prove_and_store_rewrite_rule(
                 params=list(params),
                 width=width,
                 preconds=list(preconds),
-                bundle_dir=str(b_out.resolve()) if b_out is not None else None,
-                bundle_digest=digest,
+                bundle_dir=str(b_out.resolve()) if b_out is not None else (previous.bundle_dir if previous else None),
+                bundle_digest=previous.bundle_digest if b_out is None and previous else digest,
                 preconds_necessary=necessary,
             )
 

@@ -132,6 +132,29 @@ def main() -> int:
                 prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], dest, tc)
         marker = bundle / "keep"
         marker.touch()
+        source.write_text('#if __has_include("feature.h")\n#include "feature.h"\n#endif\n' + FIXTURE_C)
+
+        def simulate(cmd, **kwargs):
+            if "prove-pair" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, proof, "verdict: Equal (checked)")
+            if "replay-pair" in cmd:
+                if add_header:
+                    (Path(tmp) / "feature.h").touch()
+                return subprocess.CompletedProcess(cmd, 0, replay, "")
+            return run(cmd, **kwargs)
+
+        proof = "diagnostic: verdict: Equal (checked)"
+        replay = "verdict: Equal (replayed) extra"
+        add_header = False
+        with patch.object(subprocess, "run", simulate):
+            for proof in (proof, "verdict: Equal (checked)"):
+                ok, _ = prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+                assert not ok and marker.exists()
+            replay = "verdict: Equal (replayed)"
+            add_header = True
+            with TestCase().assertRaisesRegex(ValueError, "dependency set changed before publication"):
+                prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+        source.write_text(FIXTURE_C)
         ok, _ = prove_guarded_u32_pair(source, "div10_lhs", "blocks16_rhs", [], bundle, tc, force=True)
         assert not ok and marker.exists()
         for suffix, diagnostic in (

@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from .ir_pipeline import _extract_define_symbol, strip_llvm_comments, validate_c_identifier
 
 MASK32 = 0xFFFFFFFF
+_MAX_TERMS = 65536
+_MAX_DEGREE = 4
 
 # Monomial key: sorted tuple of variable names (e.g. (), ("a0",), ("a0", "b0"))
 Monomial = tuple[str, ...]
@@ -45,6 +47,8 @@ class Poly32:
                 mv = v & MASK32
                 if mv:
                     cleaned[k] = mv
+        if len(cleaned) > _MAX_TERMS:
+            raise ValueError("polynomial term limit exceeded")
         self.terms = cleaned
 
     @classmethod
@@ -78,8 +82,12 @@ class Poly32:
 
     def __mul__(self, other: "Poly32") -> "Poly32":
         out: dict[Monomial, int] = {}
+        if len(self.terms) * len(other.terms) > _MAX_TERMS:
+            raise ValueError("polynomial product limit exceeded")
         for k1, v1 in self.terms.items():
             for k2, v2 in other.terms.items():
+                if len(k1) + len(k2) > _MAX_DEGREE:
+                    raise ValueError("polynomial degree limit exceeded")
                 mk = tuple(sorted(k1 + k2))
                 nv = (out.get(mk, 0) + v1 * v2) & MASK32
                 if nv:
@@ -186,6 +194,9 @@ def verify_q8_0_sdot_equivalence(
     """Prove bit-exact equivalence of `ways`-way parallel ARM64 `vdotq_s32` vs scalar int8 dot product."""
     if n_elems < 0:
         raise ValueError("n_elems must be >= 0")
+    if n_elems > _MAX_TERMS:
+        return DotVerifyResult(False, "UNSUPPORTED_IR", n_elems, ways, 0, 0, False, False,
+                               "Reference polynomial term limit exceeded")
     if ways not in (1, 2, 4):
         raise ValueError("ways must be 1, 2, or 4")
 
@@ -395,6 +406,8 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
     if not isinstance(n_elems, int) or isinstance(n_elems, bool) or n_elems <= 0:
         raise ValueError("n_elems must be a positive integer")
     try:
+        if n_elems > _MAX_TERMS:
+            raise ValueError("reference polynomial term limit exceeded")
         clean = strip_llvm_comments(ir_text)
         lines = re.split(r"\r\n|\n|\r", clean)
         i8_align = 1
@@ -706,9 +719,16 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
         )
 
     widening_ok = verify_i8_mul_widening_lemma(signed=True)
+    if not widening_ok:
+        return DotVerifyResult(False, "UNSUPPORTED_IR", n_elems, sdot_count, 0, 0, False, False,
+                               "Exhaustive i8 widening lemma failed")
     ref = _dot_ref_poly(n_elems)
     witness = ret_poly.diff_witness(ref)
     if witness is not None:
+        # Only multilinear coefficient differences imply distinct functions on {0,1}^n.
+        if any(len(set(term)) != len(term) for term in ret_poly.terms):
+            return DotVerifyResult(False, "UNSUPPORTED_IR", n_elems, sdot_count, 0, 0, True, False,
+                                   "Non-multilinear polynomial mismatch")
         return DotVerifyResult(
             verified=False,
             status="REFUTED_RING",

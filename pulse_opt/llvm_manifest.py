@@ -36,6 +36,53 @@ _CONTEXT_INTRINSIC = re.compile(
 )
 
 
+def _ir_definition(lines, start, *, named_type=False):
+    """Collect one LLVM definition, ignoring delimiters in strings and comments."""
+    parts = []
+    outer = []
+    stack = []
+    pairs = {")": "(", "]": "[", "}": "{", ">": "<"}
+    for index in range(start, len(lines)):
+        line = _strip_llvm_comment(lines[index]).strip()
+        if not line:
+            continue
+        bare = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+        if index != start and re.match(r'(?:define\b|declare\b|[@%]\S+\s*=)', bare):
+            break
+        parts.append(line)
+        # Collapse each aggregate to its delimiters to distinguish type from initializer.
+        if not stack:
+            outer.append(" ")
+        for char in bare:
+            if not stack:
+                outer.append(char)
+            if char in "([{<":
+                stack.append(char)
+            elif char in pairs:
+                if not stack or stack.pop() != pairs[char]:
+                    raise ValueError(f"unbalanced LLVM definition: {lines[start]}")
+                if not stack:
+                    outer.append(char)
+        if stack or bare.endswith(","):
+            continue
+        body = "".join(outer).partition("=")[2].strip()
+        if named_type:
+            body = re.sub(r"^type\b", "", body).strip()
+            if body in ("{}", "[]", "<>") or re.fullmatch(
+                    r"opaque|i\d+|half|bfloat|float|double|fp128|x86_fp80|ppc_fp128|ptr(?: addrspace\(\))?", body):
+                return parts
+            if body:
+                break
+        else:
+            kind = re.search(r"\b(global|constant|alias|ifunc)\b\s+(.+)", body)
+            if kind:
+                value = kind[2].replace("ptr addrspace()", "ptr")
+                if (re.search(r"\b(?:external|extern_weak)\b", body[:kind.start()])
+                        or re.match(r"\S+\s+\S", value)):
+                    return parts
+    raise ValueError(f"incomplete LLVM definition: {lines[start]}")
+
+
 def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
     """Bind the normalized definition to its identified types and target layout."""
     lines = ll_path.read_text(encoding="utf-8", errors="replace").split("\n")
@@ -115,15 +162,7 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         symbol = pending.pop()
         if symbol in reachable or symbol not in globals_by_name:
             continue
-        parts = []
-        depth = 0
-        for index in range(globals_by_name[symbol], len(lines)):
-            part = strip_annotations(lines[index].strip())
-            parts.append(part)
-            bare = re.sub(quoted, "", part)
-            depth += sum(bare.count(c) for c in "([{<") - sum(bare.count(c) for c in ")]}>")
-            if depth == 0 and not bare.endswith(","):
-                break
+        parts = [strip_annotations(part) for part in _ir_definition(lines, globals_by_name[symbol])]
         reachable[symbol] = " ".join(parts)
         pending.update(references(reachable[symbol]))
     fn_lines.extend(sorted(reachable.values()))
@@ -135,22 +174,11 @@ def _extract_fn_ir_sha256(ll_path: Path, fn_sym: str) -> str:
         return global_key("@" + token[1:])
 
     definitions = {}
-    stream = iter(lines)
-    for line in stream:
+    for index, line in enumerate(lines):
         line = _strip_llvm_comment(line).strip()
         match = type_ref.match(line)
         if match and re.match(r"\s*=\s*type\b", line[match.end():]):
-            parts = []
-            depth = 0
-            while True:
-                parts.append(line)
-                bare = re.sub(quoted, "", line)
-                depth += bare.count("{") - bare.count("}")
-                if depth == 0:
-                    break
-                if depth < 0 or (raw := next(stream, None)) is None:
-                    raise ValueError(f"unbalanced type definition: {match[0]}")
-                line = _strip_llvm_comment(raw).strip()
+            parts = _ir_definition(lines, index, named_type=True)
             key = type_key(match[0])
             if key in definitions:
                 raise ValueError(f"duplicate type definition: {match[0]}")
@@ -470,7 +498,10 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
 
     rhs_bytes = b_ll.read_bytes()
     rhs_sha = hashlib.sha256(rhs_bytes).hexdigest()
-    bundle_digest = hashlib.sha256(manifest_p.read_bytes() + a_ll.read_bytes() + rhs_bytes).hexdigest()
+    bundle_digest = hashlib.sha256(
+        manifest_p.read_bytes() + a_ll.read_bytes() + rhs_bytes
+        + lhs_meta["lhs_ir_sha256"].encode("ascii") + fn_name.encode("utf-8")
+    ).hexdigest()
 
     entry = {
         "fn_name": fn_name,
