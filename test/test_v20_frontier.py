@@ -77,6 +77,13 @@ def test_track1_supercoder(tc) -> None:
         from unittest import TestCase
         with TestCase().assertRaises(ValueError):
             run_supercode("x", ["x"], tc, steps=0, out_dir=Path.cwd(), force=True)
+        protected = Path(d) / "out" / "cand_00" / "adapter script.py"
+        protected.parent.mkdir(parents=True)
+        protected.write_bytes(adapter.read_bytes())
+        with TestCase().assertRaises(ValueError):
+            run_supercode("x + 0", ["x"], tc, engine="llm", llm_cmd=f'{sys.executable} "{protected}"',
+                          out_dir=Path(d) / "out", force=True)
+        assert protected.read_bytes() == adapter.read_bytes()
         print("OK   track1/llm_gate   : malicious AST + undeclared var + wrong expr rejected; valid winner F* LRAT proved")
 
 

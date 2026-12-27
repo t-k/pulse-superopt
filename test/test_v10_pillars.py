@@ -61,6 +61,18 @@ kernel:
             else:
                 with check.assertRaisesRegex(UnsupportedAsmInsn, "read-only"):
                     _extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")
+        from pulse_opt.asm_verify import _extract_section_bytes
+        from unittest import mock
+        subprocess.run(
+            [str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
+            input='.section .rodata,"a"\n.ascii "AAAAAAAA XYZ"\n', text=True, check=True,
+        )
+        assert _extract_section_bytes(tc.objdump, obj, ".rodata", True) == (0, b"AAAAAAAA XYZ")
+        dump = subprocess.CompletedProcess([], 0, "Contents of section .rodata:\n 0000 41414141 41414141 2058595a  AAAAAAAA XYZ\n")
+        headers = subprocess.CompletedProcess([], 0, "  2 .rodata 00000008 0000000000000000 DATA\n")
+        with mock.patch.object(subprocess, "run", side_effect=lambda cmd, **kw: headers if "--section-headers" in cmd else dump):
+            with check.assertRaises(UnsupportedAsmInsn):
+                _extract_section_bytes(tc.objdump, obj, ".rodata", True)
         # Check the promotion before shifting into bit 31, even when optimizers fold the LUT.
         import inspect
         from pulse_opt.asm_verify import verify_asm_from_source
@@ -79,6 +91,20 @@ kernel:
         ref.write_text(cand.read_text().replace("cand(", "ref("))
         positive = subprocess.run(result.args, capture_output=True, text=True, check=True)
         assert json.loads(positive.stdout)["verified"] is True
+        from pulse_opt.ir_pipeline import compile_kernel
+        dep = Path(td) / "config.h"
+        dep.write_text("#define VALUE 0\n")
+        ref.write_text('#include "config.h"\n' + ref.read_text().replace("return 0", "return VALUE"))
+
+        def change_header(**kwargs):
+            art = compile_kernel(**kwargs)
+            if kwargs["source_path"] == ref:
+                dep.write_text("#define VALUE 1\n")
+            return art
+
+        with mock.patch("pulse_opt.asm_verify.compile_kernel", change_header):
+            drift = verify_asm_from_source(source_path=cand, fn_name="cand", ref_source_path=ref, ref_fn_name="ref", tc=tc)
+        assert drift.status == "UNPROVED_REF" and "changed" in drift.detail, drift
         with check.assertRaises(UnsupportedAsmInsn):
             lift_aarch64_to_smt2(["ldp x1, x1, [x0]", "mov w0, w1", "ret"], 16)
         subprocess.run(

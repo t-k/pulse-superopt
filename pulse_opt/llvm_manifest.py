@@ -203,7 +203,7 @@ def emit_llvm_manifest(
         output = Path("/private", *output.parts[1:])
     for flag in extra_cflags or []:
         if unsafe_output_flag(flag) or flag.startswith(("-o", "--output", "-Xclang", "-Xpreprocessor", "-Wp,",
-                                                        "-mllvm", "--config", "-fplugin", "-fpass-plugin")):
+                                                        "-mllvm", "-ivfsoverlay", "--config", "-fplugin", "-fpass-plugin")):
             raise ValueError(f"unsupported output flag: {flag}")
     tools = [tc.clang, tc.objdump, tc.pulse_equiv_root / "tools/pequiv-bundle.py"]
     tools.extend(tc.pulse_equiv_root / folder / name for folder in ("bin", "build")

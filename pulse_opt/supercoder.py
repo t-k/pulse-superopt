@@ -20,6 +20,7 @@ import math
 import os
 import random
 import selectors
+import shlex
 import shutil
 import signal
 import subprocess
@@ -29,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .assurance import make_assurance
-from .cegis_plug import prove_expr_pair, publish_bundle_dir
+from .cegis_plug import command_input_paths, prove_expr_pair, publish_bundle_dir
 from .reprove import validate_safe_out_dir
 from .egraph import C_BV_HELPERS, Expr, _C_KEYWORDS, expr_vars, parse_expr
 from .ir_pipeline import validate_c_identifier
@@ -473,8 +474,6 @@ def _query_llm_adapter(
     timeout: int = 30,
 ) -> tuple[list[str], str | None]:
     """Invoke a trusted local LLM CLI adapter; return untrusted candidate expression strings."""
-    import shlex
-
     argv = shlex.split(llm_cmd)
     if not argv:
         return [], "empty_llm_cmd"
@@ -599,7 +598,10 @@ def run_supercode(
     """Run Verified SuperCoder (MCMC / LLM / Hybrid) gated by F* LRAT + solver-free replay."""
     t0 = time.monotonic()
     if out_dir is not None:
-        out_dir = validate_safe_out_dir(out_dir, [tc.clang, tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"])
+        inputs = [tc.clang, tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"]
+        if llm_cmd:
+            inputs.extend(command_input_paths(shlex.split(llm_cmd)))
+        out_dir = validate_safe_out_dir(out_dir, inputs)
     if engine not in ("mcmc", "llm", "hybrid"):
         raise ValueError(f"unsupported supercode engine: {engine!r}")
     if engine in ("llm", "hybrid") and not llm_cmd:

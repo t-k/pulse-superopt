@@ -1378,8 +1378,15 @@ class ProofCache:
                 idx["entries"][key] = stored
             self._write_index_unlocked(idx)
         except Exception:
+            # A write may fail after the atomic index replacement.
+            try:
+                current = self._read_index_unlocked()["entries"]
+                live = {self.bundle_for_entry(key, entry) for key, entry in current.items()}
+            except Exception:
+                live = set(fresh)
             for path in fresh:
-                shutil.rmtree(path, ignore_errors=True)
+                if path not in live:
+                    shutil.rmtree(path, ignore_errors=True)
             raise
         for path in obsolete:
             shutil.rmtree(path, ignore_errors=True)
@@ -1925,7 +1932,7 @@ def _case_insensitive(path: Path) -> bool:
 
 
 def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
-                        *, cache_root: Path, auxiliary: tuple[Path | None, ...]) -> None:
+                        *, cache_root: Path, auxiliary: tuple[Path | None, ...]) -> list[Path]:
     args = cmd[_compiler_driver_index(cmd) + 1:]
     if any(token.startswith("@") for token in args):
         if report or cert:
@@ -1985,6 +1992,8 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             outputs = [Path("a.out")]
     if not any(t.startswith("-MF") for t in args) and ("-MD" in args or "-MMD" in args):
         deps.extend(out.with_suffix(".d") for out in outputs)
+    if any(flag in args for flag in ("--coverage", "-ftest-coverage", "-fprofile-arcs")):
+        deps.extend(out.with_suffix(".gcno") for out in outputs)
     for flag in auxiliary_flags:
         bases = [*outputs, *(Path(src.name) for src in inputs)]
         if flag.startswith("-ftime-trace="):
@@ -2005,8 +2014,8 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         if (resolved == cache or cache in resolved.parents
                 or (cache.exists() and any(p.exists() and cache.samefile(p) for p in resolved.parents))):
             raise ValueError(f"compiler output collision with proof cache: {output}")
-    if report is None and cert is None:
-        return
+    if report is None and cert is None and "-ivfsoverlay" not in args:
+        return []
     protected = inputs + outputs + deps + forced + [p for p in auxiliary if p is not None] + [cache_root]
 
     def check_collisions(protected: list[Path]) -> None:
@@ -2038,6 +2047,8 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             raise ValueError(f"cannot exclude build output collision: {result.stderr[:240]}")
         protected.extend(decode_make_dependencies(result.stdout))
         check_collisions(protected)
+        return protected
+    return []
 
 
 def run_build_driver(
@@ -2074,10 +2085,12 @@ def run_build_driver(
         )
     cache_root = cache_dir or (Path.cwd() / ".pulse-opt-cache")
 
-    def check_outputs(command: list[str] = compiler_cmd) -> None:
+    patched_dependencies: list[Path] = []
+
+    def check_outputs(command: list[str] = compiler_cmd) -> list[Path]:
         signatures = certificate_signatures(pgs_cert) if pgs_cert else ()
-        _check_side_outputs(command, report_path, emit_pgs_derived_cert_path,
-                            cache_root=cache_root, auxiliary=(pgs_cert, *signatures, pgs_key_file, profile_path))
+        return _check_side_outputs(command, report_path, emit_pgs_derived_cert_path, cache_root=cache_root,
+                                   auxiliary=(pgs_cert, *signatures, pgs_key_file, profile_path, *patched_dependencies))
 
     check_outputs()
     if emit_pgs_derived_cert_path is not None:
@@ -3110,8 +3123,6 @@ def run_build_driver(
                     if _toolchain_fingerprint(tc) != tc_fp:
                         raise ValueError("checker fingerprint changed before apply")
                     patched_cmd[ins_pos:ins_pos] = [*sdk_flags, *overlay_flags]
-                    if sdk_flags:
-                        check_outputs(patched_cmd)
 
         if explicit_targets and not passthrough_only and safe_to_patch:
             for fn_t, us_t in explicit_targets:
@@ -3146,6 +3157,9 @@ def run_build_driver(
                                        source_path=None, reason=reason)]
             tv_reports.clear()
             verified_pal_contracts.clear()
+
+        if patched_cmd != compiler_cmd:
+            patched_dependencies = check_outputs(patched_cmd)
 
         # Execute the wrapped user compiler command without arbitrary short timeout
         if passthrough_io:

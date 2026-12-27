@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fcntl
+import os
 import hashlib
 import json
 import re
@@ -22,6 +24,38 @@ from .toolchain import Toolchain, prove_subprocess_env
 SPAN_RESULT_SCHEMA = "popt-span-result-v1"
 
 
+def _check_directory(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise FileExistsError(f"refusing to replace non-directory or symlink: {path}")
+
+
+def _publish_directory(stage: Path, out: Path, force: bool, verify, *, allow_empty=False) -> None:
+    _check_directory(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".tmp-popt-", dir=out.parent) as tmp:
+        ready = Path(tmp) / "ready"
+        shutil.copytree(stage, ready)
+        lock = out.parent / f".{out.name}.popt.lock"
+        with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            verify()
+            _check_directory(out)
+            if not out.exists():
+                ready.rename(out)
+                return
+            if not force and (not allow_empty or any(out.iterdir())):
+                raise FileExistsError(f"output directory already exists (use --force): {out}")
+            backup = Path(tempfile.mkdtemp(prefix=".old-popt-", dir=out.parent))
+            backup.rmdir()
+            out.rename(backup)
+            try:
+                ready.rename(out)
+            except BaseException:
+                backup.rename(out)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+
+
 def _protect_dependencies(out_dir: Path | None, flags: list[str], inputs: list[str]) -> list[Path]:
     from .cegis_plug import _run_bounded
 
@@ -37,10 +71,10 @@ def _protect_dependencies(out_dir: Path | None, flags: list[str], inputs: list[s
     return paths
 
 
-def _check_span_context(path: Path, data: bytes) -> None:
+def _check_span_context(path: Path, data: bytes, *, dependency=False) -> None:
     # Headers are intentionally compiled at include depth one.
-    if path.suffix.lower() != ".h":
-        macro = re.search(rb"\b(__INCLUDE_LEVEL__|__BASE_FILE__)\b", re.sub(rb"\\\r?\n", b"", data))
+    if dependency or path.suffix.lower() != ".h":
+        macro = re.search(rb"\b(__INCLUDE_LEVEL__|__BASE_FILE__|__FILE__)\b", re.sub(rb"\\\r?\n", b"", data))
         if macro:
             raise ValueError(f"unsupported translation-unit macro: {macro[0].decode()}")
 
@@ -82,7 +116,12 @@ class _CSource:
     def record_headers(self, paths: list[Path], wrapper: Path) -> None:
         for dep in paths:
             if dep not in (self.original, wrapper) and dep not in self.dependencies:
-                self.dependencies[dep] = hashlib.sha256(dep.read_bytes()).digest()
+                data = dep.read_bytes()
+                resolved = dep.resolve()
+                if not (resolved.is_relative_to("/usr/include") or "MacOSX.sdk" in dep.parts
+                        or re.search(r"/MacOSX[0-9.]*[.]sdk/|/lib/clang/", str(resolved))):
+                    _check_span_context(dep, data, dependency=True)
+                self.dependencies[dep] = hashlib.sha256(data).digest()
 
     def check(self) -> None:
         if hashlib.sha256(self.original.read_bytes()).hexdigest() != self.digest:
@@ -656,6 +695,7 @@ def suggest_span_loop(
 
     if out_dir is not None:
         out_dir = validate_safe_out_dir(out_dir, [source_path, *(include_dirs or [])])
+        _check_directory(out_dir)
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -950,34 +990,7 @@ def suggest_span_loop(
             snapshot.check()
         else:
             (stage_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-            out_dir.parent.mkdir(parents=True, exist_ok=True)
-            pub_stage = Path(tempfile.mkdtemp(prefix=".tmp-popt-span-", dir=str(out_dir.parent)))
-            pub_stage.rmdir()
-            shutil.copytree(stage_dir, pub_stage)
-            try:
-                snapshot.check()
-                if not force:
-                    if out_dir.exists() or out_dir.is_symlink():
-                        raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
-                    pub_stage.rename(out_dir)
-                else:
-                    if out_dir.is_symlink():
-                        raise RuntimeError(f"refusing to replace symlink: {out_dir}")
-                    if out_dir.exists():
-                        backup = Path(tempfile.mkdtemp(prefix=".old-popt-span-", dir=str(out_dir.parent)))
-                        backup.rmdir()
-                        out_dir.rename(backup)
-                        try:
-                            pub_stage.rename(out_dir)
-                        except Exception:
-                            backup.rename(out_dir)
-                            raise
-                        shutil.rmtree(backup, ignore_errors=True)
-                    else:
-                        pub_stage.rename(out_dir)
-            except Exception:
-                shutil.rmtree(pub_stage, ignore_errors=True)
-                raise
+            _publish_directory(stage_dir, out_dir, force, snapshot.check)
 
     return result
 
@@ -1005,7 +1018,7 @@ def suggest_span_index(
     and wraps it in a main+1B-tail arbitrary-length loop.
     """
     import os as _os
-    from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
+    from .cegis_plug import _check_no_symlinks_in_path, _run_bounded
     from .ir_pipeline import compile_kernel
 
     if width_bytes not in (16, 32, 64):
@@ -1015,6 +1028,7 @@ def suggest_span_index(
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
         out_dir = validate_safe_out_dir(out_dir, [source_path, *(include_dirs or [])])
+        _check_directory(out_dir)
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -1271,8 +1285,7 @@ def suggest_span_index(
             snapshot.check()
         else:
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-            snapshot.check()
-            publish_bundle_dir(stage, out_dir, force=force)
+            _publish_directory(stage, out_dir, force, snapshot.check)
         return result
 
 
@@ -1287,7 +1300,7 @@ def suggest_span_transform(
     force: bool = False,
 ) -> dict:
     """Synthesize arbitrary-length `void fn(const uint8_t *restrict in, uint8_t *restrict out, size_t len)` transform."""
-    from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
+    from .cegis_plug import _check_no_symlinks_in_path, _run_bounded
     from .outbuf_opt import classify_byte_transform, _suggest_transform
 
     if width_bytes not in (16, 32, 64):
@@ -1297,6 +1310,7 @@ def suggest_span_transform(
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
         out_dir = validate_safe_out_dir(out_dir, [source_path, *(include_dirs or [])])
+        _check_directory(out_dir)
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -1435,8 +1449,8 @@ def suggest_span_transform(
                     f"}}\n",
                     encoding="utf-8",
                 )
-                cc_flags = tc.clang_base_flags() + ["-fno-vectorize", "-fno-slp-vectorize", *inc_flags, "-S", "-emit-llvm"]
-                lhs_flags = cc_flags + ["-include", str(snapshot.path)]
+                cc_flags = tc.clang_base_flags() + ["-fno-vectorize", "-fno-slp-vectorize", "-S", "-emit-llvm"]
+                lhs_flags = cc_flags + [*inc_flags, "-include", str(snapshot.path)]
                 check_direct_target(lhs_flags, str(lhs_2w_c), "pulse_opt_sep", fn_name)
                 c_a = _run_bounded(lhs_flags + [str(lhs_2w_c), "-o", str(lhs_2w_ll)], timeout=20)
                 c_b = _run_bounded(cc_flags + [str(rhs_2w_c), "-o", str(rhs_2w_ll)], timeout=20)
@@ -1573,8 +1587,7 @@ def suggest_span_transform(
             snapshot.check()
         else:
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-            snapshot.check()
-            publish_bundle_dir(stage, out_dir, force=force)
+            _publish_directory(stage, out_dir, force, snapshot.check)
         return result
 
 
@@ -1593,7 +1606,7 @@ def suggest_span_count(
     """Synthesize arbitrary-length byte-class counting loop (`size_t fn(const uint8_t *p, size_t len)`)
     with F* LRAT block equivalence + 2-block additivity proof (`count(x++y) == count(x) + count(y)`)."""
     from .assurance import make_assurance
-    from .cegis_plug import _run_bounded, publish_bundle_dir
+    from .cegis_plug import _run_bounded
 
     if width_bytes not in (16, 32):
         raise ValueError(f"suggest-span-count supports width_bytes 16 or 32, got {width_bytes}")
@@ -1601,6 +1614,7 @@ def suggest_span_count(
     src_resolved = source_path.resolve()
     if out_dir is not None:
         out_dir = validate_safe_out_dir(out_dir, [source_path, *(include_dirs or [])])
+        _check_directory(out_dir)
     if not src_resolved.is_file():
         raise FileNotFoundError(f"source file not found: {src_resolved}")
     b_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
@@ -1700,7 +1714,7 @@ def suggest_span_count(
                 f"size_t pulse_opt_cnt2(const uint8_t *p) {{ return (size_t)pulse_opt_cand(p) + (size_t)pulse_opt_cand(p + {width_bytes}U); }}\n",
                 encoding="utf-8",
             )
-            rhs_cc = tc.clang_base_flags() + [*inc_flags, "-S", "-emit-llvm"]
+            rhs_cc = tc.clang_base_flags() + ["-S", "-emit-llvm"]
             if _run_bounded(rhs_cc + [str(rhs_w_c), "-o", str(rhs_w_ll)], timeout=20).returncode != 0:
                 continue
             if _run_bounded(rhs_cc + [str(rhs_2w_c), "-o", str(rhs_2w_ll)], timeout=20).returncode != 0:
@@ -1907,6 +1921,5 @@ def suggest_span_count(
             snapshot.check()
         else:
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-            snapshot.check()
-            publish_bundle_dir(stage, out_dir, force=force)
+            _publish_directory(stage, out_dir, force, snapshot.check)
         return result

@@ -56,7 +56,7 @@ from .repo_scan import format_scan_text, scan_repository
 from .reprove import c_dependencies, kernel_dependencies, reprove_bundle, snapshot_inputs, validate_safe_out_dir, verify_inputs
 from .rust_frontend import suggest_rust_kernel
 from .span_opt import SPAN_BRIDGE_ASSUMPTION, find_span_bridge, verify_span_bridge_binding
-from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
+from .span_opt import _check_directory, _publish_directory, suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
 from .stateful_opt import suggest_stateful_scan
 from .suite_gen import emit_pequiv_suite
 from .kernel_workflow import SCALAR_LHS_FLAGS, _emit_undef_free_lhs_ll, emit_multibackend_kernel, extract_standalone_kernel
@@ -504,6 +504,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         if out_dir is not None:
             try:
                 out_dir = validate_safe_out_dir(out_dir, [*_suggest_inputs(args), *dependencies])
+                _check_directory(out_dir)
             except (ValueError, OSError, RuntimeError) as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_ERROR
@@ -817,35 +818,11 @@ def cmd_suggest(args: argparse.Namespace) -> int:
                 "verified_candidates": disk_winners,
             }
             (stage_dir / "result.json").write_text(json.dumps(disk_result, indent=2) + "\n", encoding="utf-8")
-            out_dir.parent.mkdir(parents=True, exist_ok=True)
-            pub_stage = Path(tempfile.mkdtemp(prefix=".tmp-popt-out-", dir=str(out_dir.parent)))
-            pub_stage.rmdir()
-            shutil.copytree(stage_dir, pub_stage)
             try:
-                verify_inputs(snapshot)
+                _publish_directory(stage_dir, out_dir, args.force, lambda: verify_inputs(snapshot), allow_empty=True)
             except (ValueError, OSError) as exc:
-                shutil.rmtree(pub_stage, ignore_errors=True)
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_ERROR
-            try:
-                if out_dir.exists():
-                    out_empty = out_dir.is_dir() and not any(out_dir.iterdir())
-                    if not args.force and not out_empty:
-                        raise FileExistsError(f"output directory already exists: {out_dir}")
-                    backup = Path(tempfile.mkdtemp(prefix=".old-popt-out-", dir=str(out_dir.parent)))
-                    backup.rmdir()
-                    out_dir.rename(backup)
-                    try:
-                        pub_stage.rename(out_dir)
-                    except Exception:
-                        backup.rename(out_dir)
-                        raise
-                    shutil.rmtree(backup, ignore_errors=True)
-                else:
-                    pub_stage.rename(out_dir)
-            except Exception:
-                shutil.rmtree(pub_stage, ignore_errors=True)
-                raise
 
     if hasattr(args, "_capture_result") and isinstance(args._capture_result, list):
         args._capture_result.append(result)

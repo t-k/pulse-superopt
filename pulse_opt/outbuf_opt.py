@@ -566,6 +566,7 @@ def _suggest_transform(
             c_hdr.write_text(cand.c_code, encoding="utf-8")
             rhs_art = compile_kernel(
                 source_path=c_hdr,
+                include_dirs=None,  # Match the two-block candidate search path.
                 fn_name="pulse_opt_cand",
                 use_site="none",
                 out_dir=tmp / f"rhs_{idx}",

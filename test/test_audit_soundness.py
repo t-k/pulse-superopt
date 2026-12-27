@@ -51,9 +51,9 @@ def _build_pass_plugin(tc, out_dir: Path) -> Path:
 
 def test_must_fix_1_manifest(tc, td: Path) -> None:
     plugin = _build_pass_plugin(tc, td)
-    dump = td / "lhs.json"
     hashes = []
-    for size in (1, 2, 1):
+    for idx, size in enumerate((1, 2, 1)):
+        dump = td / f"lhs_{idx}.json"
         ir = f"""%Inner = type {{ [{size} x i8], i8 }}
 %S = type {{ %Inner }}
 define ptr @field(ptr %p) {{

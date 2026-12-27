@@ -389,6 +389,20 @@ int main(void) {
             assert invalid["summary"]["INVALID"] == 1 and "manifest does not match" in invalid["entries"][0]["reason"], invalid
             assert cache.bundle_for_entry(key, cache.lookup(key)) == b_dir
 
+        for name in ("a.ll", "b.ll"):
+            ir = b_dir / name
+            saved = ir.read_bytes()
+            ir.write_bytes(saved + b"\n; altered\n")
+            with mock.patch("pulse_opt.maintain.reprove_bundle") as prove:
+                assert maintain_cache(cache_dir, tc, apply_reprove=True)["summary"]["INVALID"] == 1
+                prove.assert_not_called()
+            ir.write_bytes(saved)
+        modified = json.loads(index)
+        modified["entries"][key]["lhs_ir_sha256"] = "0" * 64
+        cache.index_path.write_text(json.dumps(modified))
+        assert maintain_cache(cache_dir, tc)["summary"]["INVALID"] == 1
+        cache.index_path.write_bytes(index)
+
         # 2. Corrupt proof.lrat -> maintain --apply classifies REPROVE and heals it
         lrat_p = b_dir / "proof.lrat"
         assert lrat_p.is_file()
@@ -410,6 +424,12 @@ int main(void) {
         shutil.copytree(b_dir, ret_b)
         # Make a.ll identical to b.ll and re-prove so replay succeeds with identical machine code
         shutil.copyfile(ret_b / "b.ll", ret_b / "a.ll")
+        from pulse_opt.reprove import reprove_bundle
+        identical = tmp / "identical"
+        reprove_bundle(ret_b, identical, tc)
+        shutil.copytree(identical, ret_b, dirs_exist_ok=True)
+        if not (identical / "proof.lrat").exists():
+            (ret_b / "proof.lrat").unlink(missing_ok=True)
         idx["entries"][retired_key] = {
             "fn_name": "already_optimal",
             "width_bytes": 16,

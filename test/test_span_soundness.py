@@ -159,6 +159,15 @@ def main() -> int:
         root = tmp.resolve()
         header = root / "short.h"
         dep = root / "dep.h"
+        src = root / "scan.c"
+        src.write_text('#include "outer.h"')
+        (root / "outer.h").write_text('#include "dep.h"')
+        for macro in ("__INCLUDE_LEVEL__", "__BASE_FILE__", "__FILE__"):
+            dep.write_text(f"#define MODE {macro}")
+            work = root / macro
+            work.mkdir()
+            with TestCase().assertRaisesRegex(ValueError, macro):
+                _CSource(src, work, tc, None, None)
         dep.write_text("#define N 1")
         header.write_text(f'#include "dep.h"\n_Static_assert(sizeof(__FILE__) == {len(bytes(header))+1}, "wrong path");')
         snap = _CSource(header, root, tc, None, root / "pub")
@@ -222,6 +231,8 @@ def main() -> int:
         assert "VERIFIED" not in r2.stdout, f"false VERIFIED printed for len==40 transform bug:\n{r2.stdout}"
         assert "BLOCK-ONLY" in r2.stdout, f"expected BLOCK-ONLY in output:\n{r2.stdout}"
 
+        for name in ("arm_neon.h", "immintrin.h"):
+            (other / name).write_text("#error candidate used user search path")
         r2j = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "-I", str(other), "--bytes", "16", "--json"])
         assert r2j.returncode == EXIT_BLOCK_ONLY
         d2 = json.loads(r2j.stdout)

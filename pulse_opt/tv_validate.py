@@ -247,8 +247,8 @@ def _extract_ir_declares(ll_text: str) -> list[str]:
     )
 
 
-def _observable_globals(ir: str) -> set[str]:
-    result = set()
+def _observable_globals(ir: str, roots: set[str] | None = None) -> set[str]:
+    result = set(roots or ())
     edges = {}
     for match in re.finditer(r'^@("[^"]*"|[-\w.$]+) = (.*)$', ir, re.M):
         name, body = match[1].strip('"'), match[2]
@@ -551,7 +551,9 @@ def _emit_tu_ir(
 
     if wrappers:
         src_text += "\n#if __INCLUDE_LEVEL__ == 0\n" + "".join(wrappers) + "#endif\n"
+    source_stat = src_path.stat()
     tmp_src.write_text(src_text, encoding="utf-8")
+    os.utime(tmp_src, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
     cmd.extend(_source_overlay(out_ll.with_suffix(".yaml"), source_name, tmp_src))
     cmd.extend(["-Wno-unused-command-line-argument", "-S", "-emit-llvm", source_name, "-o", str(out_ll)])
 
@@ -677,7 +679,7 @@ def validate_tu_patch(
     if any(arg.startswith("@") for arg in compiler_cmd):
         reason = "response file unsupported"
     if any(arg.startswith(("-Xclang", "-Xpreprocessor", "-Wp,", "-mllvm", "--config",
-                           "-dependency-file", "--output", "-fplugin", "-fpass-plugin")) for arg in compiler_cmd):
+                           "-dependency-file", "-ivfsoverlay", "--output", "-fplugin", "-fpass-plugin")) for arg in compiler_cmd):
         reason = "unsupported compiler forwarding or output flag"
     if reason:
         return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": reason, "functions": []}
@@ -694,6 +696,9 @@ def validate_tu_patch(
     for fn in fn_names:
         validate_c_identifier(fn, "tv_fn")
     if out_dir is not None:
+        # Caller IDs contain a hyphen and cannot collide with C identifiers.
+        if len({name.casefold() for name in fn_names}) != len(fn_names):
+            raise ValueError("TV bundle name collision")
         _check_no_symlinks_in_path(out_dir)
 
     dependencies = {}
@@ -701,20 +706,17 @@ def validate_tu_patch(
     def check_destination(name):
         from .reprove import validate_safe_out_dir
 
-        dest = validate_safe_out_dir(out_dir / f"tv_bundle_{name}", list(dependencies))
-        for path in (*inputs, output_artifact, replay_dir):
-            if path is None:
-                continue
-            protected = path.resolve()
-            if (dest == protected or dest in protected.parents or protected in dest.parents
-                    or (dest.exists() and any(p.exists() and dest.samefile(p)
-                                              for p in (protected, *protected.parents)))):
-                raise ValueError(f"TV bundle overlaps protected input: {path}")
+        protected = [p for p in (*inputs, *dependencies, output_artifact, replay_dir) if p is not None]
+        validate_safe_out_dir(out_dir / f"tv_bundle_{name}", protected)
 
     if out_dir is not None:
         for name in fn_names:
             check_destination(name)
+    input_stats = [path.stat() for path in inputs]
     data = tuple(path.read_bytes() for path in inputs)
+    time_macro = re.compile(rb"__TIMESTAMP__|__DATE__|__TIME__")
+    mtimes = {path: st.st_mtime_ns for path, st, raw in zip(inputs, input_stats, data)
+              if time_macro.search(raw)}
     hashes = tuple(hashlib.sha256(raw).hexdigest() for raw in data)
 
     # Mixed-language builds select the C invocation before entering standalone TV.
@@ -749,8 +751,9 @@ def validate_tu_patch(
     with tempfile.TemporaryDirectory(prefix="popt-tv-") as tmp_str:
         tmp = Path(tmp_str)
         original, patched = tmp / "before.c", tmp / "after.c"
-        original.write_bytes(data[0])
-        patched.write_bytes(data[1])
+        for snapshot, raw, st in zip((original, patched), data, input_stats):
+            snapshot.write_bytes(raw)
+            os.utime(snapshot, ns=(st.st_atime_ns, st.st_mtime_ns))
         orig_ll = tmp / "orig.ll"
         patched_ll = tmp / "patched.ll"
 
@@ -773,9 +776,13 @@ def validate_tu_patch(
                     identity = (stat.st_dev, stat.st_ino)
                     if identity not in snapshots:
                         copy = tmp / f"header-{len(snapshots)}"
-                        copy.write_bytes(path.read_bytes())
-                        snapshots[identity] = (copy, _sha256_file(copy))
-                    copy, dependencies[path] = snapshots[identity]
+                        raw = path.read_bytes()
+                        copy.write_bytes(raw)
+                        os.utime(copy, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                        snapshots[identity] = (copy, _sha256_file(copy), bool(time_macro.search(raw)))
+                    copy, dependencies[path], time_sensitive = snapshots[identity]
+                    if time_sensitive:
+                        mtimes[path] = stat.st_mtime_ns
                     header_roots.append({"type": "file", "name": os.path.abspath(path),
                                          "external-contents": str(copy)})
             headers = tmp / "headers.yaml"
@@ -926,7 +933,11 @@ def validate_tu_patch(
             if sym not in orig_globals:
                 raw_global_diffs.append(f"added_global:{sym}")
 
-        for sym in sorted(_observable_globals(orig_ll_text) | _observable_globals(patched_ll_text)):
+        # Stubbing a target can erase static storage still read by an inlined caller.
+        roots = {ref.strip('"') for defs in (orig_defs, patched_defs)
+                 for sym, (_, body) in defs.items() if sym not in allowed_changed
+                 for ref in re.findall(r'@("[^"]*"|[-\w.$]+)', body)}
+        for sym in sorted(_observable_globals(orig_ll_text, roots) | _observable_globals(patched_ll_text, roots)):
             if orig_globals.get(sym) != patched_globals.get(sym):
                 unchanged_preserved = False
                 unexpected_diffs.append(("global:" if sym in orig_globals else "added_global:") + sym)
@@ -1179,7 +1190,8 @@ def validate_tu_patch(
         def sources_match():
             try:
                 return (tuple(_sha256_file(path) for path in inputs) == hashes
-                        and all(_sha256_file(path) == digest for path, digest in dependencies.items()))
+                        and all(_sha256_file(path) == digest for path, digest in dependencies.items())
+                        and all(path.stat().st_mtime_ns == stamp for path, stamp in mtimes.items()))
             except OSError:
                 return False
 

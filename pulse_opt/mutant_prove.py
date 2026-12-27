@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
-from .reprove import validate_safe_out_dir
+from .reprove import validate_safe_out_dir, verify_inputs
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .ir_pipeline import validate_c_identifier
 from .toolchain import Toolchain
@@ -38,6 +40,29 @@ def _parse_counterexample(output: str) -> dict | None:
         if m_io:
             cex[m_io.group(1)] = m_io.group(2)
     return cex or None
+
+
+def _signature(ast: dict, node: dict) -> tuple:
+    def spelling(decl):
+        ty = decl["type"]
+        return ty.get("desugaredQualType") or ty["qualType"]
+
+    # Clang often leaves the return typedef in FunctionDecl.qualType.
+    aliases = {d["name"]: spelling(d) for d in ast.get("inner", [])
+               if d.get("kind") == "TypedefDecl" and d.get("name")}
+
+    def canonical(decl):
+        value = spelling(decl)
+        expanded = set()
+        while True:
+            names = set(re.findall(r"\b[A-Za-z_]\w*\b", value)) & aliases.keys() - expanded
+            if not names:
+                return " ".join(value.split())
+            expanded.update(names)
+            value = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: aliases[m[0]] if m[0] in names else m[0], value)
+
+    return (canonical(node), tuple(canonical(c) for c in node.get("inner", []) if c.get("kind") == "ParmVarDecl"),
+            bool(node.get("variadic")))
 
 
 def prove_mutant_pair(
@@ -77,16 +102,45 @@ def prove_mutant_pair(
     inc_flags = [f"-I{d.resolve()}" for d in (include_dirs or [])]
     fuel = max(64, width_bytes * 4) if width_bytes > 0 else 64
 
-    with tempfile.TemporaryDirectory(prefix="popt-mutant-") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="popt-mutant-") as tmp_str, ExitStack() as checks:
         tmp = Path(tmp_str)
         a_ll = tmp / "orig.ll"
         b_ll = tmp / "mutant.ll"
+        from .span_opt import _protect_dependencies
+
+        frozen = {}
+        digests = {}
+        overlay = tmp / "inputs.json"
+
+        def freeze(paths):
+            for path in paths:
+                if path not in frozen:
+                    data = path.read_bytes()
+                    copy = tmp / f"input-{len(frozen)}"
+                    copy.write_bytes(data)
+                    frozen[path] = copy
+                    digests[path] = hashlib.sha256(data).digest()
+            overlay.write_text(json.dumps({
+                "version": 0, "use-external-names": False,
+                "roots": [{"type": "file", "name": str(path), "external-contents": str(copy)}
+                          for path, copy in frozen.items()],
+            }))
+
+        freeze([orig_p, mut_p])
+        checks.callback(verify_inputs, digests)
+        base = tc.clang_base_flags() + inc_flags + ["-ivfsoverlay", str(overlay)]
+        sources = [src for src in (orig_p, mut_p) if src.suffix != ".ll"]
+        for src in sources:
+            freeze(_protect_dependencies(out_dir, base, [str(src)]))
+        for src in sources:
+            if set(_protect_dependencies(out_dir, base, [str(src)])) - frozen.keys():
+                raise ValueError("dependency set changed during snapshot")
+
         signatures = []
         for src_p, ll_p, name in ((orig_p, a_ll, orig_fn), (mut_p, b_ll, mutant_fn)):
             if src_p.suffix == ".ll":
-                ll_p.write_bytes(src_p.read_bytes())
+                ll_p.write_bytes(frozen[src_p].read_bytes())
             else:
-                base = tc.clang_base_flags() + inc_flags
                 r_cc = _run_bounded(base + ["-S", "-emit-llvm", str(src_p), "-o", str(ll_p)], timeout=20)
                 if r_cc.timed_out or r_cc.returncode != 0:
                     return {
@@ -101,7 +155,8 @@ def prove_mutant_pair(
                 if ast.timed_out or ast.returncode:
                     raise ValueError(f"cannot check C symbol {name}: {ast.stderr[:200]}")
                 definitions = []
-                pending = [json.loads(ast.stdout)]
+                tree = json.loads(ast.stdout)
+                pending = [tree]
                 while pending:
                     node = pending.pop()
                     children = node.get("inner", [])
@@ -112,21 +167,12 @@ def prove_mutant_pair(
                         raise ValueError(f"AsmLabelAttr conflicts with C function {name}")
                     if (node.get("kind") == "FunctionDecl" and node.get("name") == name
                             and any(c.get("kind") == "CompoundStmt" for c in children)):
-                        # The complete function type includes the return type, even for function pointers.
-                        def qualified(decl):
-                            return " ".join(decl["type"]["qualType"].split())
-
-                        definitions.append((qualified(node), tuple(qualified(c) for c in children
-                                                                   if c.get("kind") == "ParmVarDecl"),
-                                            bool(node.get("variadic"))))
+                        definitions.append(_signature(tree, node))
                 if len(definitions) != 1 or (signatures and definitions[0] != signatures[0]):
                     return {"schema": MUTANT_SCHEMA, "classification": "unknown",
                             "reason": "missing, ambiguous or mismatched C function type",
                             "counterexample": None, "bundle_dir": None}
                 signatures.extend(definitions)
-                if out_dir is not None:
-                    from .span_opt import _protect_dependencies
-                    _protect_dependencies(out_dir, base, [str(src_p)])
 
         stage = tmp / "bundle"
         cmd = [
@@ -181,6 +227,7 @@ def prove_mutant_pair(
             manifest = json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
             published = None
             if out_dir is not None:
+                verify_inputs(digests)
                 publish_bundle_dir(stage, out_dir, force=force)
                 published = str(out_dir)
             return {

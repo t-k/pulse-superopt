@@ -76,6 +76,22 @@ def main() -> int:
         tmp = Path(tmp_str)
         src_sha = hashlib.sha256(SPIKE_H.read_bytes()).hexdigest()
 
+        from unittest import TestCase
+        conditional = tmp / "conditional.json"
+        cert = make_cert(SPIKE_H, "fn")
+        entry = cert["files"][str(SPIKE_H.resolve())]
+        flags = ["-DSIZE=16", "-UOTHER"]
+        entry["abi_flags"] = flags
+        conditional.write_text(json.dumps(cert))
+        with TestCase().assertRaises(PalContractError):
+            load_pal_contract(conditional, SPIKE_H, "fn")
+        entry["preprocessed_sha256"] = "a" * 64
+        conditional.write_text(json.dumps(cert))
+        for actual, digest in ((flags, None), (flags, "b" * 64), (flags[::-1], "a" * 64), (["-DSIZE=8"], "a" * 64)):
+            with TestCase().assertRaises(PalContractError):
+                load_pal_contract(conditional, SPIKE_H, "fn", expected_abi_flags=actual, expected_pp_sha256=digest)
+        load_pal_contract(conditional, SPIKE_H, "fn", expected_abi_flags=flags, expected_pp_sha256="a" * 64)
+
         # 2. Valid PGS v3 cert enables `pulse-opt suggest --evidence pal-derived` on Class S1 scalar loop!
         cert_ok = tmp / "ok.cert.json"
         cert_ok.write_text(

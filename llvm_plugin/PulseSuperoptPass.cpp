@@ -579,6 +579,10 @@ public:
     // Dedicated file output for early-pipeline LHS metadata (immune to `#line` stderr spoofing)
     if (const char *dumpFile = std::getenv("PULSE_OPT_DUMP_LHS_FILE")) {
       if (dumpFile[0] != '\0') {
+        if (sys::fs::exists(dumpFile)) {
+          M.getContext().emitError("pulse-opt: metadata destination already exists");
+          return PreservedAnalyses::all();
+        }
         if (M.getSourceFileName() == dumpFile || sys::fs::equivalent(M.getSourceFileName(), dumpFile) ||
             M.getModuleIdentifier() == dumpFile || sys::fs::equivalent(M.getModuleIdentifier(), dumpFile)) {
           errs() << "pulse-opt: metadata path overlaps input module\n";
@@ -646,12 +650,14 @@ public:
         raw_fd_ostream out(fd, true);
         out << json::Value(std::move(arr)) << "\n";
         out.close();
-        if (out.has_error() || sys::fs::rename(temp, dumpFile)) {
+        // Publish without replacing a file created after the existence check.
+        if (out.has_error() || sys::fs::create_hard_link(temp, dumpFile)) {
           out.clear_error();
           sys::fs::remove(temp);
-          errs() << "pulse-opt: metadata publication failed\n";
+          M.getContext().emitError("pulse-opt: metadata publication failed");
           return PreservedAnalyses::all();
         }
+        sys::fs::remove(temp);
       }
     } else if (const char *dumpFn = std::getenv("PULSE_OPT_DUMP_LHS_HASH")) {
       StringRef target(dumpFn);

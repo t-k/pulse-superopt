@@ -15,6 +15,7 @@ and PulseEquiv toolchain, classifying every cached optimization into one of:
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -80,7 +81,7 @@ def _load_compdb_files(compdb_path: Path) -> set[str]:
     return files
 
 
-def _check_manifest(path: Path, entry: dict) -> None:
+def _check_manifest(path: Path, entry: dict) -> dict[str, str]:
     if path.is_symlink() or not path.is_file():
         raise ValueError("missing or symlinked manifest")
     manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -94,6 +95,15 @@ def _check_manifest(path: Path, entry: dict) -> None:
             or manifest["bytes"] != entry["width_bytes"] or mode not in ("lhs-implied", "window")
             or (evidence == "lhs-implied" and mode != "lhs-implied") or manifest.get("footprint") != mode):
         raise ValueError("manifest does not match cache proof conditions")
+    hashes = {}
+    for side, role in (("a", "lhs"), ("b", "rhs")):
+        fields = (f"{side}_ll_sha256", f"{side}_sha256", f"{role}_ir_sha256")
+        recorded = [obj[field] for obj in (manifest, entry) for field in fields if field in obj]
+        actual = hashlib.sha256((path.parent / f"{side}.ll").read_bytes()).hexdigest()
+        if not recorded or any(value != actual for value in recorded):
+            raise ValueError(f"missing or mismatched {side}.ll SHA-256")
+        hashes[side] = actual
+    return hashes
 
 
 def _reproved_key(cache: ProofCache, key: str, entry: dict, proof: dict, tc: Toolchain) -> str | None:
@@ -215,7 +225,7 @@ def maintain_cache(
                 continue
 
             try:
-                _check_manifest(manifest_p, entry)
+                original_ir = _check_manifest(manifest_p, entry)
                 a_sym = b_sym = "pulse_opt_target"
             except Exception as exc:
                 counts["INVALID"] += 1
@@ -302,10 +312,13 @@ def maintain_cache(
                 # Attempt reprove under current checker
                 reproved_dir = e_tmp / "reproved"
                 try:
+                    if _check_manifest(manifest_p, entry) != original_ir:
+                        raise ValueError("IR changed before reproof")
                     rp_res = reprove_bundle(b_dir, reproved_dir, tc, force=True)
                     if not isinstance(rp_res, dict) or not rp_res.get("replayed"):
                         raise RuntimeError(f"reprove did not confirm solver-free replay: {rp_res}")
-                    _check_manifest(reproved_dir / "manifest.json", entry)
+                    if _check_manifest(reproved_dir / "manifest.json", entry) != original_ir:
+                        raise ValueError("IR changed during reproof")
                     if not still_improves:
                         status = "RETIRE"
                         reason = "backend_undo_or_non_improving_after_reprove"

@@ -837,7 +837,79 @@ def test_output_inputs() -> None:
             assert call.call_args.kwargs["out_dir"] == link
 
 
+def test_mutant_inputs():
+    from unittest import TestCase
+    from pulse_opt import mutant_prove as mp
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        a, b, dep = (root / n for n in ("a.c", "b.c", "dep.h"))
+        dep.write_text("typedef int R;")
+        a.write_text('#include "dep.h"\nR f(int x) { return x; }')
+        b.write_text("typedef unsigned int R; R f(int x) { return x; }")
+        tc = load_toolchain()
+        assert "mismatched" in mp.prove_mutant_pair(a, "f", b, "f", tc)["reason"]
+        b.write_bytes(a.read_bytes())
+        run = mp._run_bounded
+        proved = []
+
+        def change(cmd, **kwargs):
+            if "prove-pair" in cmd:
+                proved.append(True)
+                return _ProcResult(1, "verdict: NotEqual", "")
+            result = run(cmd, **kwargs)
+            if "-emit-llvm" in cmd:
+                dep.write_text("#error changed")
+                b.write_text("#error changed")
+            return result
+
+        with patch.object(mp, "_run_bounded", change), TestCase().assertRaisesRegex(ValueError, "changed"):
+            mp.prove_mutant_pair(a, "f", b, "f", tc)
+        assert proved == [True]
+
+
+def test_directory_publication():
+    import fcntl
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest import TestCase
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        out = root / "out"
+        out.write_text("keep")
+        (root / "stage").mkdir()
+        with TestCase().assertRaises((ValueError, FileExistsError)):
+            cli._publish_directory(root / "stage", out, True, lambda: None, allow_empty=True)
+        assert out.read_text() == "keep"
+        out.unlink()
+        with TestCase().assertRaises(FileExistsError):
+            cli._publish_directory(root / "stage", out, True, lambda: out.write_text("late"))
+        assert out.read_text() == "late"
+        out.unlink()
+        out.mkdir()
+
+        def verify_locked():
+            with (root / ".out.popt.lock").open("r+") as lock, TestCase().assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def publish(i):
+            stage = root / str(i)
+            stage.mkdir()
+            (stage / "winner").write_text(str(i))
+            try:
+                cli._publish_directory(stage, out, False, verify_locked, allow_empty=True)
+                return i
+            except FileExistsError:
+                return None
+
+        with ThreadPoolExecutor(2) as pool:
+            winners = [i for i in pool.map(publish, range(2)) if i is not None]
+        assert winners == [int((out / "winner").read_text())]
+
+
 def main() -> int:
+    test_mutant_inputs()
+    test_directory_publication()
     test_output_inputs()
     test_emit_overwrite()
     test_force_inputs()

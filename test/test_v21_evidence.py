@@ -136,6 +136,7 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         metadata = td / "numbered.json"
         hashes = []
         for ty in ("i8", "i8", "i64"):
+            metadata.unlink(missing_ok=True)
             numbered.write_text(f"%0 = type {{ {ty}, i32 }}\n"
                                 "define ptr @offset(ptr %p) noinline optnone {\n"
                                 "  %q = getelementptr %0, ptr %p, i32 0, i32 1\n  ret ptr %q\n}\n")
@@ -239,10 +240,11 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
             env = dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(dump))
             if same:
                 env["PULSE_OPT_MANIFEST"] = str(dump)
-            subprocess.run(tc.clang_host_flags() + ["-O3", f"-fpass-plugin={plugin}", "-S", str(src_c),
-                           "-o", os.devnull], env=env, check=not same)
+            attempt = subprocess.run(tc.clang_host_flags() + ["-O3", f"-fpass-plugin={plugin}", "-S", str(src_c),
+                                     "-o", os.devnull], env=env, capture_output=True)
+            assert attempt.returncode and b"already exists" in attempt.stderr, attempt
             assert forced.read_text() == "// forced\n"
-            assert dump.samefile(forced) == same
+            assert dump.samefile(forced)
         previous = man_p.stat()
         doc = emit_llvm_manifest(
             bundle_dir=bdir,
@@ -260,8 +262,9 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         for dest in (src_c, man_p, bdir / "a.ll", bdir / "manifest.json", bdir / "new.json"):
             saved = dest.read_bytes() if dest.exists() else None
             env = dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(dest), PULSE_OPT_MANIFEST=str(man_p))
-            subprocess.run(tc.clang_host_flags() + ["-O3", f"-fpass-plugin={plugin}", "-S", str(src_c),
-                           "-o", os.devnull], env=env, check=True)
+            attempt = subprocess.run(tc.clang_host_flags() + ["-O3", f"-fpass-plugin={plugin}", "-S", str(src_c),
+                                     "-o", os.devnull], env=env, capture_output=True)
+            assert bool(attempt.returncode) == dest.exists(), attempt
             assert (dest.read_bytes() if dest.exists() else None) == saved, dest
         before = rhs.read_bytes()
         link = td / "metadata-link"
@@ -270,8 +273,9 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
             env = dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(dest))
             if dest == rhs:
                 env["PULSE_OPT_MANIFEST"] = str(man_p)
-            subprocess.run(tc.clang_host_flags() + ["-O3", f"-fpass-plugin={plugin}", "-S", str(src_c),
-                           "-o", os.devnull], env=env, check=True)
+            attempt = subprocess.run(tc.clang_host_flags() + ["-O3", f"-fpass-plugin={plugin}", "-S", str(src_c),
+                                     "-o", os.devnull], env=env, capture_output=True)
+            assert bool(attempt.returncode) == dest.exists(), attempt
             assert rhs.read_bytes() == before and link.is_symlink()
         real = td.resolve() / "real"
         with _manifest_parent(real / "out") as fd:
@@ -445,7 +449,7 @@ def main() -> int:
         src, plugin, proof = base / "input.c", base / "plugin", bundle / "manifest.json"
         for file in (src, plugin, proof):
             file.write_text("protected")
-        for flag in ("-MJx", "-MD", "-MMD", "-MF", "--serialize-diagnostics", "@rsp"):
+        for flag in ("-MJx", "-MD", "-MMD", "-MF", "--serialize-diagnostics", "@rsp", "-ivfsoverlay", "-ivfsoverlay=x", "-Xclang"):
             try:
                 emit_llvm_manifest(bundle_dir=bundle, source_path=src, fn_name="f", plugin_path=plugin,
                                    out_manifest=base / "out", extra_cflags=[flag], tc=None)

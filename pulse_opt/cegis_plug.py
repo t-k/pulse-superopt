@@ -103,6 +103,13 @@ def validate_params(params: list[str]) -> dict[str, str]:
     return var_map
 
 
+def command_input_paths(argv: list[str]) -> list[Path]:
+    inputs = [Path(arg) for arg in argv if Path(arg).is_file()]
+    if argv and (executable := shutil.which(argv[0])):
+        inputs.append(Path(executable))
+    return inputs
+
+
 def _check_no_symlinks_in_path(raw_out: Path) -> None:
     """Reject symlink target or symlink components along raw_out."""
     cur = raw_out if raw_out.is_absolute() else (Path.cwd() / raw_out)
@@ -446,10 +453,7 @@ def run_cegis_loop(
         from .reprove import validate_safe_out_dir
 
         # The CLI has already split --generator with shlex.split.
-        inputs = [Path(arg) for arg in generator_cmd if Path(arg).is_file()]
-        if generator_cmd and (executable := shutil.which(generator_cmd[0])):
-            inputs.append(Path(executable))
-        validate_safe_out_dir(out_dir, inputs)
+        validate_safe_out_dir(out_dir, command_input_paths(generator_cmd))
     var_map = validate_params(params)
     internal_params = [var_map[p] for p in params]
     param_set = set(params)

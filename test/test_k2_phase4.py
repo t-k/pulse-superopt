@@ -118,6 +118,61 @@ def test_store_transactions() -> None:
             store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, [], other, None, bundles_dir=bundles)
             assert published.is_dir()
 
+            saved = path.read_bytes()
+            payload = json.loads(saved)
+            valid = payload["rewrite_rules"][0]
+            for bad in ({}, [None], [{}], [valid, valid]):
+                path.write_text(json.dumps({**payload, "rewrite_rules": bad}))
+                with check.assertRaises(ValueError):
+                    store.load_rewrite_rules(path)
+            path.write_bytes(saved)
+            with check.assertRaises(ValueError):
+                register(published / "nested")
+            nested = published / "child"
+            nested.mkdir()
+            payload["rewrite_rules"].append({**valid, "rule_id": "z_other", "bundle_dir": str(nested)})
+            path.write_text(json.dumps(payload))
+            current = Path(register().bundle_dir)
+            assert nested.is_dir()
+            marker = current / "notes"
+            marker.touch()
+            shared = Path(register().bundle_dir)
+            assert marker.exists()
+            payload = json.loads(path.read_text())
+            payload["rules"] = [dict(rule_id="regular", arch="aarch64", semantics_kind="any_true",
+                                     template="t", reduction="r", hit_set_class="general", origin_fn="f",
+                                     avg_insn_delta=-1, bundle_dir=str(shared))]
+            path.write_text(json.dumps(payload))
+            register()
+            assert shared.is_dir() and store.load_k2_store(path)[0].bundle_dir == str(shared)
+
+            for kind in ("link", "directory"):
+                managed = Path(register().bundle_dir)
+                child = managed / "a.ll"
+                if kind == "link":
+                    child.symlink_to(path)
+                else:
+                    child.mkdir()
+                register()
+                assert child.exists()
+            for ref in (bundles, shared / "missing"):
+                rule = store.K2Rule("id", "aarch64", "any_true", "t", "r", "general", "f", -1, bundle_dir=str(ref))
+                store._remove_unused_generation(shared, [rule])
+                assert shared.is_dir()
+            unused = root / "unused"
+            unused.mkdir()
+            (unused / "a.ll").touch()
+            missing = store.K2Rule("id", "aarch64", "any_true", "t", "r", "general", "f", -1,
+                                   bundle_dir=str(root / "missing"))
+            store._remove_unused_generation(unused, [missing])
+            assert not unused.exists()
+            link = root / "alias"
+            link.symlink_to(shared)
+            with mock.patch.object(store.shutil, "rmtree") as cleanup:
+                store._remove_unused_generation(link, [])
+                store._remove_unused_generation(path, [])
+                cleanup.assert_not_called()
+
             # A store path alone cannot authorize deletion outside the managed generations.
             rid = store.load_rewrite_rules(path)[0].rule_id
             for unrelated in (root / new.name, bundles / "unrelated", bundles / rid, bundles / f"{rid}.gen-{'0' * 32}"):

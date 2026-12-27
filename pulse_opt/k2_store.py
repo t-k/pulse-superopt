@@ -54,13 +54,17 @@ class K2Rule:
     confirmed_speedup_pct: float | None = None
     rhs_ipc: float | None = None
     perf_status: str | None = None
+    bundle_dir: str | None = None
 
     def __post_init__(self) -> None:
         if self.total_insn_delta is None:
             object.__setattr__(self, "total_insn_delta", self.avg_insn_delta * self.samples)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        item = asdict(self)
+        if self.bundle_dir is None:
+            del item["bundle_dir"]
+        return item
 
 
 @dataclass(frozen=True)
@@ -169,6 +173,7 @@ def _validate_rule_dict(item: object) -> K2Rule:
         total_insn_delta=total_delta,
         confirmed_speedup_pct=float(item["confirmed_speedup_pct"]) if item.get("confirmed_speedup_pct") is not None else None,
         rhs_ipc=float(item["rhs_ipc"]) if item.get("rhs_ipc") is not None else None,
+        bundle_dir=_bundle_path(item.get("bundle_dir")),
         perf_status=str(item["perf_status"]) if item.get("perf_status") is not None else None,
     )
 
@@ -217,8 +222,9 @@ def save_k2_store(
         raise ValueError(f"refusing to write K2 store to symlink: {target}")
     if target.exists():
         load_k2_store(target, require_exists=True)
+        stored = load_rewrite_rules(target, require_exists=True)
         if rewrite_rules is None:
-            rewrite_rules = load_rewrite_rules(target, require_exists=True)
+            rewrite_rules = stored
     payload: dict = {
         "schema": K2_SCHEMA,
         "rules": [r.to_dict() for r in sorted(rules, key=lambda x: x.rule_id)],
@@ -252,22 +258,33 @@ def load_rewrite_rules(store_path: Path, require_exists: bool = False) -> list[P
     if not isinstance(data, dict) or data.get("schema") != K2_SCHEMA:
         raise ValueError(f"unsupported K2 store schema in {store_path}")
     out: list[ProvedRewriteRule] = []
-    for item in data.get("rewrite_rules", []):
-        if not isinstance(item, dict):
-            continue
-        out.append(
-            ProvedRewriteRule(
-                rule_id=str(item["rule_id"]),
-                lhs_expr=str(item["lhs_expr"]),
-                rhs_expr=str(item["rhs_expr"]),
-                params=list(item["params"]),
-                width=int(item["width"]),
-                preconds=list(item.get("preconds", [])),
-                bundle_dir=_bundle_path(item.get("bundle_dir")),
-                bundle_digest=item.get("bundle_digest"),
-                preconds_necessary=bool(item.get("preconds_necessary", False)),
-            )
-        )
+    items = data.get("rewrite_rules", [])
+    if not isinstance(items, list):
+        raise ValueError("K2 rewrite_rules must be a JSON array")
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict) or any(
+            not isinstance(item.get(key), str) or not item[key].strip() for key in ("rule_id", "lhs_expr", "rhs_expr")
+        ):
+            raise ValueError("invalid K2 rewrite rule or missing rule_id/lhs_expr/rhs_expr")
+        if item["rule_id"] in seen:
+            raise ValueError(f"duplicate K2 rewrite rule: {item['rule_id']}")
+        seen.add(item["rule_id"])
+        params = item.get("params")
+        preconds = item.get("preconds", [])
+        if (not isinstance(params, list) or not isinstance(preconds, list)
+                or not all(isinstance(x, str) and x.strip() for x in params + preconds)
+                or type(item.get("width")) is not int or item["width"] not in (32, 64)
+                or not isinstance(item.get("preconds_necessary", False), bool)
+                or (item.get("bundle_digest") is not None and not isinstance(item["bundle_digest"], str))):
+            raise ValueError("invalid K2 rewrite rule fields")
+        validate_params(params)
+        out.append(ProvedRewriteRule(
+            rule_id=item["rule_id"], lhs_expr=item["lhs_expr"], rhs_expr=item["rhs_expr"],
+            params=params, width=item["width"], preconds=preconds,
+            bundle_dir=_bundle_path(item.get("bundle_dir")), bundle_digest=item.get("bundle_digest"),
+            preconds_necessary=item.get("preconds_necessary", False),
+        ))
     return out
 
 
@@ -376,6 +393,32 @@ def _prove_conditional_expr_pair(
         return "error", None
 
 
+_GENERATION = re.compile(r"rw_[0-9a-f]{16}(?:\.[0-9a-f]{32})?\.gen-[0-9a-f]{32}")
+
+
+def _remove_unused_generation(directory: Path, rules: Sequence[K2Rule | ProvedRewriteRule]) -> None:
+    try:
+        if directory.is_symlink():
+            return
+        for rule in rules:
+            if rule.bundle_dir is None:
+                continue
+            other = Path(rule.bundle_dir).resolve()
+            # Compare identities to cover case aliases on case-insensitive volumes.
+            if any(directory.samefile(p) for p in (other, *other.parents) if p.exists()):
+                return
+            if other.exists() and any(other.samefile(p) for p in directory.parents):
+                return
+        for child in directory.iterdir():
+            if (child.name not in {"a.ll", "b.ll", "manifest.json", "proof.lrat"}
+                    or child.is_symlink() or not child.is_file()):
+                return
+        shutil.rmtree(directory, ignore_errors=True)
+    except (OSError, RuntimeError):
+        # Cleanup must never compromise a published generation.
+        return
+
+
 def prove_and_store_rewrite_rule(
     lhs_str: str,
     rhs_str: str,
@@ -419,6 +462,8 @@ def prove_and_store_rewrite_rule(
             if bundles_dir is not None:
                 _check_no_symlinks_in_path(bundles_dir)
                 bundles_dir = bundles_dir.resolve()
+                if any(_GENERATION.fullmatch(part) for part in bundles_dir.parts):
+                    raise ValueError("cannot nest bundles inside a managed generation")
             b_out = bundles_dir / f"{prefix}{uuid.uuid4().hex}" if bundles_dir is not None else None
             try:
                 status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out, force=False)
@@ -454,18 +499,15 @@ def prove_and_store_rewrite_rule(
                     # A signal can arrive after replace committed but before save returned.
                     try:
                         published = load_rewrite_rules(store_path, require_exists=True)
-                        unused = all(r.bundle_dir is None or Path(r.bundle_dir).resolve() != b_out.resolve()
-                                     for r in published)
+                        _remove_unused_generation(b_out, [*existing_k2, *published])
                     except Exception:
-                        unused = False
-                    if unused:
-                        shutil.rmtree(b_out, ignore_errors=True)
+                        pass
                 raise
             # Never delete arbitrary paths supplied by the store.
             if previous and isinstance(previous.bundle_dir, str) and bundles_dir is not None:
                 old = Path(previous.bundle_dir)
                 if old.parent == bundles_dir and re.fullmatch(rf"{re.escape(prefix)}[0-9a-f]{{32}}", old.name):
-                    shutil.rmtree(old, ignore_errors=True)
+                    _remove_unused_generation(old, [*existing_k2, *existing_rw.values()])
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
     return rule
@@ -605,6 +647,7 @@ def learn_rules_from_result(result_json_path: Path, store_path: Path) -> list[K2
                     confirmed_speedup_pct=spd,
                     rhs_ipc=ipc,
                     perf_status=pstat,
+                    bundle_dir=prev.bundle_dir if prev else None,
                 )
                 existing[rid] = rule
                 added.append(rule)

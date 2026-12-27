@@ -92,23 +92,29 @@ def _extract_section_bytes(objdump: Path, obj_path: Path, sec_name: str, is_elf:
     )
     if res.returncode != 0:
         raise UnsupportedAsmInsn(f"failed to dump read-only section {sec_name!r}: {res.stderr.strip()[:160]}")
+    headers = subprocess.run([str(objdump), "--section-headers", str(obj_path)],
+                             capture_output=True, text=True, check=False)
+    sizes = re.findall(rf"^\s*\d+\s+{re.escape(query_sec)}\s+([0-9a-fA-F]+)\b", headers.stdout, re.M)
+    if headers.returncode or len(sizes) != 1:
+        raise UnsupportedAsmInsn(f"missing or ambiguous section size for {sec_name!r}")
     sec_start: int | None = None
     expected_addr: int | None = None
     buf = bytearray()
     in_sec = False
     for line in res.stdout.splitlines():
         if line.startswith("Contents of section "):
-            in_sec = query_sec in line
+            in_sec = line.strip() in (f"Contents of section {sec_name}:", f"Contents of section {query_sec}:")
             continue
         if not in_sec:
             continue
-        m = re.match(r"^\s*([0-9a-fA-F]+)\s+((?:[0-9a-fA-F]{2,8}\s+){1,4})", line)
-        if not m:
+        if not line.strip():
             continue
+        data = re.split(r"\s{2,}", line.strip(), maxsplit=1)[0]
+        m = re.fullmatch(r"([0-9a-fA-F]+)\s((?:[0-9a-fA-F]{8} ){0,3}(?:[0-9a-fA-F]{2}){1,4})", data)
+        if not m:
+            raise UnsupportedAsmInsn(f"malformed hex dump in section {sec_name!r}")
         addr = int(m.group(1), 16)
         hex_chunk = "".join(m.group(2).split())
-        if len(hex_chunk) % 2 != 0:
-            raise UnsupportedAsmInsn(f"malformed hex dump in section {sec_name!r}")
         chunk_bytes = bytes.fromhex(hex_chunk)
         if sec_start is None:
             sec_start = addr
@@ -118,6 +124,8 @@ def _extract_section_bytes(objdump: Path, obj_path: Path, sec_name: str, is_elf:
         buf.extend(chunk_bytes)
     if sec_start is None or not buf:
         raise UnsupportedAsmInsn(f"empty or missing read-only section {sec_name!r}")
+    if len(buf) != int(sizes[0], 16):
+        raise UnsupportedAsmInsn(f"section size mismatch for {sec_name!r}")
     return sec_start, bytes(buf)
 
 
@@ -1233,6 +1241,15 @@ def verify_asm_from_source(
         if (ref_source_path is not None or ref_fn_name is not None)
         else "self_probed_byte_truth_table (compiled by pulse-opt toolchain, not project build)"
     )
+    from .reprove import kernel_dependencies, snapshot_inputs
+
+    def snapshot() -> dict[Path, bytes]:
+        inputs = {source_path, spec_src}
+        for src in inputs.copy():
+            inputs.update(kernel_dependencies(src, include_dirs or [], tc))
+        return snapshot_inputs(list(inputs))
+
+    initial = snapshot()
     kind, hit_set = extract_byte_truth_table(
         source_path=spec_src,
         fn_name=spec_fn,
@@ -1410,4 +1427,10 @@ def verify_asm_from_source(
         if not reference.verified:
             if not (reference.status == "UNSUPPORTED_ASM" and _prove_ref_ir_matches_spec()):
                 return replace(reference, status="UNPROVED_REF", detail=f"reference {reference.status}: {reference.detail}")
-    return prove(source_path, fn_name)
+    result = prove(source_path, fn_name)
+    try:
+        if snapshot() != initial:
+            return replace(result, status="UNPROVED_REF", detail="source or dependencies changed during verification")
+    except (OSError, ValueError) as exc:
+        return replace(result, status="UNPROVED_REF", detail=f"cannot recheck source dependencies: {exc}")
+    return result

@@ -152,6 +152,8 @@ def load_pal_contract(
     fn_name: str,
     required_window_bytes: int = 16,
     key_file: Path | None = None,
+    expected_abi_flags: list[str] | None = None,
+    expected_pp_sha256: str | None = None,
 ) -> PalContract:
     cert_resolved = cert_path.resolve()
     src_resolved = source_path.resolve()
@@ -198,6 +200,17 @@ def load_pal_contract(
     actual_src_sha = _sha256_bytes(src_resolved.read_bytes())
     if actual_src_sha != expected_src_sha.lower():
         raise PalContractError(f"source file SHA-256 mismatch against PGS certificate: {src_resolved}")
+
+    flags = file_entry.get("abi_flags", [])
+    if (not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags)
+            or flags != ([] if expected_abi_flags is None else expected_abi_flags)):
+        raise PalContractError("PGS certificate abi_flags mismatch")
+    if "preprocessed_sha256" in file_entry or expected_pp_sha256 is not None:
+        digest = file_entry.get("preprocessed_sha256")
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdefABCDEF" for c in digest)
+                or not isinstance(expected_pp_sha256, str) or digest.lower() != expected_pp_sha256.lower()):
+            raise PalContractError("PGS certificate preprocessed_sha256 mismatch")
 
     funcs = file_entry.get("functions")
     if not isinstance(funcs, dict) or fn_name not in funcs:

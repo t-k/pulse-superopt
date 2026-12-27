@@ -107,6 +107,27 @@ def test_generation_binding() -> None:
         cache = ProofCache(root / "cache")
         key = "a" * 24
         old, new = [str(cache.store(key, {}, stage).relative_to(cache.root)) for _ in range(2)]
+        from unittest.mock import patch
+        from unittest import TestCase
+
+        write = cache._write_index_unlocked
+
+        def fail_after_replace(data):
+            write(data)
+            raise OSError("after replace")
+
+        with patch.object(cache, "_write_index_unlocked", fail_after_replace), TestCase().assertRaises(OSError):
+            cache.store("d" * 24, {}, stage)
+        assert (cache.root / cache.lookup("d" * 24)["bundle_dir"]).is_dir()
+        for readable in (True, False):
+            key_failed = ("e" if readable else "f") * 24
+            read = cache._read_index_unlocked
+            reads = [read(), read() if readable else OSError("unreadable index")]
+            with patch.object(cache, "_read_index_unlocked", side_effect=reads), patch.object(
+                cache, "_write_index_unlocked", side_effect=OSError("before replace")
+            ), TestCase().assertRaisesRegex(OSError, "before replace"):
+                cache.store(key_failed, {}, stage)
+            assert bool(list(cache.bundles_dir.glob(f"{key_failed}.gen-*"))) == (not readable)
         missing, invalid = "b" * 24, "c" * 24
         index = json.loads(cache.index_path.read_text())
         index["entries"][invalid] = {"bundle_dir": ""}
@@ -171,6 +192,12 @@ def test_side_output_collisions() -> None:
             with TestCase().assertRaisesRegex(ValueError, "collision"):
                 _check_side_outputs(["clang", "-c", "test.c", "-o", "obj.o", flag], Path(name), None,
                                     cache_root=root / "cache", auxiliary=())
+        coverage_src = root / "coverage.c"
+        coverage_src.touch()
+        for flag in ("--coverage", "-ftest-coverage", "-fprofile-arcs"):
+            with TestCase().assertRaisesRegex(ValueError, r"^build output collision: .*obj[.]gcno"):
+                _check_side_outputs([str(load_toolchain().clang), "-c", str(coverage_src), "-o", str(root / "obj.o"), flag],
+                                    None, root / "obj.gcno", cache_root=root / "cache", auxiliary=())
         header = root / "forced.h"
         header.write_text("keep")
         alias = root / "alias"
@@ -184,6 +211,15 @@ def test_side_output_collisions() -> None:
         src.write_text(f'#include "{quoted.name}"\n')
         with TestCase().assertRaisesRegex(ValueError, "collision"):
             _check_side_outputs([clang, "-c", str(src)], quoted, None, cache_root=root / "cache", auxiliary=())
+        overlay = root / "overlay.json"
+        patched = root / "patched.c"
+        patched.write_text('#include "forced.h"')
+        overlay.write_text(json.dumps({"version": 0, "use-external-names": False, "roots": [
+            {"type": "file", "name": str(src), "external-contents": str(patched)}]}))
+        for report, cert in ((header, None), (None, header)):
+            with TestCase().assertRaisesRegex(ValueError, r"^build output collision: .*forced[.]h"):
+                _check_side_outputs([clang, "-ivfsoverlay", str(overlay), "-c", str(src)], report, cert,
+                                    cache_root=root / "cache", auxiliary=())
         (root / "outer.h").write_text('#include "forced.h"\n')
         _check_side_outputs([clang, "-I", str(root), "-include", "outer.h", str(src)], root / "safe", None,
                             cache_root=root / "cache", auxiliary=())
@@ -365,6 +401,7 @@ def main() -> int:
                             assert rc == 0
                             final_cmd = calls.call_args.args[0]
                             if fp == final_fp:
+                                assert any("-M" in c.args[0] and "-ivfsoverlay" in c.args[0] for c in calls.call_args_list)
                                 assert "-ivfsoverlay" in final_cmd and not any(t.startswith("-iquote") for t in final_cmd)
                             else:
                                 assert final_cmd == cc_row and "fingerprint" in report["decisions"][0]["reason"]

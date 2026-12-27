@@ -2171,6 +2171,52 @@ def test_publication_and_outputs(tc, tmp):
     assert src.read_text() == PURE_ASCII_C and obj.read_text() == "keep"
 
 
+def test_round6(tc, tmp):
+    from unittest import TestCase, mock
+    from pulse_opt import tv_validate as tv
+
+    src, alt, header = (tmp / name for name in ("six.c", "alt6.c", "six.h"))
+    cmd = [str(tc.clang), "-O3"]
+    code = ("static inline __attribute__((always_inline)) unsigned f(unsigned x) { "
+            "static volatile unsigned v = 1; return __builtin_constant_p(x) ? v : 0; }\n"
+            "unsigned g(void) { return f(7); }\n")
+    src.write_text(code)
+    alt.write_text(code.replace("v = 1", "v = 2"))
+    report = tv.validate_tu_patch(src, alt, ["f"], cmd, tc)
+    assert not report["verified"] and "global:f.v" in report["unexpected_symbol_diffs"], report
+
+    out = tmp / "out6"
+    link = out / "tv_bundle_f" / "input.c"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(src)
+    with TestCase().assertRaisesRegex(ValueError, "overlap"):
+        tv.validate_tu_patch(link, alt, ["f"], cmd, tc, out_dir=out, force=True)
+    assert link.is_symlink()
+    with TestCase().assertRaisesRegex(ValueError, "collision"):
+        tv.validate_tu_patch(src, alt, ["foo", "Foo"], cmd, tc, out_dir=out)
+    for flags in (["-ivfsoverlay", "bad"], ["-ivfsoverlay=bad"], ["-Xclang", "-ivfsoverlay"]):
+        result = tv.validate_tu_patch(src, alt, ["f"], cmd + flags, tc)
+        assert not result["verified"] and "unsupported" in result["error"], result
+
+    src.write_text('#include "six.h"\nunsigned f(unsigned x) { return x; }\n')
+    header.write_text('static const char stamp[] = __TIMESTAMP__;\n')
+    stamp = 1600000000123456789
+    for path in (src, header):
+        os.utime(path, ns=(stamp, stamp))
+    emit = tv._emit_tu_ir
+
+    def observe(snapshot, directory, flags, tools, ll, **kwargs):
+        result = emit(snapshot, directory, flags, tools, ll, **kwargs)
+        for path in (snapshot, ll.with_suffix(".c"), snapshot.parent / "header-0"):
+            assert path.stat().st_mtime_ns == stamp, path
+        header.touch()
+        return result
+
+    assert tv.validate_tu_patch(src, src, ["f"], cmd, tc)["verified"]
+    with mock.patch.object(tv, "_emit_tu_ir", observe):
+        assert not tv.validate_tu_patch(src, src, ["f"], cmd, tc)["verified"]
+
+
 def test_round5(tc, tmp):
     from unittest import TestCase
     from pulse_opt import tv_validate as tv
@@ -2337,6 +2383,7 @@ def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
         tmp = Path(tmp_str)
+        test_round6(tc, tmp)
         test_round5(tc, tmp)
         test_p0_tv_ir(tc, tmp)
         test_publication_and_outputs(tc, tmp)
