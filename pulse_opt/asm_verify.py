@@ -67,6 +67,20 @@ def _is_allowed_ro_section(sec_name: str, is_elf: bool) -> bool:
     return sec_name in _ALLOWED_AARCH64_RO_SECTIONS_MACHO
 
 
+def _require_readonly_elf_section(objdump: Path, obj_path: Path, section: str) -> None:
+    # Objdump labels both writable and immutable ELF data as DATA.
+    try:
+        result = subprocess.run([str(objdump.with_name("llvm-readelf")), "-SW", str(obj_path)],
+                                capture_output=True, text=True, check=False)
+    except (OSError, UnicodeError) as exc:
+        raise UnsupportedAsmInsn(f"cannot verify read-only section {section!r}") from exc
+    rows = re.findall(rf"^\s*\[ *[0-9]+\] +{re.escape(section)} +(.+)$", result.stdout, re.MULTILINE)
+    fields = rows[0].split() if len(rows) == 1 else []
+    if (result.returncode or result.stderr or len(fields) != 9 or fields[0] != "PROGBITS"
+            or "A" not in fields[5] or not set(fields[5]) <= set("AMSGR")):
+        raise UnsupportedAsmInsn(f"cannot verify read-only section {section!r}")
+
+
 def _extract_section_bytes(objdump: Path, obj_path: Path, sec_name: str, is_elf: bool) -> tuple[int, bytes]:
     """Read raw section start address and bytes via `llvm-objdump -s --section=...`."""
     query_sec = sec_name if is_elf else sec_name.split(",", 1)[-1]
@@ -295,6 +309,8 @@ def _extract_strict_aarch64_disasm(
                     f"read-only constant section {t_sec!r} contains relocation: {ro_relocs_by_sec[t_sec_norm][0]}"
                 )
             if t_sec not in sec_cache:
+                if is_elf:
+                    _require_readonly_elf_section(objdump, obj_path, t_sec)
                 sec_cache[t_sec] = _extract_section_bytes(objdump, obj_path, t_sec, is_elf)
             sec_start, sec_bytes = sec_cache[t_sec]
             off = (t_sym_addr + addend) - sec_start

@@ -110,7 +110,9 @@ def _reproved_key(cache: ProofCache, key: str, entry: dict, proof: dict, tc: Too
         return None
     fresh = cache.make_key(pp, entry["fn_name"], entry["use_site"], tc.cpu, entry["objective"],
                            entry["evidence"], _toolchain_fingerprint(tc), entry["width_bytes"], entry.get("lang", "c"))
-    return fresh if fresh != key else None
+    # The aggregate fingerprint cannot distinguish a checker upgrade from
+    # a concurrent compiler change. Replaying stored IR cannot justify a new key.
+    return key if fresh == key else None
 
 
 def maintain_cache(
@@ -317,7 +319,7 @@ def maintain_cache(
                             new_key = _reproved_key(cache, key, entry, rp_res, tc)
                             if new_key is None:
                                 action_taken = "needs_rebuild"
-                                reason = "checker_changed_without_reconstructible_key"
+                                reason = "checker_changed_without_verified_current_lhs"
                             else:
                                 updated = dict(entry, tv_verified=None, tv_reason="", perf_verified=False,
                                                insn_delta=new_insn_delta, bytes_delta=new_bytes_delta)

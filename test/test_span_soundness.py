@@ -154,6 +154,19 @@ def main() -> int:
         from unittest import TestCase
 
         tc = load_toolchain()
+        from pulse_opt.span_opt import _CSource
+
+        root = tmp.resolve()
+        header = root / "short.h"
+        dep = root / "dep.h"
+        dep.write_text("#define N 1")
+        header.write_text(f'#include "dep.h"\n_Static_assert(sizeof(__FILE__) == {len(bytes(header))+1}, "wrong path");')
+        snap = _CSource(header, root, tc, None, root / "pub")
+        subprocess.run(tc.clang_host_flags() + snap.flags + ["-include", str(snap.path), "-x", "c", "-fsyntax-only", "/dev/null"], check=True)
+        snap.check()
+        dep.write_text("#define N 2")
+        with TestCase().assertRaisesRegex(RuntimeError, "changed"):
+            snap.check()
         for kind in ("index", "count"):
             for ret, value in (("unsigned __int128", "((unsigned __int128)1 << 96) + n"), ("double", "n")):
                 header = tmp / "wide.h"
@@ -199,9 +212,11 @@ def main() -> int:
         hidden = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "--bytes", "16"])
         assert hidden.returncode == EXIT_BLOCK_ONLY, hidden
         (tmp / "config.h").write_text("#error wrong include order\n")
-        (tmp / "blk_wrap.h").write_text("/* Quoted lookup uses the source directory. */\n")
-        (other / "config.h").write_text("#include \"blk_wrap.h\"\n")
-        f_xf40.write_text("#include <config.h>\n" + LEN40_TRANSFORM_H, encoding="utf-8")
+        (tmp / "blk_wrap.h").write_text("#error leaked source directory\n")
+        (other / "blk_wrap.h").write_text("/* Explicit include directory. */\n")
+        (other / "sub").mkdir()
+        (other / "sub/config.h").write_text("#include \"blk_wrap.h\"\n")
+        f_xf40.write_text("#include <sub/config.h>\n" + LEN40_TRANSFORM_H, encoding="utf-8")
         r2 = _run_cli(["suggest-span-transform", str(f_xf40), "--fn", "xform_len40_bug", "-I", str(other), "--bytes", "16"])
         assert r2.returncode == EXIT_BLOCK_ONLY, f"expected rc={EXIT_BLOCK_ONLY}, got {r2.returncode}: {r2.stdout}{r2.stderr}"
         assert "VERIFIED" not in r2.stdout, f"false VERIFIED printed for len==40 transform bug:\n{r2.stdout}"

@@ -22,17 +22,19 @@ from .toolchain import Toolchain, prove_subprocess_env
 SPAN_RESULT_SCHEMA = "popt-span-result-v1"
 
 
-def _protect_dependencies(out_dir: Path, flags: list[str], inputs: list[str]) -> None:
+def _protect_dependencies(out_dir: Path | None, flags: list[str], inputs: list[str]) -> list[Path]:
     from .cegis_plug import _run_bounded
 
-    result = _run_bounded([*flags, "-MM", "-MT", "deps", *inputs], timeout=20)
+    result = _run_bounded([*flags, "-M", "-MT", "deps", *inputs], timeout=20)
     if result.timed_out or result.returncode or not result.stdout.startswith("deps:"):
         raise ValueError(f"cannot determine C dependencies: {result.stderr.strip()[:300]}")
     # Decode Clang's Make escaping without interpreting quotes as shell syntax.
     body = result.stdout[5:].replace("\\\n", " ").replace("$$", "$")
     paths = [Path(re.sub(r"\\([ #\t])", r"\1", word))
              for word in re.findall(r"(?:\\.|[^\s\\])+", body)]
-    validate_safe_out_dir(out_dir, paths)
+    if out_dir is not None:
+        validate_safe_out_dir(out_dir, paths)
+    return paths
 
 
 def _check_span_context(path: Path, data: bytes) -> None:
@@ -45,26 +47,49 @@ def _check_span_context(path: Path, data: bytes) -> None:
 
 class _CSource:
     def __init__(self, path: Path, tmp: Path, tc: Toolchain, include_dirs: list[Path] | None,
-                 out_dir: Path | None, *, adapter: Path | None = None):
+                 out_dir: Path | None, *, adapter: Path | None = None,
+                 compilers: list[list[str]] | None = None):
         self.original = path.resolve()
         data = self.original.read_bytes()
         _check_span_context(self.original, data)
         self.digest = hashlib.sha256(data).hexdigest()
-        self.path = tmp / "input" / self.original.name
-        self.path.parent.mkdir()
-        self.path.write_bytes(data)
-        self.quote = f"-iquote{self.original.parent}"
-        self.flags = [self.quote, *(f"-I{d.resolve()}" for d in include_dirs or [])]
-        if out_dir is not None:
-            inputs = ["-include", str(self.path)]
-            if adapter:
-                inputs.extend(["-include", str(adapter.resolve())])
-            for base in (tc.clang_host_flags(), tc.clang_base_flags()):
-                _protect_dependencies(out_dir, base + self.flags, [*inputs, "-x", "c", "/dev/null"])
+        self.path = self.original
+        self.frozen = tmp / "input" / self.original.name
+        self.frozen.parent.mkdir()
+        self.frozen.write_bytes(data)
+        overlay = tmp / "source.json"
+        overlay.write_text(json.dumps({
+            "version": 0, "use-external-names": False,
+            "roots": [{"type": "file", "name": str(self.original), "external-contents": str(self.frozen)}],
+        }))
+        self.overlay = ["-ivfsoverlay", str(overlay)]
+        # compile_kernel adds its input directory to -I. Keep that directory isolated
+        # and force-include the logical source first, at depth one.
+        kernel_dir = tmp / "kernel-input"
+        kernel_dir.mkdir()
+        with tempfile.NamedTemporaryFile(dir=kernel_dir, delete=False) as empty:
+            self.kernel_input = Path(empty.name)
+        self.kernel_flags = [*self.overlay, "-include", str(self.original)]
+        self.flags = [*self.overlay, *(f"-I{d.resolve()}" for d in include_dirs or [])]
+        inputs = ["-include", str(self.path)]
+        if adapter:
+            inputs.extend(["-include", str(adapter.resolve())])
+        self.dependencies = {}
+        for base in compilers or [tc.clang_host_flags(), tc.clang_base_flags()]:
+            paths = _protect_dependencies(out_dir, base + self.flags, [*inputs, "-x", "c", "/dev/null"])
+            self.record_headers(paths, Path("/dev/null"))
+
+    def record_headers(self, paths: list[Path], wrapper: Path) -> None:
+        for dep in paths:
+            if dep not in (self.original, wrapper) and dep not in self.dependencies:
+                self.dependencies[dep] = hashlib.sha256(dep.read_bytes()).digest()
 
     def check(self) -> None:
         if hashlib.sha256(self.original.read_bytes()).hexdigest() != self.digest:
             raise RuntimeError(f"source changed during proof: {self.original}")
+        for dep, digest in self.dependencies.items():
+            if not dep.is_file() or hashlib.sha256(dep.read_bytes()).digest() != digest:
+                raise RuntimeError(f"dependency changed during proof: {dep}")
 
 
 def _span_compiler(tc: Toolchain) -> str:
@@ -280,7 +305,7 @@ def extract_span_loop_truth_table(
     fn_name: str,
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
-    *, main_file: Path | None = None, quote_dir: Path | None = None,
+    *, main_file: Path | None = None, overlay: list[str] | None = None,
 ) -> tuple[int, set[int]]:
     """Evaluate `_Bool` `(const uint8_t *p, size_t n)` predicate.
 
@@ -337,7 +362,7 @@ def extract_span_loop_truth_table(
         src_c = main_file or tmp / "probe.c"
         bin_p = tmp / "probe"
         src_c.write_text(probe_c, encoding="utf-8")
-        inc_flags = [f"-iquote{quote_dir or source_path.resolve().parent}"]
+        inc_flags = list(overlay or [])
         for d in include_dirs or []:
             inc_flags.append(f"-I{d.resolve()}")
         cmd = tc.clang_host_flags() + [
@@ -532,7 +557,7 @@ def _emit_span_ll(
     out_ll: Path,
     tc: Toolchain,
     include_dirs: list[Path] | None = None,
-    *, main_file: Path | None = None, quote_dir: Path | None = None, out_dir: Path | None = None,
+    *, main_file: Path | None = None, snapshot: _CSource | None = None, out_dir: Path | None = None,
 ) -> None:
     """Emit Span-compatible LLVM IR for AArch64 or x86-64 (16B/32B)."""
     validate_c_identifier(fn_name, "fn_name")
@@ -555,7 +580,7 @@ def _emit_span_ll(
     if tc.sdk_path:
         arch_flags.extend(["-isysroot", tc.sdk_path])
 
-    inc_flags = [f"-iquote{quote_dir or source_path.resolve().parent}"]
+    inc_flags = list(snapshot.overlay if snapshot else [])
     for d in include_dirs or []:
         inc_flags.append(f"-I{d.resolve()}")
 
@@ -589,8 +614,10 @@ def _emit_span_ll(
         with tempfile.TemporaryDirectory(prefix="popt-span-ir-") as directory:
             wrapper = main_file or Path(directory) / "probe.c"
             wrapper.write_text(wrapper_src, encoding="utf-8")
-            if out_dir is not None:
-                _protect_dependencies(out_dir, cmd, [str(wrapper)])
+            if out_dir is not None or snapshot is not None:
+                paths = _protect_dependencies(out_dir, cmd, [str(wrapper)])
+                if snapshot is not None:
+                    snapshot.record_headers(paths, wrapper)
             check_direct_target(cmd, str(wrapper), "pequiv_entry", fn_name)
             cmd.extend(["-S", "-emit-llvm", "-o", str(out_ll), str(wrapper)])
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
@@ -634,9 +661,10 @@ def suggest_span_loop(
 
     with tempfile.TemporaryDirectory(prefix="popt-span-suggest-") as tmp_str:
         tmp = Path(tmp_str)
-        snapshot = _CSource(src_resolved, tmp, tc, include_dirs, out_dir)
+        snapshot = _CSource(src_resolved, tmp, tc, include_dirs, out_dir,
+                            compilers=[tc.clang_host_flags() + ["-std=gnu11"]])
         main_file = tmp / "probe.c"
-        empty_ret, hit_set = extract_span_loop_truth_table(snapshot.path, fn_name, tc, include_dirs, main_file=main_file, quote_dir=src_resolved.parent)
+        empty_ret, hit_set = extract_span_loop_truth_table(snapshot.path, fn_name, tc, include_dirs, main_file=main_file, overlay=snapshot.overlay)
         raw_cands = synthesize_candidates(
             "any_true",
             hit_set,
@@ -648,7 +676,7 @@ def suggest_span_loop(
 
         lhs_ll = tmp / "lhs.ll"
         _emit_span_ll(snapshot.path, fn_name, lhs_ll, tc, include_dirs, main_file=main_file,
-                      quote_dir=src_resolved.parent, out_dir=out_dir)
+                      snapshot=snapshot, out_dir=out_dir)
 
         stage_dir = tmp / "stage"
         stage_dir.mkdir(parents=True, exist_ok=True)
@@ -861,11 +889,11 @@ def suggest_span_loop(
 
             if used_bridge:
                 lhs_binding = verify_original_lhs_binding(
-                    stage_dir / bridge_b_rel, lhs_ll, role="b", fn_name=fn_name, source_path=snapshot.path
+                    stage_dir / bridge_b_rel, lhs_ll, role="b", fn_name=fn_name, source_path=snapshot.frozen
                 )
             else:
                 lhs_binding = verify_original_lhs_binding(
-                    b_dir, lhs_ll, role="b", fn_name=fn_name, source_path=snapshot.path
+                    b_dir, lhs_ll, role="b", fn_name=fn_name, source_path=snapshot.frozen
                 )
 
             patch_rel = f"span_candidate_{idx:02d}_{cand.name}.h"
@@ -1007,7 +1035,8 @@ def suggest_span_index(
     )
     with tempfile.TemporaryDirectory(prefix="popt-span-idx-") as tmp_str:
         tmp = Path(tmp_str)
-        snapshot = _CSource(src_resolved, tmp, tc, include_dirs, out_dir)
+        snapshot = _CSource(src_resolved, tmp, tc, include_dirs, out_dir,
+                            compilers=[tc.clang_host_flags() + ["-std=gnu11"], tc.clang_base_flags()])
         inc_flags = snapshot.flags
         (tmp / "probe.c").write_text(probe_c, encoding="utf-8")
         probe_flags = tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(snapshot.path)]
@@ -1079,7 +1108,7 @@ def suggest_span_index(
             encoding="utf-8",
         )
         lhs_blk = compile_kernel(
-            snapshot.path,
+            snapshot.kernel_input,
             "_popt_orig_span_idx_blk",
             "none",
             tmp / "lhs_blk",
@@ -1088,8 +1117,7 @@ def suggest_span_index(
             sig="ptr_size",
             include_dirs=include_dirs,
             adapter_target=fn_name,
-            # Clang appends cc1 options after the driver's original-source include.
-            extra_flags=[snapshot.quote, "-Xclang", "-include", "-Xclang", str(orig_blk_h.resolve()), "-fno-vectorize", "-fno-slp-vectorize"],
+            extra_flags=[*snapshot.kernel_flags, "-include", str(orig_blk_h.resolve()), "-fno-vectorize", "-fno-slp-vectorize"],
         )
 
         raw_cands = synthesize_candidates("first_pos", hit_set, fn_name="pulse_opt_cand", arch=tc.arch, cpu=tc.cpu, width_bytes=width_bytes)
@@ -1156,7 +1184,7 @@ def suggest_span_index(
 
             assert lhs_blk.ll_path is not None
             lhs_binding = verify_original_lhs_binding(
-                b_stage, Path(lhs_blk.ll_path), role="a", fn_name=fn_name, source_path=snapshot.path
+                b_stage, Path(lhs_blk.ll_path), role="a", fn_name=fn_name, source_path=snapshot.frozen
             )
 
             span_c = (
@@ -1286,7 +1314,8 @@ def suggest_span_transform(
     )
     with tempfile.TemporaryDirectory(prefix="popt-span-xf-") as tmp_str:
         tmp = Path(tmp_str)
-        snapshot = _CSource(src_resolved, tmp, tc, include_dirs, out_dir)
+        snapshot = _CSource(src_resolved, tmp, tc, include_dirs, out_dir,
+                            compilers=[tc.clang_host_flags() + ["-std=gnu11"], tc.clang_host_flags(), tc.clang_base_flags()])
         inc_flags = snapshot.flags
         (tmp / "probe.c").write_text(probe_c, encoding="utf-8")
         probe_flags = tc.clang_host_flags() + ["-std=gnu11", *inc_flags, "-include", str(snapshot.path)]
@@ -1455,7 +1484,7 @@ def suggest_span_transform(
                             from .assurance import verify_original_lhs_binding
 
                             verify_original_lhs_binding(
-                                sep_bundle, lhs_2w_ll, role="a", fn_name=fn_name, source_path=snapshot.path
+                                sep_bundle, lhs_2w_ll, role="a", fn_name=fn_name, source_path=snapshot.frozen
                             )
                             sep_proved = True
                             sep_verdict = f"Equal (checked+replayed, {two_w}B 2-block separability)"
@@ -1581,7 +1610,8 @@ def suggest_span_count(
 
     with tempfile.TemporaryDirectory(prefix="popt-span-cnt-") as tmp_str:
         tmp = Path(tmp_str)
-        snapshot = _CSource(src_resolved, tmp, tc, include_dirs, out_dir)
+        snapshot = _CSource(src_resolved, tmp, tc, include_dirs, out_dir,
+                            compilers=[tc.clang_host_flags() + ["-std=gnu11"], tc.clang_base_flags(), tc.clang_base_flags() + ["-std=gnu11"]])
         inc_flags = snapshot.flags
         # 1. Probe len=0 and all 256 1-byte inputs to extract hit_set
         probe_c = (
@@ -1779,11 +1809,11 @@ def suggest_span_count(
             from .assurance import verify_original_lhs_binding
 
             lhs_binding = verify_original_lhs_binding(
-                blk_bundle, lhs_w_ll, role="a", fn_name=fn_name, source_path=snapshot.path
+                blk_bundle, lhs_w_ll, role="a", fn_name=fn_name, source_path=snapshot.frozen
             )
             if add_proved:
                 verify_original_lhs_binding(
-                    add_bundle, lhs_2w_ll, role="a", fn_name=fn_name, source_path=snapshot.path
+                    add_bundle, lhs_2w_ll, role="a", fn_name=fn_name, source_path=snapshot.frozen
                 )
 
             patch_rel = f"span_count_{idx:02d}_{cand.name}.h"

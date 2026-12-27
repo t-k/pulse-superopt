@@ -44,6 +44,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 
 #include <cstdlib>
+#include <filesystem>
 #include <set>
 #include <string>
 #include <vector>
@@ -56,6 +57,7 @@ struct ManifestEntry {
   std::string fn_name;
   std::string lhs_ir_sha256;
   std::string rhs_ll_path;
+  std::string bundle_dir;
   std::string rhs_fn_name;
   std::string rhs_ir_sha256;
   std::string target_triple;
@@ -364,6 +366,8 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
     e.fn_name = fn->str();
     e.lhs_ir_sha256 = lhs_sha->lower();
     e.rhs_ll_path = rhs_path->str();
+    if (auto dir = obj->getString("bundle_dir"))
+      e.bundle_dir = dir->str();
     e.rhs_fn_name = rhs_fn->str();
     e.rhs_ir_sha256 = rhs_sha->lower();
     e.target_triple = triple->str();
@@ -575,6 +579,11 @@ public:
     // Dedicated file output for early-pipeline LHS metadata (immune to `#line` stderr spoofing)
     if (const char *dumpFile = std::getenv("PULSE_OPT_DUMP_LHS_FILE")) {
       if (dumpFile[0] != '\0') {
+        if (M.getSourceFileName() == dumpFile || sys::fs::equivalent(M.getSourceFileName(), dumpFile) ||
+            M.getModuleIdentifier() == dumpFile || sys::fs::equivalent(M.getModuleIdentifier(), dumpFile)) {
+          errs() << "pulse-opt: metadata path overlaps input module\n";
+          return PreservedAnalyses::all();
+        }
         if (sys::fs::is_symlink_file(dumpFile)) {
           errs() << "pulse-opt: refusing metadata symlink\n";
           return PreservedAnalyses::all();
@@ -585,6 +594,21 @@ public:
           if (!loadManifest(manifest, entries, invalid) || invalid)
             return PreservedAnalyses::all();
           for (const auto &entry : entries) {
+            if (!entry.bundle_dir.empty()) {
+              namespace fs = std::filesystem;
+              std::error_code ec;
+              auto dest = fs::weakly_canonical(fs::absolute(dumpFile, ec), ec);
+              if (ec)
+                return PreservedAnalyses::all();
+              for (auto dir = dest; ; dir = dir.parent_path()) {
+                if (sys::fs::equivalent(dir.string(), entry.bundle_dir)) {
+                  errs() << "pulse-opt: metadata path overlaps bundle\n";
+                  return PreservedAnalyses::all();
+                }
+                if (dir == dir.root_path())
+                  break;
+              }
+            }
             if (entry.rhs_ll_path == dumpFile || sys::fs::equivalent(entry.rhs_ll_path, dumpFile)) {
               errs() << "pulse-opt: metadata path overlaps RHS\n";
               return PreservedAnalyses::all();

@@ -218,10 +218,16 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         link.symlink_to(td)
         forced = td / "forced header.h"
         forced.write_text("// forced\n")
-        for output in (kern_h, forced, link / "out.json"):
+        from dataclasses import replace
+        tools = [td / "clang", td / "objdump", td / "tools/pequiv-bundle.py", td / "build/pair-checker"]
+        for tool in tools:
+            tool.parent.mkdir(exist_ok=True)
+            tool.write_text("protected")
+        fake = replace(tc, clang=tools[0], objdump=tools[1], pulse_equiv_root=td)
+        for output in (*tools, kern_h, forced, link / "out.json"):
             try:
                 emit_llvm_manifest(bundle_dir=bdir, source_path=src_c, fn_name="ascii16_fn",
-                                   plugin_path=plugin, out_manifest=output, tc=tc, allow_window=True,
+                                   plugin_path=plugin, out_manifest=output, tc=fake if output in tools else tc, allow_window=True,
                                    extra_cflags=[*cpu_flags, "-imacros", str(forced)])
             except ValueError as exc:
                 assert "out_manifest" in str(exc), exc
@@ -251,6 +257,12 @@ def test_3_llvm_manifest_and_plugin_hardening(tc) -> None:
         )
         from pulse_opt.llvm_manifest import _publish_manifest, _manifest_parent
         rhs = Path(doc["entries"][0]["rhs_ll_path"])
+        for dest in (src_c, man_p, bdir / "a.ll", bdir / "manifest.json", bdir / "new.json"):
+            saved = dest.read_bytes() if dest.exists() else None
+            env = dict(os.environ, PULSE_OPT_DUMP_LHS_FILE=str(dest), PULSE_OPT_MANIFEST=str(man_p))
+            subprocess.run(tc.clang_host_flags() + ["-O3", f"-fpass-plugin={plugin}", "-S", str(src_c),
+                           "-o", os.devnull], env=env, check=True)
+            assert (dest.read_bytes() if dest.exists() else None) == saved, dest
         before = rhs.read_bytes()
         link = td / "metadata-link"
         link.symlink_to(rhs)

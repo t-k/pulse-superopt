@@ -118,6 +118,11 @@ def _publish_generation(stage: Path, out: Path, force: bool) -> None:
         if (set(out.iterdir()) != {report, header, bundle} or header.is_symlink()
                 or bundle.is_symlink() or not header.is_file() or not bundle.is_dir()):
             raise ValueError(f"unmanaged files in output directory: {out}")
+        managed = {"manifest.json", "a.ll", "b.ll", "proof.lrat", "lhs_ir_mode.json"}
+        # Bundles are flat. Reject every directory before the recursive cleanup.
+        for child in bundle.iterdir():
+            if child.name not in managed or child.is_symlink() or not child.is_file():
+                raise ValueError(f"unmanaged bundle entry: {child}")
     libc = ctypes.CDLL(None, use_errno=True)
     src, dst = os.fsencode(stage), os.fsencode(out)
     if sys.platform == "darwin":

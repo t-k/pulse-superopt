@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .ast_usesite import patch_use_site_calls_ast
@@ -45,6 +45,7 @@ from .ir_pipeline import (
     validate_c_identifier,
 )
 from .k2_store import pareto_frontier
+from .reprove import decode_make_dependencies
 from .pal_contract import PalContract, PalContractError, certificate_signatures, load_pal_contract
 from .pgs_bridge import emit_pgs_derived_cert
 from .toolchain import Toolchain
@@ -64,7 +65,7 @@ REPORT_SCHEMA = "popt-build-report-v1"
 
 # Compiler flags that consume the next argv token (so a following `.c` filename is NOT a source input)
 _FLAGS_WITH_ARG = frozenset({
-    "-o", "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros",
+    "-o", "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros", "-ivfsoverlay",
     "-D", "-U", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-x", "-Xclang", "-mllvm",
 })
 _PASSTHROUGH_ONLY_FLAGS = frozenset({"-E", "-M", "-MM", "-fsyntax-only"})
@@ -285,13 +286,18 @@ def _has_c_function_definition(src_text: str, fn_name: str) -> bool:
     return False
 
 
+def _sdk_flags(flags: list[str], sdk_path: str | None) -> list[str]:
+    if sdk_path and not any(f.startswith(("-isysroot", "--sysroot=")) or f == "--sysroot" for f in flags):
+        return ["-isysroot", sdk_path]
+    return []
+
+
 def _preprocessed_source_text(
     src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None
 ) -> str | None:
     """Run `clang -E -P` on `src_path` and return preprocessed text, or None on failure."""
     cmd = [str(tc.clang)]
-    if tc.sdk_path:
-        cmd.extend(["-isysroot", tc.sdk_path])
+    cmd.extend(_sdk_flags(pp_flags, tc.sdk_path))
     cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", "-P", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
@@ -488,8 +494,7 @@ def _driver_preprocess_hashes(
 ) -> tuple[str, str] | None:
     """Return `(sha256(-E -P), sha256(sorted -dM -E))` for `driver_exe` on `src_path`, or None on failure."""
     base = [str(driver_exe)]
-    if sdk_path and "-isysroot" not in ir_flags:
-        base.extend(["-isysroot", sdk_path])
+    base.extend(_sdk_flags(ir_flags, sdk_path))
     base.extend(ir_flags)
     base.append("-Wno-unused-command-line-argument")
     res_ep = _run_bounded(base + ["-E", "-P", str(src_path)], timeout=timeout)
@@ -528,7 +533,7 @@ def _collect_sibling_sources_and_flags(
             current_lang = tok[2:].strip().lower()
             i += 1
             continue
-        if tok in _drop_pp:
+        if tok in _drop_pp or _auxiliary_flag(tok):
             i += 1
             continue
         if tok in _drop_with_arg and i + 1 < len(compiler_cmd):
@@ -591,8 +596,7 @@ def _sibling_tu_preprocess_hash(
                 continue
         lang_flags.append(tok)
     cmd = [str(driver_exe)]
-    if sdk_path and "-isysroot" not in lang_flags:
-        cmd.extend(["-isysroot", sdk_path])
+    cmd.extend(_sdk_flags(lang_flags, sdk_path))
     cmd.extend(extra_flags)
     cmd.extend(lang_flags)
     if sib_lang is not None and sib_lang != "none":
@@ -635,8 +639,7 @@ def _tv_preprocessed_sha256(
     srcs = {p.resolve() for p in (source_paths or {src_path})}
     ir_flags = extract_ir_build_flags(normalized_cmd, srcs)
     cmd = [str(tc.clang)]
-    if tc.sdk_path and "-isysroot" not in ir_flags:
-        cmd.extend(["-isysroot", tc.sdk_path])
+    cmd.extend(_sdk_flags(ir_flags, tc.sdk_path))
     if include_orig_iquote:
         eff_orig_dir = orig_dir if orig_dir is not None else src_path.parent
         cmd.append(f"-iquote{eff_orig_dir}")
@@ -1430,29 +1433,28 @@ class ProofCache:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-    def _tv_files_present(self, key: str, record: dict, targets: list[str]) -> bool:
-        kinds = record.get("tv_kinds")
-        if not isinstance(kinds, dict) or not set(targets).issubset(kinds):
-            return False
-        try:
-            live = self.tv_generation(key, record.get("tv_bundle_dir"))
-            if live is None or not live.is_dir():
-                return False
-            for name, kind in kinds.items():
-                if kind == "identical_ir":
-                    continue
-                if kind != "bundle" or "/" in name:
-                    return False
-                bundle = live / f"tv_bundle_{name}"
-                if bundle.is_symlink():
-                    return False
-                for leaf in ("manifest.json", "a.ll", "b.ll"):
-                    file = bundle / leaf
-                    if file.is_symlink() or not file.is_file():
-                        return False
-            return True
-        except (OSError, ValueError):
-            return False
+    def _validate_tv_generation(self, tv_key: str, tv_bundle_dir: str, tv_kinds: dict[str, str] | None) -> None:
+        """Check publication completeness after TV verification, under the index lock."""
+        live = self.tv_generation(tv_key, tv_bundle_dir)
+        if live is None or not live.is_dir() or not tv_kinds:
+            raise ValueError("missing verified TV generation")
+        for name, kind in tv_kinds.items():
+            if kind == "identical_ir":
+                continue
+            if kind != "bundle" or "/" in name:
+                raise ValueError("invalid TV bundle metadata")
+            bundle = live / f"tv_bundle_{name}"
+            _check_no_symlinks_in_path(bundle)
+            for leaf in ("manifest.json", "a.ll", "b.ll"):
+                path = bundle / leaf
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError(f"missing TV file: {path}")
+            manifest = json.loads((bundle / "manifest.json").read_bytes())
+            if not isinstance(manifest, dict):
+                raise ValueError("invalid TV manifest")
+            proof = bundle / "proof.lrat"
+            if manifest.get("trivial_empty_clause") is not True and (proof.is_symlink() or not proof.is_file()):
+                raise ValueError("missing TV proof")
 
     def record_tv_result(
         self,
@@ -1503,14 +1505,14 @@ class ProofCache:
             try:
                 idx = self._read_index_unlocked()
                 previous = idx["tv_records"].get(tv_key)
-                retained = None
-                if (isinstance(previous, dict) and previous.get("tv_verified") is True
-                        and self._tv_files_present(tv_key, previous, norm_targets)):
-                    # Keep the first complete proof, including its replay metadata.
-                    if not tv_verified:
-                        return tv_key
-                    retained = previous
-                idx["tv_records"][tv_key] = retained or {
+                # A stale failure must never displace a successful verification.
+                if not tv_verified and isinstance(previous, dict) and previous.get("tv_verified") is True:
+                    return tv_key
+                if tv_verified and tv_bundle_dir is not None:
+                    self._validate_tv_generation(tv_key, tv_bundle_dir, tv_kinds)
+                elif tv_verified and isinstance(previous, dict) and previous.get("tv_bundle_dir"):
+                    raise ValueError("refusing to replace a TV generation without a bundle")
+                idx["tv_records"][tv_key] = {
                     "orig_tu_sha256": orig_tu_sha256,
                     "orig_pp_sha256": orig_pp_sha256,
                     "patched_tu_sha256": patched_tu_sha256,
@@ -1536,7 +1538,7 @@ class ProofCache:
                 self._write_index_unlocked(idx)
                 if isinstance(previous, dict) and previous.get("tv_bundle_dir") != tv_bundle_dir:
                     try:
-                        obsolete = self.tv_generation(tv_key, tv_bundle_dir if retained else previous.get("tv_bundle_dir"))
+                        obsolete = self.tv_generation(tv_key, previous.get("tv_bundle_dir"))
                     except (OSError, ValueError):
                         obsolete = None
                     if obsolete:
@@ -1786,11 +1788,11 @@ def _parse_compiler_argv_ex(compiler_cmd: list[str]) -> ParsedCompilerArgv:
             include_dirs.append(Path(tok[2:]).resolve())
             i += 1
             continue
-        if tok in ("-D", "-U", "-include", "-imacros", "-idirafter") and i + 1 < len(compiler_cmd):
+        if tok in ("-D", "-U", "-include", "-imacros", "-idirafter", "-isysroot") and i + 1 < len(compiler_cmd):
             pp_flags.extend([tok, compiler_cmd[i + 1]])
             i += 2
             continue
-        if tok.startswith(("-D", "-U")) and len(tok) > 2:
+        if tok.startswith(("-D", "-U", "-isysroot", "--sysroot=")) and len(tok) > 2:
             pp_flags.append(tok)
             i += 1
             continue
@@ -1873,8 +1875,7 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
 def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None) -> str | None:
     """Hash the preprocessed translation unit + semantic flags (binds headers, `-D`/`-U`, `-funsigned-char`, `-std=...`)."""
     cmd = [str(tc.clang)]
-    if tc.sdk_path:
-        cmd.extend(["-isysroot", tc.sdk_path])
+    cmd.extend(_sdk_flags(pp_flags, tc.sdk_path))
     cmd.extend([f"-I{src_path.parent}"] + [f"-I{d}" for d in include_dirs] + pp_flags + ["-E", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
@@ -1884,6 +1885,12 @@ def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags
     return None
 
 
+def _auxiliary_flag(token: str) -> bool:
+    return token in ("-ftime-trace", "-fstack-usage", "-save-temps", "--save-temps") or token.startswith(
+        ("-ftime-trace=", "-save-temps=", "--save-temps=")
+    )
+
+
 def _without_auxiliary_outputs(cmd: list[str]) -> list[str]:
     """Keep proof probes from writing compilation database or diagnostic files."""
     result = []
@@ -1891,7 +1898,7 @@ def _without_auxiliary_outputs(cmd: list[str]) -> list[str]:
     for token in tokens:
         if token in ("-MJ", "--serialize-diagnostics"):
             next(tokens, None)
-        elif not token.startswith(("-MJ", "--serialize-diagnostics=")):
+        elif not _auxiliary_flag(token) and not token.startswith(("-MJ", "--serialize-diagnostics=")):
             result.append(token)
             if token in _FLAGS_WITH_ARG:
                 result.extend([next(tokens, "")])
@@ -1935,8 +1942,12 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
     forced = []
     inputs, outputs, deps = [], [], []
     scan = []
+    auxiliary_flags = []
     tokens = iter(args)
     for token in tokens:
+        if _auxiliary_flag(token):
+            auxiliary_flags.append(token)
+            continue
         if token == "--":
             rest = list(tokens)
             inputs.extend(map(Path, rest))
@@ -1974,6 +1985,20 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
             outputs = [Path("a.out")]
     if not any(t.startswith("-MF") for t in args) and ("-MD" in args or "-MMD" in args):
         deps.extend(out.with_suffix(".d") for out in outputs)
+    for flag in auxiliary_flags:
+        bases = [*outputs, *(Path(src.name) for src in inputs)]
+        if flag.startswith("-ftime-trace="):
+            trace = Path(flag.partition("=")[2])
+            if trace.is_dir():
+                deps.extend(trace / base.with_suffix(".json").name for base in bases)
+            else:
+                deps.append(trace)
+        elif flag in ("-ftime-trace", "-fstack-usage"):
+            suffix = ".json" if flag == "-ftime-trace" else ".su"
+            deps.extend(base.with_suffix(suffix) for base in bases)
+        else:
+            bases.extend(out.parent / src.name for out in outputs for src in inputs)
+            deps.extend(base.with_suffix(ext) for base in bases for ext in (".i", ".ii", ".bc", ".s", ".o"))
     cache = cache_root.resolve()
     for output in outputs + deps:
         resolved = output.resolve()
@@ -2011,9 +2036,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
                                 capture_output=True, text=True, check=False)
         if result.returncode:
             raise ValueError(f"cannot exclude build output collision: {result.stderr[:240]}")
-        for line in result.stdout.replace("\\\n", " ").splitlines():
-            if line.startswith("popt:"):
-                protected.extend(Path(name.replace("$$", "$")) for name in shlex.split(line[5:], comments=False))
+        protected.extend(decode_make_dependencies(result.stdout))
         check_collisions(protected)
 
 
@@ -2051,9 +2074,9 @@ def run_build_driver(
         )
     cache_root = cache_dir or (Path.cwd() / ".pulse-opt-cache")
 
-    def check_outputs() -> None:
+    def check_outputs(command: list[str] = compiler_cmd) -> None:
         signatures = certificate_signatures(pgs_cert) if pgs_cert else ()
-        _check_side_outputs(compiler_cmd, report_path, emit_pgs_derived_cert_path,
+        _check_side_outputs(command, report_path, emit_pgs_derived_cert_path,
                             cache_root=cache_root, auxiliary=(pgs_cert, *signatures, pgs_key_file, profile_path))
 
     check_outputs()
@@ -2174,6 +2197,11 @@ def run_build_driver(
         nonlocal decisions
         if any(token.startswith("-ivfsoverlay") for token in compiler_cmd):
             raise ValueError("user -ivfsoverlay cannot be combined with generated overlays")
+        # TV recognizes the separate -isysroot option. Avoid a second SDK for joined options.
+        sdk_flags = _sdk_flags(pp_flags, tc.sdk_path)
+        tv_tc = tc
+        if tc.sdk_path and not sdk_flags and "-isysroot" not in pp_flags:
+            tv_tc = replace(tc, sdk_path=None)
         tc_fp = _toolchain_fingerprint(tc)
         overlays: dict[int, dict[str, str]] = {}
         approved_pp: dict[int, tuple[Path, Path, list[str], str, str]] = {}
@@ -2646,6 +2674,8 @@ def run_build_driver(
                     orig_tu_sha = hashlib.sha256(src_path.read_bytes()).hexdigest()
                     patched_tu_sha = hashlib.sha256(patched_src.read_bytes()).hexdigest()
                     norm_c_cmd = normalize_single_c_compiler_cmd(_without_auxiliary_outputs(compiler_cmd), {src_path.resolve(), patched_src.resolve()})
+                    norm_driver = _compiler_driver_index(norm_c_cmd)
+                    norm_c_cmd[norm_driver + 1:norm_driver + 1] = sdk_flags
                     flags_hash = _tv_compiler_flags_hash(norm_c_cmd, src_path, patched_src, driver_path=driver_path)
                     tv_targets = list(dict.fromkeys(patched_body_fns + patched_caller_fns))
                     norm_tv_targets = sorted(set(tv_targets))
@@ -2827,7 +2857,7 @@ def run_build_driver(
                                             if directory is not None and directory.is_dir():
                                                 replay = validate_tu_patch(
                                                     orig_src=src_path, source_name=source_name, patched_src=patched_src,
-                                                    fn_names=tv_targets, compiler_cmd=norm_c_cmd, tc=tc,
+                                                    fn_names=tv_targets, compiler_cmd=norm_c_cmd, tc=tv_tc,
                                                     width_bytes=width_bytes, fp_mode=fp_mode,
                                                     replay_dir=directory, replay_kinds=kinds,
                                                 )
@@ -2886,7 +2916,7 @@ def run_build_driver(
                                     patched_src=patched_src,
                                     fn_names=tv_targets,
                                     compiler_cmd=norm_c_cmd,
-                                    tc=tc,
+                                    tc=tv_tc,
                                     width_bytes=width_bytes,
                                     fp_mode=fp_mode,
                                 )
@@ -3079,7 +3109,9 @@ def run_build_driver(
                     ins_pos = driver_idx + 1
                     if _toolchain_fingerprint(tc) != tc_fp:
                         raise ValueError("checker fingerprint changed before apply")
-                    patched_cmd[ins_pos:ins_pos] = overlay_flags
+                    patched_cmd[ins_pos:ins_pos] = [*sdk_flags, *overlay_flags]
+                    if sdk_flags:
+                        check_outputs(patched_cmd)
 
         if explicit_targets and not passthrough_only and safe_to_patch:
             for fn_t, us_t in explicit_targets:

@@ -64,7 +64,10 @@ class DotVerifyTest(unittest.TestCase):
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         layout = 'target datalayout = "e-i8:32:32"\n'
         self.assertEqual(verify_sdot_llvm_ir(layout + ir, "dot", 1).status, "UNSUPPORTED_IR")
-        self.assertTrue(verify_sdot_llvm_ir(layout + ir.replace("ptr %", "ptr align 4 %", 2), "dot", 1).verified)
+        for spec in ("32:32", "24:24", "8:16", "8", "8:8"):
+            aligned = ir.replace("ptr %", "ptr align 4 %", 2)
+            result = verify_sdot_llvm_ir(layout.replace("32:32", spec) + aligned, "dot", 1)
+            self.assertEqual(result.status, "VERIFIED_RING" if spec in ("8", "8:8") else "UNSUPPORTED_IR")
         for attr in ("readnone", "writeonly", "dead_on_unwind", "inaccessiblememonly"):
             self.assertEqual(verify_sdot_llvm_ir(ir.replace("ptr %a", f"ptr {attr} %a", 1), "dot", 1).status, "UNSUPPORTED_IR")
         round_trip = ir.replace("  %x = load i8, ptr %a", """  %out = getelementptr inbounds i8, ptr %a, i64 2

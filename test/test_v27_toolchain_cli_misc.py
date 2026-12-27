@@ -161,6 +161,22 @@ def test_inspect_and_replay_rs_clean_errors() -> None:
             return 4 if sub.fn == "error" else 2
 
         batch = cli.cmd_suggest
+        with patch.object(cli, "discover_ptr16_functions", return_value=["scan", "Scan"]), patch.object(cli, "cmd_suggest") as sub:
+            assert batch(argparse.Namespace(source=str(bin_p), all_fns=True, out="out")) == 4
+            sub.assert_not_called()
+        link = bad_c.parent / "cert-link"
+        link.symlink_to(bad_c)
+        protected = cli._suggest_inputs(argparse.Namespace(pgs_cert=str(link)))
+        assert {Path(f"{link}.sig"), Path(f"{bad_c.resolve()}.sig")} <= set(protected)
+        out = bad_c.parent / "headers"
+        out.mkdir()
+        (out / "inner.h").touch()
+        (bad_c.parent / "outer.h").write_text('#include "headers/inner.h"\n')
+        bad_c.write_text('#include "outer.h"\n')
+        with patch.object(cli, "compile_c_to_ll_for_r1") as compile_c:
+            assert cli.cmd_refine(argparse.Namespace(cpu=None, out=str(out), force=True,
+                                                     a=[str(bad_c), "f"], b=[str(bad_c), "g"])) == 4
+            compile_c.assert_not_called()
         for names, fail, expected in [(["miss", "win"], True, 10), (["win", "miss"], False, 2),
                                       (["miss", "win", "error"], True, 4)]:
             with patch.object(cli, "discover_ptr16_functions", return_value=names), patch.object(cli, "cmd_suggest", fake_suggest):
@@ -605,6 +621,58 @@ def test_output_boundaries() -> None:
                 suggest(src, "kernel", tc=tc, width_bytes=16, out_dir=root, force=True)
 
 
+def test_changed_proof_inputs() -> None:
+    from types import SimpleNamespace
+    from unittest import TestCase
+    from pulse_opt import multiversion as mv
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        headers = root / "gen'1'"
+        headers.mkdir()
+        header = headers / "config.h"
+        header.touch()
+        src = root / "kernel.c"
+        src.write_text('#include <config.h>\n')
+        out = root / "out"
+        out.mkdir()
+        keep = out / "keep"
+        keep.touch()
+        with patch.dict(os.environ, C_INCLUDE_PATH=str(headers)):
+            with TestCase().assertRaisesRegex(ValueError, "overlap"):
+                mv.synthesize_multiversion(src, "f", ["x86-64"], out_dir=headers, force=True)
+
+            def mutate_source(*args, **kwargs):
+                src.write_text("/* changed */\n" + src.read_text())
+                return []
+
+            with patch.object(cli, "compile_kernel") as compile_kernel, patch.object(
+                cli, "extract_byte_truth_table", return_value=("any_true", {1})
+            ), patch.object(cli, "synthesize_candidates", side_effect=mutate_source), redirect_stderr(io.StringIO()) as err:
+                compile_kernel.return_value.to_dict.return_value = {"features": {}}
+                assert cli.main(["suggest", str(src), "--fn", "f", "--out", str(out), "--force"]) == 4
+                assert "changed during proof" in err.getvalue(), err.getvalue()
+                assert keep.exists()
+
+            def mutate_header(cmd, **kwargs):
+                if "-d" in cmd:
+                    header.write_text("/* changed */")
+                return SimpleNamespace(timed_out=False, returncode=0, stdout=(
+                    "verdict: Equal (checked)\nverdict: Equal (replayed)\n"
+                    "0 <popt_mv_resolver>:\n0:\tc3\tret\n1 <f__popt_x86_64>:\n1:\tc3\tret\n"
+                ))
+
+            candidate = SimpleNamespace(name="test", c_code="/* test */")
+            artifact = SimpleNamespace(ll_path=src, features=SimpleNamespace(avx512_insns=0, insn_count=1, code_bytes=1))
+            with patch.object(mv, "compile_kernel", return_value=artifact), patch.object(
+                mv, "extract_byte_truth_table", return_value=("any_true", {1})
+            ), patch.object(mv, "synthesize_candidates", return_value=[candidate]), patch.object(
+                mv, "compare_artifacts", return_value={"backend_undo": False}
+            ), patch.object(mv, "_run_bounded", side_effect=mutate_header), TestCase().assertRaisesRegex(ValueError, "changed during proof"):
+                mv.synthesize_multiversion(src, "f", ["x86-64"], out_dir=out, force=True)
+            assert keep.exists()
+
+
 def test_suggest_force_preserves_inputs() -> None:
     with tempfile.TemporaryDirectory() as td:
         work = Path(td) / "work"
@@ -776,6 +844,7 @@ def main() -> int:
     test_checker_preservation()
     test_span_cpu_flags()
     test_output_boundaries()
+    test_changed_proof_inputs()
     test_suggest_force_preserves_inputs()
     from unittest.mock import patch
     from pulse_opt import cli

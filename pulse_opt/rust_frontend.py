@@ -603,8 +603,26 @@ def suggest_rust_kernel(
 
     with tempfile.TemporaryDirectory(prefix="popt-rust-") as tmp_str:
         tmp = Path(tmp_str)
+        # An empty replacement preserves a bare filename without a leading "./".
+        logical_parent = "" if source_path.parent == Path(".") else str(source_path.parent)
+
+        def source_flags(source: Path) -> list[str]:
+            return [f"--remap-path-prefix={source.parent}={logical_parent}",
+                    f"--emit=dep-info={source.parent / 'inputs.d'}"]
+
+        def protect_inputs(source: Path) -> None:
+            if out_dir is None:
+                return
+            # rustc lists dependencies in the first rule and escapes spaces with a backslash.
+            rule = (source.parent / "inputs.d").read_text().splitlines()[0]
+            _, sep, body = rule.partition(": ")
+            if not sep or not body:
+                raise ValueError("cannot determine Rust dependencies")
+            paths = [Path(word.replace(r"\ ", " ")) for word in re.split(r"(?<!\\) +", body)]
+            validate_safe_out_dir(out_dir, paths)
+
         # 1. Probe 256 uniform inputs + mixed-lane disambiguation
-        probe_rs = tmp / "probe_src" / src_resolved.name
+        probe_rs = tmp / "probe_src" / source_path.name
         probe_rs.parent.mkdir()
         probe_bin = tmp / "probe"
         probe_rs.write_text(
@@ -638,9 +656,10 @@ def suggest_rust_kernel(
             + "}\n}\n",
             encoding="utf-8",
         )
-        c_probe = _run_bounded([rustc, "-A", "warnings", "--edition=2021", "-O", str(probe_rs), "-o", str(probe_bin)], timeout=30)
+        c_probe = _run_bounded([rustc, "-A", "warnings", "--edition=2021", "-O", "--emit=link", *source_flags(probe_rs), str(probe_rs), "-o", str(probe_bin)], timeout=30)
         if c_probe.returncode != 0:
             raise ValueError(f"failed to compile Rust probe for {fn_name}: {c_probe.stderr.strip()[:300]}")
+        protect_inputs(probe_rs)
         r_probe = _run_bounded([str(probe_bin)], timeout=10)
         if r_probe.returncode != 0:
             raise ValueError(f"Rust probe failed for {fn_name}: {r_probe.stderr.strip()[:200]}")
@@ -657,7 +676,7 @@ def suggest_rust_kernel(
         kind, hit_set = _classify_mixed_probe(vals, mix_info, width_bytes, reduction)
 
         # 2. Emit LHS LLVM IR via rustc --emit=llvm-ir
-        lhs_rs = tmp / "lhs_src" / src_resolved.name
+        lhs_rs = tmp / "lhs_src" / source_path.name
         lhs_rs.parent.mkdir()
         lhs_ll = tmp / "lhs.ll"
         lhs_rs.write_text(
@@ -683,6 +702,7 @@ def suggest_rust_kernel(
                 "-C",
                 "llvm-args=-vectorize-slp=false",
                 "--emit=llvm-ir",
+                *source_flags(lhs_rs),
                 str(lhs_rs),
                 "-o",
                 str(lhs_ll),
@@ -691,6 +711,7 @@ def suggest_rust_kernel(
         )
         if c_lhs.returncode != 0 or c_lhs.timed_out:
             raise RuntimeError(f"rustc LHS IR emission failed for {tc.arch}/{tc.cpu}: {c_lhs.stderr.strip()[:300]}")
+        protect_inputs(lhs_rs)
         _check_rust_triple(lhs_ll, tc.arch)
         lhs_raw_sha, lhs_san_sha, lhs_transforms = _sanitize_rustc_ll(lhs_ll)
 

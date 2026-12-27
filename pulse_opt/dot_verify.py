@@ -402,10 +402,8 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 raise ValueError("Escaped DataLayout is unsupported")
             for spec in layout.split("-"):
                 if spec.startswith("i8:"):
-                    bits = int(spec.split(":")[1])
-                    if bits % 8 or bits < 8:
+                    if spec not in ("i8:8", "i8:8:8"):
                         raise ValueError("Invalid i8 ABI alignment")
-                    i8_align = max(i8_align, bits // 8)
         extracted = _extract_ir_function(lines, fn_name)
         if extracted is None:
             raise ValueError(f"Function @{fn_name} not found in LLVM IR")

@@ -77,6 +77,21 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "source.c"
+        from unittest import TestCase
+        bundle = Path(tmp) / "existing"
+        bundle.mkdir()
+        for macro in ("__INCLUDE_LEVEL__", "__BASE_FILE__[0]"):
+            source.write_text(FIXTURE_C + f"unsigned level(void) {{ return {macro}; }}")
+            with TestCase().assertRaisesRegex(ValueError, "include context"):
+                prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], bundle, tc, force=True)
+        source.write_text(FIXTURE_C)
+        for dest in (Path(tmp), bundle):
+            with TestCase().assertRaises(ValueError):
+                prove_guarded_u32_pair(source, "div10_lhs", "div10_lhs", [], dest, tc)
+        marker = bundle / "keep"
+        marker.touch()
+        ok, _ = prove_guarded_u32_pair(source, "div10_lhs", "blocks16_rhs", [], bundle, tc, force=True)
+        assert not ok and marker.exists()
         for suffix, diagnostic in (
             ("#define guarded_rhs(arg) guarded_rhs(arg) {return g(0U);} uint32_t unused_rhs(arg)", "macro interferes"),
             ("#define x y", "macro interferes"),

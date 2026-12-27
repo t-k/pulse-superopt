@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import TestCase
 from pathlib import Path
 from unittest.mock import patch
 
@@ -93,6 +94,14 @@ def main() -> int:
     good = "define i8 @f() {\n  ret i8 1\n}\n"
     from pulse_opt.ir_pipeline import strip_llvm_comments
     from pulse_opt.r1_refine import prove_r1_refinement
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "out").mkdir()
+        (root / "out/link").symlink_to(root)
+        (root / "f.ll").write_text(good)
+        with TestCase().assertRaises(ValueError):
+            prove_r1_refinement(root / "out/link/f.ll", "f", root / "f.ll", "f", out_dir=root / "out", force=True)
 
     for bad in (good.replace("ret i8 1", 'ret i8 %"a; b"'), good.replace("define", "define range(i8 1, 1)")):
         try:

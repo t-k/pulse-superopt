@@ -50,10 +50,10 @@ from .maintain import maintain_cache
 from .multiversion import synthesize_multiversion
 from .mutant_prove import prove_mutant_pair
 from .outbuf_opt import suggest_transform
-from .pal_contract import PalContract, PalContractError, load_pal_contract
+from .pal_contract import PalContract, PalContractError, certificate_signatures, load_pal_contract
 from .r1_refine import compile_c_to_ll_for_r1, prove_r1_refinement
 from .repo_scan import format_scan_text, scan_repository
-from .reprove import kernel_dependencies, reprove_bundle, validate_safe_out_dir
+from .reprove import c_dependencies, kernel_dependencies, reprove_bundle, snapshot_inputs, validate_safe_out_dir, verify_inputs
 from .rust_frontend import suggest_rust_kernel
 from .span_opt import SPAN_BRIDGE_ASSUMPTION, find_span_bridge, verify_span_bridge_binding
 from .span_opt import suggest_span_count, suggest_span_index, suggest_span_loop, suggest_span_transform
@@ -270,7 +270,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _suggest_inputs(args: argparse.Namespace) -> list[Path]:
-    return [Path(value) for attr in ("source", "k2_store", "pgs_cert", "pgs_key_file")
+    signatures = certificate_signatures(Path(args.pgs_cert)) if getattr(args, "pgs_cert", None) else ()
+    return list(signatures) + [Path(value) for attr in ("source", "k2_store", "pgs_cert", "pgs_key_file")
             if (value := getattr(args, attr, None))] + [Path(p) for p in getattr(args, "include", [])]
 
 
@@ -293,6 +294,9 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         if not discovered:
             print(f"error: no matching functions discovered in {src_p}", file=sys.stderr)
             return 4
+        if args.out and len({name.casefold() for name in discovered}) != len(discovered):
+            print("error: function output names collide ignoring case", file=sys.stderr)
+            return EXIT_ERROR
         any_improved = False
         had_error = had_unproved = False
         summaries: list[dict] = []
@@ -334,6 +338,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     if args.out:
         try:
             dependencies = kernel_dependencies(src_path, inc_dirs, tc)
+            snapshot = snapshot_inputs([Path(args.source), src_path, *dependencies])
             validate_safe_out_dir(Path(args.out), [*_suggest_inputs(args), *dependencies])
         except (ValueError, OSError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -816,6 +821,12 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             pub_stage = Path(tempfile.mkdtemp(prefix=".tmp-popt-out-", dir=str(out_dir.parent)))
             pub_stage.rmdir()
             shutil.copytree(stage_dir, pub_stage)
+            try:
+                verify_inputs(snapshot)
+            except (ValueError, OSError) as exc:
+                shutil.rmtree(pub_stage, ignore_errors=True)
+                print(f"error: {exc}", file=sys.stderr)
+                return EXIT_ERROR
             try:
                 if out_dir.exists():
                     out_empty = out_dir.is_dir() and not any(out_dir.iterdir())
@@ -1443,14 +1454,18 @@ def cmd_refine(args: argparse.Namespace) -> int:
     try:
         out_raw = _precheck_bundle_out(args.out, args.force)
         if out_raw is not None:
-            validate_safe_out_dir(out_raw, [Path(args.a[0]), Path(args.b[0])])
+            inputs = [Path(args.a[0]), Path(args.b[0])]
+            for path in inputs.copy():
+                if path.resolve().suffix == ".c":
+                    inputs.extend(c_dependencies(path.resolve(), tc))
+            validate_safe_out_dir(out_raw, inputs)
         a_path = Path(args.a[0]).resolve()
         a_fn = validate_c_identifier(args.a[1], "lhs_fn")
         b_path = Path(args.b[0]).resolve()
         b_fn = validate_c_identifier(args.b[1], "rhs_fn")
         if not a_path.is_file() or not b_path.is_file():
             raise ValueError("input file not found")
-    except ValueError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
 

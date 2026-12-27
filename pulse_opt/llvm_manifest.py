@@ -205,7 +205,11 @@ def emit_llvm_manifest(
         if unsafe_output_flag(flag) or flag.startswith(("-o", "--output", "-Xclang", "-Xpreprocessor", "-Wp,",
                                                         "-mllvm", "--config", "-fplugin", "-fpass-plugin")):
             raise ValueError(f"unsupported output flag: {flag}")
-    protected = (source_path.resolve(), plugin_path.resolve(), bundle_dir.resolve())
+    tools = [tc.clang, tc.objdump, tc.pulse_equiv_root / "tools/pequiv-bundle.py"]
+    tools.extend(tc.pulse_equiv_root / folder / name for folder in ("bin", "build")
+                 for name in ("pequiv", "pair-checker", "span-checker"))
+    protected = (source_path.resolve(), plugin_path.resolve(), bundle_dir.resolve(),
+                 *(Path(tool).resolve() for tool in tools))
     if any(output == path or path in output.parents or output in path.parents for path in protected):
         raise ValueError("out_manifest overlaps a protected input")
     with _manifest_parent(output) as parent_fd:

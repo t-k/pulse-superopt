@@ -2171,6 +2171,79 @@ def test_publication_and_outputs(tc, tmp):
     assert src.read_text() == PURE_ASCII_C and obj.read_text() == "keep"
 
 
+def test_round5(tc, tmp):
+    from unittest import TestCase
+    from pulse_opt import tv_validate as tv
+    from pulse_opt.ir_pipeline import compile_kernel, check_direct_target
+
+    src, alt = tmp / "round5.c", tmp / "changed5.c"
+    cmd = [str(tc.clang), "-O3", "-isystem", str(tmp)]
+    code = "int f(int x) { return x; }\n"
+    src.write_text(code)
+    assert tv.validate_tu_patch(src, src, ["f"], ["gcc"], tc)["error"] == "unsupported_non_clang_driver"
+    for flag in ("-MD", "-MFout", "-MJout", "@rsp"):
+        with TestCase().assertRaises(ValueError):
+            compile_kernel(src, "f", "none", tmp / "side5", tc, extra_flags=[flag])
+        assert not (tmp / "side5").exists()
+    for macro in ("_POPT_ALWAYS_INLINE_STMT", "_POPT_ALWAYS_INLINE"):
+        src.write_text(code + f"#define {macro} ++x;\n")
+        with TestCase().assertRaisesRegex(ValueError, "macro interferes"):
+            compile_kernel(src, "f", "none", tmp / "guard5", tc, sig="u32_u32")
+    for stmt in ("++x; return f(x);", "return f(x+1);"):
+        src.write_text(code + "int w(int x) {" + stmt + "}")
+        with TestCase().assertRaises(ValueError):
+            check_direct_target(cmd, str(src), "w", "f")
+    for name in ("A", "B"):
+        (tmp / (name + ".h")).write_text(name + ",\n")
+    src.write_text(code + "enum {\n#if __COUNTER__\n#include <A.h>\n#include <B.h>\n#else\n"
+                   "#include <B.h>\n#include <A.h>\n#endif\n};\nint g(void){return A;}\n")
+    alt.write_text(src.read_text().replace("return x", "(void)__COUNTER__; return x"))
+    rep = tv.validate_tu_patch(src, alt, ["f"], cmd, tc)
+    assert "non_target_preprocessing" in rep["unexpected_symbol_diffs"], rep
+    src.write_text('__attribute__((section("__TEXT,hooks_a"))) ' + code)
+    alt.write_text(src.read_text().replace("hooks_a", "hooks_b"))
+    rep = tv.validate_tu_patch(src, alt, ["f"], cmd, tc)
+    assert "target_abi:f" in rep["unexpected_symbol_diffs"], rep
+    for root in ("@g = global i32 0, !type !5", "define void @f() !kcfi_type !5 {", "define i8 @g(ptr %p) {\n  %x = load i8, ptr %p, !range !5\n  ret i8 %x\n}"):
+        ir = root + "\n!5 = !{!6}\n!6 = !{i32 1}"
+        assert tv._module_metadata(ir) != tv._module_metadata(ir.replace("i32 1", "i32 2"))
+    src.write_text(code + "int g(int x) { return f(x); }\n")
+    emit = tv._emit_tu_ir
+
+    def attached(*args, **kwargs):
+        result = emit(*args, **kwargs)
+        ll = args[4]
+        ir = ll.read_text()
+        if ll.stem == "patched":
+            ir = ir.replace("@g(", "@g( ")
+        if ll.stem.endswith("_stub"):
+            ir += f'@tag = global i32 0, !type !900\n!900 = !{{!901}}\n!901 = !{{!"{ll.stem}"}}\n'
+        ll.write_text(ir)
+        return result
+
+    with patch.object(tv, "_emit_tu_ir", side_effect=attached):
+        rep = tv.validate_tu_patch(src, src, ["f"], cmd, tc)
+        assert not rep["verified"] and "module_metadata" in rep["unexpected_symbol_diffs"], rep
+    out = tmp / "r5out"
+    header = out / "tv_bundle_f/value.h"
+    header.parent.mkdir(parents=True)
+    header.write_text("#define VALUE 0\n")
+    src.write_text('#include "r5out/tv_bundle_f/value.h"\n' + code.replace("return x", "return x + VALUE"))
+    with TestCase().assertRaises(ValueError):
+        tv.validate_tu_patch(src, src, ["f"], cmd, tc, out_dir=out, force=True)
+
+    def transient(*args, **kwargs):
+        header.write_text("#error transient\n")
+        try:
+            return emit(*args, **kwargs)
+        finally:
+            header.write_text("#define VALUE 0\n")
+
+    with patch.object(tv, "_emit_tu_ir", side_effect=transient):
+        rep = tv.validate_tu_patch(src, src, ["f"], cmd, tc)
+        assert rep["verified"], rep
+
+
 def test_p0_tv_ir(tc, tmp: Path) -> None:
     from pulse_opt.tv_validate import validate_tu_patch
     from pulse_opt import tv_validate
@@ -2264,6 +2337,7 @@ def main() -> int:
     tc = load_toolchain()
     with tempfile.TemporaryDirectory(prefix="popt-v27-build-") as tmp_str:
         tmp = Path(tmp_str)
+        test_round5(tc, tmp)
         test_p0_tv_ir(tc, tmp)
         test_publication_and_outputs(tc, tmp)
         test_r4_tv(tc, tmp)

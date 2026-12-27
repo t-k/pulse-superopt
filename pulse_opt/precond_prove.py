@@ -146,7 +146,14 @@ def prove_guarded_u32_pair(
     bundle_dir: Path,
     tc: Toolchain,
     fuel: int = 32,
+    force: bool = False,
 ) -> tuple[bool, str]:
+    from .reprove import validate_safe_out_dir
+    from .cegis_plug import publish_bundle_dir
+
+    validate_safe_out_dir(bundle_dir, [source_path])
+    if bundle_dir.exists() and not force:
+        raise ValueError(f"bundle output path already exists: {bundle_dir}")
     validate_c_identifier(lhs_fn, "lhs_fn")
     validate_c_identifier(rhs_fn, "rhs_fn")
     cond = normalize_and_check_u32_preconds(preconds)[1] if preconds else None
@@ -165,6 +172,19 @@ def prove_guarded_u32_pair(
     bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
     with tempfile.TemporaryDirectory(prefix="popt-precond-") as tmp_str:
         tmp = Path(tmp_str)
+        staged = tmp / "proof"
+        if source_path.suffix.lower() == ".c":
+            path = str(source_path.resolve())
+            flags = tc.clang_base_flags() + [f"-I{source_path.resolve().parent}", "-E", "-P", "-x", "c"]
+            def preprocess(args):
+                result = subprocess.run(flags + args, input=b"", capture_output=True, timeout=30)
+                if result.returncode:
+                    raise ValueError(f"cannot check include context: {result.stderr[:300]!r}")
+                return result.stdout.strip()
+
+            if (any(token in source_path.read_bytes() for token in (b"__INCLUDE_LEVEL__", b"__BASE_FILE__"))
+                    or preprocess([path]) != preprocess(["-include", path, "-"])):
+                raise ValueError("source depends on include context")
         src_c = tmp / "guarded.c"
         ll_p = tmp / "guarded.ll"
         src_c.write_text(wrap_c, encoding="utf-8")
@@ -200,8 +220,7 @@ def prove_guarded_u32_pair(
                 "--fuel",
                 str(fuel),
                 "--emit-bundle",
-                str(bundle_dir),
-                "--force",
+                str(staged),
             ],
             capture_output=True,
             text=True,
@@ -218,13 +237,15 @@ def prove_guarded_u32_pair(
                     str(tc.pulse_equiv_root),
                     "replay-pair",
                     "--bundle",
-                    str(bundle_dir),
+                    str(staged),
                 ],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             if r_res.returncode == 0 and "verdict: Equal (replayed)" in r_res.stdout:
+                validate_safe_out_dir(bundle_dir, [source_path])
+                publish_bundle_dir(staged, bundle_dir, force=force)
                 return True, "Equal (checked+replayed)"
             return False, "replay failed"
         return False, out.splitlines()[-1] if out else f"exit={p_res.returncode}"

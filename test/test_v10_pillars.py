@@ -41,6 +41,26 @@ def main() -> int:
         )
         with check.assertRaisesRegex(UnsupportedAsmInsn, "unresolved"):
             _extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")
+        for flags in ("a", "aw"):
+            subprocess.run(
+                [str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
+                input=f""".section .rodata.cst16.test,"{flags}"
+.p2align 4
+.Lpool:
+.zero 16
+.text
+.globl kernel
+kernel:
+ adrp x1, .Lpool
+ ldr q0, [x1, :lo12:.Lpool]
+ ret
+""", text=True, check=True,
+            )
+            if flags == "a":
+                assert len(_extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")[2]) == 2
+            else:
+                with check.assertRaisesRegex(UnsupportedAsmInsn, "read-only"):
+                    _extract_strict_aarch64_disasm(tc.objdump, obj, "kernel")
         # Check the promotion before shifting into bit 31, even when optimizers fold the LUT.
         import inspect
         from pulse_opt.asm_verify import verify_asm_from_source

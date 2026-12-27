@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 from .assurance import make_assurance
-from .reprove import kernel_dependencies, validate_safe_out_dir
+from .reprove import kernel_dependencies, snapshot_inputs, validate_safe_out_dir, verify_inputs
 from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir
 from .g1_synth import AVX2_CPUS, AVX512_CPUS, CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .ir_pipeline import KernelArtifact, compare_artifacts, compile_kernel, validate_c_identifier
@@ -87,10 +87,11 @@ def synthesize_multiversion(
         raise FileNotFoundError(f"source not found: {src_resolved}")
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
-        inputs = [source_path, *(include_dirs or [])]
+        inputs = [source_path, src_resolved]
         for cpu in dict.fromkeys(cpus):
             inputs.extend(kernel_dependencies(src_resolved, include_dirs or [], load_toolchain(cpu_override=cpu)))
-        out_dir = validate_safe_out_dir(out_dir, inputs)
+        snapshot = snapshot_inputs(inputs)
+        out_dir = validate_safe_out_dir(out_dir, [*inputs, *(include_dirs or [])])
         if out_dir.exists() and not force:
             raise FileExistsError(f"output directory already exists (use --force): {out_dir}")
 
@@ -355,6 +356,7 @@ def synthesize_multiversion(
         if out_dir is not None:
             (stage / f"{fn_name}_multiversion.h").write_text(header_text, encoding="utf-8")
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            verify_inputs(snapshot)
             publish_bundle_dir(stage, out_dir, force=force)
 
     return result

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -34,8 +35,6 @@ X86_ZMM_RE = re.compile(r"%zmm(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
 BRANCH_OPS = {"b", "bl", "br", "blr", "cbz", "cbnz", "tbz", "tbnz", "jmp", "jmpq", "call", "callq"}
 
 _WRAPPER_INLINE_PROLOGUE = (
-    "#include <stddef.h>\n"
-    "#include <stdint.h>\n"
     "#if defined(__clang__) && defined(__has_c_attribute)\n"
     "#if __has_c_attribute(clang::always_inline)\n"
     "#define _POPT_ALWAYS_INLINE_STMT [[clang::always_inline]]\n"
@@ -91,6 +90,7 @@ def validate_c_identifier(name: str, label: str) -> str:
 
 def wrapper_macro_guard(*extra: str) -> str:
     tokens = (
+        "_POPT_ALWAYS_INLINE_STMT _POPT_ALWAYS_INLINE restrict "
         "return void uint32_t uint64_t uint8_t size_t const static inline if for sizeof "
         "int unsigned signed char short long float double _Bool _Static_assert __typeof__ "
         "__attribute__ noinline used __builtin_classify_type __builtin_types_compatible_p"
@@ -147,7 +147,7 @@ def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str)
         expr = USE_SITE_EXPRESSIONS[use_site].format(fn=fn_name)
         body = f"uint32_t {wrapper_sym}(const uint8_t *p) {{ _POPT_ALWAYS_INLINE_STMT return {expr}; }}\n"
     return (
-        _WRAPPER_INLINE_PROLOGUE
+        "#include <stddef.h>\n#include <stdint.h>\n"
         + "#if defined(__clang__)\n"
         + "#pragma clang diagnostic push\n"
         + '#pragma clang diagnostic ignored "-Wignored-attributes"\n'
@@ -159,6 +159,7 @@ def _generate_wrapper_c(fn_name: str, use_site: str, wrapper_sym: str, sig: str)
         + "#endif\n"
         + f'#ifdef {wrapper_sym}\n#error "pulse-opt: wrapper symbol is defined as a macro"\n#endif\n'
         + (outbuf_call_guard(fn_name) if sig == "outbuf" else target_call_guard(fn_name, check_return=sig == "ptr16" and use_site == "none"))
+        + _WRAPPER_INLINE_PROLOGUE
         + body
         + "#if defined(__clang__)\n"
         + "#pragma clang diagnostic pop\n"
@@ -465,6 +466,49 @@ def missing_target_headers(error: str) -> bool:
     )
 
 
+def _check_wrapper_ast(nodes, wrapper, target):
+    definitions = [(decl, child) for decl in nodes if decl.get("kind") == "FunctionDecl"
+                   and decl.get("name") == wrapper for child in decl.get("inner", [])
+                   if child["kind"] == "CompoundStmt"]
+    error = f"wrapper must directly call @{target} with unchanged parameters"
+    if len(definitions) != 1:
+        raise ValueError(error)
+    decl, body = definitions[0]
+    params = [n["id"] for n in decl["inner"] if n["kind"] == "ParmVarDecl"]
+    statements = [n for n in body.get("inner", []) if n["kind"] != "DeclStmt" or
+                  not all(d["kind"] == "StaticAssertDecl" for d in n.get("inner", []))]
+    if len(statements) != 1:
+        raise ValueError(error)
+    calls = []
+    pending = statements[:]
+    while pending:
+        node = pending.pop()
+        if node["kind"] == "CallExpr":
+            calls.append(node["inner"])
+        if node["kind"] in ("UnaryOperator", "CompoundAssignOperator", "StmtExpr") or (
+                node["kind"] == "BinaryOperator" and node["opcode"] in ("=", ",")):
+            raise ValueError(error)
+        pending.extend(node.get("inner", []))
+    if len(calls) != 1:
+        raise ValueError(error)
+
+    def ref(expr):
+        while expr["kind"] in ("ImplicitCastExpr", "ParenExpr"):
+            expr = expr["inner"][0]
+        return expr.get("referencedDecl", {}) if expr["kind"] == "DeclRefExpr" else {}
+
+    callee, *args = calls[0]
+    # Span wrappers append a constant byte count.
+    if wrapper in ("pulse_opt_cnt", "pulse_opt_cnt2", "pulse_opt_sep") and len(args) == len(params) + 1:
+        size = args.pop()
+        while size["kind"] == "ImplicitCastExpr":
+            size = size["inner"][0]
+        if size["kind"] != "IntegerLiteral":
+            raise ValueError(error)
+    if ref(callee).get("name") != target or [ref(arg).get("id") for arg in args] != params:
+        raise ValueError(error)
+
+
 def check_direct_target(
     base: list[str], wrapper_c: str, wrapper_sym: str, fn_name: str,
     source: str | None = None, *, probe: bool = False, adapter_target: str | None = None,
@@ -482,6 +526,12 @@ def check_direct_target(
         hint = "cross-target headers missing: " if "-target" in base and missing_target_headers(err) else ""
         raise ValueError(f"cannot verify target symbol {fn_name}: {hint}{err}")
     _check_call(raw.stdout, wrapper_sym, fn_name, probe)
+    if not probe:
+        ast = subprocess.run(base + ["-fsyntax-only", "-Xclang", "-ast-dump=json", wrapper_c],
+                             input=source, capture_output=True, text=True, timeout=30)
+        if ast.returncode:
+            raise ValueError(f"invalid wrapper: {ast.stderr}")
+        _check_wrapper_ast(json.loads(ast.stdout)["inner"], wrapper_sym, fn_name)
     if adapter_target is not None:
         _check_call(raw.stdout, fn_name, adapter_target, False)
 
@@ -549,6 +599,9 @@ def compile_kernel(
     require_direct_target: bool = True,
     adapter_target: str | None = None,
 ) -> KernelArtifact:
+    for flag in extra_flags or []:
+        if unsafe_output_flag(flag):
+            raise ValueError(f"unsupported output flag: {flag}")
     # Validate identifiers before creating any files.
     validate_c_identifier(fn_name, "fn_name")
     validate_c_identifier(wrapper_sym, "wrapper_sym")

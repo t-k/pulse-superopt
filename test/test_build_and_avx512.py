@@ -127,12 +127,12 @@ def test_generation_binding() -> None:
         tv_key = next(iter(json.loads(cache.index_path.read_text())["tv_records"]))
         proof = f"tv_bundles/{tv_key}.gen-{'a' * 32}"
         (cache.root / proof).mkdir(parents=True)
-        cache.record_tv_result(**context, tv_verified=True, cache_keys={key: new}, tv_bundle_dir=proof, tv_kinds={"f": "bundle"})
-        files = ("manifest.json", "a.ll", "b.ll")
+        files = ("manifest.json", "a.ll", "b.ll", "proof.lrat")
         bundle = cache.root / proof / "tv_bundle_f"
         bundle.mkdir()
         for file in files:
-            (bundle / file).touch()
+            (bundle / file).write_text("{}")
+        cache.record_tv_result(**context, tv_verified=True, cache_keys={key: new}, tv_bundle_dir=proof, tv_kinds={"f": "bundle"})
         for index, name in enumerate(files):
             bundle = cache.root / proof / "tv_bundle_f"
             fresh = proof[:-1] + str(index)
@@ -143,8 +143,14 @@ def test_generation_binding() -> None:
             proof = fresh
         redundant = proof[:-1] + "9"
         shutil.copytree(cache.root / proof, cache.root / redundant)
+        (cache.root / proof / "tv_bundle_f/manifest.json").write_text("{")
         cache.record_tv_result(**context, tv_verified=True, tv_bundle_dir=redundant, tv_kinds={"f": "bundle"})
-        assert not (cache.root / redundant).exists()
+        assert not (cache.root / proof).exists()
+        proof = redundant
+        assert json.loads(cache.index_path.read_text())["tv_records"][tv_key]["tv_bundle_dir"] == proof
+        from unittest import TestCase
+        with TestCase().assertRaisesRegex(ValueError, "missing verified TV generation"):
+            cache.record_tv_result(**context, tv_verified=True, tv_bundle_dir=proof[:-1] + "8", tv_kinds={"f": "bundle"})
         cache.record_tv_result(**context, tv_verified=False, cache_keys={key: old})
         assert (cache.root / proof).is_dir()
         assert json.loads(cache.index_path.read_text())["tv_records"][tv_key]["tv_verified"]
@@ -156,6 +162,15 @@ def test_side_output_collisions() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        from pulse_opt.build_driver import _sdk_flags
+        assert _sdk_flags([], "/sdk") == ["-isysroot", "/sdk"]
+        for flags in (["-isysroot", "/other"], ["-isysroot/other"], ["--sysroot=/other"]):
+            assert not _sdk_flags(flags, "/sdk")
+        for flag, name in [("-ftime-trace", "obj.json"), ("-ftime-trace=custom", "custom"),
+                           ("-fstack-usage", "obj.su"), ("-save-temps=obj", "test.i")]:
+            with TestCase().assertRaisesRegex(ValueError, "collision"):
+                _check_side_outputs(["clang", "-c", "test.c", "-o", "obj.o", flag], Path(name), None,
+                                    cache_root=root / "cache", auxiliary=())
         header = root / "forced.h"
         header.write_text("keep")
         alias = root / "alias"
@@ -164,7 +179,11 @@ def test_side_output_collisions() -> None:
         rsp.write_text(f"-c a.c -o {root / 'out'}")
         clang = str(load_toolchain().clang)
         src = root / "test.c"
-        src.touch()
+        quoted = root / "gen'1' config#$.h"
+        quoted.touch()
+        src.write_text(f'#include "{quoted.name}"\n')
+        with TestCase().assertRaisesRegex(ValueError, "collision"):
+            _check_side_outputs([clang, "-c", str(src)], quoted, None, cache_root=root / "cache", auxiliary=())
         (root / "outer.h").write_text('#include "forced.h"\n')
         _check_side_outputs([clang, "-I", str(root), "-include", "outer.h", str(src)], root / "safe", None,
                             cache_root=root / "cache", auxiliary=())

@@ -119,17 +119,27 @@ def test_include_dirs(tmp: Path) -> None:
     result = prove_mutant_pair(*args, include_dirs=[inc])
     assert result["classification"] == "equivalent", result
 
+    for src in sources:
+        (src.parent / "sub").mkdir()
+        (src.parent / "sub/helper.h").write_text('#include "config.h"\n')
+        src.write_text('#include "sub/helper.h"\nunsigned f(unsigned x) { return x + VALUE; }')
+    assert prove_mutant_pair(*args, include_dirs=[inc])["classification"] == "equivalent"
+    sources[0].write_text("int f(int x) { return x; }")
+    for signature in ("unsigned f(int x)", "int f(unsigned x)", "int f(int x, ...)"):
+        src.write_text(signature + " { return x; }")
+        assert prove_mutant_pair(*args)["classification"] == "unknown"
+
     for decl in ('int f(void) __asm__("actual_f");', 'int helper(void) __asm__("f");'):
         src.write_text(decl + ' int f(void) { return 1; }')
         with TestCase().assertRaisesRegex(ValueError, "AsmLabelAttr"):
             prove_mutant_pair(src, "f", src, "f", tc)
 
     from pulse_opt.outbuf_opt import suggest_transform
-    generated = tmp / "generated headers"
+    generated = tmp / "generated $ #headers"
     generated.mkdir()
     header = generated / "config.h"
     header.write_text("#define VALUE 7\n")
-    src.write_text('#include "../generated headers/config.h"\nint f(void) { return VALUE; }')
+    src.write_text('#include "../generated $ #headers/config.h"\nint f(void) { return VALUE; }')
     for fn, params in (
         (prove_mutant_pair, (src, "f", src, "f", tc)),
         (suggest_span_loop, (src, "f", tc)),
@@ -143,6 +153,14 @@ def test_include_dirs(tmp: Path) -> None:
         assert header.is_file()
     with TestCase().assertRaisesRegex(ValueError, "overlap"):
         suggest_transform(src, "f", 16, tc, out_dir=src.parent, force=True)
+    from unittest.mock import patch
+    src.write_text("#include <config.h>\nint f(void) { return VALUE; }")
+    with patch.dict(os.environ, {"C_INCLUDE_PATH": str(generated)}):
+        for fn, params in ((prove_mutant_pair, (src, "f", src, "f", tc)),
+                           (suggest_transform, (src, "f", 16, tc)), (suggest_span_loop, (src, "f", tc))):
+            with TestCase().assertRaisesRegex(ValueError, "overlap"):
+                fn(*params, out_dir=generated, force=True)
+            assert header.is_file()
     for macro in ("__BASE_FILE__", "__INCLUDE_LEVEL__"):
         src.write_text(f"#define LOCATION {macro}\n")
         with TestCase().assertRaisesRegex(ValueError, macro):

@@ -30,11 +30,35 @@ def emit_pgs_derived_cert(
     consumers MUST verify upstream PGS HMAC signatures and replay `equiv_bundle_dir` solver-free.
     """
     _check_no_symlinks_in_path(out_path)
+    output = out_path.resolve()
+
+    def protect(source: Path) -> None:
+        if output == source.resolve() or (out_path.exists() and source.exists() and out_path.samefile(source)):
+            raise ValueError(f"derived certificate output collision: {source}")
+
     for contract in contracts_by_key.values():
         cert = Path(contract.cert_path)
-        for source in (cert, *certificate_signatures(cert)):
-            if out_path.resolve() == source.resolve() or (out_path.exists() and source.exists() and out_path.samefile(source)):
-                raise ValueError(f"derived certificate output collision: {source}")
+        contract_paths = [cert, *certificate_signatures(cert)]
+        contract_src = getattr(contract, "source_path", None)
+        if contract_src:
+            contract_paths.append(Path(contract_src))
+        for source in contract_paths:
+            protect(source)
+    for decision in decisions:
+        if decision.get("source_path"):
+            protect(Path(decision["source_path"]))
+        if decision.get("bundle_dir"):
+            bundle = Path(decision["bundle_dir"]).resolve()
+            protect(bundle)
+            if bundle in output.parents:
+                raise ValueError(f"derived certificate output collision: {bundle}")
+            if bundle.is_dir():
+                for parent in output.parents:
+                    if parent.exists() and parent.samefile(bundle):
+                        raise ValueError(f"derived certificate output collision: {bundle}")
+                if out_path.exists():
+                    for child in bundle.rglob("*"):
+                        protect(child)
     entries: list[dict] = []
     for dec in decisions:
         fn = dec.get("fn_name")

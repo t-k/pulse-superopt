@@ -61,6 +61,23 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="popt-v04-p2-") as tmp_str:
         tmp = Path(tmp_str)
+        from types import SimpleNamespace
+        from unittest import TestCase
+        from pulse_opt.pgs_bridge import emit_pgs_derived_cert
+
+        src, other, bundle = tmp / "input.c", tmp / "other.c", tmp / "bundle"
+        bundle.mkdir()
+        manifest = bundle / "manifest.json"
+        alias = tmp / "alias"
+        for item in (src, other, manifest):
+            item.write_text("keep")
+        os.link(manifest, alias)
+        contracts = {("input", "f"): SimpleNamespace(cert_path=tmp / "cert", source_path=src)}
+        decisions = [dict(source_path=str(other), bundle_dir=str(bundle))]
+        for output in (src, other, manifest, alias, bundle / "new"):
+            with TestCase().assertRaises(ValueError):
+                emit_pgs_derived_cert(output, contracts, decisions)
+            assert not output.exists() or output.read_text() == "keep"
         hdr = tmp / "span_ops.h"
         hdr.write_text(SPAN_IDX_XF_H, encoding="utf-8")
 

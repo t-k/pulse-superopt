@@ -54,9 +54,13 @@ def test_store_transactions() -> None:
 
     check = TestCase()
     with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
+        root = Path(td).resolve()
         path = root / "store.json"
         source = root / "result.json"
+        source.write_text('{"schema":"other"}')
+        with check.assertRaises(ValueError):
+            store.save_k2_store(source, [], rewrite_rules=[])
+        assert source.read_text() == '{"schema":"other"}'
         store.save_k2_store(path, [])
         before = path.read_bytes()
         for field in ("fn", "template", "reduction"):
@@ -84,7 +88,14 @@ def test_store_transactions() -> None:
                 with check.assertRaises(OSError):
                     register(None)
                 cleanup.assert_not_called()
-            old = Path(register().bundle_dir)
+            cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                old = Path(register(Path("bundles")).bundle_dir)
+            finally:
+                os.chdir(cwd)
+            assert old.is_absolute() and old.is_dir()
+            assert store.load_rewrite_rules(path)[0].bundle_dir == str(old)
             before = path.read_bytes()
             with mock.patch.object(store, "save_k2_store", side_effect=OSError), check.assertRaises(OSError):
                 register()

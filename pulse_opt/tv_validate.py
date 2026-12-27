@@ -268,6 +268,18 @@ def _module_metadata(ir: str) -> list[str]:
     lines = ir.splitlines()
     roots = sorted(line for line in lines if re.match(r"^![^0-9].*? =", line)
                    and not line.startswith(("!llvm.ident =", "!llvm.dbg.")))
+    owner = ""
+    for line in lines:
+        if line.startswith(("define ", "declare ", "@")):
+            owner = line.split("(", 1)[0].split("=", 1)[0].strip()
+        elif line == "}":
+            owner = ""
+        if not owner or line.startswith(("!", ";")):
+            continue
+        # Keep attachment order and sharing across functions, globals and instructions.
+        for match in re.finditer(r'"(?:\\.|[^"\\])*"|(![\w.-]+)\s+(!\d+)', line):
+            if match[1] and match[1] not in ("!dbg", "!srcloc", "!prof"):
+                roots.append(f"{owner} {match[1]} {match[2]}")
     return canonical_metadata(roots, lines)
 
 
@@ -280,7 +292,7 @@ def _extract_attr_groups(ll_text: str) -> dict[str, str]:
         if m:
             # Inlining SIMD code can raise this codegen hint even when the caller IR is identical.
             line = re.sub(r' "min-legal-vector-width"="[0-9]+"', '', line)
-            out[m.group(1)] = hashlib.sha256(line.encode("utf-8")).hexdigest()
+            out[m.group(1)] = hashlib.sha256(line.split("=", 1)[1].encode("utf-8")).hexdigest()
     return out
 
 
@@ -551,7 +563,7 @@ def _emit_tu_ir(
     return True, "ok"
 
 
-def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, timeout):
+def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, timeout, trusted):
     """Compare raw preprocessor bytes outside unambiguous target definitions."""
     cmd = [str(tc.clang)]
     if tc.sdk_path and "-isysroot" not in flags:
@@ -598,18 +610,34 @@ def _non_target_pp(src, source_name, orig_dir, flags, tc, tmp_src, targets, time
         cur_file = b""
         cur_line = 0
         in_sys = False
-        pp_lines: list[tuple[bytes, bool, int, bytes]] = []
+        pp_lines = []
+        files = set()
+        sdk_files = set()
+        simd_stack = [False]
+        # Match the build driver's generated includes, including memcpy-based vector loads.
+        simd_headers = {"arm_neon.h", "immintrin.h", "emmintrin.h", "string.h"}
         for raw_line in joined.splitlines():
             m = marker_re.match(raw_line)
             if m:
                 cur_line = int(m.group(1))
                 cur_file = m.group(2)
-                in_sys = b"3" in m.group(3).split()
+                markers = m.group(3).split()
+                in_sys = b"3" in markers
+                if in_sys and cur_file not in files:
+                    header = Path(os.fsdecode(cur_file[1:-1])).resolve()
+                    if any(root in header.parents for root in trusted):
+                        sdk_files.add(cur_file)
+                files.add(cur_file)
+                if b"1" in markers:
+                    allowed = cur_file in sdk_files and Path(os.fsdecode(cur_file[1:-1])).name in simd_headers
+                    simd_stack.append(simd_stack[-1] or allowed)
+                elif b"2" in markers and len(simd_stack) > 1:
+                    simd_stack.pop()
                 continue
             if raw_line.strip():
-                pp_lines.append((cur_file, in_sys, cur_line, raw_line))
+                pp_lines.append(((cur_file, in_sys, cur_line, raw_line), simd_stack[-1]))
             cur_line += 1
-        return tuple(pp_lines)
+        return pp_lines, files, sdk_files
     except (OSError, KeyError, ValueError, TypeError, RecursionError):
         return None
 
@@ -642,8 +670,10 @@ def validate_tu_patch(
     """
     reason = _detect_unsafe_wrapper(compiler_cmd)
     driver = Path(compiler_cmd[_compiler_driver_index(compiler_cmd)]).name if compiler_cmd else ""
-    if not re.fullmatch(r"(?:clang|gcc|cc)(?:-[0-9.]+)?", driver):
-        reason = reason or f"unsupported_wrapper_or_driver:{driver}"
+    if re.fullmatch(r"clang(?:-[0-9.]+)?", driver) is None and not reason:
+        reason = "unsupported_non_clang_driver"
+        if len(compiler_cmd) > 1 and Path(compiler_cmd[1]).name.startswith("clang"):
+            reason = f"unsupported_wrapper_or_driver:{driver}"
     if any(arg.startswith("@") for arg in compiler_cmd):
         reason = "response file unsupported"
     if any(arg.startswith(("-Xclang", "-Xpreprocessor", "-Wp,", "-mllvm", "--config",
@@ -666,8 +696,12 @@ def validate_tu_patch(
     if out_dir is not None:
         _check_no_symlinks_in_path(out_dir)
 
+    dependencies = {}
+
     def check_destination(name):
-        dest = (out_dir / f"tv_bundle_{name}").resolve()
+        from .reprove import validate_safe_out_dir
+
+        dest = validate_safe_out_dir(out_dir / f"tv_bundle_{name}", list(dependencies))
         for path in (*inputs, output_artifact, replay_dir):
             if path is None:
                 continue
@@ -720,7 +754,8 @@ def validate_tu_patch(
         orig_ll = tmp / "orig.ll"
         patched_ll = tmp / "patched.ll"
 
-        dependencies = {}
+        header_roots = []
+        snapshots = {}
         sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path and "-isysroot" not in ir_flags else []
         try:
             for snapshot in (original, patched):
@@ -732,13 +767,29 @@ def validate_tu_patch(
                 paths = deps.stdout[7:].replace("\\\n", " ")
                 for token in re.findall(r"(?:\\.|[^\s\\])+", paths):
                     path = Path(re.sub(r"\\([ #\t])", r"\1", token).replace("$$", "$"))
-                    if path not in dependencies:
-                        dependencies[path] = _sha256_file(path)
+                    if path in dependencies or os.path.abspath(path) == os.path.abspath(source_name):
+                        continue
+                    stat = path.stat()
+                    identity = (stat.st_dev, stat.st_ino)
+                    if identity not in snapshots:
+                        copy = tmp / f"header-{len(snapshots)}"
+                        copy.write_bytes(path.read_bytes())
+                        snapshots[identity] = (copy, _sha256_file(copy))
+                    copy, dependencies[path] = snapshots[identity]
+                    header_roots.append({"type": "file", "name": os.path.abspath(path),
+                                         "external-contents": str(copy)})
+            headers = tmp / "headers.yaml"
+            headers.write_text(json.dumps({"version": 0, "use-external-names": False, "roots": header_roots}))
+            build_flags = [*ir_flags, "-ivfsoverlay", str(headers)]
         except (OSError, ValueError) as exc:
             return {"schema": TV_REPORT_SCHEMA, "verified": False, "error": f"dependency scan failed: {exc}",
                     "functions": [], "ir_flags": ir_flags, "ir_flags_sha256": flags_sha}
 
-        ok_o, note_o = _emit_tu_ir(original, orig_src.parent, ir_flags, tc, orig_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
+        if out_dir is not None:
+            for name in fn_names:
+                check_destination(name)
+
+        ok_o, note_o = _emit_tu_ir(original, orig_src.parent, build_flags, tc, orig_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
         if not ok_o:
             return {
                 "schema": TV_REPORT_SCHEMA,
@@ -749,7 +800,7 @@ def validate_tu_patch(
                 "functions": [],
             }
 
-        ok_p, note_p = _emit_tu_ir(patched, orig_src.parent, ir_flags, tc, patched_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
+        ok_p, note_p = _emit_tu_ir(patched, orig_src.parent, build_flags, tc, patched_ll, force_keep_fns=fn_names, timeout=timeout, source_name=source_name)
         if not ok_p:
             return {
                 "schema": TV_REPORT_SCHEMA,
@@ -803,6 +854,9 @@ def validate_tu_patch(
 
         def check_named_types(before: str, after: str) -> None:
             nonlocal unchanged_preserved
+            if _module_metadata(before) != _module_metadata(after):
+                unchanged_preserved = False
+                unexpected_diffs.append("module_metadata")
             if _extract_ir_declares(before) != _extract_ir_declares(after):
                 unchanged_preserved = False
                 unexpected_diffs.append("declare")
@@ -835,15 +889,15 @@ def validate_tu_patch(
         # Check non-target functions (modified, removed, or unexpectedly added) and module globals for drift
         allowed_changed = set(fn_names) | {f"__popt_tv_entry_{fn}" for fn in fn_names}
         # Clang emits the linkage, visibility, calling convention and types on
-        # the define line. Ignore trailing function attribute group numbers.
-        def target_signature(defs, fn):
+        # the define line. Expand groups without dropping trailing ABI clauses.
+        def target_signature(defs, fn, attrs):
             if fn not in defs:
                 return None
             header = defs[fn][1].split("\n", 1)[0]
-            return re.split(r"\s+#\d+\b", header, 1)[0].removesuffix(" {")
+            return re.sub(r'"(?:\\.|[^"\\])*"|#\d+\b', lambda m: attrs.get(m[0], m[0]), header)
 
         for fn in fn_names:
-            if target_signature(orig_defs, fn) != target_signature(patched_defs, fn):
+            if target_signature(orig_defs, fn, orig_attrs) != target_signature(patched_defs, fn, patched_attrs):
                 unchanged_preserved = False
                 unexpected_diffs.append(f"target_abi:{fn}")
         non_target_fn_diffs: dict[str, str] = {}
@@ -872,9 +926,6 @@ def validate_tu_patch(
             if sym not in orig_globals:
                 raw_global_diffs.append(f"added_global:{sym}")
 
-        if _module_metadata(orig_ll_text) != _module_metadata(patched_ll_text):
-            unchanged_preserved = False
-            unexpected_diffs.append("module_metadata")
         for sym in sorted(_observable_globals(orig_ll_text) | _observable_globals(patched_ll_text)):
             if orig_globals.get(sym) != patched_globals.get(sym):
                 unchanged_preserved = False
@@ -888,34 +939,42 @@ def validate_tu_patch(
         # proved to come solely from the verified target functions.
         inline_context_dep: list[bool] = []
         if non_target_fn_diffs or raw_global_diffs:
+            trusted = []
+            if tc.sdk_path:
+                trusted.append(Path(tc.sdk_path).resolve())
+            resource = _run_bounded([str(tc.clang), "-print-resource-dir"], timeout=timeout)
+            if not resource.returncode and resource.stdout.strip():
+                trusted.append(Path(resource.stdout.strip()).resolve())
+
             def outside_targets(src, ll):
-                return _non_target_pp(src, source_name, orig_src.parent, ir_flags, tc, ll.with_suffix(".c"), fn_names, timeout)
+                return _non_target_pp(src, source_name, orig_src.parent, build_flags, tc, ll.with_suffix(".c"), fn_names, timeout, trusted)
 
             before = outside_targets(original, orig_ll)
             after = outside_targets(patched, patched_ll) if before is not None else None
             pp_ok = False
             if before is not None and after is not None:
-                before_user = [(f, ln_no, raw) for f, is_sys, ln_no, raw in before if not is_sys]
-                after_user = [(f, ln_no, raw) for f, is_sys, ln_no, raw in after if not is_sys]
-                before_sys: dict[bytes, list[tuple[int, bytes]]] = {}
-                for f, is_sys, ln_no, raw in before:
-                    if is_sys:
-                        before_sys.setdefault(f, []).append((ln_no, raw))
-                after_sys: dict[bytes, list[tuple[int, bytes]]] = {}
-                trusted = [Path("/usr/include")]
-                if tc.sdk_path:
-                    trusted.append(Path(tc.sdk_path).resolve())
-                resource = _run_bounded([str(tc.clang), "-print-resource-dir"], timeout=timeout)
-                if not resource.returncode and resource.stdout.strip():
-                    trusted.append(Path(resource.stdout.strip()).resolve())
-                for f, is_sys, ln_no, raw in after:
-                    if is_sys and f not in before_sys:
-                        header = Path(os.fsdecode(f[1:-1])).resolve()
-                        if any(root in header.parents for root in trusted):
-                            continue
-                    if is_sys:
-                        after_sys.setdefault(f, []).append((ln_no, raw))
-                pp_ok = (before_user == after_user) and (before_sys == after_sys)
+                existing = before[1]
+                sdk_files = before[2] | after[2]
+
+                def ordered(rows):
+                    # Only adjacent SDK/resource headers can exchange positions.
+                    result = []
+                    group = {}
+                    for row, simd in rows:
+                        file, system, _, _ = row
+                        if system and file in sdk_files:
+                            if file in existing or not simd:
+                                group.setdefault(file, []).append(row)
+                        else:
+                            if group:
+                                result.append(group)
+                                group = {}
+                            result.append(row)
+                    if group:
+                        result.append(group)
+                    return result
+
+                pp_ok = ordered(before[0]) == ordered(after[0])
             if not pp_ok:
                 unchanged_preserved = False
                 unexpected_diffs.extend([*non_target_fn_diffs.values(), *raw_global_diffs, "non_target_preprocessing"])
@@ -923,12 +982,12 @@ def validate_tu_patch(
                 orig_st_ll = tmp / "orig_stub.ll"
                 patched_st_ll = tmp / "patched_stub.ll"
                 ok_ost, _ = _emit_tu_ir(
-                    original, orig_src.parent, ir_flags, tc, orig_st_ll,
+                    original, orig_src.parent, build_flags, tc, orig_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
                     context_dep_out=inline_context_dep,
                 )
                 ok_pst, _ = _emit_tu_ir(
-                    patched, orig_src.parent, ir_flags, tc, patched_st_ll,
+                    patched, orig_src.parent, build_flags, tc, patched_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
                     context_dep_out=inline_context_dep,
                 )

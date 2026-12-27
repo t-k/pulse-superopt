@@ -180,6 +180,19 @@ def test_guarded_opt() -> None:
             synthesize_guarded_opt(divisor=10, max_val=65535, fn_name="div10_fast", tc=tc, out_dir=out1, force=True)
         assert keep.read_text() == "keep" and marker.exists()
         keep.unlink()
+        from pulse_opt.guarded_opt import _publish_generation
+        stage = tmp / "stage"
+        stage.mkdir()
+        for nested in (False, True):
+            if nested:
+                marker.unlink()
+                marker.mkdir()
+                (marker / "notes").touch()
+            with TestCase().assertRaises(ValueError):
+                _publish_generation(stage, out1, True)
+            assert marker.exists() and stage.exists()
+        (marker / "notes").unlink()
+        marker.rmdir()
         replacement = synthesize_guarded_opt(divisor=10, max_val=65535, fn_name="div10_fast", tc=tc, out_dir=out1, force=True)
         assert not marker.exists() and json.loads((out1 / "guarded_report.json").read_text()) == replacement
         with TestCase().assertRaises(ValueError):
@@ -452,14 +465,10 @@ int main(void) {
         entry = idx_after["entries"][key]
         entry.update(pp_sha256="a" * 64, tv_verified=True, tv_reason="old", perf_verified=True)
         cache.index_path.write_text(json.dumps(idx_after))
-        maintain_cache(cache_dir, tc, apply_reprove=True)
-        from pulse_opt.build_driver import _toolchain_fingerprint
-
-        new_key = cache.make_key(entry["pp_sha256"], entry["fn_name"], entry["use_site"], tc.cpu,
-                                 entry["objective"], entry["evidence"], _toolchain_fingerprint(tc), entry["width_bytes"])
-        fresh = cache.lookup(new_key)
-        assert cache.lookup(key) is None and fresh and not fresh["perf_verified"]
-        assert not fresh.get("tv_verified") and not fresh.get("tv_reason")
+        with mock.patch("pulse_opt.maintain._toolchain_fingerprint", return_value="changed-compiler"):
+            changed = maintain_cache(cache_dir, tc, apply_reprove=True)
+        assert any(e.get("action_taken") == "needs_rebuild" for e in changed["entries"]), changed
+        assert cache.lookup(key) == entry and cache.bundle_for_entry(key, entry) == b_dir
     print("OK   maintain          : KEEP -> REPROVE(--apply) -> KEEP, RETIRE(--prune-retired), INVALID all verified")
 
 

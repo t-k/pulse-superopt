@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import shlex
+import re
 import shutil
 import subprocess
 import sys
@@ -19,18 +20,47 @@ def _run_subprocess_bounded(cmd: list[str], env: dict[str, str] | None = None, t
     return _run_bounded(cmd, env=env, timeout=timeout)
 
 
+def decode_make_dependencies(output: str) -> list[Path]:
+    """Decode Clang's Make rules without interpreting shell quotes."""
+    paths = []
+    for line in output.replace("\\\n", " ").splitlines():
+        target, sep, rule = line.partition(":")
+        if not sep or target != "popt":
+            continue
+        for word in re.findall(r"(?:\\[ \t#]|[^ \t])+", rule):
+            paths.append(Path(re.sub(r"\\([ \t#])", r"\1", word).replace("$$", "$")))
+    return paths
+
+
+def snapshot_inputs(paths: list[Path]) -> dict[Path, bytes]:
+    return {p: hashlib.sha256(p.read_bytes()).digest() for p in set(paths)}
+
+
+def verify_inputs(snapshot: dict[Path, bytes]) -> None:
+    for path, digest in snapshot.items():
+        if hashlib.sha256(path.read_bytes()).digest() != digest:
+            raise ValueError(f"input changed during proof: {path}")
+
+
+def c_dependencies(source: Path, tc: Toolchain) -> list[Path]:
+    cmd = [*tc.clang_base_flags(), "-M", "-MT", "popt", "-MF", "-", str(source)]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode or not result.stdout.startswith("popt:"):
+        raise ValueError(f"cannot determine C dependencies: {result.stderr[:240]}")
+    return decode_make_dependencies(result.stdout)
+
+
 def kernel_dependencies(source: Path, include_dirs: list[Path], tc: Toolchain) -> list[Path]:
     """Scan both the host probe and the target wrapper with the same include order."""
     src = source.resolve()
     includes = [f"-I{src.parent}", *(f"-I{d.resolve()}" for d in include_dirs)]
     paths = set()
     for flags in (tc.clang_host_flags(), tc.clang_base_flags()):
-        cmd = [*flags, *includes, "-MM", "-MT", "popt", "-MF", "-", "-include", str(src), "-x", "c", "-"]
+        cmd = [*flags, *includes, "-M", "-MT", "popt", "-MF", "-", "-include", str(src), "-x", "c", "-"]
         result = subprocess.run(cmd, input="", capture_output=True, text=True, check=False)
         if result.returncode or not result.stdout.startswith("popt:"):
             raise ValueError(f"cannot determine kernel dependencies: {result.stderr[:240]}")
-        rule = result.stdout[5:].replace("\\\n", " ")
-        paths.update(Path(name.replace("$$", "$")) for name in shlex.split(rule, comments=False))
+        paths.update(decode_make_dependencies(result.stdout))
     return sorted(paths)
 
 

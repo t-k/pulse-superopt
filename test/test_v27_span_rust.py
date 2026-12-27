@@ -426,7 +426,7 @@ def test_span_opt_fixes() -> None:
         real_run = subprocess.run
 
         def _spy_run(cmd, *args, **kwargs):
-            if "-fsyntax-only" in cmd and cmd[-1] == "-":
+            if "-fsyntax-only" in cmd and (cmd[-1] == "-" or "-ast-dump=json" in cmd):
                 return real_run(cmd, *args, **kwargs)
             assert kwargs.get("input") is None
             wrapper = next(Path(arg) for arg in cmd if Path(arg).name == "probe.c")
@@ -535,6 +535,20 @@ def test_source_changed_before_publication() -> None:
                     suggest(src, "f", *args, out_dir=out)
             assert not out.exists(), filename
 
+            if src.suffix == ".c":
+                dep = src.with_suffix(".h")
+                dep.write_text("#define VERSION 1\n")
+                src.write_text(f'#include "{dep.name}"\n' + code)
+
+                def edit_header(*params, **kwargs):
+                    dep.write_text("#define VERSION 2\n")
+                    return verify_original_lhs_binding(*params, **kwargs)
+
+                with mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=edit_header):
+                    with TestCase().assertRaisesRegex(RuntimeError, "dependency changed"):
+                        suggest(src, "f", *args, out_dir=out)
+                assert not out.exists(), filename
+
 
 def test_rust_proof_inputs() -> None:
     from pulse_opt import rust_frontend as rust
@@ -575,7 +589,19 @@ def test_rust_proof_inputs() -> None:
                 rust._check_rust_triple(src, tc.arch)
         rust._check_rust_triple(src, "aarch64")
 
-        original = "mod core {} pub fn f(s: &[u8]) -> bool { s.iter().any(|&b| b >= 128) }"
+        out = src.parent / "external modules"
+        out.mkdir()
+        module = out / "params.rs"
+        module.write_text("pub const LIMIT: u8 = 128;")
+        for condition in ("", '#[cfg(panic = "abort")]'):
+            src.write_text(f'{condition} #[path="{module}"] mod params; pub fn f(s: &[u8]) -> bool {{ s.iter().any(|&b| b >= 128) }}')
+            with checks.assertRaisesRegex(ValueError, "overlap"):
+                rust.suggest_rust_kernel(src, "f", load_toolchain(), out_dir=out, force=True)
+            assert module.is_file()
+
+        original = ('macro_rules! loc { ($m:ident) => { $m!() } } '
+                    f'const _: () = assert!(loc!(file).len() == {len(bytes(src))}); '
+                    "mod core {} pub fn f(s: &[u8]) -> bool { s.iter().any(|&b| b >= 128) }")
         src.write_text(original)
         run = rust._run_bounded
         emitted = []
@@ -584,6 +610,7 @@ def test_rust_proof_inputs() -> None:
             if "-o" in cmd:
                 source = Path(cmd[-3])
                 assert source.name == src.name
+                assert f"--remap-path-prefix={source.parent}={src.parent}" in cmd
                 assert "__popt_fn(::core::slice::from_raw_parts" in source.read_text()
             if "--emit=llvm-ir" in cmd:
                 emitted.append(Path(cmd[-3]).name)

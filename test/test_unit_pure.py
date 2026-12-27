@@ -850,8 +850,17 @@ def test_protected_inputs() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        from pulse_opt.reprove import decode_make_dependencies, snapshot_inputs, verify_inputs
+        rule = "popt: gen'1'/x.h a\\ b\\#$$.h " + chr(92) + "\n next.h"
+        assert decode_make_dependencies(rule) == [Path("gen'1'/x.h"), Path("a b#$.h"), Path("next.h")]
         cert = root / "cert"
         cert.touch()
+        for changed in (cert, root / "header.h"):
+            changed.touch()
+            snapshot = snapshot_inputs([cert, changed])
+            changed.write_text("changed")
+            with TestCase().assertRaisesRegex(ValueError, "changed"):
+                verify_inputs(snapshot)
         link = root / "link"
         link.symlink_to(cert)
         hardlink = root / "hardlink"

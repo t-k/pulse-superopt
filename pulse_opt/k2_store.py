@@ -26,7 +26,7 @@ from typing import TypeVar
 
 _T = TypeVar("_T")
 
-from .cegis_plug import _run_bounded, publish_bundle_dir, validate_params
+from .cegis_plug import _check_no_symlinks_in_path, _run_bounded, publish_bundle_dir, validate_params
 from .egraph import C_BV_HELPERS, Expr, expr_vars, parse_expr
 from .g1_synth import CandidateSpec, synthesize_candidates
 from .pal_contract import ScalarPrecond
@@ -193,6 +193,16 @@ def load_k2_store(store_path: Path, require_exists: bool = True) -> list[K2Rule]
     return [_validate_rule_dict(item) for item in raw_rules]
 
 
+def _bundle_path(value: str | None) -> str | None:
+    if value is None:
+        return None
+    # Legacy relative paths have no recorded working directory.
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ValueError(f"expected absolute K2 bundle path: {value!r}")
+    _check_no_symlinks_in_path(Path(value))
+    return str(Path(value).resolve())
+
+
 def save_k2_store(
     store_path: Path,
     rules: list[K2Rule],
@@ -205,8 +215,10 @@ def save_k2_store(
     target = parent / store_path.name
     if target.is_symlink():
         raise ValueError(f"refusing to write K2 store to symlink: {target}")
-    if rewrite_rules is None and target.is_file():
-        rewrite_rules = load_rewrite_rules(target, require_exists=False)
+    if target.exists():
+        load_k2_store(target, require_exists=True)
+        if rewrite_rules is None:
+            rewrite_rules = load_rewrite_rules(target, require_exists=True)
     payload: dict = {
         "schema": K2_SCHEMA,
         "rules": [r.to_dict() for r in sorted(rules, key=lambda x: x.rule_id)],
@@ -215,6 +227,8 @@ def save_k2_store(
         _validate_rule_dict(item)
     if rewrite_rules:
         payload["rewrite_rules"] = [r.to_dict() for r in sorted(rewrite_rules, key=lambda x: x.rule_id)]
+        for item in payload["rewrite_rules"]:
+            item["bundle_dir"] = _bundle_path(item["bundle_dir"])
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-k2-", dir=str(parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -249,7 +263,7 @@ def load_rewrite_rules(store_path: Path, require_exists: bool = False) -> list[P
                 params=list(item["params"]),
                 width=int(item["width"]),
                 preconds=list(item.get("preconds", [])),
-                bundle_dir=item.get("bundle_dir"),
+                bundle_dir=_bundle_path(item.get("bundle_dir")),
                 bundle_digest=item.get("bundle_digest"),
                 preconds_necessary=bool(item.get("preconds_necessary", False)),
             )
@@ -402,6 +416,9 @@ def prove_and_store_rewrite_rule(
             previous = existing_rw.get(rid)
             owner = hashlib.sha256(os.fsencode(store_path.resolve())).hexdigest()[:32]
             prefix = f"{rid}.{owner}.gen-"
+            if bundles_dir is not None:
+                _check_no_symlinks_in_path(bundles_dir)
+                bundles_dir = bundles_dir.resolve()
             b_out = bundles_dir / f"{prefix}{uuid.uuid4().hex}" if bundles_dir is not None else None
             try:
                 status, digest = _prove_conditional_expr_pair(lhs, rhs, params, width, preconds, tc, bundle_out=b_out, force=False)
@@ -425,7 +442,7 @@ def prove_and_store_rewrite_rule(
                     params=list(params),
                     width=width,
                     preconds=list(preconds),
-                    bundle_dir=str(b_out) if b_out is not None else None,
+                    bundle_dir=str(b_out.resolve()) if b_out is not None else None,
                     bundle_digest=digest,
                     preconds_necessary=necessary,
                 )

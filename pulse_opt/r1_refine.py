@@ -557,11 +557,8 @@ def prove_r1_refinement(
 ) -> R1Result:
     """Prove `lhs <=_R1 rhs` via Z3 QF_BV miter matching `PEquiv.Refine.fst`."""
     if out_dir is not None:
-        output = out_dir.resolve()
-        for protected in (lhs_ll_path, rhs_ll_path, Path.cwd()):
-            for path in (protected.absolute(), protected.resolve()):
-                if output == path or output in path.parents:
-                    raise ValueError(f"Output directory would overwrite {protected}")
+        from .reprove import validate_safe_out_dir
+        validate_safe_out_dir(out_dir, [lhs_ll_path, rhs_ll_path])
     z3_bin = shutil.which("z3")
     if not z3_bin:
         return R1Result("Refused (z3 not found in PATH)", False, None, None, None)
