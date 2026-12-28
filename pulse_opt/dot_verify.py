@@ -300,8 +300,15 @@ def _check_sdot_attrs(trailing: str, lines: list[str]) -> None:
         r'|target-cpu|target-features|tune-cpu)"="[^"]*"'
     )
     group_body = re.compile(rf"\s*(?:(?:{allowed})(?:\s+|$))*")
-    for token in trailing.split():
+    tokens = trailing.split()
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
         if token == "local_unnamed_addr":
+            idx += 1
+            continue
+        if token == "!dbg" and idx + 1 < len(tokens) and re.fullmatch(r"!\d+", tokens[idx + 1]):
+            idx += 2
             continue
         if not re.fullmatch(r"#\d+", token):
             raise ValueError(f"Unsupported function attribute: {token}")
@@ -309,6 +316,7 @@ def _check_sdot_attrs(trailing: str, lines: list[str]) -> None:
         matches = [m.group(1) for line in lines if (m := group.fullmatch(line))]
         if len(matches) != 1 or not group_body.fullmatch(matches[0]):
             raise ValueError(f"Unsupported or missing attribute group: {token}")
+        idx += 1
 
 
 def _check_intrinsic_declarations(records, body):

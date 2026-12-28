@@ -160,10 +160,10 @@ jobs:
           name: pict-tables
           path: build/pict/
 
-      - name: Install clang, llvm, z3, and cadical
+      - name: Install clang, llvm, llvm-dev, z3, and cadical
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang llvm z3 cadical
+          sudo apt-get install -y --no-install-recommends clang llvm llvm-dev z3 cadical
 
       - name: Set up pinned PulseEquiv v0.10.2
         run: python3 bin/pulse-opt setup-checkers --dir /tmp/pe-ci --json

@@ -2042,9 +2042,13 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     sdk = ["-isysroot", tc.sdk_path] if tc.sdk_path else []
     cmd = [str(tc.clang), *sdk, "-I", str(late), "-O3", "-fno-strict-aliasing", str(src), "-o", str(app)]
 
+    last_report: dict = {}
+
     def build(**options):
+        nonlocal last_report
         rc, report = run_build_driver(cmd, tc, budget_sec=30, evidence="user-asserted", target_specs=["scan_ascii16"],
                                       cache_dir=root / "cache", passthrough_io=False, **options)
+        last_report = report
         assert rc == 0 and subprocess.check_output([str(app)]).strip() == b"0 1", report
         return report["decisions"][0]["status"]
 
@@ -2071,7 +2075,7 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
 
     with patch.object(build_driver, "validate_tu_patch", side_effect=transient_header), patch.object(
             tv_validate, "_emit_tu_ir", side_effect=observe_snapshot):
-        assert build() == "synthesized_applied"
+        assert build() == "synthesized_applied", last_report
     assert len(seen) >= 2 and all(seen), seen
     assert build(cached_only=True) == "cache_hit_applied"
     from unittest import TestCase

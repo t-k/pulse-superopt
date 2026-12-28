@@ -65,6 +65,9 @@ class DotVerifyTest(unittest.TestCase):
             bad = ir.replace(stmt, stmt + " #0") + "\nattributes #0 = { nounwind }"
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
         dbg_meta = (
+            '\n!llvm.dbg.cu = !{!997}'
+            '\n!llvm.module.flags = !{!995}'
+            '\n!995 = !{i32 2, !"Debug Info Version", i32 3}'
             '\n!999 = !DILocation(line: 1, scope: !998)'
             '\n!998 = distinct !DISubprogram(name: "dot", unit: !997)'
             '\n!997 = distinct !DICompileUnit(language: DW_LANG_C11, file: !996)'
@@ -72,10 +75,12 @@ class DotVerifyTest(unittest.TestCase):
         )
         for tag in ("dbg", "tbaa", "prof", "loop", "llvm.loop", "alias.scope", "noalias", "custom"):
             attached = ir.replace("ptr %a\n", f"ptr %a, !{tag} !999\n")
+            if tag == "dbg":
+                attached = attached.replace(") {", ") !dbg !998 {", 1)
             self.assertEqual(verify_sdot_llvm_ir(attached, "dot", 1).status, "UNSUPPORTED_IR")
             suffix = dbg_meta if tag == "dbg" else "\n!999 = !{}"
             result = verify_sdot_llvm_ir(attached + suffix, "dot", 1)
-            self.assertEqual(result.verified, tag in ("dbg", "loop"), tag)
+            self.assertEqual(result.verified, tag in ("dbg", "loop"), f"{tag}: {result.detail}")
         tbaa = ir.replace("ptr %a\n", "ptr %a, !tbaa !0\n")
         tbaa += '\n!0 = !{!1, !1, i64 0}\n!1 = !{!"char", !2, i64 0}\n!2 = !{!"root"}'
         for name in ("char", "omnipotent char", "int", "float"):
@@ -313,13 +318,17 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
             with self.subTest(case=case):
                 self.assertEqual(verify_sdot_llvm_ir(ir, "dot16", 16).status, "UNSUPPORTED_IR")
         inline = (
-            ir_good.replace("{\n", "{ ", 1).replace("align 1", "align 1, !dbg !1")
+            ir_good.replace("{\n", "!dbg !2 { ", 1).replace("align 1", "align 1, !dbg !1")
+            + '\n!llvm.dbg.cu = !{!3}'
+            + '\n!llvm.module.flags = !{!5}'
+            + '\n!5 = !{i32 2, !"Debug Info Version", i32 3}'
             + '\n!1 = !DILocation(line: 1, scope: !2)'
             + '\n!2 = distinct !DISubprogram(name: "dot16", unit: !3)'
             + '\n!3 = distinct !DICompileUnit(language: DW_LANG_C11, file: !4)'
             + '\n!4 = !DIFile(filename: "dot16.c", directory: ".")'
         )
-        self.assertTrue(verify_sdot_llvm_ir(inline, "dot16", 16).verified)
+        res_inline = verify_sdot_llvm_ir(inline, "dot16", 16)
+        self.assertTrue(res_inline.verified, res_inline.detail)
 
         alias = ir_good.replace("  %3 =", "  %a = getelementptr i8, ptr %0, i64 0\n  %a. = getelementptr i8, ptr %1, i64 0\n  %3 =").replace("ptr %0, align", "ptr %a., align")
         self.assertEqual(verify_sdot_llvm_ir(alias, "dot16", 16).status, "UNSUPPORTED_IR")
