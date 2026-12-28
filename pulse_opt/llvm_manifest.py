@@ -169,7 +169,7 @@ def _module_records(lines, *, tv=False):
         elif not re.fullmatch(
                 rf'(?:source_filename|target\s+(?:triple|datalayout))\s*=\s*{_QUOTED}'
                 rf'|attributes\s+#\d+\s*=\s*\{{.*\}}|![\w.$-]+\s*=\s*.+'
-                rf'|module\s+asm\s+{_QUOTED}|\${_IDENT}\s*=\s*comdat(?:\s+\w+)?', line):
+                rf'|module\s+asm(?:\s+{_QUOTED}|\((?:[^"()]+|{_QUOTED})+\)(?:\s+{_QUOTED})?)|\${_IDENT}\s*=\s*comdat(?:\s+\w+)?', line):
             raise ValueError(f"unknown LLVM record: {line}")
         yield line
 
