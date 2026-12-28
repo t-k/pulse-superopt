@@ -144,6 +144,13 @@ def _module_records(lines, *, tv=False):
                 elif char in pairs and (not stack or stack.pop() != pairs[char]):
                     raise ValueError(f"unbalanced LLVM record: {part}")
             if not stack:
+                if re.match(r"module\s+asm\b", line) and i < len(lines):
+                    nxt = _strip_llvm_comment(lines[i]).strip()
+                    if re.fullmatch(_QUOTED, nxt):
+                        part = nxt
+                        i += 1
+                        line += " " + part
+                        continue
                 if not (declare and tv and i < len(lines)):
                     break
                 nxt = _strip_llvm_comment(lines[i]).strip()
@@ -169,7 +176,7 @@ def _module_records(lines, *, tv=False):
         elif not re.fullmatch(
                 rf'(?:source_filename|target\s+(?:triple|datalayout))\s*=\s*{_QUOTED}'
                 rf'|attributes\s+#\d+\s*=\s*\{{.*\}}|![\w.$-]+\s*=\s*.+'
-                rf'|module\s+asm(?:\s+{_QUOTED}|\((?:[^"()]+|{_QUOTED})+\)(?:\s+{_QUOTED})?)|\${_IDENT}\s*=\s*comdat(?:\s+\w+)?', line):
+                rf'|module\s+asm(?:\s+{_QUOTED}|\((?:[^"()]+|{_QUOTED})+\)(?:\s+{_QUOTED})*)|\${_IDENT}\s*=\s*comdat(?:\s+\w+)?', line):
             raise ValueError(f"unknown LLVM record: {line}")
         yield line
 
