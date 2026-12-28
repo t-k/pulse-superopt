@@ -5,6 +5,25 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.0] - 2026-12-29
+
+### Added
+- **Streaming `state` argument & custom function name for `verify-crc32c-3way` (`pulse_opt/gf2_verify.py`, `pulse_opt/cli.py`)**:
+  - Added `--state-arg` (and `render_crc32c_3way_arm64_c(..., state_arg=True)`) to emit streaming ARM64 CRC32C kernels with signature `uint32_t fn(uint32_t state, const uint8_t *p, size_t n)` accepting a raw CRC32C register value (no pre/post `^ 0xFFFFFFFFU` XOR).
+  - Added `--fn <name>` with fail-closed validation rejecting C/C++ keywords, standard `<stdint.h>`/`<stddef.h>` identifiers, `main`, `__`-prefixed reserved names, and `_popt_gf2_mul_*` helper collisions.
+  - Added `crc32c_gf2_nibble_lut()` and independent pre-emission verification of all 128 LUT entries against both the GF(2) zero-extension matrix and `crc32c_serial()`.
+- **Explicit include paths & compilation database support in `pulse-opt scan` (`pulse_opt/repo_scan.py`, `pulse_opt/cli.py`)**:
+  - Added repeatable `-I` / `--include <dir>` and `--compile-commands` / `--compdb <path>` options to `pulse-opt scan` (and `include_dirs` / `compile_commands_path` parameters to `scan_repository()`), applied consistently across Clang AST inspection, compile-check, and emitted `recommended_argv` / `recommended_cmd`.
+  - Unified include search order across AST and compile-check (`explicit -I` -> source parent -> `compile_commands.json` -> auto-detected dirs -> header index), preserving prior default order when `-I` is omitted.
+  - Enforced fail-closed validation (CLI exit `4`) on empty paths, missing/non-directory/symlink `-I` paths, and missing/non-file/symlink/oversized/malformed explicit `compile_commands.json` inputs (including invalid entries and malformed `command` quoting).
+
+### Performance
+- **8x16 nibble-LUT GF(2) combine in `verify-crc32c-3way` (`pulse_opt/gf2_verify.py`)**:
+  - Replaced the 32-iteration bit loop in `_popt_gf2_mul_<stripe>` with a compact 512-byte `static const uint32_t T[8][16]` nibble lookup table, eliminating the 17% regression at `--stripe 64` on Apple M5 (now `1.25x–1.48x` faster than 1-way `__crc32cd`) and lifting the default `--stripe 256` to `1.76x–2.32x` (`1–64 KiB`) and `--stripe 1024` to `2.38x` (`64 KiB`).
+
+### Changed
+- **CLI option parsing (`pulse_opt/cli.py`)**: Because `pulse-opt scan` now defines `--include` (taking a directory argument), the ambiguous prefix `--include` no longer abbreviates `--include-simd`; pass `--include-simd` explicitly.
+
 ## [2.8.1] - 2026-12-28
 
 ### Security & Soundness

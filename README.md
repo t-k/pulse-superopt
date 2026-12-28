@@ -193,8 +193,8 @@ Depending on which subcommands you use:
 ## Quick Start (Core Workflow: `scan` -> `suggest` -> `bench-caller` -> `replay`)
 
 ```sh
-# 1. Scan a C/C++/Rust repo (Clang AST typing + compile-check + optional --profile)
-pulse-opt scan path/to/repo --top 10 --profile perf.json
+# 1. Scan a C/C++/Rust repo (Clang AST typing + compile-check + optional -I / --compile-commands / --profile)
+pulse-opt scan path/to/repo -I path/to/include --compile-commands build/compile_commands.json --top 10 --profile perf.json
 
 # 2. Extract a 3-param (p, len, start) kernel if needed, then synthesize & F* LRAT prove
 pulse-opt extract-kernel native/base/femu_decimal_scan.h --fn femu_decimal_end \
@@ -284,7 +284,9 @@ pulse-opt verify-asm my_scan.h --fn my_scan16 --bytes 16
 # 18. Verified SuperCoder (MCMC / LLM), Compute Kernels, GF(2) 3-way CRC32C, Cargo, & LLVM 22 PassPlugin (v2.0–v2.1)
 pulse-opt supercode --expr '((x | y) - (x & y))' --params x,y --width 32 --engine mcmc --steps 2000
 pulse-opt compute-verify --domain all --arch arm64
-pulse-opt verify-crc32c-3way --bytes 1024 --stripe 256 --emit-c build/crc32c_3way.c
+pulse-opt experimental verify-crc32c-3way --bytes 1024 --stripe 256 --emit-c build/crc32c_3way.c
+# Streaming update signature (`uint32_t fn(uint32_t state, const uint8_t *p, size_t n)`, raw CRC register value, 8x16 GF(2) nibble LUT):
+pulse-opt experimental verify-crc32c-3way --bytes 1024 --stripe 256 --state-arg --fn crc32c_update_arm64 --emit-c build/crc32c_3way_stream.c
 # PassPlugin manifest (only `use_site=none` and `footprint=lhs-implied`, or explicitly opted-in `--allow-window`)
 pulse-opt emit-llvm-manifest --bundle build/out_window/bundle_00 --source app.c --fn my_scan --allow-window --plugin llvm_plugin/build/libPulseSuperoptPass.dylib --out build/manifest.json
 # Apply with PassPlugin (set PULSE_OPT_ALLOW_WINDOW=1 when using a `footprint=window` manifest)
