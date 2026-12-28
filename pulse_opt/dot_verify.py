@@ -424,7 +424,7 @@ def _extract_ir_function(lines: list[str], fn_name: str) -> tuple[list[tuple[str
             decl = part[:pm.start()] if pm else part
             capture = r"(?:ret:\s*)?(?:address|read_provenance|provenance|address_is_null)"
             if not re.fullmatch(
-                r"ptr(?:\s+(?:noundef|readonly|nocapture|noalias|nonnull|align\s+\d+"
+                r"ptr(?:\s+(?:noundef|readonly|nofree|nocapture|noalias|nonnull|align\s+\d+"
                 rf"|dereferenceable(?:_or_null)?\(\d+\)|captures\((?:none|{capture}(?:,\s*{capture})*)\)))*", decl
             ):
                 raise ValueError(f"Unsupported pointer parameter: {part}")

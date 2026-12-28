@@ -64,10 +64,17 @@ class DotVerifyTest(unittest.TestCase):
         for stmt in ("%p = mul nsw i16 %u, %v", "ret i32 %r", "%x = load i8, ptr %a"):
             bad = ir.replace(stmt, stmt + " #0") + "\nattributes #0 = { nounwind }"
             self.assertEqual(verify_sdot_llvm_ir(bad, "dot", 1).status, "UNSUPPORTED_IR")
+        dbg_meta = (
+            '\n!999 = !DILocation(line: 1, scope: !998)'
+            '\n!998 = distinct !DISubprogram(name: "dot", unit: !997)'
+            '\n!997 = distinct !DICompileUnit(language: DW_LANG_C11, file: !996)'
+            '\n!996 = !DIFile(filename: "dot.c", directory: ".")'
+        )
         for tag in ("dbg", "tbaa", "prof", "loop", "llvm.loop", "alias.scope", "noalias", "custom"):
             attached = ir.replace("ptr %a\n", f"ptr %a, !{tag} !999\n")
             self.assertEqual(verify_sdot_llvm_ir(attached, "dot", 1).status, "UNSUPPORTED_IR")
-            result = verify_sdot_llvm_ir(attached + "\n!999 = !{}", "dot", 1)
+            suffix = dbg_meta if tag == "dbg" else "\n!999 = !{}"
+            result = verify_sdot_llvm_ir(attached + suffix, "dot", 1)
             self.assertEqual(result.verified, tag in ("dbg", "loop"), tag)
         tbaa = ir.replace("ptr %a\n", "ptr %a, !tbaa !0\n")
         tbaa += '\n!0 = !{!1, !1, i64 0}\n!1 = !{!"char", !2, i64 0}\n!2 = !{!"root"}'
@@ -305,7 +312,13 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
         }.items():
             with self.subTest(case=case):
                 self.assertEqual(verify_sdot_llvm_ir(ir, "dot16", 16).status, "UNSUPPORTED_IR")
-        inline = ir_good.replace("{\n", "{ ", 1).replace("align 1", "align 1, !dbg !1") + "\n!1 = !{}"
+        inline = (
+            ir_good.replace("{\n", "{ ", 1).replace("align 1", "align 1, !dbg !1")
+            + '\n!1 = !DILocation(line: 1, scope: !2)'
+            + '\n!2 = distinct !DISubprogram(name: "dot16", unit: !3)'
+            + '\n!3 = distinct !DICompileUnit(language: DW_LANG_C11, file: !4)'
+            + '\n!4 = !DIFile(filename: "dot16.c", directory: ".")'
+        )
         self.assertTrue(verify_sdot_llvm_ir(inline, "dot16", 16).verified)
 
         alias = ir_good.replace("  %3 =", "  %a = getelementptr i8, ptr %0, i64 0\n  %a. = getelementptr i8, ptr %1, i64 0\n  %3 =").replace("ptr %0, align", "ptr %a., align")

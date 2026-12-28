@@ -1136,7 +1136,14 @@ def test_directory_publication():
 
 def test_pass_replacement_contracts() -> None:
     import hashlib
-    from test.test_audit_soundness import _build_pass_plugin
+    import importlib.util
+
+    audit_path = Path(__file__).resolve().with_name("test_audit_soundness.py")
+    spec = importlib.util.spec_from_file_location("_test_audit_soundness_helper", audit_path)
+    assert spec is not None and spec.loader is not None
+    audit_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit_mod)
+    _build_pass_plugin = audit_mod._build_pass_plugin
 
     def sha(data):
         return hashlib.sha256(data).hexdigest()

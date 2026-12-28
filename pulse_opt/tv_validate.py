@@ -1496,7 +1496,9 @@ def validate_tu_patch(
                         unexpected_diffs.append(f"type:{name}")
 
         # An unknown wrapper argument can inhibit interprocedural constant propagation.
-        # Reject real-build differences unless both sides match the IR under proof.
+        # Record real-build differences and reject any not covered by target proof
+        # or modular-congruence caller exemption.
+        unwrapped_diffs: list[tuple[str, str]] = []
         if any(abi[0] == "static" for targets in target_abi.values() for abi in targets.values()):
             real = []
             for snapshot, name in ((original, "orig_real.ll"), (patched, "patched_real.ll")):
@@ -1528,8 +1530,7 @@ def validate_tu_patch(
                 for sym in sorted(old.keys() | new.keys()):
                     pair = old.get(sym), new.get(sym)
                     if pair[0] != pair[1] and pair != (wrapped_old.get(sym), wrapped_new.get(sym)):
-                        unchanged_preserved = False
-                        unexpected_diffs.append(f"unwrapped:{prefix}{sym}")
+                        unwrapped_diffs.append((prefix, sym))
 
         check_named_types(orig_info, patched_info)
         if _extract_module_asm(orig_ll_text) != _extract_module_asm(patched_ll_text):
@@ -1601,6 +1602,8 @@ def validate_tu_patch(
         # proved to come solely from the verified target functions.
         # Generated SIMD includes may add trusted SDK dependencies. Require the
         # exact scan for each compile and check any delta against the PP trace.
+        inline_context_dep: list[bool] = []
+        exempt_callers: dict[str, set[str]] = {}
         added = scanned[patched] - scanned[original]
         removed = scanned[original] - scanned[patched]
         needs_stubs = bool(non_target_fn_diffs or raw_global_diffs)
@@ -1652,10 +1655,12 @@ def validate_tu_patch(
                 ok_ost, _ = _emit_tu_ir(
                     original, orig_src.parent, build_flags, tc, orig_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
+                    context_dep_out=inline_context_dep,
                 )
                 ok_pst, _ = _emit_tu_ir(
                     patched, orig_src.parent, build_flags, tc, patched_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
+                    context_dep_out=inline_context_dep,
                 )
                 if ok_ost and ok_pst:
                     try:
@@ -1676,6 +1681,13 @@ def validate_tu_patch(
                             unchanged_preserved = False
                             unexpected_diffs.append(diff_item)
                             continue
+                        callees = _direct_callees(o_st[1]).intersection(fn_names)
+                        if callees and sym in patched_defs:
+                            before_ext = _external_calls(orig_defs[sym][1], orig_defs.keys() | set(fn_names), orig_attrs, orig_info[2])
+                            after_ext = _external_calls(patched_defs[sym][1], patched_defs.keys() | set(fn_names), patched_attrs, patched_info[2])
+                            if (before_ext and before_ext == after_ext and not inline_context_dep
+                                    and not re.search(r"\b(poison|undef|unreachable)\b", orig_defs[sym][1] + "\n" + patched_defs[sym][1])):
+                                exempt_callers[sym] = callees
                     for sym, o_ghash in ost_globals.items():
                         if pst_globals.get(sym) != o_ghash:
                             unchanged_preserved = False
@@ -1689,17 +1701,41 @@ def validate_tu_patch(
                     unexpected_diffs.extend(non_target_fn_diffs.values())
                     unexpected_diffs.extend(raw_global_diffs)
 
+        for prefix, sym in unwrapped_diffs:
+            if prefix == "" and not inline_context_dep and (sym in fn_names or sym in exempt_callers):
+                continue
+            unchanged_preserved = False
+            unexpected_diffs.append(f"unwrapped:{prefix}{sym}")
+
         from .build_driver import _replay_and_bind_bundle
 
-        # Stubs isolate source drift. Every changed caller still needs a proof.
-        entries: list[tuple[str, str, bool]] = [(fn, f"__popt_tv_entry_{fn}", False) for fn in fn_names]
+        # Prove target entries first; only exempt external-calling callers via modular
+        # congruence when every target callee they depend on has been proved equivalent.
+        target_entries: list[tuple[str, str, bool]] = [(fn, f"__popt_tv_entry_{fn}", False) for fn in fn_names]
         # A separately emitted body may differ even when its inlined wrapper is identical.
-        entries.extend((fn, fn, False) for fn in fn_names
-                       if fn in orig_defs and fn in patched_defs
-                       and (fn in changed_storage or _expand_attrs(orig_defs[fn][1], orig_attrs)
-                            != _expand_attrs(patched_defs[fn][1], patched_attrs)))
-        entries.extend((sym, sym, True) for sym in non_target_fn_diffs)
-        for fn, entry_sym, caller in entries:
+        target_entries.extend((fn, fn, False) for fn in fn_names
+                              if fn in orig_defs and fn in patched_defs
+                              and (fn in changed_storage or _expand_attrs(orig_defs[fn][1], orig_attrs)
+                                   != _expand_attrs(patched_defs[fn][1], patched_attrs)))
+        proved_targets: set[str] = set()
+        failed_targets: set[str] = set()
+        entries: list[tuple[str, str, bool]] = list(target_entries)
+        idx_entry = 0
+        callers_added = False
+        while True:
+            if idx_entry >= len(entries):
+                if callers_added:
+                    break
+                callers_added = True
+                for sym in non_target_fn_diffs:
+                    callees = exempt_callers.get(sym)
+                    if callees and callees.issubset(proved_targets) and not callees.intersection(failed_targets):
+                        continue
+                    entries.append((sym, sym, True))
+                if idx_entry >= len(entries):
+                    break
+            fn, entry_sym, caller = entries[idx_entry]
+            idx_entry += 1
             bundle_id = f"caller-{len(results)}" if caller else fn
             if not caller and entry_sym == fn:
                 bundle_id = f"body-{fn}"
@@ -1708,6 +1744,8 @@ def validate_tu_patch(
                 if caller:
                     unchanged_preserved = False
                     unexpected_diffs.append(fn)
+                else:
+                    failed_targets.add(fn)
                 results.append(
                     {
                         "fn_name": fn,
@@ -1757,12 +1795,15 @@ def validate_tu_patch(
                 if caller and not ok:
                     unchanged_preserved = False
                     unexpected_diffs.append(fn)
+                elif not caller:
+                    (proved_targets if ok else failed_targets).add(fn)
                 results.append(dict(fn_name=fn, ir_symbol=entry_sym, bundle_id=bundle_id, verified=ok,
                                     verdict=kind if ok else "cached_tv_replay_failed",
                                     bundle_dir=None if identical_ir else str(bundle),
                                     bundle_manifest_sha256=manifest_sha))
                 continue
             if identical_ir:
+                proved_targets.add(fn)
                 results.append(
                     {
                         "fn_name": fn,
@@ -1819,6 +1860,8 @@ def validate_tu_patch(
                     replayed = False
 
             fn_ok = proved and replayed
+            if not caller:
+                (proved_targets if fn_ok else failed_targets).add(fn)
             if not fn_ok:
                 all_ok = False
                 if caller:
