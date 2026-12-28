@@ -1537,12 +1537,19 @@ def verify_asm_from_source(
     def check_dependencies(depfile: Path, src: Path, host: bool, wrapper: Path | None = None,
                            overlay_manifest: Path | None = None) -> None:
         paths = decode_make_dependencies(depfile.read_text())
+        resolved = [p.resolve() for p in paths]
         ignored = {overlay_manifest.resolve()} if overlay_manifest is not None else set()
-        actual = {p.resolve() for p in paths[1:] if p.resolve() not in ignored}
+        if wrapper is not None:
+            wrapper_res = wrapper.resolve()
+            matches = [p for p in resolved if p == wrapper_res]
+        else:
+            matches = [p for p in resolved if p.name == "probe.c"]
+        if len(matches) != 1:
+            raise ValueError(f"compilation dependencies missing target source for {src} ({depfile.name})")
+        ignored.add(matches[0])
+        actual = {p for p in resolved if p not in ignored}
         expected = {p.resolve() for p in dependencies[src, host]}
-        # The probe's private temporary directory has already been removed.
-        if (not paths or (paths[0] != wrapper if wrapper else paths[0].name != "probe.c")
-                or actual != expected):
+        if actual != expected:
             extra = sorted(str(p) for p in actual - expected)[:3]
             missing = sorted(str(p) for p in expected - actual)[:3]
             raise ValueError(
