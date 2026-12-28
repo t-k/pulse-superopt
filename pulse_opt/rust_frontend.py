@@ -546,7 +546,8 @@ def _rust_target_flags(rustc: str, tc: Toolchain) -> list[str]:
     if cpus.returncode != 0 or cpus.timed_out:
         raise RuntimeError(f"rustc cannot query target {triple}: {cpus.stderr[:300]}")
     supported = {line.split()[0] for line in cpus.stdout.splitlines() if line[:1].isspace() and line.strip()}
-    if tc.cpu not in supported:
+    aliases = {"apple-m1": "apple-a14", "apple-m2": "apple-a15", "apple-m3": "apple-a16"}
+    if tc.cpu not in supported and aliases.get(tc.cpu) not in supported:
         raise ValueError(f"unsupported rustc CPU {tc.cpu} for {triple}")
     return [*target, "-C", f"target-cpu={tc.cpu}"]
 
