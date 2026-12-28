@@ -36,7 +36,7 @@ def main() -> int:
         check = TestCase()
         subprocess.run(
             [str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
-            input='.section __const,"ax"\n.globl kernel\nkernel:\n bl external\n ret\n',
+            input='.section __const,"ax"\n.globl kernel\n.type kernel, @function\nkernel:\n bl external\n ret\n.size kernel, .-kernel\n',
             text=True, check=True,
         )
         with check.assertRaisesRegex(UnsupportedAsmInsn, "unresolved"):
@@ -50,10 +50,12 @@ def main() -> int:
 .zero 16
 .text
 .globl kernel
+.type kernel, @function
 kernel:
  adrp x1, .Lpool
  ldr q0, [x1, :lo12:.Lpool]
  ret
+.size kernel, .-kernel
 """, text=True, check=True,
             )
             if flags == "a":
@@ -129,7 +131,7 @@ kernel:
             lift_aarch64_to_smt2(["ldp x1, x1, [x0]", "mov w0, w1", "ret"], 16)
         subprocess.run(
             [str(tc.clang), "-target", "aarch64-linux-gnu", "-x", "assembler", "-c", "-", "-o", str(obj)],
-            input='.section ".text.foo]bar","ax"\n.globl kernel\nkernel:\n bl external\n ret\n',
+            input='.section ".text.foo]bar","ax"\n.globl kernel\n.type kernel, @function\nkernel:\n bl external\n ret\n.size kernel, .-kernel\n',
             text=True, check=True,
         )
         with check.assertRaisesRegex(UnsupportedAsmInsn, "unresolved"):
