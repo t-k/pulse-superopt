@@ -334,24 +334,35 @@ static SmallVector<StringRef, 32> targetFeatures(const Function &F) {
 }
 
 static bool isPortableIntrinsic(StringRef name) {
-  return StringSwitch<bool>(name)
-      .Cases({"abs", "smin", "smax", "umin", "umax", "ctpop", "ctlz", "cttz", "bswap", "bitreverse"}, true)
-      .Cases({"fshl", "fshr", "sadd.sat", "uadd.sat", "ssub.sat", "usub.sat", "sshl.sat", "ushl.sat"}, true)
-      .Cases({"sadd.with.overflow", "uadd.with.overflow", "ssub.with.overflow", "usub.with.overflow",
-              "smul.with.overflow", "umul.with.overflow"}, true)
-      .Cases({"vector.reduce.add", "vector.reduce.mul", "vector.reduce.and", "vector.reduce.or", "vector.reduce.xor",
-              "vector.reduce.smin", "vector.reduce.smax", "vector.reduce.umin", "vector.reduce.umax"}, true)
-      .Cases({"vector.reduce.fadd", "vector.reduce.fmul", "vector.reduce.fmin", "vector.reduce.fmax",
-              "vector.reduce.fminimum", "vector.reduce.fmaximum", "vector.reverse", "vector.splice"}, true)
-      .Cases({"masked.load", "masked.store", "masked.gather", "masked.scatter", "masked.expandload",
-              "masked.compressstore"}, true)
-      .Cases({"fabs", "sqrt", "fma", "fmuladd", "copysign", "minnum", "maxnum", "minimum", "maximum", "is.fpclass"}, true)
-      .Cases({"ceil", "floor", "trunc", "round", "roundeven", "rint", "nearbyint", "canonicalize"}, true)
-      .Cases({"sin", "cos", "exp", "exp2", "log", "log2", "log10", "pow", "powi"}, true)
-      .Cases({"lifetime.start", "lifetime.end", "assume", "expect", "expect.with.probability"}, true)
-      .Cases({"dbg.declare", "dbg.value", "dbg.assign", "dbg.label", "memcpy", "memmove", "memset",
-              "memcpy.inline", "memset.inline"}, true)
-      .Default(false);
+  static constexpr const char *kPortable[] = {
+      "abs", "smin", "smax", "umin", "umax", "ctpop", "ctlz", "cttz", "bswap", "bitreverse",
+      "fshl", "fshr", "sadd.sat", "uadd.sat", "ssub.sat", "usub.sat", "sshl.sat", "ushl.sat",
+      "sadd.with.overflow", "uadd.with.overflow", "ssub.with.overflow", "usub.with.overflow",
+      "smul.with.overflow", "umul.with.overflow",
+      "vector.reduce.add", "vector.reduce.mul", "vector.reduce.and", "vector.reduce.or", "vector.reduce.xor",
+      "vector.reduce.smin", "vector.reduce.smax", "vector.reduce.umin", "vector.reduce.umax",
+      "vector.reduce.fadd", "vector.reduce.fmul", "vector.reduce.fmin", "vector.reduce.fmax",
+      "vector.reduce.fminimum", "vector.reduce.fmaximum", "vector.reverse", "vector.splice",
+      "masked.load", "masked.store", "masked.gather", "masked.scatter", "masked.expandload",
+      "masked.compressstore",
+      "fabs", "sqrt", "fma", "fmuladd", "copysign", "minnum", "maxnum", "minimum", "maximum", "is.fpclass",
+      "ceil", "floor", "trunc", "round", "roundeven", "rint", "nearbyint", "canonicalize",
+      "sin", "cos", "exp", "exp2", "log", "log2", "log10", "pow", "powi",
+      "lifetime.start", "lifetime.end", "assume", "expect", "expect.with.probability",
+      "dbg.declare", "dbg.value", "dbg.assign", "dbg.label", "memcpy", "memmove", "memset",
+      "memcpy.inline", "memset.inline",
+  };
+  for (const char *item : kPortable)
+    if (name == item)
+      return true;
+  return false;
+}
+
+static StringRef lookupFeature(StringRef key, std::initializer_list<std::pair<const char *, const char *>> table) {
+  for (const auto &[op, feat] : table)
+    if (key == op)
+      return feat;
+  return "";
 }
 
 static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
@@ -396,18 +407,28 @@ static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
       if (!enabled("avx512f") || (width != "512" &&
           ((width != "128" && width != "256") || !enabled("avx512vl"))))
         return false;
-      StringRef feature = StringSwitch<StringRef>(op)
-          .Cases({"vpdpbusd", "vpdpbusds", "vpdpwssd", "vpdpwssds"}, "avx512vnni")
-          .Cases({"vpopcnt", "vpopcnt.d", "vpopcnt.q", "vpopcntd", "vpopcntq"}, "avx512vpopcntdq")
-          .Cases({"vpopcnt.b", "vpopcnt.w", "vpopcntb", "vpopcntw"}, "avx512bitalg")
-          .Cases({"pshufbitqmb", "vpshufbitqmb"}, "avx512bitalg")
-          .Cases({"vbmi", "permi2var.qi", "vpermi2var.qi", "vpermvar.qi", "permvar.qi"}, "avx512vbmi")
-          .Cases({"mask.cmp.b", "mask.pcmpeq.b", "mask.pcmpgt.b", "mask.pshuf.b"}, "avx512bw")
-          .Cases({"mask.ptestm.b", "mask.ptestn.b", "bw", "permvar.hi", "vpermi2var.hi"}, "avx512bw")
-          .Cases({"pternlog.d", "pternlog.q", "permvar.di", "permvar.si"}, "avx512f")
-          .Cases({"vpermi2var.d", "vpermi2var.q", "vpermi2var.ps", "vpermi2var.pd"}, "avx512f")
-          .Case("pmull.q", "avx512dq")
-          .Default("");
+      StringRef feature = lookupFeature(op, {
+          {"vpdpbusd", "avx512vnni"}, {"vpdpbusds", "avx512vnni"},
+          {"vpdpwssd", "avx512vnni"}, {"vpdpwssds", "avx512vnni"},
+          {"vpopcnt", "avx512vpopcntdq"}, {"vpopcnt.d", "avx512vpopcntdq"},
+          {"vpopcnt.q", "avx512vpopcntdq"}, {"vpopcntd", "avx512vpopcntdq"},
+          {"vpopcntq", "avx512vpopcntdq"},
+          {"vpopcnt.b", "avx512bitalg"}, {"vpopcnt.w", "avx512bitalg"},
+          {"vpopcntb", "avx512bitalg"}, {"vpopcntw", "avx512bitalg"},
+          {"pshufbitqmb", "avx512bitalg"}, {"vpshufbitqmb", "avx512bitalg"},
+          {"vbmi", "avx512vbmi"}, {"permi2var.qi", "avx512vbmi"},
+          {"vpermi2var.qi", "avx512vbmi"}, {"vpermvar.qi", "avx512vbmi"},
+          {"permvar.qi", "avx512vbmi"},
+          {"mask.cmp.b", "avx512bw"}, {"mask.pcmpeq.b", "avx512bw"},
+          {"mask.pcmpgt.b", "avx512bw"}, {"mask.pshuf.b", "avx512bw"},
+          {"mask.ptestm.b", "avx512bw"}, {"mask.ptestn.b", "avx512bw"},
+          {"bw", "avx512bw"}, {"permvar.hi", "avx512bw"}, {"vpermi2var.hi", "avx512bw"},
+          {"pternlog.d", "avx512f"}, {"pternlog.q", "avx512f"},
+          {"permvar.di", "avx512f"}, {"permvar.si", "avx512f"},
+          {"vpermi2var.d", "avx512f"}, {"vpermi2var.q", "avx512f"},
+          {"vpermi2var.ps", "avx512f"}, {"vpermi2var.pd", "avx512f"},
+          {"pmull.q", "avx512dq"},
+      });
       if (feature.empty() || !enabled(feature))
         return false;
       continue;
@@ -423,16 +444,19 @@ static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
     if (name.consume_front("llvm.aarch64.neon.")) {
       if (!enabled("neon") || llvm::is_contained(lhs, "-fp-armv8"))
         return false;
-      required = StringSwitch<StringRef>(name)
-          .Cases({"smmla", "ummla", "usmmla", "usdot", "sudot"}, "i8mm")
-          .Cases({"bfdot", "bfmmla", "bfmlalb", "bfmlalt"}, "bf16")
-          .Cases({"sdot", "udot"}, "dotprod")
-          .Case("pmull64", "aes")
-          .Cases({"sha3", "eor3", "rax1", "xar", "bcax"}, "sha3")
-          .Cases({"uaddv", "saddv", "uaddlv", "saddlv", "umaxv", "uminv", "smaxv", "sminv"}, "neon")
-          .Cases({"tbl1", "tbl2", "tbl3", "tbl4", "tbx1", "tbx2", "tbx3", "tbx4"}, "neon")
-          .Cases({"uaddlp", "saddlp", "umull", "smull", "pmull", "rbit", "cls", "cnt"}, "neon")
-          .Default("");
+      required = lookupFeature(name, {
+          {"smmla", "i8mm"}, {"ummla", "i8mm"}, {"usmmla", "i8mm"}, {"usdot", "i8mm"}, {"sudot", "i8mm"},
+          {"bfdot", "bf16"}, {"bfmmla", "bf16"}, {"bfmlalb", "bf16"}, {"bfmlalt", "bf16"},
+          {"sdot", "dotprod"}, {"udot", "dotprod"},
+          {"pmull64", "aes"},
+          {"sha3", "sha3"}, {"eor3", "sha3"}, {"rax1", "sha3"}, {"xar", "sha3"}, {"bcax", "sha3"},
+          {"uaddv", "neon"}, {"saddv", "neon"}, {"uaddlv", "neon"}, {"saddlv", "neon"},
+          {"umaxv", "neon"}, {"uminv", "neon"}, {"smaxv", "neon"}, {"sminv", "neon"},
+          {"tbl1", "neon"}, {"tbl2", "neon"}, {"tbl3", "neon"}, {"tbl4", "neon"},
+          {"tbx1", "neon"}, {"tbx2", "neon"}, {"tbx3", "neon"}, {"tbx4", "neon"},
+          {"uaddlp", "neon"}, {"saddlp", "neon"}, {"umull", "neon"}, {"smull", "neon"},
+          {"pmull", "neon"}, {"rbit", "neon"}, {"cls", "neon"}, {"cnt", "neon"},
+      });
     }
     if (!enabled(required))
       return false;

@@ -69,7 +69,8 @@ class DotVerifyTest(unittest.TestCase):
             '\n!llvm.module.flags = !{!995}'
             '\n!995 = !{i32 2, !"Debug Info Version", i32 3}'
             '\n!999 = !DILocation(line: 1, scope: !998)'
-            '\n!998 = distinct !DISubprogram(name: "dot", unit: !997)'
+            '\n!998 = distinct !DISubprogram(name: "dot", type: !994, unit: !997)'
+            '\n!994 = !DISubroutineType(types: !{})'
             '\n!997 = distinct !DICompileUnit(language: DW_LANG_C11, file: !996)'
             '\n!996 = !DIFile(filename: "dot.c", directory: ".")'
         )
@@ -323,7 +324,8 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
             + '\n!llvm.module.flags = !{!5}'
             + '\n!5 = !{i32 2, !"Debug Info Version", i32 3}'
             + '\n!1 = !DILocation(line: 1, scope: !2)'
-            + '\n!2 = distinct !DISubprogram(name: "dot16", unit: !3)'
+            + '\n!2 = distinct !DISubprogram(name: "dot16", type: !6, unit: !3)'
+            + '\n!6 = !DISubroutineType(types: !{})'
             + '\n!3 = distinct !DICompileUnit(language: DW_LANG_C11, file: !4)'
             + '\n!4 = !DIFile(filename: "dot16.c", directory: ".")'
         )

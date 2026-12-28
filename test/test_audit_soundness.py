@@ -46,7 +46,9 @@ def _build_pass_plugin(tc, out_dir: Path) -> Path:
     if tc.sdk_path:
         cmd.extend(["-isysroot", tc.sdk_path])
     cmd.extend(["-isystem", inc_dir, str(ROOT / "llvm_plugin" / "PulseSuperoptPass.cpp"), "-o", str(plugin)])
-    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"failed to build pass plugin ({cmd}):\n{res.stderr}")
     return plugin
 
 

@@ -1611,6 +1611,8 @@ def validate_tu_patch(
             trusted = []
             if tc.sdk_path:
                 trusted.append(Path(tc.sdk_path).resolve())
+            elif Path("/usr/include").is_dir():
+                trusted.append(Path("/usr/include").resolve())
             resource = _run_clang([str(tc.clang), "-print-resource-dir"], timeout=timeout)
             if not resource.returncode and resource.stdout.strip():
                 trusted.append(Path(resource.stdout.strip()).resolve())
