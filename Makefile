@@ -44,6 +44,8 @@ verify-pict:
 	pict-check verification/pict/audit_soundness.pict verification/pict/audit_soundness.seed.tsv build/pict/audit_soundness.tsv
 	pict verification/pict/dogfood_v27.pict /e:verification/pict/dogfood_v27.seed.tsv > build/pict/dogfood_v27.tsv
 	pict-check verification/pict/dogfood_v27.pict verification/pict/dogfood_v27.seed.tsv build/pict/dogfood_v27.tsv
+	pict verification/pict/v29_crc_scan.pict /e:verification/pict/v29_crc_scan.seed.tsv > build/pict/v29_crc_scan.tsv
+	pict-check verification/pict/v29_crc_scan.pict verification/pict/v29_crc_scan.seed.tsv build/pict/v29_crc_scan.tsv
 
 verify-tla:
 	mkdir -p build/tla
@@ -104,6 +106,7 @@ test: doctor verify-formal
 	$(PYTHON) test/test_v27_scan_extract.py
 	$(PYTHON) test/test_v27_span_rust.py
 	$(PYTHON) test/test_v27_toolchain_cli_misc.py
+	$(PYTHON) test/test_v29_crc_and_scan.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)

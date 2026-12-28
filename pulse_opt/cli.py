@@ -24,7 +24,7 @@ from .checker_setup import inspect_checker_root, setup_checkers
 from .compute_kernels import COMPUTE_KERNELS, verify_compute_kernel
 from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
 from .fuse_scans import fuse_byte_scans, fuse_masks
-from .gf2_verify import render_crc32c_3way_arm64_c, verify_crc32c_3way_gf2
+from .gf2_verify import render_crc32c_3way_arm64_c, validate_crc32c_fn_name, verify_crc32c_3way_gf2
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .guarded_opt import synthesize_guarded_opt
 from .ir_pipeline import (
@@ -2617,6 +2617,10 @@ def cmd_bench_caller(args: argparse.Namespace) -> int:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     try:
+        if args.compile_commands is not None and not args.compile_commands.strip():
+            raise ValueError("compile_commands.json path must not be empty")
+        if any(not path.strip() for path in args.include):
+            raise ValueError("include directory path must not be empty")
         res = scan_repository(
             Path(args.target),
             lang=args.lang,
@@ -2624,6 +2628,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
             top=args.top,
             all_candidates=args.all_candidates,
             include_simd=args.include_simd,
+            include_dirs=[Path(p) for p in args.include],
+            compile_commands_path=Path(args.compile_commands) if args.compile_commands is not None else None,
             use_ast=not getattr(args, "no_ast", False),
             verify_compile=not getattr(args, "no_compile_check", False),
             profile_path=Path(args.profile) if getattr(args, "profile", None) else None,
@@ -2868,17 +2874,20 @@ def _emit_verified_c(path: Path, code: str, force: bool) -> None:
 
 def cmd_verify_crc32c_3way(args: argparse.Namespace) -> int:
     try:
+        validate_crc32c_fn_name(args.fn, args.stripe)
         res = verify_crc32c_3way_gf2(nbytes=args.bytes, stripe_bytes=args.stripe)
         c_out = None
         if res.verified and args.emit_c:
             p = Path(args.emit_c)
-            _emit_verified_c(p, render_crc32c_3way_arm64_c(args.stripe), args.force)
+            _emit_verified_c(p, render_crc32c_3way_arm64_c(args.stripe, fn_name=args.fn, state_arg=bool(args.state_arg)), args.force)
             c_out = str(p)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     d = {
         "schema": "popt-gf2-verify-v1",
+        "fn_name": args.fn,
+        "state_arg": bool(args.state_arg),
         "status": res.status,
         "verified": res.verified,
         "nbytes": res.nbytes,
@@ -3472,6 +3481,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Scan a C/C++/Rust repository with Clang AST typing + compile-check for actionable byte-scan loops",
     )
     p_scan.add_argument("target", help="File or directory to scan")
+    p_scan.add_argument(
+        "-I", "--include", action="append", default=[],
+        help="Additional C/C++ header include directory (repeatable; used for Clang AST and compile-check)",
+    )
+    p_scan.add_argument(
+        "--compile-commands", "--compdb", dest="compile_commands", default=None,
+        help="Explicit path to compile_commands.json (overrides auto-discovery)",
+    )
     p_scan.add_argument("--lang", default="auto", choices=["auto", "c", "rust"])
     p_scan.add_argument("--min-score", type=int, default=35)
     p_scan.add_argument("--all-candidates", action="store_true", help="Compile-check every candidate before limiting displayed results")
@@ -3562,7 +3579,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Prove 3-way pipelined CRC32C equivalence via GF(2) affine normal form (and optionally emit ARM64 C)",
     )
     p_gf2.add_argument("--bytes", type=int, default=1024, help="Message length in bytes to prove over all 2^(32+8*N) inputs")
-    p_gf2.add_argument("--stripe", type=int, default=256, help="Per-stream stripe size in bytes")
+    p_gf2.add_argument("--stripe", type=int, default=256, help="Per-stream stripe size in bytes (default: 256)")
+    p_gf2.add_argument(
+        "--state-arg", action="store_true",
+        help="Emit streaming signature `uint32_t fn(uint32_t state, const uint8_t *p, size_t n)` with raw CRC32C register state (no final XOR)",
+    )
+    p_gf2.add_argument("--fn", default="crc32c_3way_arm64", help="Function name for emitted C kernel")
     p_gf2.add_argument("--force", action="store_true", help="Replace an existing regular C output file")
     p_gf2.add_argument("--emit-c", default=None, help="Optional path to write proved ARM64 3-way __crc32cd C kernel")
     p_gf2.add_argument("--json", action="store_true")

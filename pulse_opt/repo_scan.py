@@ -22,6 +22,7 @@ from .cegis_plug import _run_bounded
 from .toolchain import Toolchain, ToolchainError, load_toolchain
 
 SCAN_SCHEMA = "popt-scan-v2"
+MAX_COMPDB_BYTES = 64 * 1024 * 1024
 MAX_SCAN_FILE_BYTES = 1024 * 1024  # 1 MiB safety limit for static scanning
 
 DEFAULT_EXCLUDE_DIRS = frozenset(
@@ -770,58 +771,117 @@ def _extract_compdb_include_dirs(entry: dict, project_root: Path | None = None) 
     return i_dirs + iquote_dirs + isystem_dirs
 
 
-def _load_compdb_includes(base_dir: Path, project_root: Path) -> tuple[dict[Path, list[Path]], list[Path]]:
+def _check_explicit_path_no_symlinks(p: Path, anchor: Path | None = None) -> None:
+    if stat.S_ISLNK(p.lstat().st_mode):
+        raise ValueError(f"refusing symlink: {p}")
+    if p.is_absolute():
+        if anchor is None or not p.is_relative_to(anchor):
+            return
+        current = anchor
+        parts = p.relative_to(anchor).parts
+    else:
+        current = Path.cwd()
+        parts = p.parts
+    for part in parts[:-1]:
+        current /= part
+        if part != ".." and stat.S_ISLNK(current.lstat().st_mode):
+            raise ValueError(f"refusing symlink: {current}")
+
+
+def _read_explicit_compdb(path: Path) -> list:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"compile_commands.json is not a regular file: {path}")
+    if info.st_size > MAX_COMPDB_BYTES:
+        raise ValueError(f"compile_commands.json exceeds {MAX_COMPDB_BYTES} bytes: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid compile_commands.json: {path}: {exc}") from exc
+    if not isinstance(data, list):
+        raise ValueError(f"compile_commands.json must be a JSON array: {path}")
+    for idx, entry in enumerate(data):
+        error = f"invalid entry #{idx} in compile_commands.json"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{error}: expected an object")
+        for key in ("file", "directory"):
+            if not isinstance(entry.get(key), str) or not entry[key].strip():
+                raise ValueError(f"{error}: expected non-empty {key}")
+        if "arguments" not in entry and "command" not in entry:
+            raise ValueError(f"{error}: missing arguments or command")
+        if "arguments" in entry:
+            args = entry["arguments"]
+            if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                raise ValueError(f"{error}: expected an array of strings for arguments")
+        if "command" in entry:
+            if not isinstance(entry["command"], str) or not entry["command"].strip():
+                raise ValueError(f"{error}: expected non-empty command")
+            try:
+                shlex.split(entry["command"])
+            except ValueError as exc:
+                raise ValueError(f"{error}: malformed command: {exc}") from exc
+    return data
+
+
+def _load_compdb_includes(
+    base_dir: Path, project_root: Path, *, explicit_compdb: Path | None = None, explicit_data: list | None = None
+) -> tuple[dict[Path, list[Path]], list[Path]]:
     """Load per-file and subtree include directories from `compile_commands.json` if present."""
-    candidates: list[tuple[Path, Path]] = [
-        (base_dir / "compile_commands.json", base_dir),
-        (base_dir / "build" / "compile_commands.json", base_dir),
-    ]
-    if project_root != base_dir:
-        candidates.extend(
-            [
-                (project_root / "compile_commands.json", project_root),
-                (project_root / "build" / "compile_commands.json", project_root),
-            ]
-        )
     by_file: dict[Path, list[Path]] = {}
     subtree_incs: list[Path] = []
     seen_subtree: set[Path] = set()
-    for compdb, anchor in candidates:
-        if not _is_non_symlink_file(compdb, anchor=anchor):
-            continue
-        try:
-            data = json.loads(compdb.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, list):
-            continue
-        for entry in data:
-            if not isinstance(entry, dict):
+    if explicit_compdb is not None:
+        data = explicit_data if explicit_data is not None else _read_explicit_compdb(explicit_compdb)
+    else:
+        candidates: list[tuple[Path, Path]] = [
+            (base_dir / "compile_commands.json", base_dir),
+            (base_dir / "build" / "compile_commands.json", base_dir),
+        ]
+        if project_root != base_dir:
+            candidates.extend(
+                [
+                    (project_root / "compile_commands.json", project_root),
+                    (project_root / "build" / "compile_commands.json", project_root),
+                ]
+            )
+        for compdb, anchor in candidates:
+            if not _is_non_symlink_file(compdb, anchor=anchor):
                 continue
-            raw_file = entry.get("file")
-            raw_dir = entry.get("directory")
-            if not isinstance(raw_file, str) or not isinstance(raw_dir, str):
-                continue
-            fp = Path(raw_file)
-            if not fp.is_absolute():
-                fp = (Path(raw_dir) / fp).resolve()
-            else:
-                fp = fp.resolve()
-            incs = _extract_compdb_include_dirs(entry, project_root=project_root)
-            if not incs:
-                continue
-            by_file[fp] = incs
             try:
-                fp.relative_to(base_dir)
-                in_base = True
-            except ValueError:
-                in_base = False
-            if in_base:
-                for d in incs:
-                    if d not in seen_subtree:
-                        seen_subtree.add(d)
-                        subtree_incs.append(d)
-        break
+                data = json.loads(compdb.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, list):
+                continue
+            break
+        else:
+            return by_file, subtree_incs
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        raw_file = entry.get("file")
+        raw_dir = entry.get("directory")
+        if not isinstance(raw_file, str) or not isinstance(raw_dir, str):
+            continue
+        fp = Path(raw_file)
+        if not fp.is_absolute():
+            fp = (Path(raw_dir) / fp).resolve()
+        else:
+            fp = fp.resolve()
+        incs = _extract_compdb_include_dirs(entry, project_root=project_root)
+        if not incs:
+            continue
+        by_file[fp] = incs
+        try:
+            fp.relative_to(base_dir)
+            in_base = True
+        except ValueError:
+            in_base = False
+        if in_base:
+            for d in incs:
+                if d not in seen_subtree:
+                    seen_subtree.add(d)
+                    subtree_incs.append(d)
     return by_file, subtree_incs
 
 
@@ -856,6 +916,7 @@ def _infer_file_include_dirs(
     compdb_by_file: dict[Path, list[Path]],
     compdb_subtree_incs: list[Path],
     header_index: dict[str, list[Path]],
+    explicit_includes: list[Path] | None = None,
 ) -> list[str]:
     """Infer `-I` include directories (relative to `base_dir`) needed to compile `fp`."""
     out: list[str] = []
@@ -870,7 +931,13 @@ def _infer_file_include_dirs(
             seen.add(safe_rel)
             out.append(safe_rel)
 
-    # Preserve compile_commands.json search order FIRST so heuristic dirs cannot shadow real build headers.
+    for directory in explicit_includes or []:
+        rel = _safe_cli_path(os.path.relpath(directory, base_dir))
+        if rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+
+    # Preserve build search order ahead of heuristic directories.
     fp_resolved = fp.resolve()
     if fp_resolved in compdb_by_file:
         for d in compdb_by_file[fp_resolved]:
@@ -1393,6 +1460,20 @@ def _ast_ret_kind(fn_ty: str, typedef_map: dict[str, str] | None = None) -> str:
     return "other"
 
 
+def _build_clang_include_flags(
+    src_parent: Path,
+    base_dir: Path,
+    explicit_includes: list[Path] | None,
+    extra_include_dirs: list[str] | None,
+    *,
+    argv_includes: list[str] | None = None,
+) -> list[str]:
+    dirs = [*(explicit_includes or []), src_parent]
+    dirs.extend(base_dir / inc for inc in (argv_includes or []))
+    dirs.extend(base_dir / inc for inc in (extra_include_dirs or []))
+    return list(dict.fromkeys(f"-I{directory.resolve()}" for directory in dirs))
+
+
 def _run_clang_ast_json(
     src_resolved: Path,
     tc: Toolchain,
@@ -1401,15 +1482,13 @@ def _run_clang_ast_json(
     base_dir: Path,
     include_dirs: list[str] | None,
     timeout: int,
+    explicit_includes: list[Path] | None = None,
 ) -> tuple[dict | None, str | None]:
     cmd = [str(tc.clang)]
     if tc.sdk_path:
         cmd.extend(["-isysroot", tc.sdk_path])
     cmd.extend(["-x", "c++" if is_cpp else "c", "-std=c++17" if is_cpp else "-std=gnu11"])
-    cmd.append(f"-I{src_resolved.parent}")
-    for inc in include_dirs or []:
-        inc_p = (base_dir / inc).resolve() if not Path(inc).is_absolute() else Path(inc)
-        cmd.append(f"-I{inc_p}")
+    cmd.extend(_build_clang_include_flags(src_resolved.parent, base_dir, explicit_includes, include_dirs))
     cmd.extend(["-Xclang", "-ast-dump=json", "-fsyntax-only", str(src_resolved)])
     res = _run_bounded(cmd, timeout=timeout)
     if res.timed_out or res.returncode != 0 or not res.stdout.strip():
@@ -1428,6 +1507,7 @@ def _analyze_c_file_ast(
     *,
     base_dir: Path,
     include_dirs: list[str] | None = None,
+    explicit_includes: list[Path] | None = None,
     raw_text: str | None = None,
     timeout: int = 5,
     filtered_reasons: list[dict] | None = None,
@@ -1448,12 +1528,12 @@ def _analyze_c_file_ast(
     src_resolved = path.resolve()
     is_cpp = _is_cpp_source(path, text_for_prefilter)
     ast, ast_err = _run_clang_ast_json(
-        src_resolved, tc, is_cpp=is_cpp, base_dir=base_dir, include_dirs=include_dirs, timeout=timeout
+        src_resolved, tc, is_cpp=is_cpp, base_dir=base_dir, include_dirs=include_dirs, explicit_includes=explicit_includes, timeout=timeout
     )
     if ast is None and not is_cpp and path.suffix.lower() == ".h":
         # Fallback: retry ambiguous `.h` headers as C++17.
         ast_cpp, ast_cpp_err = _run_clang_ast_json(
-            src_resolved, tc, is_cpp=True, base_dir=base_dir, include_dirs=include_dirs, timeout=timeout
+            src_resolved, tc, is_cpp=True, base_dir=base_dir, include_dirs=include_dirs, explicit_includes=explicit_includes, timeout=timeout
         )
         if ast_cpp is not None:
             ast = ast_cpp
@@ -1776,6 +1856,7 @@ def _compile_check_c_candidate(
     tc: Toolchain,
     *,
     extra_include_dirs: list[str] | None = None,
+    explicit_includes: list[Path] | None = None,
     timeout: int = 5,
 ) -> tuple[bool, str]:
     """Verify candidate compiles and links cleanly against a tiny probe harness (never executed)."""
@@ -1849,24 +1930,16 @@ def _compile_check_c_candidate(
     ):
         return False, f"unsupported_signature_kind:{sk}"
 
-    inc_flags = [f"-I{src_path.parent}"]
-    seen_inc = {str(src_path.parent)}
-    argv = finding.recommended_argv
-    i = 0
-    while i < len(argv):
-        if argv[i] == "-I" and i + 1 < len(argv):
-            inc_p = (base_dir / argv[i + 1]).resolve() if not Path(argv[i + 1]).is_absolute() else Path(argv[i + 1])
-            if str(inc_p) not in seen_inc:
-                seen_inc.add(str(inc_p))
-                inc_flags.append(f"-I{inc_p}")
-            i += 2
-        else:
-            i += 1
-    for inc in extra_include_dirs or []:
-        inc_p = (base_dir / inc).resolve() if not Path(inc).is_absolute() else Path(inc)
-        if str(inc_p) not in seen_inc:
-            seen_inc.add(str(inc_p))
-            inc_flags.append(f"-I{inc_p}")
+    argv = iter(finding.recommended_argv)
+    argv_includes = []
+    for arg in argv:
+        if arg == "-I":
+            directory = next(argv, None)
+            if directory is not None:
+                argv_includes.append(directory)
+    inc_flags = _build_clang_include_flags(
+        src_path.parent, base_dir, explicit_includes, extra_include_dirs, argv_includes=argv_includes
+    )
 
     with tempfile.TemporaryDirectory(prefix="popt-scan-chk-") as td:
         tmp = Path(td)
@@ -2058,6 +2131,8 @@ def scan_repository(
     use_ast: bool = False,
     verify_compile: bool = False,
     profile_path: Path | None = None,
+    include_dirs: list[Path] | None = None,
+    compile_commands_path: Path | None = None,
     tc: Toolchain | None = None,
 ) -> dict:
     """Scan a file or directory for high-potential byte-scanning / parsing / transform functions."""
@@ -2068,6 +2143,24 @@ def scan_repository(
     if stat.S_ISLNK(orig_st.st_mode):
         raise ValueError(f"refusing symlink scan target: {target_path}")
     root = target_path.resolve()
+
+    anchor = target_path.absolute() if stat.S_ISDIR(orig_st.st_mode) else target_path.absolute().parent
+    explicit_includes: list[Path] = []
+    for p in include_dirs or []:
+        if not str(p).strip():
+            raise ValueError("include directory path must not be empty")
+        _check_explicit_path_no_symlinks(p, anchor=anchor)
+        if not p.is_dir():
+            raise ValueError(f"include path is not a directory: {p}")
+        resolved = p.resolve()
+        if resolved not in explicit_includes:
+            explicit_includes.append(resolved)
+    explicit_data = None
+    if compile_commands_path is not None:
+        if not str(compile_commands_path).strip():
+            raise ValueError("compile_commands.json path must not be empty")
+        _check_explicit_path_no_symlinks(compile_commands_path, anchor=anchor)
+        explicit_data = _read_explicit_compdb(compile_commands_path)
 
     profile_weights: dict[str, float] = {}
     if profile_path is not None:
@@ -2113,7 +2206,9 @@ def scan_repository(
     has_c_files = any(fp.suffix.lower() in C_EXTENSIONS for fp in files) and lang in ("auto", "c")
     if has_c_files:
         project_root = _find_project_root(base_dir)
-        compdb_by_file, compdb_subtree_incs = _load_compdb_includes(base_dir, project_root)
+        compdb_by_file, compdb_subtree_incs = _load_compdb_includes(
+            base_dir, project_root, explicit_compdb=compile_commands_path, explicit_data=explicit_data
+        )
         header_index = _build_header_index(project_root)
     else:
         compdb_by_file, compdb_subtree_incs, header_index = {}, [], {}
@@ -2126,8 +2221,9 @@ def scan_repository(
                 f"Clang toolchain unavailable for AST/compile-checked scan (pass --no-ast --no-compile-check to fall back): {exc}"
             ) from exc
 
-    all_detected_includes: list[str] = list(base_includes)
-    seen_detected: set[str] = set(base_includes)
+    explicit_paths = [_safe_cli_path(os.path.relpath(p, base_dir)) for p in explicit_includes]
+    all_detected_includes = list(dict.fromkeys(explicit_paths + base_includes))
+    seen_detected = set(all_detected_includes)
     file_incs_by_rel: dict[str, list[str]] = {}
     all_findings: list[ScanFinding] = []
     ast_failed_files = 0
@@ -2151,6 +2247,7 @@ def scan_repository(
                 compdb_by_file,
                 compdb_subtree_incs,
                 header_index,
+                explicit_includes=explicit_includes,
             )
             file_incs_by_rel[rel] = file_incs
             for inc in file_incs:
@@ -2171,6 +2268,7 @@ def scan_repository(
                 tc,
                 base_dir=base_dir,
                 include_dirs=file_incs,
+                explicit_includes=explicit_includes,
                 raw_text=raw_text,
                 filtered_reasons=local_reasons,
             )
@@ -2253,7 +2351,7 @@ def scan_repository(
             results = list(
                 pool.map(
                     lambda f: _compile_check_c_candidate(
-                        f, base_dir, tc, extra_include_dirs=file_incs_by_rel.get(f.path)
+                        f, base_dir, tc, extra_include_dirs=file_incs_by_rel.get(f.path), explicit_includes=explicit_includes
                     ),
                     batch,
                 )
@@ -2312,6 +2410,8 @@ def scan_repository(
         "filtered_uncompilable": filtered_uncompilable,
         "filtered_reasons": filtered_reasons,
         "detected_include_dirs": all_detected_includes,
+        "explicit_include_dirs": [str(p) for p in explicit_includes],
+        "compile_commands": str(compile_commands_path.resolve()) if compile_commands_path is not None else None,
         "caller_note": "SIMD can regress on short runs; confirm end-to-end speedup with `pulse-opt bench-caller --require-win`.",
         "total_matches": total_matches,
         "findings": [f.to_dict() for f in shown],

@@ -137,6 +137,7 @@ jobs:
           python3 test/test_v27_build_soundness.py
           python3 test/test_v27_scan_extract.py
           python3 test/test_v27_toolchain_cli_misc.py
+          python3 test/test_v29_crc_and_scan.py
 
   linux-x86-64:
     name: Linux x86-64 (unit + e2e + perf_linux)
@@ -271,6 +272,7 @@ jobs:
           python3 test/test_v27_scan_extract.py
           python3 test/test_v27_span_rust.py
           python3 test/test_v27_toolchain_cli_misc.py
+          python3 test/test_v29_crc_and_scan.py
 
       - name: Verify benchmarks/perf_linux.h on macOS
         run: |

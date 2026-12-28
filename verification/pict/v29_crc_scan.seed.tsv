@@ -1,0 +1,10 @@
+CrcStripe	CrcStateArg	CrcFnName	ScanIncludeMode	ScanCompdbMode	ScanAstMode
+256	false	default	none	none	ast_and_compile
+64	true	custom	single_valid	none	ast_and_compile
+1024	true	default	multi_valid	valid_explicit	ast_and_compile
+256	true	invalid	none	none	no_ast_no_compile
+256	false	default	missing	none	ast_and_compile
+256	false	default	symlink	none	ast_and_compile
+256	false	default	none	invalid_json	ast_and_compile
+256	false	default	none	missing	ast_and_compile
+256	false	default	none	symlink	ast_and_compile

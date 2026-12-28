@@ -214,15 +214,73 @@ def verify_crc32c_3way_gf2(
     )
 
 
-def render_crc32c_3way_arm64_c(stripe_bytes: int = 1024, fn_name: str = "crc32c_3way_arm64") -> str:
+def crc32c_gf2_nibble_lut(stripe_bytes: int) -> tuple[tuple[int, ...], ...]:
+    """Tabulate the contribution of each of the eight CRC nibbles."""
+    _validate_crc32c_stripe(stripe_bytes)
+    mat = crc32c_zero_operator(stripe_bytes)
+    return tuple(tuple(gf2_matrix_times(mat, v << (4 * k)) for v in range(16)) for k in range(8))
+
+
+_CRC_RESERVED_NAMES = frozenset("""
+auto break case char const continue default do double else enum extern float for goto if inline int long
+register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while
+_Bool _Complex _Imaginary _Alignas _Alignof _Atomic _Generic _Noreturn _Static_assert _Thread_local
+bool true false class namespace template
+int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t size_t ptrdiff_t max_align_t
+NULL offsetof INT8_MIN INT8_MAX INT16_MIN INT16_MAX INT32_MIN INT32_MAX INT64_MIN INT64_MAX
+UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX SIZE_MAX main memcpy
+alignas alignof and and_eq asm bitand bitor catch char8_t char16_t char32_t compl concept consteval
+constexpr constinit const_cast co_await co_return co_yield decltype delete dynamic_cast explicit export
+friend mutable new noexcept not not_eq nullptr operator or or_eq private protected public reinterpret_cast
+requires static_assert static_cast this thread_local throw try typeid typename using virtual wchar_t xor xor_eq
+""".split())
+
+
+def validate_crc32c_fn_name(fn_name: str, stripe_bytes: int | None = None) -> None:
+    validate_c_identifier(fn_name, "fn_name")
+    if stripe_bytes is not None and fn_name == f"_popt_gf2_mul_{stripe_bytes}":
+        raise ValueError(f"fn_name conflicts with CRC helper: {fn_name}")
+    if fn_name in _CRC_RESERVED_NAMES or fn_name.startswith(("__", "_popt_gf2_mul_")):
+        raise ValueError(f"reserved fn_name: {fn_name}")
+
+
+def _verify_nibble_lut_against_matrix(
+    lut: tuple[tuple[int, ...], ...], mat: list[int], stripe_bytes: int | None = None
+) -> None:
+    if len(lut) != 8 or any(len(row) != 16 for row in lut):
+        raise RuntimeError("expected an 8x16 CRC32C nibble LUT")
+    zeros = bytes(stripe_bytes) if stripe_bytes is not None else None
+    for k, row in enumerate(lut):
+        for v, entry in enumerate(row):
+            vec = v << (4 * k)
+            if entry != gf2_matrix_times(mat, vec):
+                raise RuntimeError(f"CRC32C nibble LUT mismatch at [{k}][{v}]")
+            if zeros is not None and entry != crc32c_serial(vec, zeros):
+                raise RuntimeError(f"CRC32C nibble LUT serial mismatch at [{k}][{v}]")
+
+
+def render_crc32c_3way_arm64_c(
+    stripe_bytes: int = 1024, fn_name: str = "crc32c_3way_arm64", *, state_arg: bool = False
+) -> str:
     """Emit self-contained C11 ARMv8 3-way pipelined `__crc32cd` + GF(2) combine kernel."""
     _validate_crc32c_stripe(stripe_bytes)
-    validate_c_identifier(fn_name, "fn_name")
-    mat = crc32c_zero_operator(stripe_bytes)
-    mat_init = ", ".join(f"0x{row:08X}U" for row in mat)
+    validate_crc32c_fn_name(fn_name, stripe_bytes)
+    lut = crc32c_gf2_nibble_lut(stripe_bytes)
+    _verify_nibble_lut_against_matrix(lut, crc32c_zero_operator(stripe_bytes), stripe_bytes)
+    rows = ",\n".join("    { " + ", ".join(f"0x{x:08X}U" for x in row) + " }" for row in lut)
+    terms = ["T[0][crc & 0xFU]"] + [f"T[{k}][(crc >> {4 * k}) & 0xFU]" for k in range(1, 8)]
+    combine = " ^\n         ".join(terms)
+    state_param = "uint32_t state, " if state_arg else ""
+    state_note = (
+        " * state is the raw CRC32C register value. No pre/post XOR with 0xFFFFFFFFU.\n"
+        " * Pass 0xFFFFFFFFU for the initial chunk or the previous return value for streaming updates.\n"
+        if state_arg else ""
+    )
+    initial = "state" if state_arg else "0xFFFFFFFFU"
     return f"""\
 /* 3-way pipelined ARMv8 CRC32C kernel (stripe={stripe_bytes}B, multiple of 8).
- * Note: GF(2) affine verification proves the Python 3-way algorithm model and GF(2) combine matrix;
+ * The combine step uses an 8x16 nibble LUT checked against the matrix.
+{state_note} * Note: GF(2) affine verification proves the Python 3-way algorithm model and GF(2) combine matrix;
  * validate this emitted C against the serial reference on your target toolchain.
  */
 #include <arm_acle.h>
@@ -230,17 +288,15 @@ def render_crc32c_3way_arm64_c(stripe_bytes: int = 1024, fn_name: str = "crc32c_
 #include <stdint.h>
 
 static inline uint32_t _popt_gf2_mul_{stripe_bytes}(uint32_t crc) {{
-  static const uint32_t M[32] = {{ {mat_init} }};
-  uint32_t acc = 0U;
-  for (int i = 0; i < 32; i++) {{
-    acc ^= M[i] & (0U - ((crc >> i) & 1U));
-  }}
-  return acc;
+  static const uint32_t T[8][16] = {{
+{rows}
+  }};
+  return {combine};
 }}
 
 __attribute__((noinline))
-uint32_t {fn_name}(const uint8_t *p, size_t n) {{
-  uint32_t c = 0xFFFFFFFFU;
+uint32_t {fn_name}({state_param}const uint8_t *p, size_t n) {{
+  uint32_t c = {initial};
   size_t pos = 0U;
   const size_t stripe = {stripe_bytes}U;
   const size_t chunk = 3U * stripe;

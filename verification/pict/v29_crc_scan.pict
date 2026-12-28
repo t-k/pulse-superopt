@@ -1,0 +1,7 @@
+# PICT model for v2.9.0: verify-crc32c-3way (LUT + state-arg + fn) & scan (-I + --compile-commands)
+CrcStripe: 64, 256, 1024
+CrcStateArg: false, true
+CrcFnName: default, custom, invalid
+ScanIncludeMode: none, single_valid, multi_valid, missing, symlink
+ScanCompdbMode: none, valid_explicit, invalid_json, missing, symlink
+ScanAstMode: ast_and_compile, no_ast_no_compile
