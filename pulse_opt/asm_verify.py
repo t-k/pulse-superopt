@@ -1534,12 +1534,20 @@ def verify_asm_from_source(
         deps[spec_src, True] = scan(spec_src, True)
         return deps, snapshot_inputs(list(set().union(*deps.values())))
 
-    def check_dependencies(depfile: Path, src: Path, host: bool, wrapper: Path | None = None) -> None:
+    def check_dependencies(depfile: Path, src: Path, host: bool, wrapper: Path | None = None,
+                           overlay_manifest: Path | None = None) -> None:
         paths = decode_make_dependencies(depfile.read_text())
+        ignored = {overlay_manifest.resolve()} if overlay_manifest is not None else set()
+        actual = {p.resolve() for p in paths[1:] if p.resolve() not in ignored}
+        expected = {p.resolve() for p in dependencies[src, host]}
         # The probe's private temporary directory has already been removed.
         if (not paths or (paths[0] != wrapper if wrapper else paths[0].name != "probe.c")
-                or set(paths[1:]) != dependencies[src, host]):
-            raise ValueError(f"compilation dependencies changed for {src} ({depfile.name})")
+                or actual != expected):
+            extra = sorted(str(p) for p in actual - expected)[:3]
+            missing = sorted(str(p) for p in expected - actual)[:3]
+            raise ValueError(
+                f"compilation dependencies changed for {src} ({depfile.name}: extra={extra}, missing={missing})"
+            )
 
     def checked_kernel(src: Path, name: str, out: Path, site: str = use_site, *, generated: bool = False):
         # compile_kernel reuses its compiler command for four frontend invocations.
@@ -1565,7 +1573,7 @@ os.execv(clang, [clang, *args])
                              toolchain=RecordingToolchain(), include_dirs=[] if generated else include_dirs,
                              extra_flags=overlay, wrapper_sym="pulse_opt_target")
         for stage in ("direct", "ast", "ir", "asm"):
-            check_dependencies(out / f"{stage}.d", src, False, out / "pulse_opt_target.c")
+            check_dependencies(out / f"{stage}.d", src, False, out / "pulse_opt_target.c", overlay_manifest=manifest)
         return art
 
     def prove(art: KernelArtifact) -> AsmVerifyResult:
@@ -1748,7 +1756,7 @@ os.execv(clang, [clang, *args])
             extra_flags=[*overlay, "-MD", "-MT", "popt", "-MF", str(probe_deps)],
             width_bytes=width_bytes,
         )
-        check_dependencies(probe_deps, spec_src, True)
+        check_dependencies(probe_deps, spec_src, True, overlay_manifest=manifest)
 
         if ref_source_path is not None or ref_fn_name is not None:
             ref_art = checked_kernel(spec_src, spec_fn, Path(directory) / "ref")
