@@ -329,7 +329,7 @@ def _check_intrinsic_declarations(records, body):
         if name not in used:
             continue
         dot = re.fullmatch(r"llvm\.aarch64\.neon\.sdot\.v(4|2)i32\.v(16|8)i8", name)
-        reduce = re.fullmatch(r"llvm\.(?:vector\.reduce\.add|aarch64\.neon\.s?addv\.i32)\.v(\d+)i32", name)
+        reduce = re.fullmatch(r"llvm\.(?:vector\.reduce\.add\.v([1-9]\d*)|aarch64\.neon\.saddv\.i32\.v(4))i32", name)
         if dot and int(dot[2]) == 4 * int(dot[1]):
             ret = f"<{dot[1]} x i32>"
             args = [ret, f"<{dot[2]} x i8>", f"<{dot[2]} x i8>"]
@@ -337,7 +337,7 @@ def _check_intrinsic_declarations(records, body):
             count = {"llvm.dbg.label": 1, "llvm.dbg.assign": 6}.get(name, 3)
             ret, args = "void", ["metadata"] * count
         elif reduce:
-            ret, args = "i32", [f"<{reduce[1]} x i32>"]
+            ret, args = "i32", [f"<{reduce[1] or reduce[2]} x i32>"]
         else:
             raise ValueError(f"Unsupported intrinsic: {name}")
         params = r",\s*".join(args)
@@ -477,9 +477,10 @@ def _llvm_as():
     return str(sibling) if sibling.is_file() else None
 
 
-def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyResult:
+def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int, *, caller_align: int = 1) -> DotVerifyResult:
     """Directly verify a straight-line (unrolled) LLVM IR `sdot` function via Z/2^32Z symbolic execution.
 
+    caller_align is the guaranteed byte alignment of both input pointers.
     Fail-closed: returns UNSUPPORTED_IR on any unmodeled opcode, control flow, or unknown pointer.
     Returns VERIFIED_RING iff the returned i32 polynomial is identically equal to
     sum_{i=0}^{n_elems-1} a_i * b_i (mod 2^32).
@@ -521,6 +522,10 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
         if extracted is None:
             raise ValueError(f"Function @{fn_name} not found in LLVM IR")
         params, body = extracted
+        if type(caller_align) is not int or caller_align < 1 or caller_align & (caller_align - 1):
+            raise ValueError("Invalid caller alignment")
+        if any(alignment > caller_align for _, _, alignment, _ in params):
+            raise ValueError("Parameter alignment exceeds caller guarantee")
         from .llvm_manifest import _module_records
         records = list(_module_records(lines))
         _check_intrinsic_declarations(records, body)
@@ -548,10 +553,9 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
         params[1][1]: ("ptr", "b", 0),
     }
 
-    base_align = {"a": params[0][2], "b": params[1][2]}
 
     def check_alignment(base: str, offset: int, required: int) -> None:
-        if required < 1 or required & (required - 1) or base_align[base] % required or offset % required:
+        if required < 1 or required & (required - 1) or caller_align % required or offset % required:
             raise ValueError(f"Cannot prove alignment {required} for {base}+{offset}")
 
     loaded_i8: set[str] = set()
@@ -580,6 +584,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
 
     try:
         attachment = re.compile(r",\s*!(?:dbg|tbaa|prof|loop|llvm\.loop)\s+!(\d+)\s*$")
+        char_type = None
         for stmt in body:
             while match := attachment.search(stmt):
                 if match[1] not in metadata:
@@ -587,9 +592,14 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 if re.search(r"!(?:prof|llvm\.loop)\b", match[0]) and re.fullmatch(r"!\{\s*\}", metadata[match[1]]):
                     raise ValueError("Empty profiling or loop metadata")
                 if "!tbaa" in match[0]:
-                    tag = re.fullmatch(r"!\{\s*!(\d+),\s*!(\d+),\s*i64 \d+(?:,\s*i64 \d+){0,2}\s*\}", metadata[match[1]])
-                    if not tag or any(ref not in metadata for ref in tag.groups()):
-                        raise ValueError("Invalid TBAA tag")
+                    tag = re.fullmatch(r"!\{\s*!(\d+),\s*!\1,\s*i64 0\s*\}", metadata[match[1]])
+                    if not tag or char_type not in (None, tag[1]):
+                        raise ValueError("Incompatible TBAA tag")
+                    char_type = tag[1]
+                    node = re.fullmatch(r'!\{\s*!"(?:omnipotent char|char)",\s*!(\d+),\s*i64 0\s*\}',
+                                        metadata.get(char_type, ""))
+                    if not node or not re.fullmatch(r'!\{\s*!"[^"]+"\s*\}', metadata.get(node[1], "")):
+                        raise ValueError("Unsupported TBAA type")
                 stmt = stmt[:match.start()].strip()
             if re.search(r",\s*![A-Za-z_]", stmt):
                 raise ValueError(f"Unsupported metadata: {stmt}")
@@ -782,10 +792,10 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int) -> DotVerifyRe
                 env[dst] = vx * vy
                 continue
 
-            # call [tail] i32 @llvm.vector.reduce.add.v4i32 / @llvm.aarch64.neon.{s,}addv.i32.v4i32(<4 x i32> %x)
+            # call [tail] i32 @llvm.vector.reduce.add.v4i32 / @llvm.aarch64.neon.saddv.i32.v4i32(<4 x i32> %x)
             m_red = re.match(
                 r"^(?:tail\s+)?call\s+(?:noundef\s+)?i32\s+"
-                r"@llvm\.(?:vector\.reduce\.add\.v(\d+)i32|aarch64\.neon\.s?addv\.i32\.v(\d+)i32)\("
+                r"@llvm\.(?:vector\.reduce\.add\.v([1-9]\d*)i32|aarch64\.neon\.saddv\.i32\.v(4)i32)\("
                 r"<(\d+)\s*x\s*i32>\s+(?:noundef\s+)?([^)]+)\)$",
                 rhs,
             )

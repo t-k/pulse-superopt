@@ -71,7 +71,13 @@ class DotVerifyTest(unittest.TestCase):
             self.assertEqual(result.verified, tag in ("dbg", "loop"), tag)
         tbaa = ir.replace("ptr %a\n", "ptr %a, !tbaa !0\n")
         tbaa += '\n!0 = !{!1, !1, i64 0}\n!1 = !{!"char", !2, i64 0}\n!2 = !{!"root"}'
-        self.assertTrue(verify_sdot_llvm_ir(tbaa, "dot", 1).verified)
+        for name in ("char", "omnipotent char", "int", "float"):
+            tagged = tbaa.replace('!"char"', f'!"{name}"')
+            expected = "VERIFIED_RING" if name in ("char", "omnipotent char") else "UNSUPPORTED_IR"
+            self.assertEqual(verify_sdot_llvm_ir(tagged, "dot", 1).status, expected)
+        mixed = tbaa.replace("  %x =", "  %unused = load i8, ptr %a, !tbaa !3\n  %x =")
+        mixed += '\n!3 = !{!4, !4, i64 0}\n!4 = !{!"int", !2, i64 0}'
+        self.assertEqual(verify_sdot_llvm_ir(mixed, "dot", 1).status, "UNSUPPORTED_IR")
         for bad in (ir.replace("%x", "%1bad"), ir.replace("{", "{\nentry:").replace("%x", "%entry"),
                     ir.replace("{", "{\na:"), ir.replace("%x", "%0"),
                     ir.replace("%a", "%0").replace("%b", "%1").replace("%x", "%2")):
@@ -139,7 +145,7 @@ class DotVerifyTest(unittest.TestCase):
         self.assertEqual(verify_sdot_llvm_ir(layout + ir, "dot", 1).status, "UNSUPPORTED_IR")
         for spec in ("32:32", "24:24", "8:16", "8", "8:8"):
             aligned = ir.replace("ptr %", "ptr align 4 %", 2)
-            result = verify_sdot_llvm_ir(layout.replace("32:32", spec) + aligned, "dot", 1)
+            result = verify_sdot_llvm_ir(layout.replace("32:32", spec) + aligned, "dot", 1, caller_align=4)
             self.assertEqual(result.status, "VERIFIED_RING" if spec in ("8", "8:8") else "UNSUPPORTED_IR")
         for attr in ("readnone", "writeonly", "dead_on_unwind", "inaccessiblememonly"):
             self.assertEqual(verify_sdot_llvm_ir(ir.replace("ptr %a", f"ptr {attr} %a", 1), "dot", 1).status, "UNSUPPORTED_IR")
@@ -249,6 +255,16 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
         for sep in ("\r", "\r\n"):
             self.assertTrue(verify_sdot_llvm_ir(ir_good.replace("\n", sep), "dot16", 16).verified)
 
+        neon = ir_good.replace("vector.reduce.add.v4i32", "aarch64.neon.saddv.i32.v4i32")
+        self.assertTrue(verify_sdot_llvm_ir(neon, "dot16", 16).verified)
+        for name in ("addv.i32.v4i32", "saddv.i32.v8i32", "saddv.i64.v4i32"):
+            bad = neon.replace("saddv.i32.v4i32", name)
+            self.assertEqual(verify_sdot_llvm_ir(bad, "dot16", 16).status, "UNSUPPORTED_IR")
+        for strong in (ir_good.replace("ptr noundef", "ptr align 16 noundef"),
+                       ir_good.replace("align 1", "align 16")):
+            self.assertEqual(verify_sdot_llvm_ir(strong, "dot16", 16).status, "UNSUPPORTED_IR")
+            self.assertTrue(verify_sdot_llvm_ir(strong, "dot16", 16, caller_align=16).verified)
+
         for base in (1, 16, 32):
             aligned = ir_good.replace("ptr noundef", f"ptr align {base} noundef", 1)
             for offset in (0, 16):
@@ -257,7 +273,7 @@ define i32 @dot16(ptr noundef readonly captures(none) %0, ptr noundef readonly c
                     extra = (f"  %p = getelementptr i8, ptr %0, i64 {offset}\n"
                              f"  %v = load <16 x i8>, ptr %p{suffix}\n")
                     ir = aligned.replace("  %3 =", extra + "  %3 =")
-                    result = verify_sdot_llvm_ir(ir, "dot16", 32)
+                    result = verify_sdot_llvm_ir(ir, "dot16", 32, caller_align=base)
                     k = required
                     # N=32に対して先頭16要素しか集計しないため、整列を満たす場合は反例になる。
                     expected = "REFUTED_RING" if k and base % k == offset % k == 0 else "UNSUPPORTED_IR"

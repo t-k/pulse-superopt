@@ -522,8 +522,13 @@ def main() -> int:
                         run = subprocess.run
                         header = tmp / "local_helper.h"
 
+                        def is_final_compile(cmd):
+                            return ("-ivfsoverlay" in cmd and "-c" in cmd and "-o" in cmd
+                                    and Path(cmd[cmd.index("-o") + 1]).name == out_obj.name)
+
                         def race(cmd, **kwargs):
-                            if "-ivfsoverlay" in cmd and str(out_obj) in cmd and "-c" in cmd:
+                            if is_final_compile(cmd):
+                                assert Path(cmd[cmd.index("-o") + 1]) != out_obj
                                 header.write_text(late_change)
                             return run(cmd, **kwargs)
 
@@ -559,7 +564,7 @@ def main() -> int:
                                 assert "input changed" in decision["reason"]
                                 assert "-M" in calls.call_args_list[-2].args[0]
                                 applied, = [call.args[0] for call in calls.call_args_list
-                                            if "-c" in call.args[0] and str(out_obj) in call.args[0] and "-ivfsoverlay" in call.args[0]]
+                                            if is_final_compile(call.args[0])]
                                 assert "-ivfsoverlay" in applied and not any(t.startswith("-iquote") for t in applied)
                             else:
                                 assert rc == 0 and "fingerprint" in decision["reason"]

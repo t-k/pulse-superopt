@@ -333,27 +333,65 @@ static SmallVector<StringRef, 32> targetFeatures(const Function &F) {
   return parts;
 }
 
+static bool isPortableIntrinsic(StringRef name) {
+  return StringSwitch<bool>(name)
+      .Cases({"abs", "smin", "smax", "umin", "umax", "ctpop", "ctlz", "cttz", "bswap", "bitreverse"}, true)
+      .Cases({"fshl", "fshr", "sadd.sat", "uadd.sat", "ssub.sat", "usub.sat", "sshl.sat", "ushl.sat"}, true)
+      .Cases({"sadd.with.overflow", "uadd.with.overflow", "ssub.with.overflow", "usub.with.overflow",
+              "smul.with.overflow", "umul.with.overflow"}, true)
+      .Cases({"vector.reduce.add", "vector.reduce.mul", "vector.reduce.and", "vector.reduce.or", "vector.reduce.xor",
+              "vector.reduce.smin", "vector.reduce.smax", "vector.reduce.umin", "vector.reduce.umax"}, true)
+      .Cases({"vector.reduce.fadd", "vector.reduce.fmul", "vector.reduce.fmin", "vector.reduce.fmax",
+              "vector.reduce.fminimum", "vector.reduce.fmaximum", "vector.reverse", "vector.splice"}, true)
+      .Cases({"masked.load", "masked.store", "masked.gather", "masked.scatter", "masked.expandload",
+              "masked.compressstore"}, true)
+      .Cases({"fabs", "sqrt", "fma", "fmuladd", "copysign", "minnum", "maxnum", "minimum", "maximum", "is.fpclass"}, true)
+      .Cases({"ceil", "floor", "trunc", "round", "roundeven", "rint", "nearbyint", "canonicalize"}, true)
+      .Cases({"sin", "cos", "exp", "exp2", "log", "log2", "log10", "pow", "powi"}, true)
+      .Cases({"lifetime.start", "lifetime.end", "assume", "expect", "expect.with.probability"}, true)
+      .Cases({"dbg.declare", "dbg.value", "dbg.assign", "dbg.label", "memcpy", "memmove", "memset",
+              "memcpy.inline", "memset.inline"}, true)
+      .Default(false);
+}
+
 static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
   auto lhs = targetFeatures(LhsF);
   auto rhs = targetFeatures(RhsF);
   const auto &triple = LhsF.getParent()->getTargetTriple();
+  auto enabled = [&](StringRef feature) {
+    auto disabled = [&](StringRef key) { return llvm::is_contained(lhs, ("-" + key).str()); };
+    if (feature.empty() || !llvm::is_contained(lhs, ("+" + feature).str()) || disabled(feature))
+      return false;
+    if (!triple.isX86())
+      return true;
+    if (feature.starts_with("avx512") && (disabled("fma") || disabled("f16c")))
+      return false;
+    if ((feature == "avx512vbmi" || feature == "avx512bitalg") && disabled("avx512bw"))
+      return false;
+    // Reject conflicting prerequisite disables even when both functions use identical flags.
+    for (StringRef key : {"sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "avx", "avx2", "avx512f"}) {
+      if (key == feature)
+        break;
+      if (disabled(key))
+        return false;
+    }
+    return true;
+  };
   for (const Instruction &I : instructions(RhsF)) {
     const auto *call = dyn_cast<CallBase>(&I);
     if (!call)
       continue;
     const auto *fn = dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts());
-    if (!fn)
+    if (!fn || !fn->getIntrinsicID())
+      return false;
+    StringRef name = Intrinsic::getBaseName(fn->getIntrinsicID());
+    if (isPortableIntrinsic(name.drop_front(StringRef("llvm.").size())))
       continue;
-    StringRef name = fn->getName();
     if (!name.starts_with("llvm.x86.") && !name.starts_with("llvm.aarch64."))
-      continue;
+      return false;
     if (name.starts_with("llvm.x86.") ? !triple.isX86() : !triple.isAArch64())
       return false;
     if (name.starts_with("llvm.x86.avx512.")) {
-      auto enabled = [&](StringRef feature) {
-        return llvm::is_contained(lhs, ("+" + feature).str()) &&
-               !llvm::is_contained(lhs, ("-" + feature).str());
-      };
       auto [op, width] = name.drop_front(StringRef("llvm.x86.avx512.").size()).rsplit('.');
       if (!enabled("avx512f") || (width != "512" &&
           ((width != "128" && width != "256") || !enabled("avx512vl"))))
@@ -381,13 +419,22 @@ static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
         .StartsWith("llvm.x86.avx2.", "avx2")
         .StartsWith("llvm.x86.avx.", "avx")
         .StartsWith("llvm.aarch64.crc32", "crc")
-        .StartsWith("llvm.aarch64.neon.", "neon")
         .Default("");
-    if (required.empty() || llvm::is_contained(lhs, ("-" + required).str()) ||
-        (required != "neon" && !llvm::is_contained(lhs, ("+" + required).str())))
-      return false;
-    if ((name.starts_with("llvm.aarch64.neon.sdot.") || name.starts_with("llvm.aarch64.neon.udot.")) &&
-        (!llvm::is_contained(lhs, "+dotprod") || llvm::is_contained(lhs, "-dotprod")))
+    if (name.consume_front("llvm.aarch64.neon.")) {
+      if (!enabled("neon") || llvm::is_contained(lhs, "-fp-armv8"))
+        return false;
+      required = StringSwitch<StringRef>(name)
+          .Cases({"smmla", "ummla", "usmmla", "usdot", "sudot"}, "i8mm")
+          .Cases({"bfdot", "bfmmla", "bfmlalb", "bfmlalt"}, "bf16")
+          .Cases({"sdot", "udot"}, "dotprod")
+          .Case("pmull64", "aes")
+          .Cases({"sha3", "eor3", "rax1", "xar", "bcax"}, "sha3")
+          .Cases({"uaddv", "saddv", "uaddlv", "saddlv", "umaxv", "uminv", "smaxv", "sminv"}, "neon")
+          .Cases({"tbl1", "tbl2", "tbl3", "tbl4", "tbx1", "tbx2", "tbx3", "tbx4"}, "neon")
+          .Cases({"uaddlp", "saddlp", "umull", "smull", "pmull", "rbit", "cls", "cnt"}, "neon")
+          .Default("");
+    }
+    if (!enabled(required))
       return false;
   }
   // Feature implications make disables order-sensitive, even across different keys.
@@ -399,6 +446,21 @@ static bool rhsFeaturesSubsetOfLhs(const Function &LhsF, const Function &RhsF) {
       (!LhsF.hasFnAttribute("target-cpu") || cpu != LhsF.getFnAttribute("target-cpu").getValueAsString()))
     return false;
   return llvm::all_of(rhs, [&](StringRef part) { return llvm::is_contained(lhs, part); });
+}
+
+static bool requiresStrongerArgs(AttributeSet target, AttributeSet candidate, uint64_t window = 0) {
+  for (auto K : {Attribute::NonNull, Attribute::NoUndef, Attribute::NoAlias})
+    if (candidate.hasAttribute(K) && !target.hasAttribute(K))
+      return true;
+  return candidate.getAlignment().valueOrOne() > target.getAlignment().valueOrOne() ||
+         candidate.getDereferenceableBytes() > std::max(window, target.getDereferenceableBytes()) ||
+         candidate.getDereferenceableOrNullBytes() >
+             std::max({window, target.getDereferenceableBytes(), target.getDereferenceableOrNullBytes()}) ||
+         (candidate.hasAttribute(Attribute::NoFPClass) &&
+          (!target.hasAttribute(Attribute::NoFPClass) ||
+           (candidate.getNoFPClass() & target.getNoFPClass()) != candidate.getNoFPClass())) ||
+         (candidate.hasAttribute(Attribute::Range) &&
+          candidate.getAttribute(Attribute::Range) != target.getAttribute(Attribute::Range));
 }
 
 static bool matchesBundle(ManifestEntry &E) {
@@ -626,12 +688,21 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       parseIR(MemoryBufferRef(E.rhs_bytes, "pulse_opt_rhs.ll"), Err, Ctx);
   Ctx.setDiscardValueNames(prevDiscard);
   Function *AF = LhsMod ? LhsMod->getFunction(E.lhs_fn_name) : nullptr;
-  if (!AF || AF->isDeclaration() || LhsMod->getDataLayoutStr() != E.data_layout ||
+  if (!AF || AF->isDeclaration() || verifyFunction(*AF, &errs()) || LhsMod->getDataLayoutStr() != E.data_layout ||
       LhsMod->getTargetTriple().normalize() != M.getTargetTriple().normalize() ||
       hasUnsupportedAbiAttrs(*AF) || hasExternalDependency(*AF) ||
       AF->getFunctionType() != TargetF.getFunctionType() ||
       AF->getCallingConv() != TargetF.getCallingConv() || !abiSignZeroExtMatch(TargetF, *AF)) {
     errs() << "[pulse-superopt-pass] reject " << E.fn_name << ": incompatible bundle LHS\n";
+    return false;
+  }
+  for (unsigned i = 0; i < TargetF.arg_size(); ++i)
+    if (requiresStrongerArgs(TargetF.getAttributes().getParamAttrs(i), AF->getAttributes().getParamAttrs(i))) {
+      errs() << "[pulse-superopt-pass] reject stronger bundle LHS argument precondition\n";
+      return false;
+    }
+  if (TargetF.hasFnAttribute(Attribute::NoImplicitFloat)) {
+    errs() << "[pulse-superopt-pass] reject noimplicitfloat target\n";
     return false;
   }
   for (auto K : {Attribute::NullPointerIsValid, Attribute::StrictFP, Attribute::Convergent,
@@ -677,10 +748,21 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
            << ": RHS FunctionType/CallingConv/ABI ext attribute mismatch\n";
     return false;
   }
+  for (auto K : {Attribute::NoUndef, Attribute::NonNull, Attribute::Range, Attribute::NoFPClass,
+                 Attribute::Alignment, Attribute::Dereferenceable, Attribute::DereferenceableOrNull})
+    if (TargetF.hasRetAttribute(K) && TargetF.getAttributes().getRetAttrs().getAttribute(K) !=
+                                          RhsF->getAttributes().getRetAttrs().getAttribute(K)) {
+      errs() << "[pulse-superopt-pass] reject incompatible return contract\n";
+      return false;
+    }
   for (unsigned i = 0; i < TargetF.arg_size(); ++i) {
     auto L = TargetF.getAttributes().getParamAttrs(i);
     auto R = RhsF->getAttributes().getParamAttrs(i);
-    auto stronger = [&](Attribute::AttrKind K) { return R.hasAttribute(K) && !L.hasAttribute(K); };
+    for (auto K : {Attribute::Captures, Attribute::Returned})
+      if (L.hasAttribute(K) && L.getAttribute(K) != R.getAttribute(K)) {
+        errs() << "[pulse-superopt-pass] reject incompatible argument contract\n";
+        return false;
+      }
     for (Attribute A : R) {
       if (!A.isStringAttribute()) {
         switch (A.getKindAsEnum()) {
@@ -694,6 +776,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
         case Attribute::DereferenceableOrNull:
         case Attribute::NoFPClass:
         case Attribute::Range:
+        case Attribute::Returned:
         case Attribute::Captures:
         case Attribute::ReadOnly:
         case Attribute::WriteOnly:
@@ -707,18 +790,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       errs() << "[pulse-superopt-pass] reject unsupported RHS argument attribute: " << A.getAsString() << "\n";
       return false;
     }
-    uint64_t nullable = R.getDereferenceableOrNullBytes();
-    bool window = i == 0 && E.footprint == "window";
-    uint64_t bytes = R.getDereferenceableBytes();
-    bool covered = window && bytes <= uint64_t(E.window_bytes);
-    if (stronger(Attribute::NonNull) || stronger(Attribute::NoUndef) || stronger(Attribute::NoAlias) ||
-        (R.getAlignment() && (!L.getAlignment() || *L.getAlignment() < *R.getAlignment())) ||
-        (R.hasAttribute(Attribute::NoFPClass) &&
-         (!L.hasAttribute(Attribute::NoFPClass) || (R.getNoFPClass() & L.getNoFPClass()) != R.getNoFPClass())) ||
-        (nullable > std::max(L.getDereferenceableBytes(), L.getDereferenceableOrNullBytes()) &&
-         !(window && nullable <= uint64_t(E.window_bytes))) ||
-        (bytes > L.getDereferenceableBytes() && !covered) ||
-        (R.hasAttribute(Attribute::Range) && R.getAttribute(Attribute::Range) != L.getAttribute(Attribute::Range))) {
+    if (requiresStrongerArgs(L, R, i == 0 && E.footprint == "window" ? E.window_bytes : 0)) {
       errs() << "[pulse-superopt-pass] reject " << E.fn_name << ": stronger RHS argument precondition\n";
       return false;
     }

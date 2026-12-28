@@ -273,6 +273,18 @@ def test_r1_parser_fail_closed() -> None:
 def test_tv_validate_pure_helpers() -> None:
     from pulse_opt.tv_validate import _extract_defined_ir_functions, extract_ir_build_flags
 
+    from pulse_opt.tv_validate import _external_calls, normalize_single_c_compiler_cmd
+    from unittest import TestCase
+
+    for option in "-F -iframework -iprefix -iwithprefix -iwithprefixbefore -imultilib -arch -target -mllvm -Xclang -Xlinker -Xpreprocessor -Xassembler -u -e -T -z -b -V -B --param".split():
+        for value in ("SDK.a", "input.c", "-c"):
+            args = [option, value, "-DFEATURE=1"]
+            assert extract_ir_build_flags(normalize_single_c_compiler_cmd(["clang", *args, "main.c"])) == args
+    with TestCase().assertRaises(ValueError):
+        extract_ir_build_flags(["clang", "--unknown-search", "SDK.a", "-DFEATURE=1"])
+    body = "define void @f(i32 %x) {\n%p0 = add i32 %x, 1\ncall void @sink(i32 %x)\nret void\n}"
+    assert _external_calls(body, set(), {}, {"p0"}) is None
+
     # Normal flags + -o out.o at very end + 3-char joined -ox + -I inc at very end
     assert extract_ir_build_flags(["clang", "-O3", "-c", "a.c", "-ox", "-MF", "a.d", "-lfoo", "-I", "inc", "-o", "a.o"]) == [
         "-O3",

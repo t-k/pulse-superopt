@@ -1131,6 +1131,78 @@ def test_directory_publication():
         assert winners == [int((out / "winner").read_text())]
 
 
+def test_pass_replacement_contracts() -> None:
+    import hashlib
+    from test.test_audit_soundness import _build_pass_plugin
+
+    def sha(data):
+        return hashlib.sha256(data).hexdigest()
+
+    tc = load_toolchain()
+    with tempfile.TemporaryDirectory() as directory:
+        td = Path(directory)
+        plugin = _build_pass_plugin(tc, td)
+        opt = [str(tc.clang.parent / "opt"), f"-load-pass-plugin={plugin}", "-passes=pulse-superopt", "-disable-output", "-"]
+        dump, rhs, manifest = td / "dump.json", td / "b.ll", td / "apply.json"
+        base = "define ptr @f(ptr %p) {\n ret ptr %p\n}\n"
+
+        def check(reason, target=base, a=None, b=None, features="", arch="aarch64"):
+            prefix = f'target datalayout = "e-p:64:64"\ntarget triple = "{arch}-unknown-linux-gnu"\n'
+
+            def module(body):
+                if features:
+                    body = body.replace(") {", f') "target-features"="{features}" {{')
+                return prefix + body
+
+            lhs = module(target)
+            subprocess.run(opt, input=lhs, text=True, check=True,
+                           env={**os.environ, "PULSE_OPT_DUMP_LHS_FILE": str(dump), "PULSE_OPT_DUMP_LHS_HASH": "f"})
+            (td / "a.ll").write_text(module(a or target))
+            rhs.write_text(module((b or target).replace("@f(", "@g(")))
+            entry = json.loads(dump.read_text())[0]
+            dump.unlink()
+            digest = sha(rhs.read_bytes())
+            binding = json.dumps(dict(schema="pequiv-bundle-v1", fn_a="f", fn_b="g", b_ll_sha256=digest,
+                                      footprint="lhs-implied", bytes=16)).encode()
+            (td / "manifest.json").write_bytes(binding)
+            key = f'm={sha(binding)}|a={sha((td / "a.ll").read_bytes())}|b={digest}|lhs={entry["lhs_ir_sha256"]}|fn=f'
+            entry.update(rhs_ll_path=str(rhs), rhs_fn_name="g", rhs_ir_sha256=digest, footprint="lhs-implied",
+                         use_site="none", window_bytes=16, bundle_dir=str(td), bundle_digest=sha(key.encode()))
+            manifest.write_text(json.dumps(dict(schema_version=1, entries=[entry])))
+            result = subprocess.run(opt, input=lhs, text=True, capture_output=True, check=True,
+                                    env={**os.environ, "PULSE_OPT_MANIFEST": str(manifest), "PULSE_OPT_STRICT": "0"})
+            assert reason in result.stderr and ("APPLIED" in result.stderr) == (reason == "APPLIED"), (lhs, a, b, result.stderr)
+
+        for attr in ("nonnull", "noundef", "noalias", "align 8", "dereferenceable(8)", "dereferenceable_or_null(8)"):
+            check("stronger bundle LHS", a=base.replace("ptr %p)", f"ptr {attr} %p)"))
+        check("incompatible bundle LHS", a=base.replace("ret ptr %p", "%q = getelementptr i8, ptr %q, i64 1\n ret ptr %q"))
+        for attr in ("captures(none)", "returned"):
+            contracted = base.replace("ptr %p)", f"ptr {attr} %p)")
+            check("argument contract", contracted, b=base)
+            check("APPLIED", contracted)
+        for attr in ("noundef", "nonnull", "align 8", "dereferenceable(8)", "dereferenceable_or_null(8)"):
+            check("return contract", base.replace("define ptr", f"define {attr} ptr"), b=base)
+        for ty, attr in (("i32", "range(i32 0, 16)"), ("float", "nofpclass(nan)")):
+            scalar = base.replace("ptr", ty)
+            check("stronger bundle LHS", scalar, a=scalar.replace(f"({ty} ", f"({ty} {attr} "))
+            check("return contract", scalar.replace("define ", f"define {attr} "), b=scalar)
+        check("noimplicitfloat", base.replace(") {", ") noimplicitfloat {"), b=base)
+
+        def with_call(call):
+            return base.replace("ret ptr", call + "\n ret ptr")
+
+        check("APPLIED", b=with_call("%v = call i32 @llvm.ctpop.i32(i32 7)"))
+        check("SIGILL guard", b=with_call("%v = call i64 @llvm.read_register.i64(metadata !{!\"sp\"})"))
+        check("SIGILL guard", b=with_call("%v = call i64 @llvm.riscv.clmul.i64(i64 1, i64 2)"))
+        mul = with_call("%v = call <4 x i32> @llvm.aarch64.neon.smmla.v4i32.v16i8("
+                        "<4 x i32> zeroinitializer, <16 x i8> zeroinitializer, <16 x i8> zeroinitializer)")
+        check("SIGILL guard", b=mul, features="+neon")
+        check("SIGILL guard", b=mul, features="+i8mm,-neon")
+        check("APPLIED", b=mul, features="+neon,+i8mm")
+        avx = with_call("%v = call <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16> zeroinitializer, <16 x i16> zeroinitializer)")
+        check("SIGILL guard", b=avx, features="+avx2,-avx", arch="x86_64")
+
+
 def main() -> int:
     test_replay_guards()
     test_drift_contract()
@@ -1160,6 +1232,7 @@ def main() -> int:
             src.write_text("int f(void) { return 0; }")
             assert cli.main(["scan", str(src)]) == 4
             assert "missing clang" in errors.getvalue()
+    test_pass_replacement_contracts()
     test_cadical_ascii_lrat_wrapper()
     test_doctor_detects_broken_cadical_and_reports_versions()
     test_inspect_and_replay_rs_clean_errors()

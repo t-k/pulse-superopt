@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -288,10 +289,32 @@ def _preprocessed_source_text(
     return None
 
 
+def _instrumentation(flag: str) -> bool:
+    return flag.partition("=")[0] in {
+        "-fprofile-instr-generate", "-fprofile-generate", "-fcs-profile-generate",
+        "-fcoverage-mapping", "--coverage", "-coverage", "-fprofile-arcs", "-ftest-coverage",
+        "-fcoverage-mcdc", "-fprofile-continuous",
+    }
+
+
+def _internal_flags(flags):
+    tokens = iter(flags)
+    for flag in tokens:
+        if not _instrumentation(flag):
+            yield flag
+            if flag in _FLAGS_WITH_ARG:
+                yield next(tokens, "")
+
+
+def _profile_env(directory):
+    return dict(os.environ, LLVM_PROFILE_FILE=str(directory / "internal-%p.profraw"),
+                GCOV_PREFIX=str(directory))
+
+
 def _host_probe_flags(flags: list[str]) -> list[str]:
     """Keep target ISA options out of the executable used only for candidate discovery."""
     result = []
-    tokens = iter(flags)
+    tokens = _internal_flags(flags)
     for token in tokens:
         if token in ("-arch", "-target", "--target", "-mllvm"):
             next(tokens, None)
@@ -405,7 +428,7 @@ def _extract_truth_table_for_build(
             raise RuntimeError("probe_link_failed: timed out compiling probe")
         first_err = ""
         if c_res.returncode == 0:
-            r_res = _run_bounded([str(bin_p)], timeout=10)
+            r_res = _run_bounded([str(bin_p)], timeout=10, env=_profile_env(tmp))
             if r_res.timed_out or r_res.returncode != 0:
                 raise RuntimeError(f"probe_run_failed: exit={r_res.returncode}")
             return _parse_probe_output(r_res.stdout)
@@ -423,7 +446,7 @@ def _extract_truth_table_for_build(
             ir_cmd = tc.clang_host_flags() + gc_flags + [str(ir_probe_c), str(lhs_art.ll_path), "-o", str(ir_bin_p)]
             ir_c_res = _run_bounded(ir_cmd, timeout=30)
             if not ir_c_res.timed_out and ir_c_res.returncode == 0:
-                ir_r_res = _run_bounded([str(ir_bin_p)], timeout=10)
+                ir_r_res = _run_bounded([str(ir_bin_p)], timeout=10, env=_profile_env(tmp))
                 if not ir_r_res.timed_out and ir_r_res.returncode == 0:
                     return _parse_probe_output(ir_r_res.stdout)
                 raise RuntimeError(f"probe_run_failed: exit={ir_r_res.returncode}")
@@ -1198,14 +1221,14 @@ def _quick_perf_gate(
     inc_flags = [f"-I{d}" for d in eff_includes] + [f"-I{perf_inc}"]
     cmd = (
         tc.clang_base_flags()
-        + list(extra_flags or [])
+        + list(_internal_flags(extra_flags or []))
         + _probe_gc_flags()
         + ["-D_GNU_SOURCE", *inc_flags, "-include", str(src_shadow), "-include", str(cand_h), str(drv_c), "-o", str(drv_bin)]
     )
     c_res = _run_bounded(cmd, timeout=20)
     if c_res.timed_out or c_res.returncode != 0:
         return False, "perf_compile_failed"
-    r_res = _run_bounded([str(drv_bin), "--len", "2048", "--blocks", "15", "--seed", "1337"], timeout=20)
+    r_res = _run_bounded([str(drv_bin), "--len", "2048", "--blocks", "15", "--seed", "1337"], timeout=20, env=_profile_env(work_dir))
     if r_res.timed_out or r_res.returncode != 0:
         return False, f"perf_run_failed(rc={r_res.returncode})"
     stats = _analyze_tsv(r_res.stdout, seed=1337)
@@ -1901,13 +1924,13 @@ def _parse_compiler_argv(compiler_cmd: list[str]) -> tuple[list[tuple[int, Path]
     )
 
 
-def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None) -> str | None:
+def _preprocessed_source_hash(src_path: Path, include_dirs: list[Path], pp_flags: list[str], tc: Toolchain, *, source_name: str | None = None, frozen_flags=()) -> str | None:
     """Hash the preprocessed translation unit + semantic flags (binds headers, `-D`/`-U`, `-funsigned-char`, `-std=...`)."""
     cmd = [str(tc.clang)]
     # Standalone suggest/span callers use the toolchain SDK. Builds pass a driver-only toolchain.
     if tc.sdk_path and not any(f.startswith(("-isysroot", "--sysroot")) for f in pp_flags):
         cmd.extend(["-isysroot", tc.sdk_path])
-    cmd.extend([f"-I{d}" for d in include_dirs] + pp_flags + ["-E", source_name or str(src_path)])
+    cmd.extend([f"-I{d}" for d in include_dirs] + pp_flags + [*frozen_flags, "-E", source_name or str(src_path)])
     res = _run_bounded(cmd, timeout=15)
     if res.returncode == 0 and not res.timed_out:
         h = hashlib.sha256(res.stdout.encode("utf-8"))
@@ -2000,6 +2023,23 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
     scan = []
     auxiliary_flags = []
     library_dirs, libraries = [], []
+
+    def library_option(token, stream):
+        for short, long, values in (("-L", "--library-path", library_dirs),
+                                    ("-l", "--library", libraries)):
+            if token in (short, long):
+                value = next(stream, "")
+            elif token.startswith(short):
+                value = token[2:]
+            elif token.startswith(long + "="):
+                value = token.partition("=")[2]
+            else:
+                continue
+            if value:
+                values.append(value)
+            return True
+        return False
+
     tokens = iter(args)
     for token in tokens:
         if token.startswith("-Wl,"):
@@ -2008,10 +2048,7 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
         if token == "-Xlinker":
             linker_args.append(next(tokens, ""))
             continue
-        if token.startswith(("-L", "-l")):
-            value = token[2:] or next(tokens, None)
-            if value:
-                (library_dirs if token.startswith("-L") else libraries).append(value)
+        if library_option(token, tokens):
             continue
         if _auxiliary_flag(token):
             auxiliary_flags.append(token)
@@ -2070,8 +2107,8 @@ def _check_side_outputs(cmd: list[str], report: Path | None, cert: Path | None,
     for item in linker:
         if item.startswith("@"):
             raise ValueError("cannot exclude build output collision with linker response file")
-        if item.startswith("-l") or item.startswith("--library="):
-            linker_input = True
+        if library_option(item, linker):
+            continue
         if item in ("-Map", "--Map", "-map", "-o", "--output"):
             value = next(linker, "")
         elif item.startswith(("-Map=", "--Map=", "-map=", "--output=")):
@@ -2324,7 +2361,6 @@ def run_build_driver(
         tv_tc = replace(tc, sdk_path=None)
     passthrough_only = parsed_argv.passthrough_only
     has_compile_only = parsed_argv.has_compile_only
-    has_output_flag = parsed_argv.has_output_flag
     skipped_cpp_inputs = parsed_argv.skipped_cpp_inputs
     total_source_inputs = parsed_argv.total_source_inputs
     has_response_file = parsed_argv.has_response_file
@@ -2429,10 +2465,16 @@ def run_build_driver(
         safe_to_patch = (
             (not passthrough_only)
             and (not has_response_file)
+            # Append-only records and implicit auxiliary files cannot be redirected safely.
+            and not any(_instrumentation(t) or _auxiliary_flag(t) or t.startswith((
+                "-MJ", "--serialize-diagnostics", "-gsplit-dwarf", "-fdiagnostics-serialize-file",
+                "-dependency-file", "-fcallgraph-info", "-Xlinker", "-Wl,-Map", "-Wl,-map",
+                "-Wl,--Map", "-Wl,-o", "-Wl,--output", "-Wp,-M",
+            )) for t in compiler_cmd)
+            and not (total_source_inputs > 1 and (has_compile_only or "-S" in modes))
             and (wrapper_skip_reason is None)
             and (non_clang_driver_reason is None)
             and len(distinct_src_dirs) <= 1
-            and not (has_compile_only and not has_output_flag and total_source_inputs > 1)
         )
         frozen = {}
         copies = {}
@@ -2466,11 +2508,18 @@ def run_build_driver(
                 frozen_flags.extend(["-ivfsoverlay", str(overlay)])
 
         if safe_to_patch:
+            freeze(original_dependencies)
+            real_scans.append((compiler_cmd, original_dependencies))
+            verify_real_inputs()
             for arg_idx, src_path in c_indices:
                 source_name = compiler_cmd[arg_idx]
-                src_text = src_path.read_text(encoding="utf-8")
-                pp_text = _preprocessed_source_text(src_path, include_dirs, pp_flags, tv_tc, source_name=source_name)
-                pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tv_tc, source_name=source_name)
+                entry = frozen.get(Path(source_name).absolute())
+                if entry is None:
+                    raise ValueError("source missing from dependency scan")
+                src_text = Path(entry["external-contents"]).read_text(encoding="utf-8")
+                proof_flags = [*pp_flags, *frozen_flags]
+                pp_text = _preprocessed_source_text(src_path, include_dirs, proof_flags, tv_tc, source_name=source_name)
+                pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tv_tc, source_name=source_name, frozen_flags=frozen_flags)
                 if explicit_targets:
                     targets = []
                     for fn_t, us_t in explicit_targets:
@@ -2555,7 +2604,7 @@ def run_build_driver(
                                     toolchain=tc,
                                     include_dirs=eff_includes,
                                     wrapper_sym="pulse_opt_target",
-                                    extra_flags=pp_flags,
+                                    extra_flags=proof_flags,
                                 )
                                 c_hdr = fn_tmp / "cache_rhs.h"
                                 c_hdr.write_text(cached_c, encoding="utf-8")
@@ -2598,7 +2647,7 @@ def run_build_driver(
                                     eff_includes,
                                     tc,
                                     fn_tmp,
-                                    extra_flags=pp_flags,
+                                    extra_flags=proof_flags,
                                     perf_policy=perf_policy,
                                     kind=cached["kind"],
                                 )
@@ -2664,7 +2713,7 @@ def run_build_driver(
                             toolchain=tc,
                             include_dirs=eff_includes,
                             wrapper_sym="pulse_opt_target",
-                            extra_flags=pp_flags,
+                            extra_flags=proof_flags,
                         )
                     except Exception as exc:
                         err_line = str(exc).strip().splitlines()[0][:200] if str(exc).strip() else type(exc).__name__
@@ -2684,7 +2733,7 @@ def run_build_driver(
                             use_site,
                             tc,
                             include_dirs=eff_includes,
-                            extra_flags=pp_flags,
+                            extra_flags=proof_flags,
                             width_bytes=width_bytes,
                             lhs_art=lhs_art,
                         )
@@ -2823,7 +2872,7 @@ def run_build_driver(
                             eff_includes,
                             tc,
                             fn_tmp,
-                            extra_flags=pp_flags,
+                            extra_flags=proof_flags,
                             perf_policy=perf_policy,
                             kind=kind,
                         )
@@ -2839,6 +2888,7 @@ def run_build_driver(
 
                     if _toolchain_fingerprint(tc) != tc_fp:
                         raise ValueError("checker fingerprint changed before cache publication")
+                    verify_real_inputs()
                     published = cache.store(
                         cache_key,
                         {
@@ -2889,7 +2939,7 @@ def run_build_driver(
                             ast_src = p_fn_tmp / f"ast_cur_{src_path.name}"
                             ast_src.write_text(cur_text, encoding="utf-8")
                             ast_res = patch_use_site_calls_ast(
-                                ast_src, cur_text, p_fn, p_us, p_code, eff_includes, pp_flags, tc
+                                ast_src, cur_text, p_fn, p_us, p_code, eff_includes, proof_flags, tc
                             )
                             if ast_res is None or not ast_res[1]:
                                 raise ValueError("use_site_tv_missing_ast_callers_fail_closed")
@@ -2923,8 +2973,6 @@ def run_build_driver(
                     source_flags = _source_overlay(tmp / f"tv_{arg_idx}.yaml", source_name, patched_src)
                     real_cmd = with_overlay(source_flags)
                     patched_inputs = set(check_outputs(real_cmd))
-                    if not real_scans:
-                        real_scans.append((compiler_cmd, original_dependencies))
                     real_scans.append((real_cmd, patched_inputs))
                     freeze(original_dependencies | patched_inputs)
                     verified_hashes.update(snapshot_inputs([patched_src, Path(source_flags[1])]))
@@ -3438,7 +3486,7 @@ def run_build_driver(
             c_stderr = c_proc.stderr.strip()[:500]
         return c_rc, c_stderr
 
-    with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="popt-build-") as tmp_str, ExitStack() as staging:
         cache = None
         try:
             cache = ProofCache(cache_root)
@@ -3466,26 +3514,48 @@ def run_build_driver(
             try:
                 expected = real_scans[-1][1]
                 depfile = Path(tmp_str) / "final.d"
-                command = patched_cmd.copy()
                 dep_mode = next((f for f in reversed(modes) if f in ("-MD", "-MMD")), None)
                 mf = next((f[3:] for f in reversed(modes) if f.startswith("-MF")), None)
-                if dep_mode:
-                    if total_source_inputs != 1:
-                        raise ValueError("cannot verify shared multi-source depfile")
-                    base = Path(explicit) if explicit else Path(compiler_cmd[c_indices[0][0]]).name
-                    depfile = Path(mf) if mf else Path(base).with_suffix(".d")
-                    if dep_mode == "-MMD":
-                        expected = set(_check_side_outputs(patched_cmd, None, None, cache_root=cache_root,
-                                                           auxiliary=(), user_only=True))
-                        if not expected <= real_scans[-1][1]:
-                            raise ValueError("unexpected user dependencies")
-                else:
-                    # Multiple cc1 jobs would overwrite a shared -MF file. Collect
-                    # their rules on one inherited stream instead.
-                    # Clang uses the last -MF. Override any otherwise inactive user -MF.
-                    pos = command.index("--", driver_idx + 1) if "--" in command[driver_idx + 1:] else len(command)
-                    command[pos:pos] = ["-MD", "-MF", "-" if total_source_inputs > 1 else str(depfile)]
-                previous = depfile.stat() if depfile.exists() else None
+                if dep_mode and total_source_inputs != 1:
+                    raise ValueError("cannot verify shared multi-source depfile")
+                source = Path(compiler_cmd[c_indices[0][0]])
+                implicit = source.with_suffix(_implicit_suffix(modes)).name if has_compile_only or "-S" in modes else "a.out"
+                output = Path(explicit or implicit)
+                dep_output = Path(mf) if mf else Path(explicit or source.name).with_suffix(".d")
+
+                def stage(destination):
+                    if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+                        raise ValueError("cannot stage special output")
+                    directory = staging.enter_context(tempfile.TemporaryDirectory(
+                        prefix=".popt-", dir=destination.parent))
+                    return Path(directory) / destination.name
+
+                staged = stage(output)
+                user_dep = stage(dep_output) if dep_mode else None
+                if dep_mode == "-MD":
+                    depfile = user_dep
+                command = patched_cmd[:driver_idx + 1]
+                tail = []
+                tokens = iter(patched_cmd[driver_idx + 1:])
+                for token in tokens:
+                    if token == "--":
+                        tail = [token, *tokens]
+                        break
+                    if token in ("-o", "-MF"):
+                        next(tokens, None)
+                    elif token not in ("-MD", "-MMD") and not token.startswith(("-o", "-MF")):
+                        command.append(token)
+                        if token in _FLAGS_WITH_ARG or token in ("-L", "-l"):
+                            command.append(next(tokens, ""))
+                if dep_mode and not any(t.startswith(("-MT", "-MQ")) for t in command):
+                    command.extend(["-MQ", str(output) if explicit else source.with_suffix(".o").name])
+                # The invocation producing the artifact must always record system headers.
+                if dep_mode == "-MMD":
+                    rc, err = compile_command([*command, "-MM", "-MF", str(user_dep), *tail])
+                    if rc or not user_dep.is_file():
+                        raise ValueError(err or "cannot generate user dependencies")
+                command.extend(["-o", str(staged), "-MD", "-MF",
+                                "-" if total_source_inputs > 1 else str(depfile), *tail])
                 if total_source_inputs > 1:
                     with depfile.open("wb") as stream:
                         c_rc, c_stderr = compile_command(command, stream)
@@ -3493,14 +3563,17 @@ def run_build_driver(
                     c_rc, c_stderr = compile_command(command)
                 if c_rc != 0 and not passthrough_only:
                     raise PatchedCompileFailed(c_stderr or f"patched compiler exited with {c_rc}")
-                if previous is not None and previous.st_mtime_ns == depfile.stat().st_mtime_ns:
-                    raise ValueError("final compilation did not refresh dependency file")
+                if not staged.is_file():
+                    raise ValueError("missing staged artifact")
                 rules = depfile.read_text().replace("\\\n", " ").splitlines()
                 actual = set(decode_make_dependencies("\n".join(
                     "popt:" + rule.partition(":")[2] for rule in rules if ":" in rule)))
                 if actual != expected:
                     raise ValueError("dependency set changed during final compilation")
                 verify_snapshot()
+                if user_dep is not None:
+                    os.replace(user_dep, dep_output)
+                os.replace(staged, output)
             except (OSError, ValueError) as exc:
                 fallback(exc)
                 c_rc, c_stderr = compile_command(compiler_cmd)

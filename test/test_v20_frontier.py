@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -475,8 +476,61 @@ def test_track4_integrations(tc) -> None:
     print("OK   track4/integrate  : action.yml + cargo-pulse-opt + LLVM 22 PassPlugin (valid + tamper rejection)")
 
 
+def test_asm_snapshots(tc) -> None:
+    from pulse_opt import asm_verify
+
+    code = ["xor eax, eax", "ret"]
+    hits = set()
+    original = tuple(code)
+
+    def solve(*args, **kwargs):
+        code.clear()
+        hits.add(1)
+        return subprocess.CompletedProcess(args, 0, "unsat", "")
+
+    with patch.object(subprocess, "run", solve):
+        result = verify_asm_against_spec(disasm=code, raw_code_sha256="0" * 64, symbol="f",
+                                        arch="x86_64", width_bytes=16, hit_set=hits, kind="any_true")
+    assert result.verified and result.disasm == original and result.hit_set_size == 0, result
+
+    relocations = {0: ("PAGE", ("ro", "c", 0), bytes(16))}
+    spec = asm_verify._spec_smt2_for_byte_class
+
+    def clear_relocations(*args):
+        relocations.clear()
+        return spec(*args)
+
+    with patch.object(asm_verify, "_spec_smt2_for_byte_class", clear_relocations):
+        result = verify_asm_against_spec(disasm=list(original), raw_code_sha256="0" * 64, symbol="f",
+                                        arch="x86_64", width_bytes=16, hit_set=set(), kind="any_true",
+                                        const_pool_relocs=relocations)
+    assert result.status == "UNSUPPORTED_ASM" and "relocations" in result.detail, result
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        target, other = root / "first.h", root / "second.h"
+        target.write_text("#include <stdint.h>\nuint32_t f(const uint8_t *p) { return 0; }\n")
+        other.write_bytes(target.read_bytes())
+        for name in ("candidate", "reference"):
+            link = root / (name + ".h")
+            link.symlink_to(target)
+
+            def swap(**kwargs):
+                if link.resolve() == target.resolve():
+                    link.unlink()
+                    link.symlink_to(other)
+                return verify_asm_against_spec(**kwargs)
+
+            with patch.object(asm_verify, "verify_asm_against_spec", swap):
+                result = asm_verify.verify_asm_from_source(
+                    source_path=link if name == "candidate" else target, fn_name="f", tc=tc,
+                    ref_source_path=link if name == "reference" else target)
+            assert result.status == "UNPROVED_REF" and "changed" in result.detail, result
+
+
 def main() -> int:
     tc = load_toolchain()
+    test_asm_snapshots(tc)
     test_track1_supercoder(tc)
     test_track2_compute_kernels(tc)
     test_track3_x86_verify_asm(tc)

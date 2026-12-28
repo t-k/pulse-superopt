@@ -1348,6 +1348,10 @@ def verify_asm_against_spec(
     is_darwin: bool = False,
 ) -> AsmVerifyResult:
     """Verify AArch64 or x86-64 machine code disassembly against a byte-class specification using Z3 QF_BV."""
+    disasm = tuple(disasm)
+    hit_set = frozenset(hit_set)
+    relocations = tuple((index, (kind_tag, target, bytes(data) if isinstance(data, bytearray) else data))
+                        for index, (kind_tag, target, data) in (const_pool_relocs or {}).items())
     arch_norm = "x86_64" if arch.lower() in ("x86_64", "x86-64", "amd64") else arch.lower()
     if arch_norm not in ("aarch64", "x86_64"):
         return AsmVerifyResult(
@@ -1371,9 +1375,9 @@ def verify_asm_against_spec(
         # Validate width_bytes, hit_set, and kind BEFORE lifting or probing Z3.
         spec_expr = _spec_smt2_for_byte_class(hit_set, width_bytes, kind)
         if arch_norm == "aarch64":
-            defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes, const_pool_relocs=const_pool_relocs, is_darwin=is_darwin)
+            defs, ret_w0 = lift_aarch64_to_smt2(disasm, width_bytes, const_pool_relocs=dict(relocations), is_darwin=is_darwin)
         else:
-            if const_pool_relocs:
+            if relocations:
                 raise UnsupportedAsmInsn("unsupported x86_64 constant-pool relocations")
             from .asm_verify_x86 import lift_x86_64_to_smt2
 
@@ -1712,6 +1716,7 @@ os.execv(clang, [clang, *args])
             )
             return r_res.returncode == 0 and _equal_verdict(r_res.stdout, "replayed")
 
+    raw_source_path, raw_spec_src = source_path, spec_src
     source_path = source_path.resolve()
     spec_src = spec_src.resolve()
     dependencies, initial = snapshot()
@@ -1754,8 +1759,9 @@ os.execv(clang, [clang, *args])
                     return replace(reference, status="UNPROVED_REF", detail=f"reference {reference.status}: {reference.detail}")
         result = prove(checked_kernel(source_path, fn_name, Path(directory) / "candidate"))
         try:
-            if snapshot() != (dependencies, initial):
+            if (snapshot() != (dependencies, initial)
+                    or raw_source_path.resolve() != source_path or raw_spec_src.resolve() != spec_src):
                 return replace(result, status="UNPROVED_REF", detail="source or dependencies changed during verification")
-        except (OSError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             return replace(result, status="UNPROVED_REF", detail=f"cannot recheck source dependencies: {exc}")
         return result

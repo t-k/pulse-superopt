@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Regression tests for v2.7 build soundness & UX fixes.
 
+Round 19 coverage ledger and work log (2026-12-28)
+## 対象ファイル
+pulse_opt/build_driver.py, test/test_v27_build_soundness.py, test/test_build_and_avx512.py
+## PICT
+not_applicable: independent library forwarding and profile options, plus focused snapshot and output failure cases extending existing cache tests.
+必須の組み合わせ: なし: direct enumeration.
+## TLA+
+not_applicable: single compiler invocation and file identity checks.
+
 Round 16 coverage ledger and work log (2026-12-28)
 ## 対象ファイル
 pulse_opt/build_driver.py, pulse_opt/mutant_prove.py
@@ -2066,6 +2075,18 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     assert len(seen) >= 2 and all(seen), seen
     assert build(cached_only=True) == "cache_hit_applied"
     from unittest import TestCase
+    hash_source = build_driver._preprocessed_source_hash
+
+    def transient_source(*args, **kwargs):
+        original = src.read_bytes()
+        src.write_bytes(original + b"\nint other_generation;\n")
+        try:
+            return hash_source(*args, **kwargs)
+        finally:
+            src.write_bytes(original)
+
+    with patch.object(build_driver, "_preprocessed_source_hash", transient_source):
+        assert build(cached_only=True) == "cache_hit_applied"
     source_overlay = build_driver._source_overlay
 
     def late_collision(path, source_name, contents):
@@ -2085,7 +2106,7 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
 
     def fail_after_output(command, *args, **kwargs):
         proc = run(command, *args, **kwargs)
-        if str(app) in command and "-o" in command:
+        if str(src) in command and "-o" in command and "-c" not in command:
             final_calls.append(command)
             if "-ivfsoverlay" in command:
                 proc.returncode = 1
@@ -2097,7 +2118,7 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     final_calls.clear()
 
     def transient_compile(command, *args, **kwargs):
-        if "-o" in command and str(app) in command and "-M" not in command:
+        if "-o" in command and str(src) in command and "-c" not in command:
             final_calls.append(command)
             if "-ivfsoverlay" in command:
                 early.write_bytes(header.read_bytes() + b"/* shadow */")
@@ -2110,13 +2131,36 @@ def test_r3_cache_and_self_include(tc, tmp: Path) -> None:
     with patch.object(subprocess, "run", transient_compile):
         assert build(cached_only=True) == "optimization_skipped"
     assert len(final_calls) == 2 and final_calls[-1] == cmd
+    dep = root / "user.d"
+    dep.write_bytes(b"old deps")
+    app.write_bytes(b"old app")
+    attempts = []
+    (late / "transient.h").write_text("int transient;")
+
+    def reject_both(command, *args, **kwargs):
+        if "-o" in command and str(src) in command and "-c" not in command:
+            attempts.append(command)
+            if "-ivfsoverlay" not in command:
+                return subprocess.CompletedProcess(command, 1, "", "fallback failed")
+            proc = run([*command, "-isystem", str(late), "-include", "transient.h"], *args, **kwargs)
+            assert proc.returncode == 0
+            assert "transient.h" in Path(command[command.index("-MF") + 1]).read_text()
+            return proc
+        return run(command, *args, **kwargs)
+
+    with patch.object(subprocess, "run", reject_both):
+        rc, _ = run_build_driver(cmd + ["-MMD", "-MF", str(dep)], tc, cached_only=True,
+                                  evidence="user-asserted", target_specs=["scan_ascii16"],
+                                  cache_dir=root / "cache", passthrough_io=False)
+    assert rc and len(attempts) == 2 and "-MD" in attempts[0], attempts
+    assert dep.read_bytes() == b"old deps" and app.read_bytes() == b"old app"
     original = header.read_bytes()
     for change_at, target in ((2, early), (3, early), (2, header)):
         scans = 0
 
         def change_set(command, *args, **kwargs):
             nonlocal scans
-            if command.count("-ivfsoverlay") == 2:
+            if command.count("-ivfsoverlay") >= 2 and any(t.endswith("/sources.yaml") for t in command):
                 scans += 1
                 if scans == change_at:
                     target.write_bytes(original + b"/* changed */")
@@ -2871,6 +2915,16 @@ def test_round16_flags(tc, tmp):
     src = tmp / "flags.c"
     src.write_text("int main(void){return 0;}")
     base = [str(tc.clang), *(["-isysroot", tc.sdk_path] if tc.sdk_path else []), str(src)]
+    lib = tmp / "libentry.a"
+    lib.write_bytes(b"archive")
+    for flags in (["-Wl,-L," + str(tmp) + ",-lentry"],
+                  ["-L", str(tmp), "-Xlinker", "-lentry"],
+                  ["-Wl,--library-path=" + str(tmp), "-Wl,--library=entry"]):
+        with TestCase().assertRaises(bd._OutputCollision):
+            bd._check_side_outputs([base[0], *flags], lib, None, cache_root=tmp / "cache", auxiliary=())
+    profiles = ["-fprofile-instr-generate=user", "-fprofile-generate=user", "-fcoverage-mapping",
+                "--coverage", "-fprofile-arcs", "-ftest-coverage"]
+    assert bd._host_probe_flags(["-O3", *profiles]) == ["-O3"]
     for suffix in (".o", ".a", ".cpp"):
         variant = tmp / ("variant" + suffix)
         variant.write_text("int variant;")

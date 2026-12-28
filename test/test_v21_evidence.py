@@ -875,6 +875,27 @@ def test_relocation_overlap() -> None:
                 asm._extract_strict_aarch64_disasm(*args)
 
 
+def test_tv_real_callers(tc):
+    from pulse_opt import tv_validate as tv
+
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        a, b = tmp / "a.c", tmp / "b.c"
+        cmd = [str(tc.clang), "-O3", "-c", str(a)]
+        for path, value in ((a, 1), (b, 2)):
+            path.write_text(f"static int f(int x) {{ return x + {value}; }}\n"
+                            "extern void tick(void); int g(int x) { tick(); return f(x); }\n")
+        with patch.object(tv, "_external_calls", return_value=["same"]):
+            report = tv.validate_tu_patch(a, b, ["f"], cmd, tc, replay_dir=tmp, replay_kinds={})
+        assert any(row["ir_symbol"] == "g" for row in report["functions"]), report
+
+        for path, value in ((a, 1), (b, 2)):
+            path.write_text(f"static __attribute__((noinline)) int f(int x) {{ return __builtin_constant_p(x) ? {value} : x; }}\n"
+                            "int g(void) { return f(7); }\n")
+        report = tv.validate_tu_patch(a, b, ["f"], cmd, tc, replay_dir=tmp, replay_kinds={"f": "bundle"})
+        assert not report["verified"] and "unwrapped:g" in report["unexpected_symbol_diffs"], report
+
+
 def main() -> int:
     test_relocation_overlap()
     from pulse_opt import asm_verify as asm
@@ -929,6 +950,7 @@ def main() -> int:
         assert all(file.read_text() == "protected" for file in (src, plugin, proof))
     test_manifest_symbol()
     tc = load_toolchain()
+    test_tv_real_callers(tc)
     test_object_constants(tc)
     test_1_verify_asm_const_pool(tc)
     test_2_gf2_crc32c()

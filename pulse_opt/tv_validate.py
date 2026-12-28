@@ -26,9 +26,15 @@ from .toolchain import Toolchain
 TV_REPORT_SCHEMA = "popt-tv-report-v1"
 
 # Compiler flags that take a separate following argument token
-_FLAGS_WITH_ARG = frozenset({
-    "-o", "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros",
-    "-D", "-U", "-target", "-isysroot", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-serialize-diagnostics", "-x", "-Xclang", "-mllvm",
+_DROP_WITH_ARG = frozenset({"-L", "-l", "-o", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-serialize-diagnostics", "-x"})
+_FLAGS_WITH_ARG = _DROP_WITH_ARG | frozenset({
+    "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros",
+    "-D", "-U", "-target", "-isysroot", "-Xclang", "-mllvm",
+    "-F", "-iframework", "-iframeworkwithsysroot", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
+    "-imultilib", "-arch", "-Xlinker", "-Xpreprocessor", "-Xassembler", "-u", "-e", "-T", "-z",
+    "-b", "-V", "-B", "--param", "--sysroot", "-resource-dir", "-include-pch", "-isystem-after",
+    "-ivfsoverlay", "-iwithsysroot", "-framework", "-weak_framework", "-stdlib++-isystem",
+    "-gcc-toolchain", "-working-directory", "-Xanalyzer", "-Xcuda-ptxas", "-Xcuda-fatbinary",
 })
 
 # Flags that should NOT be forwarded when emitting LLVM IR (`-S -emit-llvm`)
@@ -115,6 +121,23 @@ def _is_source_input_token(tok: str, norm_srcs: set[Path] | None = None) -> bool
     return False
 
 
+def _check_ambiguous_input(cmd, i, sources):
+    # Never remove a possible operand and let the driver consume a later flag.
+    option = cmd[i]
+    if (i + 1 >= len(cmd) or not option.startswith("-") or "=" in option
+            or option in _DROP_FOR_IR or option in {
+                "-g", "-pthread", "-pipe", "-Wall", "-Wextra", "-Werror", "-w", "-v", "-undef", "-trigraphs",
+                "-fno-strict-aliasing", "-fstrict-aliasing", "-fwrapv", "-funsigned-char", "-fsigned-char",
+                "-fPIC", "-fpic", "-fPIE", "-fpie", "-ffast-math", "-ffreestanding", "-fno-builtin",
+            }
+            or re.fullmatch(r"-O(?:[0-9]+|fast|s|z|g)?", option)
+            or option.startswith(("-D", "-U", "-I", "-Wl,", "-Wa,", "-Wp,"))):
+        return
+    arg = cmd[i + 1]
+    if not arg.startswith("-") and (Path(arg).suffix.lower() in _OBJECT_OR_LIB_EXTS_LOW or _is_source_input_token(arg, sources)):
+        raise ValueError(f"ambiguous compiler option before input: {option}")
+
+
 def normalize_single_c_compiler_cmd(compiler_cmd: list[str], source_paths: set[Path] | None = None) -> list[str]:
     """Normalize a compiler invocation for validating/precompiling a single C translation unit.
 
@@ -143,6 +166,7 @@ def normalize_single_c_compiler_cmd(compiler_cmd: list[str], source_paths: set[P
             out.extend([tok, compiler_cmd[i + 1]])
             i += 2
             continue
+        _check_ambiguous_input(compiler_cmd, i, norm_srcs)
         if not tok.startswith("-") and _is_source_input_token(tok, norm_srcs):
             i += 1
             continue
@@ -174,18 +198,17 @@ def extract_ir_build_flags(compiler_cmd: list[str], source_paths: set[Path] | No
         if tok in _DROP_FOR_IR:
             i += 1
             continue
-        if tok in ("-L", "-l", "-o", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics", "-serialize-diagnostics", "-x") and i + 1 < len(compiler_cmd):
+        if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
+            if tok not in _DROP_WITH_ARG:
+                flags.extend(compiler_cmd[i:i + 2])
             i += 2
             continue
+        _check_ambiguous_input(compiler_cmd, i, norm_srcs)
         if unsafe_output_flag(tok) or (tok.startswith(("-o", "-x")) and len(tok) > 2):
             i += 1
             continue
         if _is_cpp_std_flag(tok):
             i += 1
-            continue
-        if tok in _FLAGS_WITH_ARG and i + 1 < len(compiler_cmd):
-            flags.extend([tok, compiler_cmd[i + 1]])
-            i += 2
             continue
         if not tok.startswith("-"):
             p = Path(tok)
@@ -706,7 +729,11 @@ def _external_calls(body, defined, attrs, named_types=()):
     body = strip_llvm_comments(body)
     # Anchor branch destinations to block order, not first use in a branch.
     labels = re.findall(r'^\s*("[^"]*"|[-\w.$]+):', body, re.M)
-    names = {"%" + label: f"%bb{i}" for i, label in enumerate(labels)}
+    locals_ = labels + re.findall(r'^\s*%("[^"]*"|[-\w.$]+)\s*=', body, re.M)
+    if any(name.strip('"') in named_types for name in locals_):
+        return None
+    # Keep normalized locals outside the namespace of literal type tokens.
+    names = {"%" + label: f"<bb{i}>" for i, label in enumerate(labels)}
     header = re.match(r'^\s*define\s+[^@\n]+@(?:"[^"]+"|[-\w.$]+)\(([^\n]*)\)[^()\n{]*\{', body)
     if not header:
         return None
@@ -723,15 +750,15 @@ def _external_calls(body, defined, attrs, named_types=()):
             if token != f"%{slot}":
                 return None
             slot += 1
-        if token in names or token[1:] in named_types:
+        if token in names or token[1:].strip('"') in named_types:
             return None
-        names[token] = f"%p{i}"
+        names[token] = f"<p{i}>"
 
     def rename(match):
         token = match[0]
-        if not token.startswith("%") or token[1:] in named_types:
+        if not token.startswith("%") or token[1:].strip('"') in named_types:
             return token
-        return names.setdefault(token, f"%v{len(names)}")
+        return names.setdefault(token, f"<v{len(names)}>")
 
     external = False
     context = []
@@ -1348,14 +1375,14 @@ def validate_tu_patch(
 
         target_abi = {original: {}, patched: {}}
 
-        def compile_checked(snapshot, ll):
+        def compile_checked(snapshot, ll, *, wrapped=True):
             ok, reason = sources_match(rescan=False)
             if not ok:
                 return False, reason
             depfiles = []
             try:
                 ok, note = _emit_tu_ir(snapshot, orig_src.parent, build_flags, tc, ll,
-                                       force_keep_fns=fn_names, timeout=timeout, source_name=source_name,
+                                       force_keep_fns=fn_names if wrapped else [], timeout=timeout, source_name=source_name,
                                        depfile_out=depfiles, abi_out=target_abi[snapshot])
                 if not ok:
                     return ok, note
@@ -1467,6 +1494,42 @@ def validate_tu_patch(
                     if f"type:{name}" not in unexpected_diffs:
                         unexpected_diffs.append(f"type:{name}")
 
+        # An unknown wrapper argument can inhibit interprocedural constant propagation.
+        # Reject real-build differences unless both sides match the IR under proof.
+        if any(abi[0] == "static" for targets in target_abi.values() for abi in targets.values()):
+            real = []
+            for snapshot, name in ((original, "orig_real.ll"), (patched, "patched_real.ll")):
+                path = tmp / name
+                ok, note = compile_checked(snapshot, path, wrapped=False)
+                if not ok:
+                    return invalid_ir(note)
+                try:
+                    ir, defs, storage, attrs, info = read_ir(path)
+                except (OSError, ValueError) as exc:
+                    return invalid_ir(exc)
+                if len(re.findall(r"^define\b", ir, re.M)) != len(defs):
+                    return invalid_ir("unparsed unwrapped definition")
+                real.append((ir, defs, storage, attrs, info))
+            left, right = real
+            check_named_types(left[4], right[4])
+            if _extract_module_asm(left[0]) != _extract_module_asm(right[0]):
+                unchanged_preserved = False
+                unexpected_diffs.append("unwrapped:module asm")
+
+            def bodies(defs, attrs):
+                return {sym: _expand_attrs(body, attrs) for sym, (_, body) in defs.items()}
+
+            for prefix, old, new, wrapped_old, wrapped_new in (
+                ("", bodies(left[1], left[3]), bodies(right[1], right[3]),
+                 bodies(orig_defs, orig_attrs), bodies(patched_defs, patched_attrs)),
+                ("global:", left[2], right[2], orig_globals, patched_globals),
+            ):
+                for sym in sorted(old.keys() | new.keys()):
+                    pair = old.get(sym), new.get(sym)
+                    if pair[0] != pair[1] and pair != (wrapped_old.get(sym), wrapped_new.get(sym)):
+                        unchanged_preserved = False
+                        unexpected_diffs.append(f"unwrapped:{prefix}{sym}")
+
         check_named_types(orig_info, patched_info)
         if _extract_module_asm(orig_ll_text) != _extract_module_asm(patched_ll_text):
             unchanged_preserved = False
@@ -1535,12 +1598,10 @@ def validate_tu_patch(
         # with `fn_names` abstracted as external declarations (no bodies). If every non-target
         # function and every non-target global is byte-identical under abstraction, the drift is
         # proved to come solely from the verified target functions.
-        inline_context_dep: list[bool] = []
         # Generated SIMD includes may add trusted SDK dependencies. Require the
         # exact scan for each compile and check any delta against the PP trace.
         added = scanned[patched] - scanned[original]
         removed = scanned[original] - scanned[patched]
-        exempt_callers = set()
         needs_stubs = bool(non_target_fn_diffs or raw_global_diffs)
         if needs_stubs or added or removed:
             trusted = []
@@ -1590,12 +1651,10 @@ def validate_tu_patch(
                 ok_ost, _ = _emit_tu_ir(
                     original, orig_src.parent, build_flags, tc, orig_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
-                    context_dep_out=inline_context_dep,
                 )
                 ok_pst, _ = _emit_tu_ir(
                     patched, orig_src.parent, build_flags, tc, patched_st_ll,
                     force_keep_fns=[], timeout=timeout, stub_fns=fn_names, source_name=source_name,
-                    context_dep_out=inline_context_dep,
                 )
                 if ok_ost and ok_pst:
                     try:
@@ -1616,12 +1675,6 @@ def validate_tu_patch(
                             unchanged_preserved = False
                             unexpected_diffs.append(diff_item)
                             continue
-                        # The target may be inlined away in both real builds.
-                        if _direct_callees(o_st[1]).intersection(fn_names) and sym in patched_defs:
-                            before = _external_calls(orig_defs[sym][1], orig_defs.keys() | set(fn_names), orig_attrs, orig_info[2])
-                            after = _external_calls(patched_defs[sym][1], patched_defs.keys() | set(fn_names), patched_attrs, patched_info[2])
-                            if before and before == after:
-                                exempt_callers.add(sym)
                     for sym, o_ghash in ost_globals.items():
                         if pst_globals.get(sym) != o_ghash:
                             unchanged_preserved = False
@@ -1637,20 +1690,14 @@ def validate_tu_patch(
 
         from .build_driver import _replay_and_bind_bundle
 
-        # Stubs isolate source drift; when targets use inline-context-dependent constructs
-        # (e.g. __builtin_constant_p), modular congruence does not apply and changed callers
-        # must be directly proved and replayed on the original IR.
+        # Stubs isolate source drift. Every changed caller still needs a proof.
         entries: list[tuple[str, str, bool]] = [(fn, f"__popt_tv_entry_{fn}", False) for fn in fn_names]
         # A separately emitted body may differ even when its inlined wrapper is identical.
         entries.extend((fn, fn, False) for fn in fn_names
                        if fn in orig_defs and fn in patched_defs
                        and (fn in changed_storage or _expand_attrs(orig_defs[fn][1], orig_attrs)
                             != _expand_attrs(patched_defs[fn][1], patched_attrs)))
-        for sym in non_target_fn_diffs:
-            after = patched_defs.get(sym, ("", ""))[1]
-            if (sym not in exempt_callers or inline_context_dep
-                    or re.search(r"\b(poison|undef|unreachable)\b", orig_defs[sym][1] + "\n" + after)):
-                entries.append((sym, sym, True))
+        entries.extend((sym, sym, True) for sym in non_target_fn_diffs)
         for fn, entry_sym, caller in entries:
             bundle_id = f"caller-{len(results)}" if caller else fn
             if not caller and entry_sym == fn:
