@@ -539,7 +539,10 @@ def test_source_changed_before_publication() -> None:
 
             from typing import Any, cast
             suggest_fn = cast(Any, suggest)
-            with mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=edit_then_bind):
+            with (
+                mock.patch.dict(os.environ, {"PEQUIV_CC": str(tc.clang)}),
+                mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=edit_then_bind),
+            ):
                 try:
                     res = suggest_fn(src, "f", *args, out_dir=out)
                 except RuntimeError as exc:
