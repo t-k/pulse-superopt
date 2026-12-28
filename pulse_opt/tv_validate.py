@@ -1220,6 +1220,7 @@ def validate_tu_patch(
     def check_destination(name):
         from .reprove import validate_safe_out_dir
 
+        assert out_dir is not None
         protected = [p for p in (*inputs, *dependencies, output_artifact, replay_dir) if p is not None]
         validate_safe_out_dir(out_dir / f"tv_bundle_{name}", protected)
 

@@ -123,8 +123,11 @@ def test_store_transactions() -> None:
                 bundle_out.mkdir(parents=True, exist_ok=True)
             return "equal", "a" * 64
 
+        from typing import Any, cast
+        no_tc = cast(Any, None)
+
         def register(destination=bundles):
-            return store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, [], path, None, bundles_dir=destination)
+            return store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, [], path, no_tc, bundles_dir=destination)
 
         with mock.patch.object(store, "_prove_conditional_expr_pair", prove):
             assert register(None).bundle_dir is None
@@ -145,8 +148,8 @@ def test_store_transactions() -> None:
                 assert store.load_rewrite_rules(path)[0].bundle_digest == "a" * 64
                 guarded = root / "guarded"
                 with mock.patch.object(store, "_prove_conditional_expr_pair", side_effect=[("equal", "a" * 64), ("not_equal", None)]):
-                    store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, ["x==0"], guarded, None, verify_precond_necessity=True)
-                assert store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, ["x==0"], guarded, None).preconds_necessary
+                    store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, ["x==0"], guarded, no_tc, verify_precond_necessity=True)
+                assert store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, ["x==0"], guarded, no_tc).preconds_necessary
             before = path.read_bytes()
             with mock.patch.object(store, "_save_k2_store_unlocked", side_effect=OSError), check.assertRaises(OSError):
                 register()
@@ -159,8 +162,11 @@ def test_store_transactions() -> None:
             collision.rmdir()
             copy = root / "copy.json"
             copy.write_bytes(before)
-            new = Path(register().bundle_dir)
-            assert Path(store.load_rewrite_rules(copy)[0].bundle_dir).is_dir()
+            new_dir = register().bundle_dir
+            assert new_dir is not None
+            new = Path(new_dir)
+            copy_dir = store.load_rewrite_rules(copy)[0].bundle_dir
+            assert copy_dir is not None and Path(copy_dir).is_dir()
             assert new.is_dir() and old.is_dir() and store.load_rewrite_rules(path)[0].bundle_dir == str(new)
 
             replace = os.replace
@@ -171,11 +177,13 @@ def test_store_transactions() -> None:
 
             with mock.patch.object(os, "replace", interrupt), check.assertRaises(KeyboardInterrupt):
                 register()
-            published = Path(store.load_rewrite_rules(path)[0].bundle_dir)
+            pub_dir = store.load_rewrite_rules(path)[0].bundle_dir
+            assert pub_dir is not None
+            published = Path(pub_dir)
             assert published.is_dir()
             other = root / "other.json"
             other.write_bytes(path.read_bytes())
-            store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, [], other, None, bundles_dir=bundles)
+            store.prove_and_store_rewrite_rule("x", "x", ["x"], 32, [], other, no_tc, bundles_dir=bundles)
             assert published.is_dir()
 
             saved = path.read_bytes()
@@ -271,8 +279,9 @@ def test_locked_target_and_inputs() -> None:
             a.symlink_to(b)
             return "equal", "a" * 64
 
+        from typing import Any, cast
         with mock.patch.object(store, "_prove_conditional_expr_pair", prove):
-            store.prove_and_store_rewrite_rule("x", "x", params, 32, guards, link / "store", None)
+            store.prove_and_store_rewrite_rule("x", "x", params, 32, guards, link / "store", cast(Any, None))
         assert not (b / "store").exists()
         saved, = store.load_rewrite_rules(root / "original" / "store")
         assert saved.params == ["x"] and saved.preconds == ["x != 0"]

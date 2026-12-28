@@ -80,7 +80,8 @@ def main() -> int:
         for item in (src, other, manifest):
             item.write_text("keep")
         os.link(manifest, alias)
-        contracts = {("input", "f"): SimpleNamespace(cert_path=tmp / "cert", source_path=src)}
+        from typing import Any
+        contracts: dict[tuple[str, str], Any] = {("input", "f"): SimpleNamespace(cert_path=tmp / "cert", source_path=src)}
         decisions = [dict(source_path=str(other), bundle_dir=str(bundle))]
         for output in (src, other, manifest, alias, bundle / "new"):
             with TestCase().assertRaises(ValueError):

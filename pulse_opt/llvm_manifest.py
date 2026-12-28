@@ -119,11 +119,14 @@ def _module_records(lines, *, tv=False):
                     i += 1
                 i += 1
             line = " ".join(parts)
-            if named and not re.match(pattern, line):
+            match = re.match(pattern, line)
+            if named and not match:
                 raise ValueError(f"invalid type: {line}")
             if re.search(r'\bgetelementptr(?:\s+inbounds)?$', line):
                 raise ValueError(f"incomplete initializer: {line}")
-            _check_single_record(line[re.match(pattern, line).end():])
+            if match is None:
+                raise ValueError(f"invalid record: {line}")
+            _check_single_record(line[match.end():])
             yield line
             continue
         define = bool(re.match(r'define\s', line))

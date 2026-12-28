@@ -243,7 +243,7 @@ class X86LiftOutput:
     required_isa_features: list[str]
 
 
-def lift_x86_64_to_smt2(disasm: list[str], width_bytes: int) -> X86LiftOutput:
+def lift_x86_64_to_smt2(disasm: list[str] | tuple[str, ...], width_bytes: int) -> X86LiftOutput:
     """Symbolically lift straight-line Intel-syntax x86-64 instructions to QF_BV SMT-LIB2."""
     defs: list[str] = []
     # Track 64-bit GPR expressions; `known_bits[reg]` tracks how many low bits are initialized (0/8/16/64).

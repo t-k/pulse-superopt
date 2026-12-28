@@ -3551,9 +3551,11 @@ def run_build_driver(
                     command.extend(["-MQ", str(output) if explicit else source.with_suffix(".o").name])
                 # The invocation producing the artifact must always record system headers.
                 if dep_mode == "-MMD":
+                    assert user_dep is not None
                     rc, err = compile_command([*command, "-MM", "-MF", str(user_dep), *tail])
                     if rc or not user_dep.is_file():
                         raise ValueError(err or "cannot generate user dependencies")
+                assert depfile is not None
                 command.extend(["-o", str(staged), "-MD", "-MF",
                                 "-" if total_source_inputs > 1 else str(depfile), *tail])
                 if total_source_inputs > 1:

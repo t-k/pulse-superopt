@@ -718,7 +718,7 @@ def _rbit_bv_expr(x: str, width: int) -> str:
 
 
 def lift_aarch64_to_smt2(
-    disasm: list[str],
+    disasm: list[str] | tuple[str, ...],
     width_bytes: int,
     const_pool_relocs: _Relocations | None = None,
     is_darwin: bool = False,
@@ -1275,7 +1275,7 @@ def lift_aarch64_to_smt2(
     return defs, ret_w0
 
 
-def _spec_smt2_for_byte_class(hit_set: set[int], width_bytes: int, kind: str) -> str:
+def _spec_smt2_for_byte_class(hit_set: set[int] | frozenset[int], width_bytes: int, kind: str) -> str:
     """Build exact QF_BV 32-bit specification expression over symbolic bytes `b0..b{W-1}`."""
     if not isinstance(width_bytes, int) or isinstance(width_bytes, bool) or not (1 <= width_bytes <= 64):
         raise UnsupportedAsmInsn(f"invalid width_bytes for verify-asm: {width_bytes!r}")
@@ -1335,12 +1335,12 @@ def _spec_smt2_for_byte_class(hit_set: set[int], width_bytes: int, kind: str) ->
 
 def verify_asm_against_spec(
     *,
-    disasm: list[str],
+    disasm: list[str] | tuple[str, ...],
     raw_code_sha256: str,
     symbol: str,
     arch: str,
     width_bytes: int,
-    hit_set: set[int],
+    hit_set: set[int] | frozenset[int],
     kind: str,
     spec_origin: str = "explicit_spec",
     use_site: str = "none",
@@ -1348,8 +1348,10 @@ def verify_asm_against_spec(
     is_darwin: bool = False,
 ) -> AsmVerifyResult:
     """Verify AArch64 or x86-64 machine code disassembly against a byte-class specification using Z3 QF_BV."""
-    disasm = tuple(disasm)
-    hit_set = frozenset(hit_set)
+    disasm_snap = tuple(disasm)
+    hit_set_snap = frozenset(hit_set)
+    disasm = disasm_snap
+    hit_set = hit_set_snap
     relocations = tuple((index, (kind_tag, target, bytes(data) if isinstance(data, bytearray) else data))
                         for index, (kind_tag, target, data) in (const_pool_relocs or {}).items())
     arch_norm = "x86_64" if arch.lower() in ("x86_64", "x86-64", "amd64") else arch.lower()
@@ -1552,8 +1554,9 @@ if "-include" in args:
 os.execv(clang, [clang, *args])
 """
 
-        class RecordingToolchain:
-            objdump = tc.objdump
+        class RecordingToolchain(Toolchain):
+            def __init__(self) -> None:
+                self.__dict__.update(tc.__dict__)
 
             def clang_base_flags(self):
                 return [sys.executable, "-I", "-S", "-c", driver, str(out), *tc.clang_base_flags()]

@@ -712,8 +712,9 @@ def test_force_inputs() -> None:
             with redirect_stderr(io.StringIO()) as err:
                 assert cli.main(["suggest", str(src), "--fn", "f", flag, str(other), "--out", str(work), "--force"]) == 4
                 assert "overlap" in err.getvalue(), err.getvalue()
+        from typing import Any, cast
         with TestCase().assertRaisesRegex(ValueError, "overlap"):
-            prove_mutant_pair(src, "f", other, "f", None, out_dir=work, force=True)
+            prove_mutant_pair(src, "f", other, "f", cast(Any, None), out_dir=work, force=True)
         link = root / "link.c"
         link.symlink_to(other)
         with TestCase().assertRaisesRegex(ValueError, "overlap"):
@@ -1075,13 +1076,15 @@ def test_mutant_inputs():
             out = root / "published"
             verify = mp.verify_inputs
 
-            def change_after_check(digests):
-                verify(digests)
-                if change_after_check.calls == 1:
-                    a.write_bytes(b"changed")
-                change_after_check.calls += 1
+            calls = 0
 
-            change_after_check.calls = 0
+            def change_after_check(digests):
+                nonlocal calls
+                verify(digests)
+                if calls == 1:
+                    a.write_bytes(b"changed")
+                calls += 1
+
             with patch.object(mp, "verify_inputs", change_after_check):
                 result = mp.prove_mutant_pair(a, "f", b, "g", tc, out_dir=out)
                 assert result["classification"] == "unknown" and "changed" in result["reason"], result

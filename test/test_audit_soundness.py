@@ -191,6 +191,7 @@ def test_must_fix_1_manifest(tc, td: Path) -> None:
         (td / "manifest.json").write_bytes(binding)
         bundle_lhs = lhs.replace("define void", "define fastcc void") if access == "wrong_cc" else lhs
         (td / "a.ll").write_text(bundle_lhs)
+        entry = dict[str, object](entry)
         entry.update(use_site="none", window_bytes=16, bundle_dir=str(td),
                      bundle_digest=hashlib.sha256(
                          (f'm={hashlib.sha256(binding).hexdigest()}|a={hashlib.sha256(bundle_lhs.encode()).hexdigest()}'

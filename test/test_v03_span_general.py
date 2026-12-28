@@ -105,16 +105,18 @@ def test_include_dirs(tmp: Path) -> None:
         src = directory / "input.c"
         src.write_text('#include "config.h"\nunsigned f(unsigned x) { return x + VALUE; }\n')
         sources.append(src)
+    from typing import Any, cast
     args = (sources[0], "f", sources[1], "f", tc)
-    for fn, params in (
+    fn_cases: tuple[tuple[Any, tuple[Any, ...]], ...] = (
         (prove_mutant_pair, args),
         (suggest_span_loop, (src, "f", tc)),
         (suggest_span_index, (src, "f", tc)),
         (suggest_span_transform, (src, "f", tc)),
         (suggest_span_count, (src, "f", 16, tc)),
-    ):
+    )
+    for fn, params in fn_cases:
         with TestCase().assertRaisesRegex(ValueError, "overlap"):
-            fn(*params, include_dirs=[inc], out_dir=inc, force=True)
+            cast(Any, fn)(*params, include_dirs=[inc], out_dir=inc, force=True)
     result = prove_mutant_pair(*args, include_dirs=[inc])
     assert result["classification"] == "non_equivalent", result
 
@@ -144,26 +146,31 @@ def test_include_dirs(tmp: Path) -> None:
     header = generated / "config.h"
     header.write_text("#define VALUE 7\n")
     src.write_text('#include "../generated $ #headers/config.h"\nint f(void) { return VALUE; }')
-    for fn, params in (
+    gen_cases: tuple[tuple[Any, tuple[Any, ...]], ...] = (
         (prove_mutant_pair, (src, "f", src, "f", tc)),
         (suggest_span_loop, (src, "f", tc)),
         (suggest_span_index, (src, "f", tc)),
         (suggest_span_transform, (src, "f", tc)),
         (suggest_span_count, (src, "f", 16, tc)),
         (suggest_transform, (src, "f", 16, tc)),
-    ):
+    )
+    for fn, params in gen_cases:
         with TestCase().assertRaisesRegex(ValueError, "overlap"):
-            fn(*params, out_dir=generated, force=True)
+            cast(Any, fn)(*params, out_dir=generated, force=True)
         assert header.is_file()
     with TestCase().assertRaisesRegex(ValueError, "overlap"):
         suggest_transform(src, "f", 16, tc, out_dir=src.parent, force=True)
     from unittest.mock import patch
     src.write_text("#include <config.h>\nint f(void) { return VALUE; }")
     with patch.dict(os.environ, {"C_INCLUDE_PATH": str(generated)}):
-        for fn, params in ((prove_mutant_pair, (src, "f", src, "f", tc)),
-                           (suggest_transform, (src, "f", 16, tc)), (suggest_span_loop, (src, "f", tc))):
+        inc_cases: tuple[tuple[Any, tuple[Any, ...]], ...] = (
+            (prove_mutant_pair, (src, "f", src, "f", tc)),
+            (suggest_transform, (src, "f", 16, tc)),
+            (suggest_span_loop, (src, "f", tc)),
+        )
+        for fn, params in inc_cases:
             with TestCase().assertRaisesRegex(ValueError, "overlap"):
-                fn(*params, out_dir=generated, force=True)
+                cast(Any, fn)(*params, out_dir=generated, force=True)
             assert header.is_file()
     for macro in ("__BASE_FILE__", "__INCLUDE_LEVEL__"):
         src.write_text(f"#define LOCATION {macro}\n")

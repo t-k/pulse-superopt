@@ -157,6 +157,7 @@ def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, preconds
             elif p.kind == "nonzero":
                 expected.append(("!=", "x", 0))
             elif p.kind == "known_bits":
+                assert p.zero_mask is not None and p.one_mask is not None
                 expected.append(("==", ("&", "x", p.zero_mask | p.one_mask), p.one_mask))
             else:
                 raise ValueError("unsupported guard")

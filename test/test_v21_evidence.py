@@ -112,6 +112,7 @@ def test_1_verify_asm_const_pool(tc) -> None:
         def record_compile(**kwargs):
             art = real_compile(**kwargs)
             if kwargs["source_path"] == ref.resolve():
+                assert art.ll_path is not None
                 reference_paths.append(Path(art.ll_path))
             if kwargs["source_path"].name == "spec.h":
                 assert kwargs["include_dirs"] == []
@@ -722,8 +723,9 @@ def test_relocation_overlap() -> None:
             else:
                 with TestCase().assertRaises(asm.UnsupportedAsmInsn):
                     asm._extract_strict_aarch64_disasm(Path("objdump"), Path("f.o"), "f")
+    from typing import Any, cast
     with TestCase().assertRaisesRegex(ValueError, "ref_fn_name"):
-        verify_asm_from_source(source_path=Path("f.c"), fn_name="f", ref_fn_name="", tc=None)
+        verify_asm_from_source(source_path=Path("f.c"), fn_name="f", ref_fn_name="", tc=cast(Any, None))
 
     from itertools import product
     macho_symbol = "\n  Symbol {\n    Name: _f (1)\n    Section: __text (0x1)\n    Value: 0x4\n  }"
@@ -902,11 +904,12 @@ def main() -> int:
     from unittest import TestCase
     key = (".rodata", "c", 0)
     code = ["adrp x8, 0", "ldr q0, [x8]", "ldr q1, [x8]", "mov w0, #0", "ret"]
-    pool = {0: ("PAGE", key, bytes(16)), 1: ("PAGEOFF", key, bytes(16)), 2: ("PAGEOFF", key, bytearray(16))}
+    from typing import Any, cast
+    pool: dict[int, Any] = {0: ("PAGE", key, bytes(16)), 1: ("PAGEOFF", key, bytes(16)), 2: ("PAGEOFF", key, bytearray(16))}
     asm.lift_aarch64_to_smt2(code, 16, pool)
     for bad in (bytes(15), bytes(17), [0] * 16, b"x" * 16):
         with TestCase().assertRaises(asm.UnsupportedAsmInsn):
-            asm.lift_aarch64_to_smt2(code, 16, {**pool, 2: ("PAGEOFF", key, bad)})
+            asm.lift_aarch64_to_smt2(code, 16, cast(Any, {**pool, 2: ("PAGEOFF", key, bad)}))
     with patch.object(asm.subprocess, "run", side_effect=subprocess.TimeoutExpired("z3", 30)):
         instructions = ["mov w0, #0", "ret"]
         result = verify_asm_against_spec(disasm=instructions, raw_code_sha256="0"*64, symbol="f",
@@ -932,7 +935,7 @@ def main() -> int:
         for flag in ("-MJx", "-MD", "-MMD", "-MF", "--serialize-diagnostics", "@rsp", "-ivfsoverlay", "-ivfsoverlay=x", "-Xclang"):
             try:
                 emit_llvm_manifest(bundle_dir=bundle, source_path=src, fn_name="f", plugin_path=plugin,
-                                   out_manifest=base / "out", extra_cflags=[flag], tc=None)
+                                   out_manifest=base / "out", extra_cflags=[flag], tc=cast(Any, None))
             except ValueError as exc:
                 assert "flag" in str(exc)
             else:

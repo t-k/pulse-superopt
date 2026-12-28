@@ -562,7 +562,7 @@ def verify_sdot_llvm_ir(ir_text: str, fn_name: str, n_elems: int, *, caller_alig
     widened_i8: set[str] = set()
     exact_i16_products: set[str] = set()
 
-    types = {name: ("ptr",) for name in env}
+    types: dict[str, tuple[object, ...]] = {name: ("ptr",) for name in env}
 
     def eval_val(tok: str, lanes: int | None = None, width: int = 32) -> object:
         expected = ("i", width) if lanes is None else ("v", lanes, width)

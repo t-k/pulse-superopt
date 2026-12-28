@@ -835,10 +835,12 @@ def test_compute_preservation() -> None:
         bundle.mkdir()
         keep = bundle / "keep"
         keep.touch()
+        from typing import Any, cast
+        no_tc = cast(Any, None)
         with TestCase().assertRaises(FileExistsError):
-            ck.verify_compute_kernel(spec, None, out_dir=out)
+            ck.verify_compute_kernel(spec, no_tc, out_dir=out)
         with TestCase().assertRaises(ValueError):
-            ck.verify_compute_kernel(spec, None, out_dir=Path.cwd(), force=True)
+            ck.verify_compute_kernel(spec, no_tc, out_dir=Path.cwd(), force=True)
         assert keep.exists()
 
         from types import SimpleNamespace
@@ -855,7 +857,7 @@ def test_compute_preservation() -> None:
             report = ck.verify_compute_kernel(spec, tc, out_dir=out, force=True)
             assert report.verified and report.bundle_dir == str(bundle)
             fresh = ck.verify_compute_kernel(spec, tc, out_dir=out / "fresh")
-            assert fresh.verified and Path(fresh.bundle_dir).is_dir()
+            assert fresh.verified and fresh.bundle_dir is not None and Path(fresh.bundle_dir).is_dir()
         assert not keep.exists() and (bundle / "read_footprint.json").is_file()
         bundle.rename(out / "saved")
         bundle.touch()
@@ -904,21 +906,23 @@ def test_protected_inputs() -> None:
         link.symlink_to(cert)
         hardlink = root / "hardlink"
         os.link(cert, hardlink)
-        contracts = {("a", "f"): SimpleNamespace(cert_path=str(link))}
+        from typing import Any, cast
+        no_tc = cast(Any, None)
+        contracts: dict[tuple[str, str], Any] = {("a", "f"): SimpleNamespace(cert_path=str(link))}
         for out in (cert, root / "cert.sig", root / "link.sig", hardlink):
             with TestCase().assertRaises(ValueError):
                 emit_pgs_derived_cert(out, contracts, [])
         safe = root / "derived.json"
         safe.touch()
         assert emit_pgs_derived_cert(safe, contracts, [])["derived_functions"] == []
-        run_cegis_loop("x", ["x"], [], None, out_dir=root, force=True, max_rounds=0)
+        run_cegis_loop("x", ["x"], [], no_tc, out_dir=root, force=True, max_rounds=0)
         from unittest.mock import patch
         with patch.dict("os.environ", PATH=str(root)), TestCase().assertRaisesRegex(ValueError, "overlap"):
             cert.chmod(0o755)
-            run_cegis_loop("x", ["x"], ["cert"], None, out_dir=root, force=True, max_rounds=0)
+            run_cegis_loop("x", ["x"], ["cert"], no_tc, out_dir=root, force=True, max_rounds=0)
         for cmd in ([sys.executable, str(cert)], [str(cert)]):
             with TestCase().assertRaisesRegex(ValueError, "overlap"):
-                run_cegis_loop("x", ["x"], cmd, None, out_dir=root, force=True, max_rounds=0)
+                run_cegis_loop("x", ["x"], cmd, no_tc, out_dir=root, force=True, max_rounds=0)
 
 
 def main() -> int:

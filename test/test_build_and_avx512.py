@@ -119,7 +119,8 @@ def test_generation_binding() -> None:
 
         with patch.object(cache, "_write_index_unlocked", fail_after_replace), TestCase().assertRaises(OSError):
             cache.store("d" * 24, {}, stage)
-        assert (cache.root / cache.lookup("d" * 24)["bundle_dir"]).is_dir()
+        d_entry = cache.lookup("d" * 24)
+        assert d_entry is not None and (cache.root / d_entry["bundle_dir"]).is_dir()
         for readable in (True, False):
             key_failed = ("e" if readable else "f") * 24
             read = cache._read_index_unlocked
@@ -139,11 +140,13 @@ def test_generation_binding() -> None:
                 compiler_flags_hash="e", checker_digest="f", fp_mode="lhs-implied", evidence="lhs-implied",
                 width_bytes=16, tv_targets=["f"], tv_verified=True, cache_keys={key: generation, missing: old, invalid: ""},
             )
-            assert cache.lookup(key).get("tv_verified", False) is expected
+            k_entry = cache.lookup(key)
+            assert k_entry is not None and k_entry.get("tv_verified", False) is expected
             assert cache.lookup(invalid) == {"bundle_dir": ""}
 
 
-        context = dict(orig_tu_sha256="a", orig_pp_sha256="b", patched_tu_sha256="c", patched_pp_sha256="d",
+        from typing import Any
+        context: dict[str, Any] = dict(orig_tu_sha256="a", orig_pp_sha256="b", patched_tu_sha256="c", patched_pp_sha256="d",
                        compiler_flags_hash="e", checker_digest="f", fp_mode="lhs-implied", evidence="lhs-implied",
                        width_bytes=16, tv_targets=["f"])
         tv_key = next(iter(json.loads(cache.index_path.read_text())["tv_records"]))
@@ -278,12 +281,14 @@ def test_side_output_collisions() -> None:
         (root / "outer.h").write_text('#include "forced.h"\n')
         _check_side_outputs([clang, "-I", str(root), "-include", "outer.h", str(src)], root / "safe", None,
                             cache_root=root / "cache", auxiliary=())
+        from typing import Any, cast
+        no_tc = cast(Any, None)
         for mode in (["-c"], ["-S"], ["-S", "-emit-llvm"], ["-c", "-emit-llvm"]):
             with TestCase().assertRaisesRegex(ValueError, "collision"):
-                run_build_driver(["clang", *mode, str(src)], None, cache_dir=Path.cwd())
+                run_build_driver(["clang", *mode, str(src)], no_tc, cache_dir=Path.cwd())
         for flag in ("-o", "-MF", "-MJ"):
             with TestCase().assertRaisesRegex(ValueError, "collision"):
-                run_build_driver(["clang", "-c", str(src), flag, str(root / "index.json")], None, cache_dir=root)
+                run_build_driver(["clang", "-c", str(src), flag, str(root / "index.json")], no_tc, cache_dir=root)
         for dst in (header, root / "cache/index.json", src):
             for flags in (["-o", str(dst)], ["-MF", str(dst)], ["-MJ", str(dst)],
                           [f"-Wl,-Map,{dst}"], [f"-Wl,-Map={dst}"], ["-Xlinker", "-Map", "-Xlinker", str(dst)]):
@@ -313,7 +318,7 @@ def test_side_output_collisions() -> None:
         ]:
             for side in ("report_path", "emit_pgs_derived_cert_path"):
                 with TestCase().assertRaisesRegex(ValueError, "collision|response"):
-                    run_build_driver([clang, *args], None, **options, **{side: path})
+                    run_build_driver([clang, *args], no_tc, **cast(Any, options), **cast(Any, {side: path}))
         assert header.read_text() == "keep"
 
 

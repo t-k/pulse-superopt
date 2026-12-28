@@ -530,9 +530,11 @@ def test_source_changed_before_publication() -> None:
                     assert binding["source_sha256"] == hashlib.sha256(code.encode()).hexdigest()
                 return binding
 
+            from typing import Any, cast
+            suggest_fn = cast(Any, suggest)
             with mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=edit_then_bind):
                 with TestCase().assertRaisesRegex(RuntimeError, "source changed"):
-                    suggest(src, "f", *args, out_dir=out)
+                    suggest_fn(src, "f", *args, out_dir=out)
             assert not out.exists(), filename
 
             if src.suffix == ".rs":
@@ -547,14 +549,14 @@ def test_source_changed_before_publication() -> None:
                     module.write_text("pub const LIMIT: u8 = 128;")
                     with mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=change_module):
                         with TestCase().assertRaisesRegex(RuntimeError, "dependency changed"):
-                            suggest(src, "f", *args, out_dir=dest)
+                            suggest_fn(src, "f", *args, out_dir=dest)
                     assert not out.exists()
             if src.suffix == ".c":
                 for prefix in ("const char *stamp = __DATE__;", "#define JOIN(a,b) a##b\n"
                                "#if JOIN(__INCLUDE_,LEVEL__)\nint included;\n#endif"):
                     src.write_text(prefix + "\n" + code)
                     with TestCase().assertRaisesRegex(ValueError, "__DATE__|context"):
-                        suggest(src, "f", *args, out_dir=out)
+                        suggest_fn(src, "f", *args, out_dir=out)
                 dep = src.with_suffix(".h")
                 dep.write_text("#define VERSION 1\n")
                 src.write_text(f'#include "{dep.name}"\n' + code)
@@ -565,7 +567,7 @@ def test_source_changed_before_publication() -> None:
 
                 with mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=edit_header):
                     with TestCase().assertRaisesRegex(RuntimeError, "dependency changed"):
-                        suggest(src, "f", *args, out_dir=out)
+                        suggest_fn(src, "f", *args, out_dir=out)
                 assert not out.exists(), filename
 
 

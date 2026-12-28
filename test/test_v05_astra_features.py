@@ -369,7 +369,9 @@ int main(void) {
         assert m1["summary"]["KEEP"] == 1, f"expected KEEP=1, got {m1}"
         key = m1["entries"][0]["cache_key"]
         cache = ProofCache(cache_dir)
-        b_dir = cache.bundle_for_entry(key, cache.lookup(key))
+        entry_k = cache.lookup(key)
+        assert entry_k is not None
+        b_dir = cache.bundle_for_entry(key, entry_k)
 
         manifest = b_dir / "manifest.json"
         original = manifest.read_bytes()
@@ -398,7 +400,9 @@ int main(void) {
         ):
             invalid = maintain_cache(cache_dir, tc, apply_reprove=True)
             assert invalid["summary"]["INVALID"] == 1 and "manifest does not match" in invalid["entries"][0]["reason"], invalid
-            assert cache.bundle_for_entry(key, cache.lookup(key)) == b_dir
+            entry_k2 = cache.lookup(key)
+        assert entry_k2 is not None
+        assert cache.bundle_for_entry(key, entry_k2) == b_dir
 
         for name in ("a.ll", "b.ll"):
             ir = b_dir / name
@@ -431,7 +435,9 @@ int main(void) {
         idx = json.loads((cache_dir / "index.json").read_text(encoding="utf-8"))
         retired_key = "000000000000000000000001"
         ret_b = cache.bundle_path_for_key(retired_key)
-        b_dir = cache.bundle_for_entry(key, cache.lookup(key))
+        entry_k = cache.lookup(key)
+        assert entry_k is not None
+        b_dir = cache.bundle_for_entry(key, entry_k)
         shutil.copytree(b_dir, ret_b)
         # Make a.ll identical to b.ll and re-prove so replay succeeds with identical machine code
         shutil.copyfile(ret_b / "b.ll", ret_b / "a.ll")
@@ -492,7 +498,9 @@ int main(void) {
         manifest.write_text(json.dumps(data))
         legacy = maintain_cache(cache_dir, tc, apply_reprove=True)
         assert any(e.get("action_taken") == "needs_rebuild" for e in legacy["entries"]), legacy
-        assert cache.bundle_for_entry(key, cache.lookup(key)) == b_dir
+        entry_k2 = cache.lookup(key)
+        assert entry_k2 is not None
+        assert cache.bundle_for_entry(key, entry_k2) == b_dir
         entry = idx_after["entries"][key]
         entry.update(pp_sha256="a" * 64, tv_verified=True, tv_reason="old", perf_verified=True)
         cache.index_path.write_text(json.dumps(idx_after))

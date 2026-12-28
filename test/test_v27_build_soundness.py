@@ -2337,7 +2337,9 @@ def test_publication_and_outputs(tc, tmp):
     assert list(cache.bundles_dir.resolve().iterdir()) == [old]
     new = cache.store(key, {}, staged)
     assert new != old and not old.exists() and (new / "proof").read_text() == "new"
-    assert cache.bundle_for_entry(key, cache.lookup(key)).resolve() == new
+    entry_k = cache.lookup(key)
+    assert entry_k is not None
+    assert cache.bundle_for_entry(key, entry_k).resolve() == new
     assert cache.bundle_for_entry(key, {}) == cache.bundle_path_for_key(key)
     try:
         cache.bundle_for_entry(key, {"bundle_dir": "../stage"})
@@ -2371,7 +2373,8 @@ def test_publication_and_outputs(tc, tmp):
     dep = tmp / "dep"
     cmd = [str(tc.clang), str(src), "-c"]
     from pulse_opt.build_driver import _OutputCollision, _check_side_outputs, _without_auxiliary_outputs
-    options = dict(cache_root=tmp / "cache", auxiliary=())
+    from typing import Any, cast
+    options: dict[str, Any] = dict(cache_root=tmp / "cache", auxiliary=())
     for flags, record in ((["-fsave-optimization-record"], obj.with_suffix(".opt.yaml")),
                           (["-fsave-optimization-record=bitstream"], Path("protected.opt.bitstream")),
                           (["-fsave-optimization-record", f"-foptimization-record-file={dep}"], dep)):
@@ -2394,7 +2397,7 @@ def test_publication_and_outputs(tc, tmp):
                             (Path("protected.s"), ["-S"])]:
             with patch("subprocess.run", side_effect=AssertionError("compiler started")):
                 try:
-                    run_build_driver(cmd + flags, tc, **{name: path})
+                    run_build_driver(cmd + flags, tc, **cast(Any, {name: path}))
                 except ValueError as error:
                     assert "collision" in str(error)
                 else:

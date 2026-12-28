@@ -77,7 +77,8 @@ def test_contract_inputs() -> None:
     assert _host_probe_flags(flags + ["-include", "-machine.h"]) == [
         "-pthread", "-funsigned-char", "-fshort-enums", "-include", "-machine.h"]
     source = str(SPIKE_H.resolve())
-    contracts = {(source, "f"): SimpleNamespace(read_window_bytes=16)}
+    from typing import Any
+    contracts: dict[tuple[str, str], Any] = {(source, "f"): SimpleNamespace(read_window_bytes=16)}
     assert _tv_footprint("window", SPIKE_H, ["g"], 16, contracts) == "lhs-implied"
     contracts[source, "g"] = SimpleNamespace(read_window_bytes=1)
     assert _tv_footprint("window", SPIKE_H, ["f", "g"], 16, contracts) == "lhs-implied"

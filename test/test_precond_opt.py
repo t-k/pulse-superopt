@@ -47,12 +47,13 @@ def main() -> int:
 
     from pulse_opt.precond_prove import _check_guarded_wrapper
 
-    param = {"kind": "ParmVarDecl", "id": "1", "name": "x"}
-    callee = {"kind": "DeclRefExpr", "referencedDecl": {"name": "f"}}
-    arg = {"kind": "DeclRefExpr", "referencedDecl": param}
-    call = {"kind": "CallExpr", "inner": [callee, arg]}
-    fallback = {"kind": "IntegerLiteral", "value": "1"}
-    expr = {"kind": "ConditionalOperator", "inner": [arg, call, fallback]}
+    from typing import Any
+    param: dict[str, Any] = {"kind": "ParmVarDecl", "id": "1", "name": "x"}
+    callee: dict[str, Any] = {"kind": "DeclRefExpr", "referencedDecl": {"name": "f"}}
+    arg: dict[str, Any] = {"kind": "DeclRefExpr", "referencedDecl": param}
+    call: dict[str, Any] = {"kind": "CallExpr", "inner": [callee, arg]}
+    fallback: dict[str, Any] = {"kind": "IntegerLiteral", "value": "1"}
+    expr: dict[str, Any] = {"kind": "ConditionalOperator", "inner": [arg, call, fallback]}
     body = {"kind": "CompoundStmt", "inner": [{"kind": "ReturnStmt", "inner": [expr]}]}
     nodes = [{"kind": "FunctionDecl", "name": "w", "mangledName": "w", "inner": [param, body]}]
     from unittest import TestCase

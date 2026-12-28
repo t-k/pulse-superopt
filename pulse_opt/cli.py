@@ -647,6 +647,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
             from .assurance import verify_original_lhs_binding
 
             try:
+                assert art.ll_path is not None
                 _check_proof_bundle(b_dir, Path(lhs_ll_used), Path(art.ll_path), "pulse_opt_target",
                                     "pulse_opt_target", args.bytes, footprint_mode)
             except (ValueError, OSError) as exc:

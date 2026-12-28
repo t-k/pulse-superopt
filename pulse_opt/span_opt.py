@@ -1328,9 +1328,9 @@ def suggest_span_index(
 
             from .assurance import verify_original_lhs_binding
 
-            _check_proof_bundle(b_stage, lhs_blk.ll_path, rhs_blk.ll_path, "pulse_opt_target",
+            assert lhs_blk.ll_path is not None and rhs_blk.ll_path is not None
+            _check_proof_bundle(b_stage, Path(lhs_blk.ll_path), Path(rhs_blk.ll_path), "pulse_opt_target",
                                 "pulse_opt_target", width_bytes, "window")
-            assert lhs_blk.ll_path is not None
             lhs_binding = verify_original_lhs_binding(
                 b_stage, Path(lhs_blk.ll_path), role="a", fn_name=fn_name, source_path=snapshot.frozen
             )
