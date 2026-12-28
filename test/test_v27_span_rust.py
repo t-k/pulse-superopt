@@ -647,8 +647,9 @@ def test_rust_proof_inputs() -> None:
                     assert Path(cmd[-3]).read_text().startswith(original)
                     return subprocess.CompletedProcess(cmd, 1, "", "target unavailable")
             res = run(cmd, **kwargs)
-            if "--emit=dep-info" in cmd and res.returncode != 0 and "E0463" in res.stderr:
-                Path(cmd[cmd.index("-o") + 1]).write_text(f"out: {cmd[-3]}\n", encoding="utf-8")
+            dep_arg = next((a for a in cmd if a.startswith("--emit=dep-info=")), None)
+            if dep_arg and res.returncode != 0 and "E0463" in res.stderr:
+                Path(dep_arg.split("=", 2)[2]).write_text(f"out: {cmd[-1]}\n", encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return res
 
