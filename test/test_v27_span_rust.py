@@ -579,7 +579,10 @@ def test_source_changed_before_publication() -> None:
                     dep.write_text("#define VERSION 2\n")
                     return verify_original_lhs_binding(*params, **kwargs)
 
-                with mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=edit_header):
+                with (
+                    mock.patch.dict(os.environ, {"PEQUIV_CC": str(tc.clang)}),
+                    mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=edit_header),
+                ):
                     with TestCase().assertRaisesRegex(RuntimeError, "dependency changed"):
                         suggest_fn(src, "f", *args, out_dir=out)
                 assert not out.exists(), filename

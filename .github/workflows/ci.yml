@@ -248,6 +248,7 @@ jobs:
       - name: Run unit, soundness, audit, and ARM64 span suites
         env:
           PULSE_OPT_CLANG: /opt/homebrew/opt/llvm/bin/clang
+          PEQUIV_CC: /opt/homebrew/opt/llvm/bin/clang
           PULSE_OPT_OBJDUMP: /opt/homebrew/opt/llvm/bin/llvm-objdump
           PULSE_OPT_CPU: apple-m1
           PULSE_EQUIV_ROOT: /tmp/pe-ci
