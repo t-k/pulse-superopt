@@ -5,6 +5,20 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.1] - 2026-12-28
+
+### Security & Soundness
+- **Comprehensive 19-round soundness audit & fail-closed hardening (379 P0 + 19 P1 findings resolved across the full repository)**:
+  - **TU Translation Validation (`pulse_opt/tv_validate.py`)**: Hardened compiler option parsing (atomic option+arg handling, fail-closed on ambiguous flags), `#line` logical line tracking, cross-directory `#include` resolution order, value-passed `struct` ABI layout checks, section-ordered globals (e.g. `.init_array`), unnamed formal parameters (`%0`/`%1`) and `named_types` collision avoidance in `_external_calls`, direct proof enforcement for changed callers (removing `exempt_callers`), and unwrapped IR cross-checks for `static` targets to catch constant-argument specialization drift.
+  - **LLVM PassPlugin (`llvm_plugin/PulseSuperoptPass.cpp`)**: Enforced `LhsMod` target triple/DataLayout and semantic attribute checks, pre-clone `verifyFunction` and parameter precondition checks on bundle LHS (`AF`), explicit allowlisting of LLVM intrinsics (rejecting unknown target-specific intrinsics), per-intrinsic AVX-512 and NEON extension checks with negative-feature prerequisite validation, return/argument contract attribute preservation (`captures`, `returned`, `noundef`, `range`, `NoFPClass`, `DereferenceableOrNullBytes`), and rejection of `noimplicitfloat` targets.
+  - **Build Driver & Mutant Prover (`pulse_opt/build_driver.py`, `pulse_opt/mutant_prove.py`)**: Staged final patched compile outputs atomically and only published after snapshot verification (skipping unstageable outputs such as `-MJ`), verified full system-header dependencies even under `-MMD`, unified `-Wl,-l`/`-Xlinker -l` library collision protection against `--report`, pinned input snapshots before candidate search and cache key generation with pre-publication re-verification, stripped/isolated PGO and coverage instrumentation from internal probes/benchmarks, fixed `-x c` vs `.o` precedence and `-l`-only link `a.out` protection, and suppressed `-MD -MF` side effects during AST dumps.
+  - **SDOT & Assembly Verifiers (`pulse_opt/dot_verify.py`, `pulse_opt/asm_verify.py`)**: Added fail-closed `llvm-as` IR syntax verification, restricted `!tbaa` to single compatible char tags, restricted NEON horizontal add to exact verified `saddv` signatures, enforced caller-guaranteed alignment (`caller_align=1`), added single-read private snapshots for AArch64 object disassembly, re-checked original symlink resolution targets on completion, and snapshotted mutable `disasm`/`hit_set`/relocations before Z3 verification.
+  - **Core Verifiers & Storage (`pulse_opt/pal_contract.py`, `pulse_opt/span_opt.py`, `pulse_opt/outbuf_opt.py`, `pulse_opt/precond_prove.py`, `pulse_opt/llvm_manifest.py`, `pulse_opt/k2_store.py`, `pulse_opt/cli.py`, `pulse_opt/maintain.py`)**: Bound PGS v3 certificates to `preprocessed_sha256` and `abi_flags`, hardened bundle/cache locking and tamper detection, and closed remaining fail-open edges across all core modules.
+
+### Changed
+- **Safer output file handling (`pulse_opt/cli.py`)**: `tv-validate`, `verify-gf2`, and `verify-dot-sdot` now refuse to overwrite existing proof bundles or regular C output files unless `--force` is passed.
+- **Build evidence alias (`pulse_opt/cli.py`)**: `pulse-opt build --evidence` now accepts `assume-window` alongside `lhs-implied`, `user-asserted`, and `pal-derived`.
+
 ## [2.8.0] - 2026-12-27
 
 ### Security & Soundness
