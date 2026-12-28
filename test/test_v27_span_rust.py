@@ -540,8 +540,12 @@ def test_source_changed_before_publication() -> None:
             from typing import Any, cast
             suggest_fn = cast(Any, suggest)
             with mock.patch("pulse_opt.assurance.verify_original_lhs_binding", side_effect=edit_then_bind):
-                with TestCase().assertRaisesRegex(RuntimeError, "source changed"):
-                    suggest_fn(src, "f", *args, out_dir=out)
+                try:
+                    res = suggest_fn(src, "f", *args, out_dir=out)
+                except RuntimeError as exc:
+                    assert "source changed" in str(exc), f"{filename}: {exc}"
+                else:
+                    raise AssertionError(f"{filename} did not raise RuntimeError: {res}")
             assert not out.exists(), filename
 
             if src.suffix == ".rs":
