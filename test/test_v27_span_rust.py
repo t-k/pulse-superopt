@@ -649,8 +649,9 @@ def test_rust_proof_inputs() -> None:
             res = run(cmd, **kwargs)
             dep_arg = next((a for a in cmd if a.startswith("--emit=dep-info=")), None)
             if dep_arg and res.returncode != 0 and "E0463" in res.stderr:
+                from types import SimpleNamespace
                 Path(dep_arg.split("=", 2)[2]).write_text(f"out: {cmd[-1]}\n", encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                return SimpleNamespace(returncode=0, stdout="", stderr="", timed_out=False)
             return res
 
         with mock.patch.object(rust, "_run_bounded", side_effect=check_compile):
