@@ -108,7 +108,8 @@ kernel:
              "--ref-source", str(ref), "--ref-fn", "ref", "--json"],
             capture_output=True, text=True,
         )
-        assert result.returncode != 0 and json.loads(result.stdout)["status"] in ("REFUTED_ASM", "UNPROVED_REF"), result
+        assert result.returncode != 0 and result.stdout.strip(), result
+        assert json.loads(result.stdout)["status"] in ("REFUTED_ASM", "UNPROVED_REF"), result
         assert json.loads(result.stdout)["verified"] is False
         ref.write_text(cand.read_text().replace("cand(", "ref("))
         positive = subprocess.run(result.args, capture_output=True, text=True, check=True)
