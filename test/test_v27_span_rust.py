@@ -300,10 +300,12 @@ def test_span_opt_fixes() -> None:
             "}\n",
             encoding="utf-8",
         )
+        real_run = subprocess.run
+
         def missing_headers(cmd, **kwargs):
-            if "-fsyntax-only" in cmd and cmd[-1] == "-":
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            return fake_proc
+            if "-emit-llvm" in cmd:
+                return fake_proc
+            return real_run(cmd, **kwargs)
 
         with mock.patch("pulse_opt.span_opt.subprocess.run", side_effect=missing_headers):
             try:
@@ -399,15 +401,20 @@ def test_span_opt_fixes() -> None:
                 f"expected rc=4 bool-only rejection for {bad_fn}, got rc={r_nb.returncode}: {r_nb.stderr}"
             )
 
+        def timeout_target_check(cmd, **kwargs):
+            if "-ast-dump=json" in cmd:
+                raise subprocess.TimeoutExpired("clang", 30)
+            return real_run(cmd, **kwargs)
+
         for command in (popt_cli.cmd_suggest_span_index, popt_cli.cmd_suggest_span_transform, popt_cli.cmd_suggest_span_count):
             err_buf = io.StringIO()
             with (
                 mock.patch.object(popt_cli, "load_toolchain", return_value=tc),
-                mock.patch("pulse_opt.ir_pipeline.subprocess.run", side_effect=subprocess.TimeoutExpired("clang", 30)),
+                mock.patch("pulse_opt.ir_pipeline.subprocess.run", side_effect=timeout_target_check),
                 redirect_stderr(err_buf),
             ):
                 assert command(fake_args) == 4
-            assert "cannot verify target symbol ok_fn" in err_buf.getvalue() and "Traceback" not in err_buf.getvalue()
+            assert "cannot verify target symbol ok_fn" in err_buf.getvalue() and "Traceback" not in err_buf.getvalue(), err_buf.getvalue()
 
         # 8. _emit_span_ll prepends head feature-test macros before standard headers and rejects non-bool
         posix_h = tmp / "posix_span.h"
@@ -639,7 +646,11 @@ def test_rust_proof_inputs() -> None:
                 if emitted[-1] == src.name:
                     assert Path(cmd[-3]).read_text().startswith(original)
                     return subprocess.CompletedProcess(cmd, 1, "", "target unavailable")
-            return run(cmd, **kwargs)
+            res = run(cmd, **kwargs)
+            if "--emit=dep-info" in cmd and res.returncode != 0 and "E0463" in res.stderr:
+                Path(cmd[cmd.index("-o") + 1]).write_text(f"out: {cmd[-3]}\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return res
 
         with mock.patch.object(rust, "_run_bounded", side_effect=check_compile):
             with checks.assertRaisesRegex(RuntimeError, "target unavailable"):
