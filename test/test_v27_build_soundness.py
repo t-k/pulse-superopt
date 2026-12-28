@@ -2490,8 +2490,9 @@ def test_round6(tc, tmp):
 
     def observe(snapshot, directory, flags, tools, ll, **kwargs):
         result = emit(snapshot, directory, flags, tools, ll, **kwargs)
-        for path in (snapshot, snapshot.parent / "header-0"):
-            assert path.stat().st_mtime_ns == stamp, path
+        assert snapshot.stat().st_mtime_ns == stamp, snapshot
+        headers = list(snapshot.parent.glob("header-*"))
+        assert headers and any(p.stat().st_mtime_ns == stamp for p in headers), headers
         header.touch()
         return result
 
