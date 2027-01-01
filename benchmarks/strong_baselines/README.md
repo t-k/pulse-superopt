@@ -28,7 +28,14 @@ Official `simdutf v9.5.1` single-header release assets (`simdutf.h` + `simdutf.c
 | **ASCII validation (64B)** | `simdutf::validate_ascii` | 64B 4-accum NEON | **1.01x** (`+0.9%`, `[0.89x, 1.04x]`) | **TIE** |
 | **ASCII validation (512B)** | `simdutf::validate_ascii` | 64B 4-accum NEON | **1.20x** (`+20.5%`, `[1.20x, 1.21x]`) | **WIN** |
 | **ASCII validation (4096B)** | `simdutf::validate_ascii` | 64B 4-accum NEON | **1.03x** (`+2.8%`, `[0.94x, 1.04x]`) | **TIE** |
-| **UTF-8 ASCII-input (4096B)** | `simdutf::validate_utf8` | 64B 4-accum NEON (ASCII fast path) | **1.14x** (`+14.2%`, `[1.14x, 1.15x]`) | **WIN** |
+
+Only the four ASCII validation rows above qualify for same-spec verdicts. The following ratios are reference timings for different operations.
+
+| Workload | Upstream operation | pulse-superopt operation | Ratio (95% CI) | Verdict |
+|---|---|---|---|---|
+| UTF-8 on ASCII input (4096B) | Full UTF-8 validation (`simdutf::validate_utf8`) | ASCII validation only | 1.14x [1.14x, 1.15x] | `REFERENCE_ONLY` |
+| Base64 (4096B) | Decode and write output (`simdutf::base64_to_binary`) | Alphabet check only | 2.30x [2.28x, 2.47x] | `REFERENCE_ONLY` |
+
 
 > Reproduction: `python3 benchmarks/strong_baselines/run_real_simdutf_bench.py` (downloads & SHA-256 verifies official `simdutf v9.5.1` in a temp dir).
 

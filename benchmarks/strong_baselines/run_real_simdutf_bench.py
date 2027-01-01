@@ -4,8 +4,8 @@
 Downloads the official single-header release assets (`simdutf.h` + `simdutf.cpp`) into a
 temporary directory, verifies their exact pinned SHA-256 digests, compiles with identical
 `-O3 -mcpu=apple-m5` flags, and benchmarks `pulse-superopt` F* LRAT-proved 64B (4x16B) NEON
-kernels directly against `simdutf::validate_ascii`, `simdutf::validate_utf8`, and
-`simdutf::validate_base64` across 32B / 64B / 512B / 4096B buffers.
+kernels against `simdutf::validate_ascii`. Timings for `simdutf::validate_utf8` and
+`simdutf::base64_to_binary` are reference only.
 """
 
 from __future__ import annotations
@@ -187,6 +187,39 @@ def _bootstrap_ci(ratios: list[float], n_boot: int = 2000, seed: int = 42) -> tu
     return med, boots[int(0.025 * n_boot)], boots[int(0.975 * n_boot)]
 
 
+def classify_benchmark_entry(name: str, ratio: float, lo: float, hi: float) -> dict:
+    scope = {
+        "ascii_32B_vs_simdutf": "same_spec",
+        "ascii_64B_vs_simdutf": "same_spec",
+        "ascii_512B_vs_simdutf": "same_spec",
+        "ascii_4096B_vs_simdutf": "same_spec",
+        "utf8_4096B_vs_simdutf": "ascii_only_reference",
+        "b64_4096B_vs_simdutf_decode": "different_workload_reference",
+    }[name]
+    verdict = "REFERENCE_ONLY"
+    if scope == "same_spec":
+        verdict = "WIN" if lo > 1.01 else ("LOSS" if hi < 0.99 else "TIE")
+    return {
+        "name": name,
+        "simdutf_version": SIMDUTF_VERSION,
+        "ratio_vs_real_simdutf_x": round(ratio, 2),
+        "pct": round((ratio - 1.0) * 100.0, 1),
+        "ci95_lo_x": round(lo, 2),
+        "ci95_hi_x": round(hi, 2),
+        "comparison_scope": scope,
+        "same_spec_claim": scope == "same_spec",
+        "verdict": verdict,
+    }
+
+
+def build_report(rows: list[dict]) -> dict:
+    return {
+        "results": rows,
+        "same_spec_results": [row for row in rows if row["same_spec_claim"]],
+        "reference_only_results": [row for row in rows if not row["same_spec_claim"]],
+    }
+
+
 def main() -> int:
     tc = load_toolchain()
     clangxx = tc.clang.parent / "clang++"
@@ -232,21 +265,11 @@ def main() -> int:
     rows = []
     for name, ratios in grouped.items():
         med, lo, hi = _bootstrap_ci(ratios)
-        verdict = "WIN" if lo > 1.01 else ("LOSS" if hi < 0.99 else "TIE")
-        rows.append(
-            {
-                "name": name,
-                "simdutf_version": SIMDUTF_VERSION,
-                "ratio_vs_real_simdutf_x": round(med, 2),
-                "pct": round((med - 1.0) * 100.0, 1),
-                "ci95_lo_x": round(lo, 2),
-                "ci95_hi_x": round(hi, 2),
-                "verdict": verdict,
-            }
-        )
-        print(f"{name:28s} vs real simdutf {SIMDUTF_VERSION}: {med:.2f}x ({(med-1)*100:+.1f}%, 95%CI [{lo:.2f}x, {hi:.2f}x]) {verdict}")
+        row = classify_benchmark_entry(name, med, lo, hi)
+        rows.append(row)
+        print(f"{name:28s} vs real simdutf {SIMDUTF_VERSION}: {med:.2f}x ({(med-1)*100:+.1f}%, 95%CI [{lo:.2f}x, {hi:.2f}x]) {row['verdict']}")
     out_p = ROOT / "benchmarks" / "strong_baselines" / "results_real_simdutf_m5max.json"
-    out_p.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+    out_p.write_text(json.dumps(build_report(rows), indent=2) + "\n", encoding="utf-8")
     return 0
 
 

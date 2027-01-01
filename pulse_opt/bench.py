@@ -96,7 +96,7 @@ static uint64_t time_batch(scan_fn_t fn, const uint8_t *buf, size_t len, uint32_
 }}
 
 int main(int argc, char **argv) {{
-  size_t buf_len = 4096U;
+  size_t buf_len = {length}U;
   uint32_t blocks = 35U;
   uint64_t seed = 424242ULL;
   uint8_t safe_byte = (uint8_t){safe_byte}U;
@@ -124,6 +124,8 @@ int main(int argc, char **argv) {{
     size_t min_len = (size_t)hit_pos_override + {step_bytes}U;
     if (buf_len < min_len) buf_len = min_len;
   }}
+
+  if (buf_len < {step_bytes}U) return 2;
 
   uint8_t *raw = (uint8_t *)malloc(buf_len + 128U);
   if (!raw) return 3;
@@ -364,6 +366,11 @@ def _sweep_expected_expr(kind: str, step_bytes: int) -> str:
     return f"((size_t)hit_pos_override / {step_bytes}U) * {step_bytes}U"
 
 
+def _check_kernel_length(length: int, step_bytes: int) -> None:
+    if length < step_bytes:
+        raise ValueError(f"benchmark length {length} is smaller than kernel width {step_bytes} (would execute 0 kernel iterations)")
+
+
 def render_driver_c(
     *,
     lhs_expr: str,
@@ -372,8 +379,11 @@ def render_driver_c(
     step_bytes: int,
     kind: str = "any_true",
     fill_hit_block: int = 0,
+    length: int = 4096,
 ) -> str:
+    _check_kernel_length(length, step_bytes)
     return DRIVER_TEMPLATE.format(
+        length=int(length),
         lhs_expr=lhs_expr,
         safe_byte=safe_byte,
         hit_byte=hit_byte,
@@ -464,6 +474,8 @@ def confirm_bench_dir(
     step_bytes = int(result.get("n_bytes", 16))
     if step_bytes not in (16, 32, 64):
         step_bytes = 16
+    for length in lens:
+        _check_kernel_length(length, step_bytes)
     saved_reduction = _kind_to_reduction(result.get("semantics_kind"))
     kind, safe_byte, hit_byte, is_all_false, is_constant = _pick_probe_bytes(
         source, fn_name, use_site, tc, width_bytes=step_bytes, reduction=saved_reduction
