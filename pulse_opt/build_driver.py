@@ -21,6 +21,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -1184,6 +1185,8 @@ def _quick_perf_gate(
     perf_policy: str = "reject-regression",
     *,
     kind: str,
+    lengths: tuple[int, ...] = (2048,),
+    measurements: list[dict] | None = None,
 ) -> tuple[bool, str]:
     """Run an ABBA/BAAB hardware confirmation gate; fail closed on cross-arch, regression, or INCONCLUSIVE."""
     host_arch = "x86_64" if os.uname().machine.lower() in ("x86_64", "amd64") else "aarch64"
@@ -1228,23 +1231,52 @@ def _quick_perf_gate(
     c_res = _run_bounded(cmd, timeout=20)
     if c_res.timed_out or c_res.returncode != 0:
         return False, "perf_compile_failed"
-    r_res = _run_bounded([str(drv_bin), "--len", "2048", "--blocks", "15", "--seed", "1337"], timeout=20, env=_profile_env(work_dir))
-    if r_res.timed_out or r_res.returncode != 0:
-        return False, f"perf_run_failed(rc={r_res.returncode})"
-    stats = _analyze_tsv(r_res.stdout, seed=1337)
-    status = stats.get("status", "INCONCLUSIVE")
-    ci_lo = float(stats.get("ci95_lo_pct", -100.0))
-    ci_hi = float(stats.get("ci95_hi_pct", -100.0))
-    if perf_policy == "win":
-        if status != "WIN" or ci_lo <= 0.0:
-            return False, f"perf_rejected({status}, ci95=[{ci_lo:+.2f}%, {ci_hi:+.2f}%])"
-    elif perf_policy == "non-inferior":
-        if status == "INCONCLUSIVE" or ci_lo < -1.0:
-            return False, f"perf_rejected({status}, ci95=[{ci_lo:+.2f}%, {ci_hi:+.2f}%])"
-    else:
-        if status == "INCONCLUSIVE" or ci_hi < 0.0:
-            return False, f"perf_rejected({status}, ci95_hi={ci_hi:+.2f}%)"
-    return True, f"{status}({stats.get('speedup_pct', 0.0):+.2f}%)"
+    if not lengths or any(type(n) is not int or n < width_bytes for n in lengths):
+        raise ValueError("invalid benchmark lengths")
+    notes = []
+    for n in lengths:
+        r_res = _run_bounded([str(drv_bin), "--len", str(n), "--blocks", "21" if len(lengths) > 1 else "15",
+                              "--seed", "1337"], timeout=20, env=_profile_env(work_dir))
+        if r_res.timed_out or r_res.returncode != 0:
+            return False, f"perf_run_failed(rc={r_res.returncode})"
+        stats = _analyze_tsv(r_res.stdout, seed=1337)
+        if measurements is not None:
+            measurements.append(dict(stats, length=n))
+        if not _perf_accepted(stats, perf_policy, len(lengths) > 1):
+            return False, f"perf_rejected({n}B, {stats})"
+        notes.append(f"{stats['status']}({stats['speedup_pct']:+.2f}%)")
+    return True, ", ".join(notes)
+
+
+def _perf_accepted(stats: dict, policy: str, multi: bool) -> bool:
+    if stats.get("status") not in ("WIN", "NO_WIN"):
+        return False
+    lo, hi, sp = (stats.get(k) for k in ("ci95_lo_pct", "ci95_hi_pct", "speedup_pct"))
+    if not all(type(x) in (int, float) and math.isfinite(x) for x in (lo, hi, sp)) or lo > hi or sp <= -100:
+        return False
+    if policy == "win":
+        return stats["status"] == "WIN" and lo > 0
+    if policy == "non-inferior":
+        return lo >= -1
+    return policy == "reject-regression" and hi >= (-2 if multi else 0)
+
+
+def _select_best_by_perf(verified_rows, *, width_bytes, perf_policy="reject-regression", **gate_args):
+    """Rank up to three proven candidates. Stable ties preserve static order."""
+    lengths = (max(width_bytes, 64), 256, 2048)
+    best, best_score = None, -math.inf
+    for row in verified_rows[:3]:
+        samples = []
+        ok, note = _quick_perf_gate(cand_c_code=row["cand"].c_code, width_bytes=width_bytes,
+                                    lengths=lengths, measurements=samples, perf_policy=perf_policy, **gate_args)
+        row["perf_note"] = note
+        if not ok or len(samples) != len(lengths) or not all(_perf_accepted(s, perf_policy, True) for s in samples):
+            continue
+        score = math.expm1(sum(math.log1p(s["speedup_pct"] / 100) for s in samples) / len(samples))
+        row["perf_speedup_pct"] = score * 100
+        if score > best_score:
+            best, best_score = row, score
+    return best
 
 
 _CLANG_VERSION_CACHE: dict[tuple[str, int, int], bytes] = {}
@@ -2277,6 +2309,7 @@ def run_build_driver(
     cached_only: bool = False,
     require_proof: bool = True,
     require_perf: bool = False,
+    perf_select: bool = True,
     perf_policy: str = "reject-regression",
     validate_tu: bool = True,
     objective: str = "latency",
@@ -2294,6 +2327,8 @@ def run_build_driver(
     """Run drop-in verified superoptimization build wrapping `compiler_cmd`."""
     if evidence not in ("lhs-implied", "pal-derived", "assume-window", "user-asserted"):
         raise ValueError(f"unknown evidence: {evidence!r}")
+    measured = objective == "speed" and require_perf and perf_select
+    cache_objective = "speed-multi-v1" if measured else objective
     # Preserve the existing cache keys, reports and explicit-target guard.
     if evidence == "assume-window":
         evidence = "user-asserted"
@@ -2586,7 +2621,7 @@ def run_build_driver(
                         encoding="utf-8",
                     )
 
-                    cache_key = cache.make_key(pp_sha, fn_name, use_site, tc.cpu, objective, evidence, tc_fp, width_bytes, lang="c")
+                    cache_key = cache.make_key(pp_sha, fn_name, use_site, tc.cpu, cache_objective, evidence, tc_fp, width_bytes, lang="c")
                     cached = cache.lookup(cache_key)
                     if cached is not None:
                         b_dir = cache.bundle_for_entry(cache_key, cached)
@@ -2650,6 +2685,7 @@ def run_build_driver(
                                     extra_flags=proof_flags,
                                     perf_policy=perf_policy,
                                     kind=cached["kind"],
+                                    lengths=(max(width_bytes, 64), 256, 2048) if measured else (2048,),
                                 )
                                 if not p_ok:
                                     decisions.append(
@@ -2758,6 +2794,7 @@ def run_build_driver(
                         cpu=tc.cpu,
                         width_bytes=width_bytes,
                     )
+                    extras = []
                     shortlist: list[tuple[CandidateSpec, KernelArtifact, dict]] = []
                     for c_idx, cand in enumerate(cands):
                         c_hdr = fn_tmp / f"cand_{c_idx}_{cand.name}.h"
@@ -2783,12 +2820,18 @@ def run_build_driver(
                             or cmp.get("branch_delta", 0) < 0
                         ):
                             shortlist.append((cand, rhs_art, cmp))
+                        elif measured:
+                            extras.append((cand, rhs_art, cmp))
 
                     shortlist.sort(key=lambda x: (x[2]["insn_delta"], x[2]["code_bytes_delta"], x[2]["vec_gpr_xfer_delta"]))
 
+                    shortlist = shortlist[:4]
+                    if measured:
+                        extras.sort(key=lambda x: (x[1].features.vec_gpr_xfers, x[1].features.branch_count))
+                        shortlist.extend(extras[:2])
                     verified_rows: list[dict] = []
                     last_verdict = ""
-                    for cand, rhs_art, cmp in shortlist[:4]:
+                    for cand, rhs_art, cmp in shortlist:
                         rem = deadline - time.monotonic()
                         if rem <= 0.5:
                             break
@@ -2856,12 +2899,33 @@ def run_build_driver(
                         )
                         win = verified_rows[0]
 
+                    if measured:
+                        # Reserve one measurement for an expansion when the static top three exclude it.
+                        extra_names = {c.name for c, _, _ in extras[:2]}
+                        pool = verified_rows[:3]
+                        expansion = next((r for r in verified_rows if r["name"] in extra_names), None)
+                        if expansion and expansion not in pool:
+                            pool[-1] = expansion
+                        winner = _select_best_by_perf(
+                            pool, src_shadow=src_shadow, fn_name=fn_name, use_site=use_site,
+                            hit_set=hit_set, width_bytes=width_bytes, eff_includes=eff_includes,
+                            tc=tc, work_dir=fn_tmp, extra_flags=proof_flags, perf_policy=perf_policy, kind=kind,
+                        )
+                        if winner is None:
+                            decisions.append(BuildDecision(
+                                fn_name, use_site, "perf_rejected", win["name"], win["comparison"]["insn_delta"],
+                                win["comparison"]["code_bytes_delta"], None, source_path=str(src_path.resolve()),
+                                reason=", ".join(f"{r['name']}: {r['perf_note']}" for r in pool),
+                            ))
+                            continue
+                        win = winner
+
                     w_cand: CandidateSpec = win["cand"]
                     w_staged: Path = win["staged"]
                     insn_delta = int(win["comparison"]["insn_delta"])
                     bytes_delta = int(win["comparison"]["code_bytes_delta"])
 
-                    if require_perf:
+                    if require_perf and not measured:
                         perf_ok, perf_note = _quick_perf_gate(
                             src_shadow,
                             fn_name,

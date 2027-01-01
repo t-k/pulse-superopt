@@ -1396,6 +1396,29 @@ def cmd_k2_learn(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_hybrid(args: argparse.Namespace) -> int:
+    from .hybrid_opt import select_hybrid_thresholds, synthesize_hybrid_dispatch_c, verify_hybrid_dispatch
+
+    try:
+        hits = {int(b, 0) for b in args.hit_set.split(",")}
+        params = dict(t_small=args.t_small, t_large=args.t_large, k_large=args.k_large)
+        if args.tune:
+            tc = load_toolchain(cpu_override=args.cpu)
+            report = select_hybrid_thresholds(hits, args.reduction, tc, args.tune)
+            print(json.dumps(report))
+            return 0 if report["status"] == "selected" else 1
+        if args.verify:
+            tc = load_toolchain(cpu_override=args.cpu)
+            report = verify_hybrid_dispatch(hits, args.reduction, tc, args.verify, cpu=tc.cpu, **params)
+            print(json.dumps(report))
+            return 0 if report["proves_all_lengths_equal"] else 1
+        print(synthesize_hybrid_dispatch_c(hits, args.reduction, cpu=args.cpu or "apple-m5", **params))
+        return 0
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     cmd = list(args.compiler_cmd)
@@ -1423,6 +1446,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             cached_only=args.cached_only,
             require_proof=args.require_proof,
             require_perf=args.require_perf,
+            perf_select=args.perf_select,
             perf_policy=args.perf_policy,
             validate_tu=args.validate_tu,
             objective=args.objective,
@@ -3011,6 +3035,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     exp_sub = p_exp.add_subparsers(dest="exp_cmd", required=True)
 
+    hybrid = exp_sub.add_parser("hybrid", help="Emit, verify or benchmark a hybrid byte scan")
+    hybrid.add_argument("--hit-set", required=True, help="Comma-separated bytes, e.g. 0,0x80")
+    hybrid.add_argument("--reduction", required=True, choices=("any", "first", "count"))
+    hybrid.add_argument("--cpu")
+    hybrid.add_argument("--t-small", type=int, default=16)
+    hybrid.add_argument("--t-large", type=int, default=64)
+    hybrid.add_argument("--k-large", type=int, default=4)
+    mode = hybrid.add_mutually_exclusive_group()
+    mode.add_argument("--verify", type=Path, metavar="BUNDLE_DIR")
+    mode.add_argument("--tune", type=Path, metavar="WORK_DIR", help="Search the default threshold grid")
+
     def _add_cmd(name: str, *, help: str | None = None) -> argparse.ArgumentParser:
         target = sub if name in CORE_COMMANDS else exp_sub
         return target.add_parser(name, help=help)
@@ -3229,6 +3264,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--budget", default="10s", help="Optimization time budget (e.g. 10s, 5m, 8h)")
     p_bld.add_argument("--cached-only", action="store_true", help="Regenerate and replay only previously proved candidates (no SAT solver). Cache I/O errors fall back to the original compiler command.")
     p_bld.add_argument("--require-proof", dest="require_proof", action="store_true", default=True, help="Require solver-free F* LRAT replay before applying")
+    p_bld.add_argument("--no-perf-select", dest="perf_select", action="store_false",
+                       help="Use static ranking and a single-length gate with --objective speed --require-perf")
     p_bld.add_argument("--require-perf", action="store_true", help="Gate application on ABBA/BAAB non-regression benchmark check")
     p_bld.add_argument("--profile", default=None, help="Hot-function profile (JSON or `perf report --stdio`)")
     p_bld.add_argument("--cpu", default=None, help="Target CPU microarchitecture (e.g. apple-m5, znver5)")
@@ -3252,7 +3289,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         help="Disable post-patch Translation Validation on the full TU (not recommended)",
     )
-    p_bld.add_argument("--objective", default="latency", choices=["latency", "size", "pareto"])
+    p_bld.add_argument("--objective", default="latency", choices=["latency", "speed", "size", "pareto"])
     p_bld.add_argument("--evidence", default="lhs-implied", choices=["lhs-implied", "user-asserted", "assume-window", "pal-derived"])
     p_bld.add_argument("--pgs-cert", default=None, help="PGS v3 certificate path for --evidence pal-derived")
     p_bld.add_argument("--pgs-key-file", default=None, help="Optional HMAC-SHA256 key file for --pgs-cert")
@@ -3641,6 +3678,7 @@ def main(argv: list[str] | None = None) -> int:
         "emit-kernel": cmd_emit_kernel,
         "bench-caller": cmd_bench_caller,
         "build": cmd_build,
+        "hybrid": cmd_hybrid,
         "refine": cmd_refine,
         "setup-checkers": cmd_setup_checkers,
         "doctor": cmd_doctor,
