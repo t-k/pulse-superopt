@@ -1850,6 +1850,22 @@ def cmd_tv_validate(args: argparse.Namespace) -> int:
     return 0 if res.get("verified") else 2
 
 
+def cmd_codec(args: argparse.Namespace) -> int:
+    from .assurance import EXIT_ERROR, EXIT_UNPROVED
+    from .codec_opt import prove_codec
+
+    try:
+        remove = None
+        if args.remove_bytes is not None:
+            remove = {int(token, 0) for token in args.remove_bytes.split(",")}
+        result = prove_codec(args.op, args.bytes, remove, tc=load_toolchain(), out_dir=args.out)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps(result, indent=2))
+    return 0 if result["verified"] else EXIT_UNPROVED
+
+
 def cmd_multibyte(args: argparse.Namespace) -> int:
     from .assurance import EXIT_ERROR, EXIT_UNPROVED
     from .multibyte_opt import prove_multibyte, prove_subseq_or_delta
@@ -3115,6 +3131,14 @@ def main(argv: list[str] | None = None) -> int:
 
     from .multibyte_opt import BYTE_OPS, OPS, TYPES
 
+    from .codec_opt import WIDTHS
+
+    codec = exp_sub.add_parser("codec", help="Prove a fixed-width codec or stable compaction")
+    codec.add_argument("--op", choices=tuple(WIDTHS), required=True)
+    codec.add_argument("--bytes", type=int, help="Input width in bytes (default: smallest supported)")
+    codec.add_argument("--remove-bytes", help="Comma-separated integers, e.g. 0x20,9,10,13 (compact_remove only)")
+    codec.add_argument("--out", type=Path, required=True)
+
     mb = exp_sub.add_parser("multibyte", help="Prove a fixed-width typed SIMD kernel")
     mb.add_argument("--op", choices=OPS, required=True)
     mb.add_argument("--type", choices=TYPES, default="u32")
@@ -3816,6 +3840,7 @@ def main(argv: list[str] | None = None) -> int:
         "narrow-div": cmd_narrow_div,
         "tv-validate": cmd_tv_validate,
         "guarded-opt": cmd_guarded_opt,
+        "codec": cmd_codec,
         "multibyte": cmd_multibyte,
         "subseq": cmd_multibyte,
         "two-buf": cmd_two_buf,
@@ -3846,7 +3871,7 @@ def main(argv: list[str] | None = None) -> int:
         if eff_cmd == "hybrid":
             out = args.verify or args.tune
         elif eff_cmd.startswith("suggest") or eff_cmd in (
-            "prove-mutant", "fuse-scans", "multibyte", "subseq", "two-buf", "partial-eval", "vertical-fuse", "guarded-buffer"
+            "prove-mutant", "fuse-scans", "codec", "multibyte", "subseq", "two-buf", "partial-eval", "vertical-fuse", "guarded-buffer"
         ):
             out = args.out
         if out:
