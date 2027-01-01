@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from pulse_opt.asm_verify import verify_asm_against_spec
-from pulse_opt.build_driver import try_synthesize_const_memcmp_patch
+from pulse_opt.build_driver import _matches_generated_candidate, _validate_cached_c_code, try_synthesize_const_memcmp_patch
 from pulse_opt.ir_pipeline import repair_backend_undo_c
 from pulse_opt.rust_frontend import suggest_rust_two_slice
 from pulse_opt.toolchain import load_toolchain
@@ -35,6 +35,13 @@ class Expansion(unittest.TestCase):
             result = try_synthesize_const_memcmp_patch(src, "is_get", self.tc, self.root)
         self.assertTrue(result and result["verified"], result)
         self.assertTrue(Path(result["bundle_dir"]).is_dir())
+        entry = dict(fn_name="is_get", use_site="none", kind="memcmp_literal", cpu=self.tc.cpu,
+                     width_bytes=16, candidate="const_memcmp", hit_set=[], c_code=result["c_code"],
+                     insn_delta=-1, bytes_delta=0)
+        self.assertTrue(_validate_cached_c_code(entry["c_code"]))
+        self.assertTrue(_matches_generated_candidate(entry, "is_get", "none", 16, self.tc, src))
+        self.assertFalse(_matches_generated_candidate(entry, "is_get", "none", 16, self.tc, src.replace("GET ", "POST")))
+        self.assertIsNone(try_synthesize_const_memcmp_patch(src, "is_get", self.tc, self.root, timeout=0))
         self.assertLess(result["candidate_cost"]["insn_count"], result["literal_cost"]["insn_count"])
         with patch("pulse_opt.partial_eval.prove_const_memcmp", return_value=dict(result, verified=False)):
             self.assertIsNone(try_synthesize_const_memcmp_patch(src, "is_get", self.tc, self.root))
@@ -43,6 +50,19 @@ class Expansion(unittest.TestCase):
             self.assertIsNone(try_synthesize_const_memcmp_patch(src, "is_get", self.tc, self.root))
         for bad in (src.replace("4)", "5)"), src.replace("int ", "void "), src + src):
             self.assertIsNone(try_synthesize_const_memcmp_patch(bad, "is_get", self.tc, self.root))
+
+    def test_rust_rejection_and_exit(self):
+        from pulse_opt.cli import cmd_suggest_rust_two_slice
+        from argparse import Namespace
+
+        src = self.root / "src.rs"
+        out = self.root / "proof"
+        src.write_text('include /* c */ !("other.rs"); fn equal(a: &[u8], b: &[u8]) -> bool { a == b }')
+        with self.assertRaises(ValueError):
+            suggest_rust_two_slice(src, "equal", tc=self.tc, out_dir=out)
+        args = Namespace(source=src, fn="equal", op="bytes_eq", bytes=16, cpu=self.tc.cpu, out=out)
+        with patch("pulse_opt.rust_frontend.suggest_rust_two_slice", return_value={"verified": False}):
+            self.assertEqual(cmd_suggest_rust_two_slice(args), 2)
 
     def test_rust(self):
         src = self.root / "src.rs"
@@ -84,6 +104,15 @@ uint32_t scan(const uint8_t *p) {
 }"""
         variants = dict(repair_backend_undo_c(src))
         self.assertIn("1U << 16", variants["ctz_sentinel"])
+        from pulse_opt.build_driver import CandidateSpec
+        cand = CandidateSpec("base", "first_pos", "eq", src)
+        entry = dict(fn_name="scan", use_site="none", kind="first_pos", cpu=self.tc.cpu,
+                     width_bytes=16, candidate="base_ctz_sentinel", hit_set=[34],
+                     c_code=variants["ctz_sentinel"], insn_delta=-1, bytes_delta=0)
+        with patch("pulse_opt.build_driver.synthesize_candidates", return_value=[cand]):
+            self.assertTrue(_matches_generated_candidate(entry, "scan", "none", 16, self.tc))
+            entry["c_code"] += " "
+            self.assertFalse(_matches_generated_candidate(entry, "scan", "none", 16, self.tc))
         for i, code in enumerate(variants.values()):
             ok, verdict = _prove_generated_pair(self.tc, src, code, "scan", 2, self.root / str(i))
             self.assertTrue(ok, verdict)

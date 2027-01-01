@@ -869,12 +869,37 @@ def suggest_rust_kernel(
         return result
 
 
+def _strip_two_slice_comments(source: str) -> str:
+    # Rust block comments nest. Preserve token separation across each comment.
+    parts = []
+    start = 0
+    tokens = re.compile(r'//[^\n]*|/\*|r(\#*)".*?"\1|"(?:\\.|[^"\\])*"', re.S)
+    delimiters = re.compile(r"/\*|\*/")
+    while match := tokens.search(source, start):
+        parts.append(source[start:match.start()])
+        start = match.end()
+        if match[0] == "/*":
+            depth = 1
+            for token in delimiters.finditer(source, start):
+                depth += 1 if token[0] == "/*" else -1
+                if not depth:
+                    start = token.end()
+                    break
+            else:
+                raise ValueError("unterminated Rust comment")
+        elif not match[0].startswith("//"):
+            parts.append(match[0])
+    return " ".join([*parts, source[start:]])
+
+
 def suggest_rust_two_slice(source_path: Path, fn_name: str, op: str = "bytes_eq",
                            width_bytes: int = 16, *, tc: Toolchain, out_dir: Path) -> dict:
     """Check two fixed-size Rust slices under disjoint and identical mappings."""
     from .build_driver import _replay_and_bind_bundle
 
     validate_c_identifier(fn_name, "fn_name")
+    if source_path.is_symlink():
+        raise ValueError("refusing symlink Rust source")
     out = validate_safe_out_dir(out_dir, [source_path])
     source = source_path.read_text(encoding="utf-8")
     if op not in ("bytes_eq", "ascii_ieq", "first_diff") or width_bytes not in (8, 16):
@@ -882,7 +907,8 @@ def suggest_rust_two_slice(source_path: Path, fn_name: str, op: str = "bytes_eq"
     ret = "usize" if op == "first_diff" else "bool"
     param = r"[A-Za-z_]\w*\s*:\s*&\s*\[\s*u8\s*\]"
     sig = rf"\bfn\s+{fn_name}\s*\(\s*{param}\s*,\s*{param}\s*,?\s*\)\s*->\s*{ret}\s*\{{"
-    if len(re.findall(sig, source)) != 1 or re.search(r"\b(?:mod|track_caller)\b|\b\w+\s*!(?!=)", source):
+    tokens = _strip_two_slice_comments(source)
+    if len(re.findall(sig, tokens)) != 1 or re.search(r"\b(?:mod|track_caller)\b|\b\w+\s*!(?!=)", tokens):
         raise ValueError(f"expected standalone fn {fn_name}(&[u8], &[u8]) -> {ret}")
     w = width_bytes
     word = f"u{w * 8}"
@@ -908,7 +934,7 @@ pub fn pulse_opt_cand(a: &[u8], b: &[u8]) -> {ret} {{
     result = dict(schema="popt-rust-two-slice-v1", fn=fn_name, op=op, width_bytes=w,
                   verified=False, proof_scope="fixed_width_rust_two_slice_lrat",
                   full_length_verified=False, rust_code=code, bundle_dir=None,
-                  assumptions=[f"both slices exactly {w} bytes", "adjacent disjoint slices (a then b) or identical slices",
+                  assumptions=[f"both slices exactly {w} bytes", "One 16-byte aligned input region with adjacent disjoint slices (a then b) or identical slices",
                                "standalone Rust source, edition 2021, panic=abort, noalias-to-md conversion disabled"])
     rustc = shutil.which("rustc")
     if not rustc:
@@ -932,15 +958,19 @@ pub unsafe extern "C" fn pulse_opt_target(p: *const u8) -> {('u64' if ret == 'us
     {name}(&s[..{w}], &s[{offset}..]) as _
 }}
 """, encoding="utf-8")
+                dep = rs.with_suffix(".d")
                 compiled = _run_bounded([rustc, *flags, "--edition=2021", "--crate-type=lib",
                                          "-C", "llvm-args=-enable-noalias-to-md-conversion=false",
-                                         "-C", "opt-level=3", "-C", "panic=abort", "--emit=llvm-ir",
-                                         str(rs), "-o", str(ll)], timeout=30)
+                                         "-C", "opt-level=3", "-C", "panic=abort", f"--emit=llvm-ir={ll},dep-info={dep}",
+                                         str(rs)], timeout=30)
                 if compiled.timed_out or compiled.returncode:
                     return dict(result, error=compiled.stderr[:600])
+                rule = dep.read_text().partition("\n")[0]
+                if rule.partition(": ")[2].replace(r"\ ", " ") != str(rs):
+                    raise ValueError("expected a standalone Rust source without external dependencies")
                 _check_rust_triple(ll, tc.arch)
                 _, _, transforms = _sanitize_rustc_ll(ll)
-                result["assumptions"].extend(transforms)
+                result["assumptions"].extend(t for t in transforms if t not in result["assumptions"])
                 paths.append(ll)
             bundle = stage / layout
             proof = _run_bounded(tool + ["prove-pair", "--a", str(paths[0]), "pulse_opt_target",

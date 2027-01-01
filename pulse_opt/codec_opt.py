@@ -5,6 +5,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .reprove import validate_safe_out_dir
+
 from .build_driver import _check_proof_bundle
 from .cegis_plug import _run_bounded
 
@@ -175,6 +177,7 @@ def _prove(tc, op, n, m, ref, code, bundle):
 
 
 def prove_codec(op, width_bytes=None, remove_set=None, *, tc, out_dir):
+    out_dir = validate_safe_out_dir(Path(out_dir), [])
     n, m, remove = _parameters(op, width_bytes, remove_set)
     code = synthesize_codec_c(op, n, remove_set)
     ref = _generate(op, n, m, remove, False)

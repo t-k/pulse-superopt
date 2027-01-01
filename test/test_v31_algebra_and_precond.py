@@ -38,6 +38,17 @@ class Algebra(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn(b"CRC32", bad.stderr)
 
+    def test_model_boundaries(self):
+        for n in (31, True, 32.0):
+            with self.assertRaises(ValueError):
+                gf.verify_crc_kway_gf2(n, k_ways=2, stripe_bytes=16)
+        for n in (127, True, 128.0):
+            with self.assertRaises(ValueError):
+                gf.verify_pmull_fold_gf2(n)
+        for kw in (dict(signed_a="banana"), dict(k_ways=True), dict(signed_b=1)):
+            with self.assertRaises(ValueError):
+                verify_generic_dot_poly32(8, 128, **kw)
+
     def test_crc(self):
         for spec in gf.CRC_POLYS.values():
             for k in (2, 3, 4):
@@ -77,6 +88,11 @@ class Algebra(unittest.TestCase):
     def test_guards(self):
         norm = normalize_and_check_multi_u32_preconds
         self.assertEqual(norm([ScalarPrecond("known_bits", 3, zero_mask=1, one_mask=4)], 4)[0], [0, 0, 0, 4])
+        witnesses, guard = norm([ScalarPrecond("range", 0, 7, (1 << 64) - 1)], 1)
+        self.assertEqual(witnesses, [7])
+        self.assertIn("4294967295U", guard)
+        with self.assertRaises(ValueError):
+            norm([ScalarPrecond("range", 0, 1 << 32, (1 << 64) - 1)], 1)
         for n in (0, 5):
             with self.assertRaises(ValueError):
                 norm([], n)
@@ -100,6 +116,7 @@ class Algebra(unittest.TestCase):
                 result = prove_guarded_multi_u32_pair(lhs, "f", rhs, "f", guards, 2, load_toolchain(), dest)
                 self.assertEqual(result["witnesses"], [0, 10])
                 self.assertEqual(result["verified"], constant == 52429, result)
+                self.assertEqual(result["bundle_dir"], str(dest) if result["verified"] else None)
                 self.assertEqual(dest.is_dir(), result["verified"])
                 self.assertIn("checked+replayed" if result["verified"] else "NotEqual", result["detail"])
 

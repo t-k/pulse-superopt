@@ -386,13 +386,16 @@ def _check_crc_basis(nbytes, width, poly, candidate):
         if bit >= width:
             data[index] = 0
     return {"verified": verified, "width": width, "poly": poly, "nbytes": nbytes,
-            "basis_vectors_checked": bit + 2, "proof_scope": "gf2_exact_all_inputs"}
+            "basis_vectors_checked": bit + 2, "proof_scope": "gf2_exact_single_length_python_model",
+            "assumptions": ["Python GF(2) algebra at the specified single input length only. Generated C instructions are outside this proof."]}
 
 
 def verify_crc_kway_gf2(nbytes: int, *, width: int = 32, poly: int = CRC32C_POLY,
                         k_ways: int = 3, stripe_bytes: int = 64) -> dict:
-    if k_ways not in (2, 3, 4) or stripe_bytes <= 0:
+    if type(k_ways) is not int or type(stripe_bytes) is not int or k_ways not in (2, 3, 4) or stripe_bytes <= 0:
         raise ValueError("expected 2-4 ways and positive stripe length")
+    if type(nbytes) is not int or nbytes < k_ways * stripe_bytes:
+        raise ValueError("expected at least one complete K-way stripe group")
     matrix = crc_zero_operator_generic(stripe_bytes, width=width, poly=poly)
     step = k_ways * stripe_bytes
     end = nbytes - nbytes % step
@@ -446,6 +449,8 @@ def _clmul(a: int, b: int) -> int:
 
 
 def verify_pmull_fold_gf2(nbytes: int = 256, *, poly: int = CRC32C_POLY) -> dict:
+    if type(nbytes) is not int or nbytes < 128:
+        raise ValueError("folding requires at least 128 bytes")
     constants = compute_pmull_fold_constants(poly=poly)
     end = nbytes - nbytes % 64
 

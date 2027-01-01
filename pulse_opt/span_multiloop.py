@@ -1,12 +1,17 @@
 """Untrusted multi-cut synthesis for the unmodified PulseEquiv Span checker."""
 from __future__ import annotations
 
+import hashlib
 import re
+import tempfile
 import runpy
 import subprocess
 from dataclasses import replace
 from pathlib import Path
 
+from .cegis_plug import _run_bounded
+from .ir_pipeline import validate_c_identifier
+from .reprove import validate_safe_out_dir
 from .span_opt import _build_scalar_byte_cond
 from .toolchain import Toolchain, prove_subprocess_env
 
@@ -66,8 +71,11 @@ def _source(hits, op, width, simd):
 """
 
 
+_FLAGS = ["-O1", "-fno-vectorize", "-fno-unroll-loops", "-fno-slp-vectorize"]
+
+
 def _compile(source, path, tc):
-    cmd = tc.clang_base_flags() + ["-O1", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops",
+    cmd = tc.clang_base_flags() + [*_FLAGS,
                                    "-S", "-emit-llvm", "-x", "c", "-", "-o", str(path)]
     subprocess.run(cmd, input=source, text=True, capture_output=True, check=True, timeout=30)
 
@@ -147,6 +155,8 @@ def _cut(synth, name, a, b, width, tail_limit):
 
 def synthesize_multiloop_cert(file_a: Path, fn_a: str, file_b: Path, fn_b: str, pequiv_bin: Path,
                               *, width_override: int | None = None, budget: int = 128) -> str:
+    validate_c_identifier(fn_a, "fn_a")
+    validate_c_identifier(fn_b, "fn_b")
     if type(budget) is not int or budget < 1 or (width_override is not None and
                                                 (type(width_override) is not int or width_override < 1)):
         raise RuntimeError("expected a positive integer budget and width")
@@ -167,7 +177,7 @@ def synthesize_multiloop_cert(file_a: Path, fn_a: str, file_b: Path, fn_b: str, 
             parts.append(_cut(synth, names[-1], a[0 if asymmetric else i], rhs, width, limit if tail else None))
         parts.append(f"let cert : PEquiv.Span.Thm.cert = {{ cuts = [{'; '.join(names)}]; entry_width = 0; budget = {budget} }}\n")
         return "\n".join(parts)
-    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
+    except (ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
         raise RuntimeError(str(exc)) from exc
 
 
@@ -177,35 +187,56 @@ def _failure(reason):
 
 def prove_multiloop_span(file_a: Path, fn_a: str, file_b: Path, fn_b: str, tc: Toolchain,
                          out_dir: Path, *, width_override: int | None = None, timeout: int = 120) -> dict:
+    validate_c_identifier(fn_a, "fn_a")
+    validate_c_identifier(fn_b, "fn_b")
+    out_dir = validate_safe_out_dir(out_dir, [file_a, file_b])
+    out_dir.mkdir(parents=True)
+    return _prove_snapshot(file_a, fn_a, file_b, fn_b, tc, out_dir, width_override, timeout, [])
+
+
+def _prove_snapshot(file_a, fn_a, file_b, fn_b, tc, out_dir, width_override, timeout, flags):
     root = tc.pulse_equiv_root
     binary = root / "build/pequiv"
     if not binary.exists():
         binary = root / "bin/pequiv"
-    try:
-        cert = synthesize_multiloop_cert(file_a, fn_a, file_b, fn_b, binary, width_override=width_override)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / "span.cert.fst"
-        with path.open("x") as stream:
-            stream.write(cert)
-        result = subprocess.run([root / "tools/check-span.sh", file_a, fn_a, file_b, fn_b, path],
-                                capture_output=True, text=True, timeout=timeout + 5,
-                                env={**prove_subprocess_env(), "PEQUIV_TIME_LIMIT": str(timeout)})
+    with tempfile.TemporaryDirectory(prefix="popt-span-") as tmp:
+        a, b = Path(tmp) / "a.ll", Path(tmp) / "b.ll"
+        info = dict(compile_flags=flags, assumptions=[
+            "Initialized input buffer of length below 2^63 bytes.",
+            "Generated scalar reference expands each wide block into individual byte comparisons."
+            if flags else "Caller-supplied IR. Compilation flags and reference form are unspecified.",
+            "Proof applies only to these IR snapshots and their optimization settings.",
+        ])
+        for src, dst in ((file_a, a), (file_b, b)):
+            data = src.read_bytes()
+            dst.write_bytes(data)
+            info[dst.stem + "_ll_sha256"] = hashlib.sha256(data).hexdigest()
+        try:
+            cert = synthesize_multiloop_cert(a, fn_a, b, fn_b, binary, width_override=width_override)
+            path = Path(tmp) / "span.cert.fst"
+            path.write_text(cert)
+            with (out_dir / path.name).open("x") as stream:
+                stream.write(cert)
+            result = _run_bounded([str(root / "tools/check-span.sh"), str(a), fn_a, str(b), fn_b, str(path)],
+                                  timeout=timeout + 5,
+                                  env={**prove_subprocess_env(), "PEQUIV_TIME_LIMIT": str(timeout)})
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            return dict(_failure(exc), **info)
         verdicts = [line for line in result.stdout.splitlines() if line.startswith("verdict:")]
-        if result.returncode == 0 and verdicts == ["verdict: Equal (checked, every length)"]:
-            return dict(full_length_verified=True, verdict="VERIFIED",
+        if not result.timed_out and result.returncode == 0 and verdicts == ["verdict: Equal (checked, every length)"]:
+            return dict(full_length_verified=True, verdict="VERIFIED", **info,
                         proof_scope="every_length_lt_2_63_fstar_span", diagnostic=result.stdout)
-        return _failure(result.stdout + result.stderr)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        return _failure(exc)
+        return dict(_failure("checker timeout" if result.timed_out else result.stdout + result.stderr), **info)
 
 
 def prove_multiloop_span_from_hit_set(hit_set: set[int], reduction: str, width_bytes: int, tc: Toolchain,
                                       out_dir: Path, *, cpu: str = "apple-m5") -> dict:
+    out_dir = validate_safe_out_dir(out_dir, [])
     if (reduction not in ("any", "first", "count") or width_bytes not in (16, 32)
             or any(type(x) is not int or not 0 <= x <= 255 for x in hit_set)):
         return _failure("invalid reduction, width or byte")
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True)
         a, b = out_dir / "scalar.ll", out_dir / "simd.ll"
         for path in (a, b):
             src = _source(hit_set, reduction, width_bytes, path == b)
@@ -213,8 +244,8 @@ def prove_multiloop_span_from_hit_set(hit_set: set[int], reduction: str, width_b
                 stream.write(src)
             path.touch(exist_ok=False)
             _compile(src, path, replace(tc, cpu=cpu))
-        return prove_multiloop_span(a, "scan", b, "scan", tc, out_dir, width_override=width_bytes)
+        return _prove_snapshot(a, "scan", b, "scan", tc, out_dir, width_bytes, 120, _FLAGS.copy())
     except subprocess.CalledProcessError as exc:
         return _failure(exc.stderr)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (ValueError, subprocess.SubprocessError) as exc:
         return _failure(exc)

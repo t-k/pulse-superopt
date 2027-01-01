@@ -1087,7 +1087,11 @@ def cmd_prove_span_multiloop(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     tc = load_toolchain()
-    result = prove_multiloop_span_from_hit_set(hits, args.reduction, args.bytes, tc, out, cpu=tc.cpu)
+    try:
+        result = prove_multiloop_span_from_hit_set(hits, args.reduction, args.bytes, tc, out, cpu=tc.cpu)
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     print(json.dumps(result, indent=2))
     return 0 if result["full_length_verified"] else EXIT_UNPROVED
 
@@ -2791,7 +2795,7 @@ def cmd_suggest_rust_two_slice(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 4
     print(json.dumps(result, indent=2))
-    return 0 if result["verified"] else 1
+    return 0 if result["verified"] else EXIT_UNPROVED
 
 
 def cmd_suggest_rust(args: argparse.Namespace) -> int:
@@ -3027,7 +3031,11 @@ def cmd_verify_crc_generic(args: argparse.Namespace) -> int:
     if args.bytes < 0 or (args.pmull_fold and spec["width"] != 32):
         print("error: expected nonnegative --bytes and a CRC32 polynomial for --pmull-fold", file=sys.stderr)
         return EXIT_ERROR
-    result = verify_crc_kway_gf2(args.bytes, k_ways=args.k_ways, **spec)
+    try:
+        result = verify_crc_kway_gf2(args.bytes, k_ways=args.k_ways, **spec)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     if args.pmull_fold:
         fold = verify_pmull_fold_gf2(args.bytes, poly=spec["poly"])
         result["pmull_fold"] = fold

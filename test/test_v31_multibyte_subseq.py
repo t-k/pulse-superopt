@@ -38,6 +38,15 @@ class Windows(unittest.TestCase):
         self.assertTrue(result["assumptions"])
         self.assertTrue(Path(result["bundle_dir"]).is_dir())
 
+    def test_output_symlink(self):
+        root = self.options["out_dir"]
+        link = root / "link"
+        link.symlink_to(root, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            mb.prove_multibyte("sum", tc=self.options["tc"], out_dir=link / "proof")
+        with self.assertRaises(ValueError):
+            mb.prove_subseq_or_delta("delta_decode_u8", tc=self.options["tc"], out_dir=link / "proof")
+
     def test_typed(self):
         for op, typ, count in [
             ("sum", "u32", 4), ("min", "i32", 4), ("max", "u16", 8),
@@ -53,7 +62,10 @@ class Windows(unittest.TestCase):
                 self.check(mb.prove_subseq_or_delta("first_subseq", needle=needle, **self.options))
         for op in ("delta_encode_u8", "delta_decode_u8"):
             with self.subTest(op=op):
-                self.check(mb.prove_subseq_or_delta(op, **self.options))
+                result = mb.prove_subseq_or_delta(op, **self.options)
+                self.check(result)
+                if op == "delta_decode_u8":
+                    self.assertIn("prefix sums", " ".join(result["assumptions"]))
 
     def test_mutants(self):
         for name, prove, op, old, new in [

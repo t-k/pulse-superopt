@@ -948,7 +948,9 @@ int32_t {fn_name}(const int8_t *a, const int8_t *b, size_t n) {{
 def verify_generic_dot_poly32(elem_bits: int, n_elems: int, *, k_ways: int = 4,
                               signed_a: bool = True, signed_b: bool = True) -> dict:
     """Variables denote already sign- or zero-extended operands in the ring."""
-    if elem_bits not in (8, 16) or k_ways not in (1, 2, 4):
+    if (any(type(x) is not int for x in (elem_bits, n_elems, k_ways))
+            or type(signed_a) is not bool or type(signed_b) is not bool
+            or elem_bits not in (8, 16) or k_ways not in (1, 2, 4)):
         raise ValueError("unsupported element width or accumulator count")
     block = 32 // elem_bits
     if n_elems <= 0 or n_elems % (block * k_ways):
@@ -966,7 +968,8 @@ def verify_generic_dot_poly32(elem_bits: int, n_elems: int, *, k_ways: int = 4,
                     for term, coefficient in product.terms.items():
                         lane.terms[term] = lane.terms.get(term, 0) + coefficient
         verified = verified and sum(acc, Poly32.const(0)) == _dot_ref_poly(count)
-    return {"verified": verified, "proof_scope": "z_mod_2_32_ring_identity",
+    return {"verified": verified, "proof_scope": "z_mod_2_32_ring_identity_model_only",
+            "assumptions": ["Z/2^32Z ring identity only. Generated C instruction selection, sign extension and tail handling require separate verification."],
             "elem_bits": elem_bits, "n_elems": n_elems, "k_ways": k_ways,
             "signed_a": signed_a, "signed_b": signed_b}
 

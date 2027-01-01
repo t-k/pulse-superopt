@@ -839,7 +839,18 @@ def _validate_cached_c_code(c_code: str) -> bool:
     return True
 
 
-def _matches_generated_candidate(entry: dict, fn: str, use_site: str, width: int, tc: Toolchain) -> bool:
+def _literal_candidate_code(pattern: bytes, tc: Toolchain) -> str:
+    from .partial_eval import _HEADER, synthesize_const_memcmp_c
+
+    # Both supported target triples are little-endian. Keep only cache-safe includes.
+    if tc.arch not in ("aarch64", "x86_64"):
+        raise ValueError("unsupported literal target")
+    code = synthesize_const_memcmp_c(pattern, "pulse_opt_cand", cpu=tc.cpu)
+    return "#include <stdint.h>\n" + code.removeprefix(_HEADER)
+
+
+def _matches_generated_candidate(entry: dict, fn: str, use_site: str, width: int, tc: Toolchain,
+                                 src_text: str = "") -> bool:
     hits = entry.get("hit_set")
     kind = entry.get("kind")
     if (not isinstance(kind, str) or entry.get("fn_name") != fn or entry.get("use_site") != use_site
@@ -851,9 +862,20 @@ def _matches_generated_candidate(entry: dict, fn: str, use_site: str, width: int
             or not all(type(entry.get(k)) is int for k in ("insn_delta", "bytes_delta"))):
         return False
     try:
+        if kind == "memcmp_literal":
+            definition = _literal_definition(src_text, fn)
+            return (definition is not None and len(definition[0]) <= width and not hits
+                    and use_site == "none" and entry.get("candidate") == "const_memcmp"
+                    and entry["c_code"] == _literal_candidate_code(definition[0], tc))
         candidates = synthesize_candidates(kind, set(hits), fn_name="pulse_opt_cand",
                                            arch=tc.arch, cpu=tc.cpu, width_bytes=width)
-        return any(c.name == entry.get("candidate") and c.c_code == entry["c_code"] for c in candidates)
+        for cand in candidates:
+            if cand.name == entry.get("candidate") and cand.c_code == entry["c_code"]:
+                return True
+            if any(entry.get("candidate") == f"{cand.name}_{tag}" and code == entry["c_code"]
+                   for tag, code in repair_backend_undo_c(cand.c_code)):
+                return True
+        return False
     except (ValueError, TypeError, RuntimeError):
         return False
 
@@ -2692,7 +2714,7 @@ def run_build_driver(
                         b_dir = cache.bundle_for_entry(cache_key, cached)
                         cached_c = str(cached.get("c_code", ""))
                         proof_ok = _validate_cached_c_code(cached_c) and _matches_generated_candidate(
-                            cached, fn_name, use_site, width_bytes, tc
+                            cached, fn_name, use_site, width_bytes, tc, src_text
                         )
                         if proof_ok and require_proof:
                             try:
@@ -2809,9 +2831,11 @@ def run_build_driver(
                     definition = _literal_definition(src_text, fn_name)
                     if definition is not None:
                         # A byte-class benchmark cannot model literal equality.
-                        literal = (try_synthesize_const_memcmp_patch(src_text, fn_name, tc, fn_tmp)
-                                   if validate_tu and not require_perf and use_site == "none"
-                                   and len(definition[0]) <= width_bytes else None)
+                        literal = None
+                        if (validate_tu and not require_perf and use_site == "none"
+                                and len(definition[0]) <= width_bytes):
+                            literal = try_synthesize_const_memcmp_patch(
+                                src_text, fn_name, tc, fn_tmp, timeout=int(min(20, deadline - time.monotonic())))
                         if literal is None:
                             decisions.append(BuildDecision(
                                 fn_name, use_site, "no_winner", None, 0, 0, None,
@@ -3830,23 +3854,27 @@ def _literal_definition(src_text: str, fn_name: str) -> tuple[bytes, str] | None
     return None
 
 
-def try_synthesize_const_memcmp_patch(src_text: str, fn_name: str, tc: Toolchain, work_dir: Path) -> dict | None:
+def try_synthesize_const_memcmp_patch(src_text: str, fn_name: str, tc: Toolchain, work_dir: Path,
+                                     timeout: int = 20) -> dict | None:
     """Prove specialization against the scalar reference. Actual source still requires TV."""
     from .partial_eval import prove_const_memcmp
 
+    deadline = time.monotonic() + timeout
     definition = _literal_definition(src_text, fn_name)
-    if not definition:
+    if not definition or time.monotonic() >= deadline:
         return None
     pattern, function = definition
     try:
         result = prove_const_memcmp(pattern, tc, work_dir, fn_name="pulse_opt_cand", cpu=tc.cpu)
-        if result["verified"] is not True or not Path(result["bundle_dir"]).is_dir():
+        if time.monotonic() >= deadline or result["verified"] is not True or not Path(result["bundle_dir"]).is_dir():
             return None
         from .guarded_opt import _measure_fn_cost
 
         reference = "#include <stdint.h>\n#include <string.h>\n" + function
         baseline = _measure_fn_cost(reference, fn_name, tc, Path(result["bundle_dir"]).parent, "literal")
-        result["literal_cost"] = baseline
+        if time.monotonic() >= deadline:
+            return None
+        result = dict(result, literal_cost=baseline, c_code=_literal_candidate_code(pattern, tc))
         costs = [(baseline[key], result["candidate_cost"][key])
                  for key in ("insn_count", "code_bytes")]
         if all(0 < new <= old for old, new in costs) and any(new < old for old, new in costs):

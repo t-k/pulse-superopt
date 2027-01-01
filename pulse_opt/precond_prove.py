@@ -115,6 +115,12 @@ def check_preconds_satisfiable(preconds: list[ScalarPrecond]) -> int:
     return witness
 
 
+def _u32_bound(p: ScalarPrecond) -> ScalarPrecond:
+    if p.kind == "range" and type(p.hi) is int and p.hi == (1 << 64) - 1:
+        return replace(p, hi=0xFFFFFFFF)
+    return p
+
+
 def normalize_and_check_multi_u32_preconds(
     preconds: list[ScalarPrecond], num_params: int,
 ) -> tuple[list[int], str]:
@@ -124,7 +130,7 @@ def normalize_and_check_multi_u32_preconds(
     for p in preconds:
         if type(p.param) is not int or not 0 <= p.param < num_params:
             raise ValueError(f"invalid parameter index: {p.param}")
-        groups[p.param].append(replace(p, param=0))
+        groups[p.param].append(replace(_u32_bound(p), param=0))
     witnesses = []
     guards = []
     for i, group in enumerate(groups):
@@ -235,11 +241,11 @@ def prove_guarded_multi_u32_pair(
     witnesses, guard = normalize_and_check_multi_u32_preconds(preconds, num_params)
     names = [f"x{i}" for i in range(num_params)]
     ok, detail = _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn,
-                                sorted(preconds, key=lambda p: p.param), names, guard,
+                                sorted(map(_u32_bound, preconds), key=lambda p: p.param), names, guard,
                                 out_dir, tc, 32, False, include_dirs or [])
     return {"schema": "popt-precond-multi-v1", "num_params": num_params, "witnesses": witnesses,
             "guard_c": guard, "verified": ok, "proof_scope": "guarded_multi_u32_lrat_and_replay",
-            "bundle_dir": str(out_dir), "detail": detail}
+            "bundle_dir": str(out_dir) if ok else None, "detail": detail}
 
 
 def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond,
@@ -247,7 +253,8 @@ def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond
     from .reprove import decode_make_dependencies, validate_safe_out_dir, verify_inputs
     from .tv_validate import _reject_time_dependencies
     from .span_opt import _protect_dependencies
-    from .cegis_plug import publish_bundle_dir
+    from .cegis_plug import publish_bundle_dir, _run_bounded
+    from .build_driver import _check_proof_bundle
 
     validate_safe_out_dir(bundle_dir, [lhs_source, rhs_source])
     if bundle_dir.exists() and not force:
@@ -399,7 +406,7 @@ def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond
             ll_b, check_b = compile_wrappers(tmp / "rhs", rhs_source, [rhs])
             checks = [check_a, check_b]
 
-        p_res = subprocess.run(
+        p_res = _run_bounded(
             [
                 sys.executable,
                 str(bundle_tool),
@@ -419,9 +426,6 @@ def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond
                 "--emit-bundle",
                 str(staged),
             ],
-            capture_output=True,
-            text=True,
-            check=False,
             timeout=120,
             env=prove_subprocess_env(),
         )
@@ -430,8 +434,8 @@ def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond
         def verdict(stdout, expected):
             return [line for line in stdout.split("\n") if line.strip().startswith("verdict:")] == [expected]
 
-        if p_res.returncode == 0 and verdict(p_res.stdout, "verdict: Equal (checked)"):
-            r_res = subprocess.run(
+        if not p_res.timed_out and p_res.returncode == 0 and verdict(p_res.stdout, "verdict: Equal (checked)"):
+            r_res = _run_bounded(
                 [
                     sys.executable,
                     str(bundle_tool),
@@ -441,12 +445,14 @@ def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond
                     "--bundle",
                     str(staged),
                 ],
-                capture_output=True,
-                text=True,
-                check=False,
+                env={"PATH": "/usr/bin:/bin"},
                 timeout=120,
             )
-            if r_res.returncode == 0 and verdict(r_res.stdout, "verdict: Equal (replayed)"):
+            if not r_res.timed_out and r_res.returncode == 0 and verdict(r_res.stdout, "verdict: Equal (replayed)"):
+                try:
+                    _check_proof_bundle(staged, ll_a, ll_b, "guarded_lhs", "guarded_rhs", 0, "none")
+                except (ValueError, OSError) as exc:
+                    return False, f"bundle validation failed: {exc}"
                 for check in checks:
                     check()
                 publish_bundle_dir(staged, bundle_dir, force=force)

@@ -28,6 +28,13 @@ class Codec(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.options = dict(tc=load_toolchain(), out_dir=Path(tmp.name))
 
+    def test_output_symlink(self):
+        root = self.options["out_dir"]
+        link = root / "link"
+        link.symlink_to(root, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            codec.prove_codec("hex_encode_lower", tc=self.options["tc"], out_dir=link / "proof")
+
     def test_pairs(self):
         for op, widths in {
             "hex_encode_lower": [(8, 16), (16, 32)],

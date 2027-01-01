@@ -2,6 +2,8 @@
 import tempfile
 from pathlib import Path
 
+from .reprove import validate_safe_out_dir
+
 from .hybrid_opt import _validate
 from .span_opt import _prove_generated_pair
 from .toolchain import Toolchain
@@ -174,6 +176,7 @@ def _check(tc, out_dir, name, w, output, code, ref):
 
 def prove_multibyte(op: str, elem_type: str = "u32", count: int = 4, *, tc: Toolchain,
                     out_dir: Path, cpu: str = "apple-m5", **kwargs) -> dict:
+    out_dir = validate_safe_out_dir(Path(out_dir), [])
     name = kwargs.pop("fn_name", "pulse_opt_mb")
     code = synthesize_multibyte_c(op, elem_type, count, fn_name=name, cpu=cpu, **kwargs)
     _, ref, w, output = _typed(op, elem_type, count, name, cpu, **kwargs)
@@ -183,8 +186,12 @@ def prove_multibyte(op: str, elem_type: str = "u32", count: int = 4, *, tc: Tool
 
 def prove_subseq_or_delta(op: str, width_bytes: int = 16, *, needle: bytes = b"\r\n",
                           tc: Toolchain, out_dir: Path, cpu: str = "apple-m5") -> dict:
+    out_dir = validate_safe_out_dir(Path(out_dir), [])
     name = "pulse_opt_subseq"
     code = synthesize_subseq_or_delta_c(op, width_bytes, needle=needle, cpu=cpu)
     _, ref, output = _bytes(op, width_bytes, needle, name, cpu)
+    result = _check(tc, out_dir, name, width_bytes, output, code, ref)
+    if op == "delta_decode_u8":
+        result["assumptions"].append("Reference computes inclusive prefix sums modulo 256 by descending scalar passes at doubling distances, with zero initial carry.")
     return dict(schema="popt-subseq-v1", op=op, needle_hex=needle.hex() if not output else None,
-                **_check(tc, out_dir, name, width_bytes, output, code, ref))
+                **result)
