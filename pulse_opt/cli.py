@@ -1850,6 +1850,20 @@ def cmd_tv_validate(args: argparse.Namespace) -> int:
     return 0 if res.get("verified") else 2
 
 
+def cmd_two_buf(args: argparse.Namespace) -> int:
+    from .assurance import EXIT_ERROR, EXIT_UNPROVED
+    from .two_buf_opt import prove_two_buf_contract
+
+    try:
+        tc = load_toolchain()
+        result = prove_two_buf_contract(args.op, args.bytes, tc, args.out, cpu=tc.cpu)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps(result, indent=2))
+    return 0 if result["all_contracts_verified"] else EXIT_UNPROVED
+
+
 def cmd_partial_eval(args: argparse.Namespace) -> int:
     from .assurance import EXIT_ERROR, EXIT_UNPROVED
     from .partial_eval import prove_const_memcmp, prove_vertical_fusion
@@ -3078,6 +3092,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     exp_sub = p_exp.add_subparsers(dest="exp_cmd", required=True)
 
+    two = exp_sub.add_parser("two-buf", help="Prove two read-only windows across alias layouts")
+    two.add_argument("--op", choices=("bytes_eq", "first_diff", "ascii_ieq"), required=True)
+    two.add_argument("--bytes", type=int, choices=(16, 32), default=16)
+    two.add_argument("--out", type=Path, required=True)
+
     partial = exp_sub.add_parser("partial-eval", help="Prove a fixed UTF-8 pattern comparison")
     partial.add_argument("--pattern", required=True)
     partial.add_argument("--mode", choices=("eq", "ascii_ieq"), default="eq")
@@ -3757,6 +3776,7 @@ def main(argv: list[str] | None = None) -> int:
         "narrow-div": cmd_narrow_div,
         "tv-validate": cmd_tv_validate,
         "guarded-opt": cmd_guarded_opt,
+        "two-buf": cmd_two_buf,
         "partial-eval": cmd_partial_eval,
         "vertical-fuse": cmd_partial_eval,
         "guarded-buffer": cmd_guarded_buffer,
