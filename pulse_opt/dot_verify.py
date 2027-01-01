@@ -943,3 +943,77 @@ int32_t {fn_name}(const int8_t *a, const int8_t *b, size_t n) {{
     return vaddvq_s32(sum);
 }}
 """
+
+
+def verify_generic_dot_poly32(elem_bits: int, n_elems: int, *, k_ways: int = 4,
+                              signed_a: bool = True, signed_b: bool = True) -> dict:
+    """Variables denote already sign- or zero-extended operands in the ring."""
+    if elem_bits not in (8, 16) or k_ways not in (1, 2, 4):
+        raise ValueError("unsupported element width or accumulator count")
+    block = 32 // elem_bits
+    if n_elems <= 0 or n_elems % (block * k_ways):
+        raise ValueError("expected a positive whole number of K-way blocks")
+    # Disjoint chunks keep both normal forms within the Poly32 term bound.
+    verified = True
+    for start in range(0, n_elems, _MAX_TERMS):
+        count = min(n_elems - start, _MAX_TERMS)
+        acc = [Poly32.const(0) for _ in range(k_ways)]
+        for base in range(0, count, block * k_ways):
+            for way, lane in enumerate(acc):
+                first = base + way * block
+                for i in range(first, first + block):
+                    product = Poly32.var(f"a{i}") * Poly32.var(f"b{i}")
+                    for term, coefficient in product.terms.items():
+                        lane.terms[term] = lane.terms.get(term, 0) + coefficient
+        verified = verified and sum(acc, Poly32.const(0)) == _dot_ref_poly(count)
+    return {"verified": verified, "proof_scope": "z_mod_2_32_ring_identity",
+            "elem_bits": elem_bits, "n_elems": n_elems, "k_ways": k_ways,
+            "signed_a": signed_a, "signed_b": signed_b}
+
+
+def emit_generic_dot_c(elem_bits: int, *, k_ways: int = 4, arch: str = "arm64_sdot",
+                       fn_name: str = "pulse_opt_dot") -> str:
+    """Emit a wrapping dot product. VNNI takes unsigned bytes on the left."""
+    validate_c_identifier(fn_name, "fn_name")
+    if k_ways not in (1, 2, 4) or arch not in ("arm64_sdot", "arm64_i8mm", "x86_avx2_i16", "x86_avx512_vnni"):
+        raise ValueError("unsupported architecture or accumulator count")
+    if elem_bits != (16 if arch == "x86_avx2_i16" else 8):
+        raise ValueError("element width incompatible with architecture")
+    arm = arch.startswith("arm")
+    vnni = arch == "x86_avx512_vnni"
+    header = "arm_neon.h" if arm else "immintrin.h"
+    left = "uint8_t" if vnni else f"int{elem_bits}_t"
+    step = 64 if vnni else 16
+    if arm:
+        vector, zero = "int32x4_t", "vdupq_n_s32(0)"
+        intrinsic = "vmmlaq_s32" if arch == "arm64_i8mm" else "vdotq_s32"
+        update = intrinsic + "(s[j], vld1q_s8(a + i), vld1q_s8(b + i))"
+        # SMMLA computes a 2x2 matrix. Only its diagonal pairs matching halves.
+        reduce = ("(uint32_t)vgetq_lane_s32(s[j], 0) + (uint32_t)vgetq_lane_s32(s[j], 3)"
+                  if arch == "arm64_i8mm" else "vaddvq_u32(vreinterpretq_u32_s32(s[j]))")
+    elif vnni:
+        vector, zero = "__m512i", "_mm512_setzero_si512()"
+        update = "_mm512_dpbusd_epi32(s[j], _mm512_loadu_si512(a + i), _mm512_loadu_si512(b + i))"
+        reduce = "(uint32_t)_mm512_reduce_add_epi32(s[j])"
+    else:
+        vector, zero = "__m256i", "_mm256_setzero_si256()"
+        update = ("_mm256_add_epi32(s[j], _mm256_madd_epi16(_mm256_loadu_si256((const __m256i_u *)(a + i)), "
+                  "_mm256_loadu_si256((const __m256i_u *)(b + i))))")
+        reduce = " + ".join(f"(uint32_t)_mm256_extract_epi32(s[j], {i})" for i in range(8))
+    return f"""#include <stdint.h>
+#include <stddef.h>
+#include <{header}>
+uint32_t {fn_name}(const {left} *a, const int{elem_bits}_t *b, size_t n) {{
+    {vector} s[{k_ways}];
+    for (unsigned j = 0; j < {k_ways}; ++j) s[j] = {zero};
+    size_t i = 0;
+    while (n - i >= {step * k_ways}) {{
+        for (unsigned j = 0; j < {k_ways}; ++j, i += {step})
+            s[j] = {update};
+    }}
+    uint32_t total = 0;
+    for (unsigned j = 0; j < {k_ways}; ++j) total += {reduce};
+    for (; i < n; ++i) total += (uint32_t)a[i] * (uint32_t)b[i];
+    return total;
+}}
+"""

@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -114,7 +115,29 @@ def check_preconds_satisfiable(preconds: list[ScalarPrecond]) -> int:
     return witness
 
 
-def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, preconds: list[ScalarPrecond]) -> None:
+def normalize_and_check_multi_u32_preconds(
+    preconds: list[ScalarPrecond], num_params: int,
+) -> tuple[list[int], str]:
+    if type(num_params) is not int or not 1 <= num_params <= 4:
+        raise ValueError("expected 1 to 4 parameters")
+    groups: list[list[ScalarPrecond]] = [[] for _ in range(num_params)]
+    for p in preconds:
+        if type(p.param) is not int or not 0 <= p.param < num_params:
+            raise ValueError(f"invalid parameter index: {p.param}")
+        groups[p.param].append(replace(p, param=0))
+    witnesses = []
+    guards = []
+    for i, group in enumerate(groups):
+        witness, guard = normalize_and_check_u32_preconds(group)
+        witnesses.append(witness)
+        if guard:
+            guards.append(guard.replace("x", f"x{i}"))
+    return witnesses, " && ".join(guards) or "1U"
+
+
+def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, preconds: list[ScalarPrecond], names: list[str] | None = None) -> None:
+    if names is None:
+        names = ["x"]
     decls = [n for n in nodes if n.get("kind") == "FunctionDecl" and n.get("name") == wrapper]
     if (len(decls) != 1 or decls[0].get("previousDecl")
             or decls[0].get("mangledName") not in (wrapper, "_" + wrapper)
@@ -140,8 +163,10 @@ def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, preconds
                 return terms(children[0])
             if kind == "IntegerLiteral":
                 return [int(node["value"])]
-            if kind == "DeclRefExpr" and len(params) == 1 and node["referencedDecl"]["id"] == params[0]["id"]:
-                return ["x"]
+            if kind == "DeclRefExpr":
+                for param in params:
+                    if node["referencedDecl"]["id"] == param["id"]:
+                        return [param["name"]]
             if kind == "BinaryOperator" and len(children) == 2:
                 left, right = map(terms, children)
                 if node["opcode"] == "&&":
@@ -152,13 +177,14 @@ def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, preconds
 
         expected = []
         for p in preconds:
+            name = names[p.param]
             if p.kind == "range":
-                expected.extend([(">=", "x", p.lo), ("<=", "x", p.hi)])
+                expected.extend([(">=", name, p.lo), ("<=", name, p.hi)])
             elif p.kind == "nonzero":
-                expected.append(("!=", "x", 0))
+                expected.append(("!=", name, 0))
             elif p.kind == "known_bits":
                 assert p.zero_mask is not None and p.one_mask is not None
-                expected.append(("==", ("&", "x", p.zero_mask | p.one_mask), p.one_mask))
+                expected.append(("==", ("&", name, p.zero_mask | p.one_mask), p.one_mask))
             else:
                 raise ValueError("unsupported guard")
         if terms(branches[0]) != expected:
@@ -180,10 +206,10 @@ def _check_guarded_wrapper(nodes: list[dict], wrapper: str, fn: str, *, preconds
             expr = expr["inner"][0]
         return expr.get("referencedDecl", {}) if expr.get("kind") == "DeclRefExpr" else {}
 
-    if (len(params) != 1 or params[0].get("name") != "x" or len(calls) != 1 or len(calls[0]) != 2
+    if ([p["name"] for p in params] != names or len(calls) != 1 or len(calls[0]) != len(names) + 1
             or reference(calls[0][0]).get("name") != fn
-            or reference(calls[0][1]).get("id") != params[0]["id"]):
-        raise ValueError(f"wrapper must directly call {fn}(x)")
+            or [reference(arg).get("id") for arg in calls[0][1:]] != [p["id"] for p in params]):
+        raise ValueError(f"wrapper must directly call {fn}({', '.join(names)})")
 
 
 def prove_guarded_u32_pair(
@@ -196,43 +222,66 @@ def prove_guarded_u32_pair(
     fuel: int = 32,
     force: bool = False,
 ) -> tuple[bool, str]:
+    cond = normalize_and_check_u32_preconds(preconds)[1]
+    return _prove_guarded(source_path, lhs_fn, source_path, rhs_fn, preconds, ["x"], cond,
+                          bundle_dir, tc, fuel, force, [])
+
+
+def prove_guarded_multi_u32_pair(
+    lhs_source: Path, lhs_fn: str, rhs_source: Path, rhs_fn: str,
+    preconds: list[ScalarPrecond], num_params: int, tc: Toolchain, out_dir: Path,
+    *, include_dirs: list[Path] | None = None,
+) -> dict:
+    witnesses, guard = normalize_and_check_multi_u32_preconds(preconds, num_params)
+    names = [f"x{i}" for i in range(num_params)]
+    ok, detail = _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn,
+                                sorted(preconds, key=lambda p: p.param), names, guard,
+                                out_dir, tc, 32, False, include_dirs or [])
+    return {"schema": "popt-precond-multi-v1", "num_params": num_params, "witnesses": witnesses,
+            "guard_c": guard, "verified": ok, "proof_scope": "guarded_multi_u32_lrat_and_replay",
+            "bundle_dir": str(out_dir), "detail": detail}
+
+
+def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond,
+                   bundle_dir, tc, fuel, force, include_dirs):
     from .reprove import decode_make_dependencies, validate_safe_out_dir, verify_inputs
     from .tv_validate import _reject_time_dependencies
     from .span_opt import _protect_dependencies
     from .cegis_plug import publish_bundle_dir
 
-    if source_path.is_symlink():
-        raise ValueError("symlink source path")
-    resolved_source = source_path.resolve(strict=True)
-    validate_safe_out_dir(bundle_dir, [source_path])
+    validate_safe_out_dir(bundle_dir, [lhs_source, rhs_source])
     if bundle_dir.exists() and not force:
         raise ValueError(f"bundle output path already exists: {bundle_dir}")
     validate_c_identifier(lhs_fn, "lhs_fn")
     validate_c_identifier(rhs_fn, "rhs_fn")
     if {lhs_fn, rhs_fn} & {"guarded_lhs", "guarded_rhs"}:
         raise ValueError("target collides with generated wrapper name")
-    cond = normalize_and_check_u32_preconds(preconds)[1] if preconds else None
-    targets = (("guarded_lhs", lhs_fn), ("guarded_rhs", rhs_fn))
-    wrap_c = "#include <stdint.h>\n"
-    wrap_c += wrapper_macro_guard("guarded_lhs", "guarded_rhs", "x", "uint32_t")
-    for wrapper, fn in targets:
-        wrap_c += target_call_guard(fn, check_return=False)
-        wrap_c += (
-            f"_Static_assert(__builtin_types_compatible_p(__typeof__({fn}), uint32_t(uint32_t)), "
-            '"pulse-opt: expected uint32_t(uint32_t)");\n'
-        )
-        result = f"({cond}) ? {fn}(x) : 0U" if cond else f"{fn}(x)"
-        wrap_c += f"uint32_t {wrapper}(uint32_t x) {{ return {result}; }}\n"
+    args = ", ".join(names)
+    types = ", ".join(["uint32_t"] * len(names))
+    signature = ", ".join(f"uint32_t {name}" for name in names)
+    includes = [f"-I{path.resolve(strict=True)}" for path in include_dirs]
 
-    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
-    with tempfile.TemporaryDirectory(prefix="popt-precond-") as tmp_str:
-        tmp = Path(tmp_str)
-        staged = tmp / "proof"
+    def compile_wrappers(tmp, source_path, targets):
+        if source_path.is_symlink():
+            raise ValueError("symlink source path")
+        resolved_source = source_path.resolve(strict=True)
+        tmp.mkdir()
         src_c = tmp / "guarded.c"
         ll_p = tmp / "guarded.ll"
+        wrap_c = "#include <stdint.h>\n"
+        wrap_c += wrapper_macro_guard("guarded_lhs", "guarded_rhs", *names, "uint32_t")
+        for wrapper, fn in targets:
+            wrap_c += target_call_guard(fn, check_return=False)
+            wrap_c += (
+                f"_Static_assert(__builtin_types_compatible_p(__typeof__({fn}), uint32_t({types})), "
+                f'"pulse-opt: expected uint32_t({types})");\n'
+            )
+            call = f"{fn}({args})"
+            result = f"({cond}) ? {call} : 0U" if preconds else call
+            wrap_c += f"uint32_t {wrapper}({signature}) {{ return {result}; }}\n"
         src_c.write_text(wrap_c, encoding="utf-8")
         base = tc.clang_base_flags() + [
-            "-Werror=date-time", f"-I{resolved_source.parent}", "-include", str(resolved_source),
+            "-Werror=date-time", f"-I{resolved_source.parent}", *includes, "-include", str(resolved_source),
         ]
         overlay = tmp / "inputs.json"
         frozen = {}
@@ -269,7 +318,7 @@ def prove_guarded_u32_pair(
         verify_inputs(digests)
         if resolved_source.suffix.lower() != ".h":
             path = str(resolved_source)
-            flags = tc.clang_base_flags() + ["-Werror=date-time"] + vfs + [f"-I{resolved_source.parent}", "-x", "c"]
+            flags = tc.clang_base_flags() + ["-Werror=date-time"] + vfs + [f"-I{resolved_source.parent}", *includes, "-x", "c"]
             sensitive = re.compile(rb"\b(?:__INCLUDE_LEVEL__|__BASE_FILE__|__builtin_(?:LINE|COLUMN|FILE|FILE_NAME))\b")
 
             def preprocess(args):
@@ -317,11 +366,38 @@ def prove_guarded_u32_pair(
         check_inputs()
         nodes = json.loads(ast.stdout)["inner"]
         for wrapper, fn in targets:
-            _check_guarded_wrapper(nodes, wrapper, fn, preconds=preconds)
+            _check_guarded_wrapper(nodes, wrapper, fn, preconds=preconds, names=names)
             check_direct_target(base, str(src_c), wrapper, fn)
         cmd = base + track + ["-S", "-emit-llvm", str(src_c), "-o", str(ll_p)]
         subprocess.run(cmd, check=True, timeout=30)
         check_inputs()
+
+        def recheck():
+            resolved = _protect_dependencies(bundle_dir, real_base, [str(src_c)])
+            if {p.absolute() for p in resolved} != frozen.keys():
+                raise ValueError("dependency set changed before publication")
+            verify_inputs(digests)
+            if any(path.stat().st_mtime_ns != stamp for path, stamp in mtimes.items()):
+                raise ValueError("input mtime changed before publication")
+            validate_safe_out_dir(bundle_dir, list(digests))
+            if source_path.is_symlink() or source_path.resolve(strict=True) != resolved_source:
+                raise ValueError("source path changed before publication")
+
+        return ll_p, recheck
+
+    bundle_tool = tc.pulse_equiv_root / "tools" / "pequiv-bundle.py"
+    with tempfile.TemporaryDirectory(prefix="popt-precond-") as tmp_str:
+        tmp = Path(tmp_str)
+        staged = tmp / "proof"
+        lhs = ("guarded_lhs", lhs_fn)
+        rhs = ("guarded_rhs", rhs_fn)
+        if lhs_source == rhs_source:
+            ll_a, check = compile_wrappers(tmp / "both", lhs_source, [lhs, rhs])
+            ll_b, checks = ll_a, [check]
+        else:
+            ll_a, check_a = compile_wrappers(tmp / "lhs", lhs_source, [lhs])
+            ll_b, check_b = compile_wrappers(tmp / "rhs", rhs_source, [rhs])
+            checks = [check_a, check_b]
 
         p_res = subprocess.run(
             [
@@ -331,10 +407,10 @@ def prove_guarded_u32_pair(
                 str(tc.pulse_equiv_root),
                 "prove-pair",
                 "--a",
-                str(ll_p),
+                str(ll_a),
                 "guarded_lhs",
                 "--b",
-                str(ll_p),
+                str(ll_b),
                 "guarded_rhs",
                 "--bytes",
                 "0",
@@ -371,15 +447,8 @@ def prove_guarded_u32_pair(
                 timeout=120,
             )
             if r_res.returncode == 0 and verdict(r_res.stdout, "verdict: Equal (replayed)"):
-                resolved = _protect_dependencies(bundle_dir, real_base, [str(src_c)])
-                if {p.absolute() for p in resolved} != frozen.keys():
-                    raise ValueError("dependency set changed before publication")
-                verify_inputs(digests)
-                if any(path.stat().st_mtime_ns != stamp for path, stamp in mtimes.items()):
-                    raise ValueError("input mtime changed before publication")
-                validate_safe_out_dir(bundle_dir, list(digests))
-                if source_path.is_symlink() or source_path.resolve(strict=True) != resolved_source:
-                    raise ValueError("source path changed before publication")
+                for check in checks:
+                    check()
                 publish_bundle_dir(staged, bundle_dir, force=force)
                 return True, "Equal (checked+replayed)"
             return False, "replay failed"

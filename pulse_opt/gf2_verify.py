@@ -15,6 +15,7 @@ solving a domain where CDCL/SAT bit-blasting struggles due to deep XOR chains.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 from .ir_pipeline import validate_c_identifier
 
@@ -328,5 +329,198 @@ uint32_t {fn_name}({state_param}const uint8_t *p, size_t n) {{
     c = __crc32cb(c, p[pos++]);
   }}
   return c;
+}}
+"""
+
+
+CRC_POLYS = {
+    "crc32c": {"width": 32, "poly": CRC32C_POLY},
+    "crc32_ieee": {"width": 32, "poly": 0xEDB88320},
+    "crc16_ccitt": {"width": 16, "poly": 0x8408},
+    "crc64_ecma": {"width": 64, "poly": 0xC96C5795D7870F42},
+}
+
+
+@lru_cache(maxsize=32)
+def _crc_table(width: int, poly: int) -> tuple[int, ...]:
+    if width not in (16, 32, 64) or not 0 < poly < 1 << width:
+        raise ValueError("expected a nonzero reflected polynomial fitting 16, 32 or 64 bits")
+    table = []
+    for byte in range(256):
+        for _ in range(8):
+            byte = (byte >> 1) ^ (poly if byte & 1 else 0)
+        table.append(byte)
+    return tuple(table)
+
+
+def crc_serial_generic(crc: int, data: bytes, *, width: int = 32, poly: int = CRC32C_POLY) -> int:
+    """Update a raw reflected register, without initial or final complements."""
+    table = _crc_table(width, poly)
+    crc &= (1 << width) - 1
+    for byte in data:
+        crc = (crc >> 8) ^ table[(crc ^ byte) & 255]
+    return crc
+
+
+def crc_zero_operator_generic(nbytes: int, *, width: int = 32, poly: int = CRC32C_POLY) -> list[int]:
+    if nbytes < 0:
+        raise ValueError("negative byte count")
+    _crc_table(width, poly)
+    zeros = bytes(nbytes)
+    return [crc_serial_generic(1 << i, zeros, width=width, poly=poly) for i in range(width)]
+
+
+def _check_crc_basis(nbytes, width, poly, candidate):
+    if nbytes < 0:
+        raise ValueError("negative byte count")
+    data = bytearray(nbytes)
+    for bit in range(-1, width + 8 * nbytes):
+        state = 1 << bit if 0 <= bit < width else 0
+        if bit >= width:
+            index, offset = divmod(bit - width, 8)
+            data[index] = 1 << offset
+        expected = crc_serial_generic(state, data, width=width, poly=poly)
+        verified = candidate(state, data) == expected
+        if not verified:
+            break
+        if bit >= width:
+            data[index] = 0
+    return {"verified": verified, "width": width, "poly": poly, "nbytes": nbytes,
+            "basis_vectors_checked": bit + 2, "proof_scope": "gf2_exact_all_inputs"}
+
+
+def verify_crc_kway_gf2(nbytes: int, *, width: int = 32, poly: int = CRC32C_POLY,
+                        k_ways: int = 3, stripe_bytes: int = 64) -> dict:
+    if k_ways not in (2, 3, 4) or stripe_bytes <= 0:
+        raise ValueError("expected 2-4 ways and positive stripe length")
+    matrix = crc_zero_operator_generic(stripe_bytes, width=width, poly=poly)
+    step = k_ways * stripe_bytes
+    end = nbytes - nbytes % step
+
+    def pipeline(state, data):
+        for base in range(0, end, step):
+            lanes = [crc_serial_generic(state if i == base else 0, data[i:i + stripe_bytes],
+                                        width=width, poly=poly)
+                     for i in range(base, base + step, stripe_bytes)]
+            state = lanes[0]
+            for lane in lanes[1:]:
+                while state:
+                    bit = state & -state
+                    lane ^= matrix[bit.bit_length() - 1]
+                    state ^= bit
+                state = lane
+        return crc_serial_generic(state, data[end:], width=width, poly=poly)
+
+    return dict(_check_crc_basis(nbytes, width, poly, pipeline), k_ways=k_ways, stripe_bytes=stripe_bytes)
+
+
+def _reverse_bits(value: int, width: int) -> int:
+    return int(f"{value:0{width}b}"[::-1], 2)
+
+
+def compute_pmull_fold_constants(*, poly: int = CRC32C_POLY, fold_bytes: int = 64) -> dict:
+    """Normal-order lane L + H*x^64 advances by x^(8*fold_bytes) modulo G."""
+    _crc_table(32, poly)
+    if fold_bytes <= 0:
+        raise ValueError("expected a positive fold length")
+    generator = (1 << 32) | _reverse_bits(poly, 32)
+
+    def power(bits):
+        value = 1
+        for _ in range(bits):
+            value <<= 1
+            if value >> 32:
+                value ^= generator
+        return value
+
+    return {"k_lo": power(8 * fold_bytes), "k_hi": power(8 * fold_bytes + 64), "fold_bytes": fold_bytes}
+
+
+def _clmul(a: int, b: int) -> int:
+    result = 0
+    while a:
+        bit = a & -a
+        result ^= b << (bit.bit_length() - 1)
+        a ^= bit
+    return result
+
+
+def verify_pmull_fold_gf2(nbytes: int = 256, *, poly: int = CRC32C_POLY) -> dict:
+    constants = compute_pmull_fold_constants(poly=poly)
+    end = nbytes - nbytes % 64
+
+    def folded(state, data):
+        if not end:
+            return crc_serial_generic(state, data, poly=poly)
+        lanes = [0] * 4
+        for base in range(0, end, 64):
+            for j, lane in enumerate(lanes):
+                i = base + 16 * j
+                block = int.from_bytes(data[i:i + 16], "little")
+                if i == 0:
+                    block ^= state
+                lanes[j] = (_reverse_bits(block, 128)
+                            ^ _clmul(lane & ((1 << 64) - 1), constants["k_lo"])
+                            ^ _clmul(lane >> 64, constants["k_hi"]))
+        last = b"".join(_reverse_bits(x, 128).to_bytes(16, "little") for x in lanes)
+        return crc_serial_generic(0, last + data[end:], poly=poly)
+
+    return dict(_check_crc_basis(nbytes, 32, poly, folded), **constants)
+
+
+def render_crc_pmull_fold_c(fn_name: str, *, poly_name: str = "crc32c") -> str:
+    """Emit a little-endian, raw-register CRC32 kernel with four normal-order lanes."""
+    validate_c_identifier(fn_name, "fn_name")
+    if poly_name not in CRC_POLYS or CRC_POLYS[poly_name]["width"] != 32:
+        raise ValueError("folding requires a CRC32 polynomial")
+    poly = CRC_POLYS[poly_name]["poly"]
+    k = compute_pmull_fold_constants(poly=poly)
+    return f"""#include <stdint.h>
+#include <stddef.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <wmmintrin.h>
+#else
+#error Unsupported carry-less multiply target
+#endif
+uint32_t {fn_name}(uint32_t state, const uint8_t *p, size_t n) {{
+    uint64_t lanes[4][2] = {{0}};
+    const uint64_t lo = {k['k_lo']:#x}ULL, hi = {k['k_hi']:#x}ULL;
+    uint8_t last[64];
+    size_t count = 0;
+    while (n >= 64) {{
+        for (unsigned j = 0; j < 4; ++j) {{
+            uint64_t block[2], product[2];
+            __builtin_memcpy(block, p + 16*j, 16);
+            if (!count && !j) block[0] ^= state;
+#if defined(__aarch64__)
+            poly128_t v = vmull_p64(lanes[j][0], lo) ^ vmull_p64(lanes[j][1], hi);
+#else
+            __m128i x = _mm_loadu_si128((const __m128i_u *)lanes[j]);
+            __m128i k = _mm_set_epi64x(hi, lo);
+            __m128i v = _mm_xor_si128(_mm_clmulepi64_si128(x,k,0), _mm_clmulepi64_si128(x,k,17));
+#endif
+            __builtin_memcpy(product, &v, 16);
+            lanes[j][0] = product[0] ^ __builtin_bitreverse64(block[1]);
+            lanes[j][1] = product[1] ^ __builtin_bitreverse64(block[0]);
+        }}
+        count = 64;
+        p += 64;
+        n -= 64;
+    }}
+    if (count) {{
+        state = 0;
+        for (unsigned j = 0; j < 4; ++j) {{
+            uint64_t block[2] = {{__builtin_bitreverse64(lanes[j][1]), __builtin_bitreverse64(lanes[j][0])}};
+            __builtin_memcpy(last + 16*j, block, 16);
+        }}
+    }}
+    for (size_t i = 0; i < count + n; ++i) {{
+        state ^= i < count ? last[i] : p[i - count];
+        for (unsigned b = 0; b < 8; ++b)
+            state = (state >> 1) ^ ((0U - (state & 1U)) & {poly:#x}U);
+    }}
+    return state;
 }}
 """

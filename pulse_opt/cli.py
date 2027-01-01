@@ -24,7 +24,10 @@ from .checker_setup import inspect_checker_root, setup_checkers
 from .compute_kernels import COMPUTE_KERNELS, verify_compute_kernel
 from .egraph import C_BV_HELPERS, EGraph, expr_vars, parse_expr
 from .fuse_scans import fuse_byte_scans, fuse_masks
-from .gf2_verify import render_crc32c_3way_arm64_c, validate_crc32c_fn_name, verify_crc32c_3way_gf2
+from .gf2_verify import (
+    CRC_POLYS, render_crc32c_3way_arm64_c, validate_crc32c_fn_name, verify_crc32c_3way_gf2,
+    verify_crc_kway_gf2, verify_pmull_fold_gf2,
+)
 from .g1_synth import CandidateSpec, extract_byte_truth_table, synthesize_candidates
 from .guarded_opt import synthesize_guarded_opt
 from .ir_pipeline import (
@@ -2987,6 +2990,20 @@ def _emit_verified_c(path: Path, code: str, force: bool) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def cmd_verify_crc_generic(args: argparse.Namespace) -> int:
+    spec = CRC_POLYS[args.poly]
+    if args.bytes < 0 or (args.pmull_fold and spec["width"] != 32):
+        print("error: expected nonnegative --bytes and a CRC32 polynomial for --pmull-fold", file=sys.stderr)
+        return EXIT_ERROR
+    result = verify_crc_kway_gf2(args.bytes, k_ways=args.k_ways, **spec)
+    if args.pmull_fold:
+        fold = verify_pmull_fold_gf2(args.bytes, poly=spec["poly"])
+        result["pmull_fold"] = fold
+        result["verified"] = result["verified"] and fold["verified"]
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["verified"] else EXIT_UNPROVED
+
+
 def cmd_verify_crc32c_3way(args: argparse.Namespace) -> int:
     try:
         validate_crc32c_fn_name(args.fn, args.stripe)
@@ -3111,6 +3128,7 @@ EXPERIMENTAL_COMMANDS = frozenset(
         "compute-verify",
         "emit-llvm-manifest",
         "verify-crc32c-3way",
+        "verify-crc-generic",
         "verify-dot-sdot",
     }
 )
@@ -3762,6 +3780,12 @@ def main(argv: list[str] | None = None) -> int:
     p_elm.add_argument("--cpu", default=None)
     p_elm.add_argument("--json", action="store_true")
 
+    p_crc = _add_cmd("verify-crc-generic", help="Verify reflected K-way CRC and optional CRC32 folding over GF(2)")
+    p_crc.add_argument("--poly", choices=sorted(CRC_POLYS), default="crc32c")
+    p_crc.add_argument("--k-ways", type=int, choices=(2, 3, 4), default=3)
+    p_crc.add_argument("--bytes", type=int, default=256)
+    p_crc.add_argument("--pmull-fold", action="store_true")
+
     p_gf2 = _add_cmd(
         "verify-crc32c-3way",
         help="Prove 3-way pipelined CRC32C equivalence via GF(2) affine normal form (and optionally emit ARM64 C)",
@@ -3855,6 +3879,7 @@ def main(argv: list[str] | None = None) -> int:
         "supercode": cmd_supercode,
         "compute-verify": cmd_compute_verify,
         "emit-llvm-manifest": cmd_emit_llvm_manifest,
+        "verify-crc-generic": cmd_verify_crc_generic,
         "verify-crc32c-3way": cmd_verify_crc32c_3way,
         "verify-dot-sdot": cmd_verify_dot_sdot,
     }
