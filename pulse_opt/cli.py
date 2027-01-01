@@ -1850,6 +1850,28 @@ def cmd_tv_validate(args: argparse.Namespace) -> int:
     return 0 if res.get("verified") else 2
 
 
+def cmd_partial_eval(args: argparse.Namespace) -> int:
+    from .assurance import EXIT_ERROR, EXIT_UNPROVED
+    from .partial_eval import prove_const_memcmp, prove_vertical_fusion
+
+    try:
+        tc = load_toolchain()
+        if args.exp_cmd == "partial-eval":
+            result = prove_const_memcmp(args.pattern.encode("utf-8"), tc, args.out, args.mode, cpu=tc.cpu)
+        else:
+            options = {"mode": args.mode}
+            if args.mode == "scan_and_transform":
+                options["hit_set"] = {int(b, 0) for b in ("10" if args.hit_set is None else args.hit_set).split(",")}
+            elif args.hit_set is not None:
+                raise ValueError("--hit-set requires scan_and_transform")
+            result = prove_vertical_fusion(args.transform, options, args.bytes, tc, args.out, cpu=tc.cpu)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps(result, indent=2))
+    return 0 if result["verified"] else EXIT_UNPROVED
+
+
 def cmd_guarded_buffer(args: argparse.Namespace) -> int:
     from .guarded_opt import synthesize_buffer_fastpath
     from .assurance import EXIT_ERROR, EXIT_UNPROVED
@@ -3028,6 +3050,8 @@ EXPERIMENTAL_COMMANDS = frozenset(
         "tv-validate",
         "guarded-opt",
         "guarded-buffer",
+        "partial-eval",
+        "vertical-fuse",
         "fuse-scans",
         "maintain",
         "suggest-rust",
@@ -3053,6 +3077,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Experimental & specialized commands (supercode, k2-*, cegis, span-index/transform/count, verify-crc32c-3way, verify-dot-sdot, ...)",
     )
     exp_sub = p_exp.add_subparsers(dest="exp_cmd", required=True)
+
+    partial = exp_sub.add_parser("partial-eval", help="Prove a fixed UTF-8 pattern comparison")
+    partial.add_argument("--pattern", required=True)
+    partial.add_argument("--mode", choices=("eq", "ascii_ieq"), default="eq")
+    partial.add_argument("--out", type=Path, required=True)
+
+    vertical = exp_sub.add_parser("vertical-fuse", help="Prove a fused byte transform and scan or checksum")
+    vertical.add_argument("--transform", choices=("ascii_tolower", "ascii_toupper"), required=True)
+    vertical.add_argument("--mode", choices=("scan_and_transform", "transform_and_xor_checksum"), required=True)
+    vertical.add_argument("--hit-set", help="Comma-separated input bytes for scan (default 10, LF)")
+    vertical.add_argument("--bytes", type=int, choices=(16,), default=16)
+    vertical.add_argument("--out", type=Path, required=True)
 
     buf = exp_sub.add_parser("guarded-buffer", help="Prove a fixed-window rare-byte bypass")
     events = buf.add_mutually_exclusive_group(required=True)
@@ -3721,6 +3757,8 @@ def main(argv: list[str] | None = None) -> int:
         "narrow-div": cmd_narrow_div,
         "tv-validate": cmd_tv_validate,
         "guarded-opt": cmd_guarded_opt,
+        "partial-eval": cmd_partial_eval,
+        "vertical-fuse": cmd_partial_eval,
         "guarded-buffer": cmd_guarded_buffer,
         "fuse-scans": cmd_fuse_scans,
         "maintain": cmd_maintain,
