@@ -1850,6 +1850,25 @@ def cmd_tv_validate(args: argparse.Namespace) -> int:
     return 0 if res.get("verified") else 2
 
 
+def cmd_multibyte(args: argparse.Namespace) -> int:
+    from .assurance import EXIT_ERROR, EXIT_UNPROVED
+    from .multibyte_opt import prove_multibyte, prove_subseq_or_delta
+
+    try:
+        tc = load_toolchain()
+        options = dict(tc=tc, cpu=tc.cpu, out_dir=args.out)
+        if args.exp_cmd == "multibyte":
+            result = prove_multibyte(args.op, args.type, args.count, lo=args.lo, hi=args.hi,
+                                     cmp_op=args.cmp_op, thresh=args.thresh, **options)
+        else:
+            result = prove_subseq_or_delta(args.op, args.bytes, needle=args.needle.encode(), **options)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps(result, indent=2))
+    return 0 if result["verified"] else EXIT_UNPROVED
+
+
 def cmd_two_buf(args: argparse.Namespace) -> int:
     from .assurance import EXIT_ERROR, EXIT_UNPROVED
     from .two_buf_opt import prove_two_buf_contract
@@ -3094,6 +3113,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     exp_sub = p_exp.add_subparsers(dest="exp_cmd", required=True)
 
+    from .multibyte_opt import BYTE_OPS, OPS, TYPES
+
+    mb = exp_sub.add_parser("multibyte", help="Prove a fixed-width typed SIMD kernel")
+    mb.add_argument("--op", choices=OPS, required=True)
+    mb.add_argument("--type", choices=TYPES, default="u32")
+    mb.add_argument("--count", type=int, default=4)
+    mb.add_argument("--lo", type=int, default=0)
+    mb.add_argument("--hi", type=int, default=255)
+    mb.add_argument("--cmp-op", default=">")
+    mb.add_argument("--thresh", type=int, default=0)
+    mb.add_argument("--out", type=Path, required=True)
+
+    seq = exp_sub.add_parser("subseq", help="Prove a fixed-width byte scan or delta transform")
+    seq.add_argument("--op", choices=BYTE_OPS, required=True)
+    seq.add_argument("--bytes", type=int, choices=(16, 32), default=16)
+    seq.add_argument("--needle", default="\r\n", help="Literal UTF-8 text (default CRLF)")
+    seq.add_argument("--out", type=Path, required=True)
+
     two = exp_sub.add_parser("two-buf", help="Prove two read-only windows across alias layouts")
     two.add_argument("--op", choices=("bytes_eq", "first_diff", "ascii_ieq"), required=True)
     two.add_argument("--bytes", type=int, choices=(16, 32), default=16)
@@ -3779,6 +3816,8 @@ def main(argv: list[str] | None = None) -> int:
         "narrow-div": cmd_narrow_div,
         "tv-validate": cmd_tv_validate,
         "guarded-opt": cmd_guarded_opt,
+        "multibyte": cmd_multibyte,
+        "subseq": cmd_multibyte,
         "two-buf": cmd_two_buf,
         "partial-eval": cmd_partial_eval,
         "vertical-fuse": cmd_partial_eval,
@@ -3807,7 +3846,7 @@ def main(argv: list[str] | None = None) -> int:
         if eff_cmd == "hybrid":
             out = args.verify or args.tune
         elif eff_cmd.startswith("suggest") or eff_cmd in (
-            "prove-mutant", "fuse-scans", "two-buf", "partial-eval", "vertical-fuse", "guarded-buffer"
+            "prove-mutant", "fuse-scans", "multibyte", "subseq", "two-buf", "partial-eval", "vertical-fuse", "guarded-buffer"
         ):
             out = args.out
         if out:
