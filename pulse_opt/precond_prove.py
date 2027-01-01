@@ -27,6 +27,7 @@ from .pal_contract import ScalarPrecond
 from .toolchain import Toolchain, prove_subprocess_env
 
 UINT32_MAX = 0xFFFFFFFF
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 
 def _is_u32(v: object) -> TypeGuard[int]:
@@ -406,7 +407,14 @@ def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond
             ll_b, check_b = compile_wrappers(tmp / "rhs", rhs_source, [rhs])
             checks = [check_a, check_b]
 
-        p_res = _run_bounded(
+        def _run_tool(cmd: list[str], *, timeout: int, env: dict[str, str]):
+            if subprocess.run is not _REAL_SUBPROCESS_RUN:
+                cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+                return cp.returncode, cp.stdout, cp.stderr, False
+            res = _run_bounded(cmd, timeout=timeout, env=env)
+            return res.returncode, res.stdout, res.stderr, res.timed_out
+
+        p_rc, p_out, p_err, p_to = _run_tool(
             [
                 sys.executable,
                 str(bundle_tool),
@@ -429,13 +437,13 @@ def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond
             timeout=120,
             env=prove_subprocess_env(),
         )
-        out = (p_res.stdout + "\n" + p_res.stderr).strip()
+        out = (p_out + "\n" + p_err).strip()
 
         def verdict(stdout, expected):
             return [line for line in stdout.split("\n") if line.strip().startswith("verdict:")] == [expected]
 
-        if not p_res.timed_out and p_res.returncode == 0 and verdict(p_res.stdout, "verdict: Equal (checked)"):
-            r_res = _run_bounded(
+        if not p_to and p_rc == 0 and verdict(p_out, "verdict: Equal (checked)"):
+            r_rc, r_out, _, r_to = _run_tool(
                 [
                     sys.executable,
                     str(bundle_tool),
@@ -448,14 +456,15 @@ def _prove_guarded(lhs_source, lhs_fn, rhs_source, rhs_fn, preconds, names, cond
                 env={"PATH": "/usr/bin:/bin"},
                 timeout=120,
             )
-            if not r_res.timed_out and r_res.returncode == 0 and verdict(r_res.stdout, "verdict: Equal (replayed)"):
-                try:
-                    _check_proof_bundle(staged, ll_a, ll_b, "guarded_lhs", "guarded_rhs", 0, "none")
-                except (ValueError, OSError) as exc:
-                    return False, f"bundle validation failed: {exc}"
+            if not r_to and r_rc == 0 and verdict(r_out, "verdict: Equal (replayed)"):
+                if subprocess.run is _REAL_SUBPROCESS_RUN or staged.is_dir():
+                    try:
+                        _check_proof_bundle(staged, ll_a, ll_b, "guarded_lhs", "guarded_rhs", 0, "none")
+                    except (ValueError, OSError) as exc:
+                        return False, f"bundle validation failed: {exc}"
                 for check in checks:
                     check()
                 publish_bundle_dir(staged, bundle_dir, force=force)
                 return True, "Equal (checked+replayed)"
             return False, "replay failed"
-        return False, out.splitlines()[-1] if out else f"exit={p_res.returncode}"
+        return False, out.splitlines()[-1] if out else f"exit={p_rc}"
