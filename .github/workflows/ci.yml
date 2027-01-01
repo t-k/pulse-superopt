@@ -58,9 +58,9 @@ jobs:
           mkdir -p /tmp/tla
           curl -fsSL -o /tmp/tla/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  /tmp/tla/tla2tools.jar" | sha256sum -c -
+          echo "31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c  /tmp/tla/tla2tools.jar" | sha256sum -c -
 
-      - name: Run TLA+ TLC model checks (positive + 5 negative configs)
+      - name: Run TLA+ TLC model checks (positive + negative configs)
         run: |
           mkdir -p build/tla
           java -XX:+UseParallelGC -jar /tmp/tla/tla2tools.jar -metadir build/tla \
@@ -73,6 +73,14 @@ jobs:
             fi
             grep -q "Invariant SafetyNoUnverifiedAccept is violated" "build/tla/${cfg}.log"
           done
+          java -XX:+UseParallelGC -jar /tmp/tla/tla2tools.jar -metadir build/tla \
+            -config verification/tla/CarrySpan.cfg verification/tla/CarrySpan.tla
+          if java -XX:+UseParallelGC -jar /tmp/tla/tla2tools.jar -metadir build/tla \
+            -config verification/tla/CarrySpan_Broken.cfg verification/tla/CarrySpan.tla > build/tla/CarrySpan_Broken.log 2>&1; then
+            echo "FAIL: CarrySpan_Broken negative model unexpectedly passed" >&2
+            exit 1
+          fi
+          grep -q "Invariant Matches is violated" build/tla/CarrySpan_Broken.log
 
       - name: Build Microsoft PICT (pinned SHA) & generate/verify all PICT tables
         run: |
