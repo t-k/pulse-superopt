@@ -292,6 +292,21 @@ pulse-opt emit-llvm-manifest --bundle build/out_window/bundle_00 --source app.c 
 # Apply with PassPlugin (set PULSE_OPT_ALLOW_WINDOW=1 when using a `footprint=window` manifest)
 PULSE_OPT_MANIFEST=build/manifest.json PULSE_OPT_STRICT=1 PULSE_OPT_ALLOW_WINDOW=1 clang -O3 -fpass-plugin=llvm_plugin/build/libPulseSuperoptPass.dylib app.c -o app_opt
 cargo pulse-opt scan --top 10
+
+# 19. Multi-length perf selection, hybrid/overlap tail, multi-loop Span, partial eval, two-buf, multibyte/codec/CRC (v3.0.0)
+pulse-opt build --objective speed --require-perf -- clang -O3 -fno-strict-aliasing app.c -o app
+pulse-opt maintain --cache-dir .pulse-opt-cache --reselect-perf
+pulse-opt experimental hybrid --hit-bytes 34 --reduction first --out build/out_hybrid
+pulse-opt experimental prove-span-multiloop --reduction count --bytes 16 --hit-bytes 34 --out build/out_mlspan
+pulse-opt experimental guarded-buffer --preset json_escape --mode copy_if_clean --bytes 16 --out build/out_gbuf
+pulse-opt experimental partial-eval --pattern "GET " --mode eq --out build/out_peval
+pulse-opt experimental vertical-fuse --transform ascii_tolower --mode scan_and_transform --bytes 16 --out build/out_vfuse
+pulse-opt experimental two-buf --op ascii_ieq --bytes 16 --out build/out_twobuf
+pulse-opt experimental multibyte --op prefix_sum --type u32 --count 4 --out build/out_mb
+pulse-opt experimental subseq --op first_subseq --needle $'\r\n' --bytes 16 --out build/out_subseq
+pulse-opt experimental codec --op hex_decode --bytes 16 --out build/out_codec
+pulse-opt experimental verify-crc-generic --poly crc32_ieee --k-ways 3 --bytes 256 --pmull-fold
+pulse-opt experimental suggest-rust-two-slice path/to/cmp.rs --fn eq16 --op bytes_eq --bytes 16 --out build/out_rust2
 ```
 
 > Note: `pulse-opt build` runs post-patch Translation Validation (`--validate-tu`) **by default** (pass `--no-validate-tu` only to opt out explicitly; `--cached-only` always requires a matching persisted TV pass record), skips C++ TUs/drivers fail-closed (`extract-kernel` / `suggest` / `build` operate on C kernels; use `experimental suggest-rust` for Rust), and automatically reverts any TU to the original source if pre-compilation fails under the user's flags.
@@ -313,7 +328,7 @@ pulse-opt suggest my_kernels.h --fn my_scalar_scan \
 
 ```sh
 make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make test    # doctor + PICT (14 models) + TLA+ TLC (positive + 4 negative cfgs) + all 36 test suites
+make test    # doctor + PICT (17 models) + TLA+ TLC (BundlePublish + CarrySpan positive & negative cfgs) + all 48 test suites
 make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
 

@@ -5,6 +5,38 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2027-01-02
+
+### Added
+- **Multi-length perf-driven selection, overlapping tail loads, K-way & hybrid dispatch (`pulse_opt/hybrid_opt.py`, `pulse_opt/build_driver.py`, `pulse_opt/cli.py`)**:
+  - Added boundary-safe overlapping tail loads (`p + n - W`, `n >= W`) for `any`, `first`, and masked `count`, K-way (1x/2x/4x16B) dependency-chain splitting, length-adaptive hybrid dispatch (`SWAR` / `1x16B` / `K-way`), and `pulse-opt experimental hybrid`.
+  - Extended `pulse-opt build --objective speed --require-perf` (with `--no-perf-select` opt-out) to prove up to 6 candidates (including statically non-improving throughput candidates) and select by multi-length geometric-mean speedup with `perf_policy`-keyed caching and deadline propagation.
+- **Asymmetric multi-loop F\* Span proofs & guarded buffer fast-paths (`pulse_opt/span_multiloop.py`, `pulse_opt/span_opt.py`, `pulse_opt/stateful_opt.py`, `pulse_opt/guarded_opt.py`)**:
+  - Added `pulse-opt experimental prove-span-multiloop` synthesizing multi-cut certificates verified directly by unmodified F\* `span-checker` (`Equal (checked, every length)`, `len < 2^63`) for `any`, `first`, and `count` (16B/32B) with private IR snapshotting and SHA-256 recording.
+  - Added composable fixed-width lemma verification (`--prove-composition`), arbitrary-length stateful SIMD streaming, `CarrySpan.tla` positive/negative TLC verification, and `pulse-opt experimental guarded-buffer` (`copy_if_clean` / `skip_if_clean`).
+- **Caller-driven reverse synthesis (`pulse_opt/partial_eval.py`, `pulse_opt/cli.py`)**:
+  - Added constant-argument partial evaluation (`eq` / `ascii_ieq` for 1–32B patterns, `experimental partial-eval`), sparse-mask `first_and_class`, vertical pass fusion (`scan+transform` / `transform+checksum`, `experimental vertical-fuse`), and table-free/in-register multiclass (`0..7`) SIMD classification, all proved by F\* LRAT + solver-free replay.
+- **Two-input memory contract verification & Rust 2-slice frontend (`pulse_opt/two_buf_opt.py`, `pulse_opt/rust_frontend.py`)**:
+  - Added `pulse-opt experimental two-buf` (`bytes_eq`, `first_diff`, `ascii_ieq`) proving `disjoint`, `identical`, and `overlap` contracts via zero-TCB single-buffer slice mappings with F\* LRAT + solver-free replay.
+  - Added `pulse-opt experimental suggest-rust-two-slice` with symlink/comment-stripped macro/`dep-info` fail-closed checks.
+- **Multibyte SIMD, 2–4B subseq/delta, Hex/Base64/block compact (`pulse_opt/multibyte_opt.py`, `pulse_opt/codec_opt.py`)**:
+  - Added `experimental multibyte` (`u16`/`i16`/`u32`/`i32`/`u64`: `sum`, `min`, `max`, `argmin`, `argmax`, `clamp`, `count_if`, `prefix_sum`, `rgba_swap_rb`) and `experimental subseq` (`first_subseq` 2–4B, `delta_encode_u8`, `delta_decode_u8`).
+  - Added `experimental codec` (`hex_encode_lower`, `hex_encode_upper`, `hex_decode`, `base64_encode`, `base64_decode`, branchless `compact_remove`) with output-buffer + return-value F\* LRAT proofs.
+- **Generic CRC/PMULL GF(2), generic int8/int16 Poly32 dot, multi-arg scalar PGS, Backend-Undo repair & NEON `asm_verify` (`pulse_opt/gf2_verify.py`, `pulse_opt/dot_verify.py`, `pulse_opt/precond_prove.py`, `pulse_opt/ir_pipeline.py`, `pulse_opt/asm_verify.py`, `pulse_opt/maintain.py`)**:
+  - Generalized GF(2) verification to `crc32c`, `crc32_ieee`, `crc16_ccitt`, `crc64_ecma` (2/3/4-way) and 64B PMULL/PCLMULQDQ folding (`experimental verify-crc-generic`).
+  - Generalized `Z/2^32Z` `Poly32` verification and codegen (`arm64_sdot`, `arm64_i8mm`, `x86_avx2_i16`, `x86_avx512_vnni`), multi-argument (1–4 `uint32_t`) PGS precondition F\* LRAT proofs (`precond_prove.py`), Backend-Undo C repair (`repair_backend_undo_c`), AArch64 NEON `ext` / 2-reg `tbl` / `zip1/2` / `uzp1/2` lifting in `asm_verify.py`, and `pulse-opt maintain --reselect-perf`.
+
+### Changed
+- **Strict benchmark width validation & baseline comparison scoping (`pulse_opt/bench.py`, `benchmarks/strong_baselines/run_real_simdutf_bench.py`)**:
+  - `render_driver_c` and `confirm_bench_dir` now fail closed (`ValueError` and runtime exit `2`) when benchmark length `< step_bytes`, preventing empty 0-iteration loops.
+  - Separated same-spec comparisons (`same_spec`) from different-workload / ASCII-only reference entries (`REFERENCE_ONLY`, `same_spec_claim: false`) in `run_real_simdutf_bench.py`.
+- **Explicit proof-scope metadata & CLI exit codes**:
+  - Standardized `proof_scope`, `assumptions`, `full_length_verified` / `span_verified` across all new verification JSON outputs, enforced `validate_safe_out_dir` on all new `--out` options, and rejected `--bytes 64 --prove-composition` upfront with exit `4`.
+
+### Fixed
+- **Variadic function crash in `pulse-opt scan` (`pulse_opt/repo_scan.py`)**:
+  - Safely skipped C variadic (`...`) functions and guarded empty third-parameter token extraction to prevent `IndexError` crashes during repository scans.
+
 ## [2.9.0] - 2026-12-29
 
 ### Added
