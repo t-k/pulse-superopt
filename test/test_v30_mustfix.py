@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from benchmarks.strong_baselines import run_real_simdutf_bench as simdutf
 from pulse_opt.bench import confirm_bench_dir, render_driver_c
+from pulse_opt.repo_scan import scan_repository
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -56,3 +57,26 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertEqual(row["comparison_scope"], refs[name])
                 self.assertIs(row["same_spec_claim"], False)
                 self.assertEqual(row["verdict"], "REFERENCE_ONLY")
+
+    def test_scan_skips_variadic_and_unnamed_third_param_without_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "repro.c"
+            src.write_text(
+                "#include <stddef.h>\n"
+                "size_t scan_var(const unsigned char *p, size_t n, ...) {\n"
+                "  size_t i = 0;\n"
+                "  while (i < n && p[i] != 34) i++;\n"
+                "  return i;\n"
+                "}\n"
+                "size_t scan_ok(const unsigned char *p, size_t n) {\n"
+                "  size_t i = 0;\n"
+                "  while (i < n && p[i] != 34) i++;\n"
+                "  return i;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rep = scan_repository(src, use_ast=False, verify_compile=False)
+            fn_names = [f["fn_name"] for f in rep["findings"]]
+            self.assertNotIn("scan_var", fn_names)
+            self.assertIn("scan_ok", fn_names)

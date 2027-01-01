@@ -1192,6 +1192,8 @@ def _analyze_c_file(
         # Build concrete recommended argv & safely quoted shell command
         cli_path = _safe_cli_path(rel_path)
         param_list = [p.strip() for p in params.split(",") if p.strip() and p.strip() != "void"]
+        if any(p == "..." or p.endswith("...") for p in param_list):
+            continue
         param_count = len(param_list)
         int_param_count = sum(
             1
@@ -1200,7 +1202,8 @@ def _analyze_c_file(
             and "[" not in p
             and re.search(r"\b(?:size_t|ssize_t|ptrdiff_t|uint(?:32|64)_t|int(?:32|64)_t|unsigned|int)\b", p)
         )
-        p3_tok = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", param_list[2])[-1].lower() if param_count == 3 else ""
+        p3_tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", param_list[2]) if param_count == 3 else []
+        p3_tok = p3_tokens[-1].lower() if p3_tokens else ""
         is_three_param_start = (
             not has_out_ptr
             and len(all_byte_ptrs) == 1
