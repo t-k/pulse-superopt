@@ -125,5 +125,7 @@ uint32_t compare_slices(const uint8_t *buf) {{
         contracts[label] = dict(bytes=w + d, verified=ok, verdict=verdict,
                                 bundle_dir=str(bundle) if ok else None)
     return dict(schema="popt-two-buf-v1", op=op, width_bytes=w, contracts=contracts,
+                proof_scope="fixed_width_window_only", span_verified=False,
+                assumptions=["Fixed-width W-byte window proved for disjoint/identical/listed-overlap contracts only; arbitrary-length span_c_code is NOT formally proved."],
                 all_contracts_verified=all(c["verified"] for c in contracts.values()),
                 c_code=code, span_c_code=span)

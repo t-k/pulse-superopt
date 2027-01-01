@@ -35,7 +35,9 @@ class TopTwo(unittest.TestCase):
         self.root = Path(tmp.name)
 
     def check_lengths(self, result):
-        self.assertTrue(result["composable_induction_verified"], result.get("verdicts"))
+        self.assertTrue(result["composition_lemmas_verified"], result.get("verdicts"))
+        self.assertEqual(result["proof_scope"], "fixed_width_composition_and_oracle_only")
+        self.assertIs(result["full_length_verified"], False)
         self.assertEqual(result["oracle_lengths_verified"], [0, 1, 15, 16, 17, 31, 32, 33, 40])
         for path in result["bundles"].values():
             self.assertTrue((Path(path) / "manifest.json").is_file())
@@ -50,29 +52,11 @@ class TopTwo(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("tla2tools"), "TLC unavailable")
     def test_carry_model(self):
-        # Quotient the stream position by block width. A transition consumes
-        # an arbitrary hit bit. At wraparound the next block takes the carry.
-        (self.root / "Carry.tla").write_text(r"""---- MODULE Carry ----
-EXTENDS Naturals
-CONSTANT Reset
-VARIABLES lane, ref, carry, toggle
-Init == /\ lane = 0
-        /\ ref \in 0..1
-        /\ carry = ref
-        /\ toggle \in BOOLEAN
-Step(s,h) == IF h = 1 THEN 1 - s ELSE IF toggle THEN s ELSE 0
-Next == \E h \in 0..1 :
-          /\ lane' = (lane + 1) % 16
-          /\ ref' = Step(ref,h)
-          /\ carry' = IF Reset /\ lane' = 0 THEN 0 ELSE Step(carry,h)
-          /\ UNCHANGED toggle
-Consistent == ref = carry
-====
-""")
+        models = Path(__file__).resolve().parents[1] / "verification" / "tla"
         for reset in ("FALSE", "TRUE"):
-            cfg = self.root / ("negative.cfg" if reset == "TRUE" else "positive.cfg")
-            cfg.write_text(f"CONSTANT Reset = {reset}\nINIT Init\nNEXT Next\nINVARIANT Consistent\n")
-            run = subprocess.run(["tla2tools", "-config", cfg.name, "Carry.tla"], cwd=self.root,
+            cfg = models / ("CarrySpan_Broken.cfg" if reset == "TRUE" else "CarrySpan.cfg")
+            run = subprocess.run(["tla2tools", "-metadir", str(self.root), "-config", str(cfg),
+                                  str(models / "CarrySpan.tla")], cwd=self.root,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
             if reset == "TRUE":
                 self.assertNotEqual(run.returncode, 0)
@@ -91,6 +75,8 @@ Consistent == ref = carry
             with self.subTest(mode=mode):
                 r = guarded_opt.synthesize_buffer_fastpath({34, 92}, mode, tc=self.tc, out_dir=self.root / mode)
                 self.assertTrue(r["verified"], r["verdict"])
+                if mode == "copy_if_clean":
+                    self.assertIn("out 16-byte aligned", r["assumptions"])
                 self.assertTrue((Path(r["bundle_dir"]) / "manifest.json").is_file())
 
     def test_cli_scope(self):
@@ -136,7 +122,7 @@ static inline size_t count_byte(const uint8_t *p, size_t n) {
         with patch.object(hybrid_opt, "synthesize_overlap_tail_c",
                           lambda *a, **kw: render(*a, **kw).replace("tail_mask >>=", "tail_mask |= 0U *")):
             r = span_opt.prove_composable_span_induction({92}, "count", 16, self.tc, self.root)
-        self.assertFalse(r["composable_induction_verified"])
+        self.assertFalse(r["composition_lemmas_verified"])
         self.assertIn("NotEqual", r["verdicts"]["tail"])
 
     def test_bad_guard(self):
@@ -145,6 +131,21 @@ static inline size_t count_byte(const uint8_t *p, size_t n) {
                 r = guarded_opt.synthesize_buffer_fastpath({92}, mode, tc=self.tc, out_dir=self.root)
                 self.assertFalse(r["verified"])
                 self.assertIn("NotEqual", r["verdict"])
+
+    def test_cli_preflight(self):
+        from pulse_opt.cli import main
+
+        link = self.root / "link"
+        link.symlink_to(self.root)
+        with contextlib.redirect_stderr(io.StringIO()), patch("pulse_opt.cli.load_toolchain") as load:
+            for op in ("index", "count"):
+                self.assertEqual(main(["experimental", "suggest-span-" + op, "missing.c", "--fn", "scan",
+                                       "--bytes", "64", "--prove-composition"]), 4)
+            for command in ("two-buf --op bytes_eq", "partial-eval --pattern abc",
+                            "vertical-fuse --transform ascii_tolower --mode scan_and_transform",
+                            "guarded-buffer --preset ascii", "hybrid --hit-set 1 --reduction any"):
+                self.assertEqual(main(["experimental", *command.split(), "--out", str(link)]), 4)
+            load.assert_not_called()
 
     def test_invalid_requests(self):
         for op, width in (("any", 16), ("first", 64), ("count", 0)):

@@ -51,6 +51,9 @@ verify-pict:
 
 verify-tla:
 	mkdir -p build/tla
+	tla2tools -metadir build/tla -config verification/tla/CarrySpan.cfg verification/tla/CarrySpan.tla
+	! tla2tools -metadir build/tla -config verification/tla/CarrySpan_Broken.cfg verification/tla/CarrySpan.tla > build/tla/neg_carry.log 2>&1
+	grep -q "Invariant Consistent is violated" build/tla/neg_carry.log
 	tla2tools -metadir build/tla -config verification/tla/BundlePublish.cfg verification/tla/BundlePublish.tla
 	! tla2tools -metadir build/tla -config verification/tla/BundlePublish_Broken_StaleChecker.cfg verification/tla/BundlePublish.tla > build/tla/neg_stale.log 2>&1
 	grep -q "Invariant SafetyNoUnverifiedAccept is violated" build/tla/neg_stale.log

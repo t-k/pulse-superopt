@@ -1214,6 +1214,7 @@ def _quick_perf_gate(
     kind: str,
     lengths: tuple[int, ...] = (2048,),
     measurements: list[dict] | None = None,
+    deadline: float | None = None,
 ) -> tuple[bool, str]:
     """Run an ABBA/BAAB hardware confirmation gate; fail closed on cross-arch, regression, or INCONCLUSIVE."""
     host_arch = "x86_64" if os.uname().machine.lower() in ("x86_64", "amd64") else "aarch64"
@@ -1255,15 +1256,26 @@ def _quick_perf_gate(
         + _probe_gc_flags()
         + ["-D_GNU_SOURCE", *inc_flags, "-include", str(src_shadow), "-include", str(cand_h), str(drv_c), "-o", str(drv_bin)]
     )
-    c_res = _run_bounded(cmd, timeout=20)
+
+    def remaining_timeout() -> int:
+        remaining = 20.0 if deadline is None else deadline - time.monotonic()
+        return 0 if remaining <= 0.5 else max(1, int(min(20.0, remaining)))
+
+    timeout = remaining_timeout()
+    if not timeout:
+        return False, "perf_budget_exhausted"
+    c_res = _run_bounded(cmd, timeout=timeout)
     if c_res.timed_out or c_res.returncode != 0:
         return False, "perf_compile_failed"
     if not lengths or any(type(n) is not int or n < width_bytes for n in lengths):
         raise ValueError("invalid benchmark lengths")
     notes = []
     for n in lengths:
+        timeout = remaining_timeout()
+        if not timeout:
+            return False, "perf_budget_exhausted"
         r_res = _run_bounded([str(drv_bin), "--len", str(n), "--blocks", "21" if len(lengths) > 1 else "15",
-                              "--seed", "1337"], timeout=20, env=_profile_env(work_dir))
+                              "--seed", "1337"], timeout=timeout, env=_profile_env(work_dir))
         if r_res.timed_out or r_res.returncode != 0:
             return False, f"perf_run_failed(rc={r_res.returncode})"
         stats = _analyze_tsv(r_res.stdout, seed=1337)
@@ -1288,27 +1300,36 @@ def _perf_accepted(stats: dict, policy: str, multi: bool) -> bool:
     return policy == "reject-regression" and hi >= (-2 if multi else 0)
 
 
-def _select_best_by_perf(verified_rows, *, width_bytes, perf_policy="reject-regression", **gate_args):
+def _select_best_by_perf(verified_rows, *, width_bytes, perf_policy="reject-regression",
+                         deadline: float | None = None, **gate_args):
     """Rank up to three proven candidates. Stable ties preserve static order."""
     lengths = (max(width_bytes, 64), 256, 2048)
-    best, best_score = None, -math.inf
+    best, best_score = None, 0.0
+    evaluated = 0
     for row in verified_rows[:3]:
+        if deadline is not None and deadline - time.monotonic() <= 0.5:
+            row["perf_note"] = "perf_budget_exhausted"
+            continue
+        evaluated += 1
         samples = []
         ok, note = _quick_perf_gate(cand_c_code=row["cand"].c_code, width_bytes=width_bytes,
-                                    lengths=lengths, measurements=samples, perf_policy=perf_policy, **gate_args)
+                                    lengths=lengths, measurements=samples, perf_policy=perf_policy,
+                                    deadline=deadline, **gate_args)
         row["perf_note"] = note
         if not ok or len(samples) != len(lengths) or not all(_perf_accepted(s, perf_policy, True) for s in samples):
             continue
         score = math.expm1(sum(math.log1p(s["speedup_pct"] / 100) for s in samples) / len(samples))
         row["perf_speedup_pct"] = score * 100
-        if score > best_score:
+        if score <= 0:
+            row["perf_note"] = f"nonpositive_geomean({score * 100:+.2f}%)"
+        elif score > best_score:
             best, best_score = row, score
     if best is not None:
         best["perf_summary"] = {
             "selection_mode": "perf_multi_len",
             "measured_lengths": list(lengths),
             "geomean_speedup_pct": best["perf_speedup_pct"],
-            "candidates_evaluated": len(verified_rows[:3]),
+            "candidates_evaluated": evaluated,
         }
     return best
 
@@ -2368,7 +2389,7 @@ def run_build_driver(
     if evidence not in ("lhs-implied", "pal-derived", "assume-window", "user-asserted"):
         raise ValueError(f"unknown evidence: {evidence!r}")
     measured = objective == "speed" and require_perf and perf_select
-    cache_objective = "speed-multi-v1" if measured else objective
+    cache_objective = f"speed-multi-v1:{perf_policy}" if measured else objective
     # Preserve the existing cache keys, reports and explicit-target guard.
     if evidence == "assume-window":
         evidence = "user-asserted"
@@ -2727,7 +2748,7 @@ def run_build_driver(
                                     fn_tmp,
                                     extra_flags=proof_flags,
                                     perf_policy=perf_policy,
-                                    kind=cached["kind"],
+                                    kind=cached["kind"], deadline=deadline,
                                     lengths=(max(width_bytes, 64), 256, 2048) if measured else (2048,),
                                 )
                                 if not p_ok:
@@ -2951,7 +2972,7 @@ def run_build_driver(
                         if expansion and expansion not in pool:
                             pool[-1] = expansion
                         winner = _select_best_by_perf(
-                            pool, src_shadow=src_shadow, fn_name=fn_name, use_site=use_site,
+                            pool, deadline=deadline, src_shadow=src_shadow, fn_name=fn_name, use_site=use_site,
                             hit_set=hit_set, width_bytes=width_bytes, eff_includes=eff_includes,
                             tc=tc, work_dir=fn_tmp, extra_flags=proof_flags, perf_policy=perf_policy, kind=kind,
                         )

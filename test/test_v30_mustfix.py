@@ -1,10 +1,13 @@
 """Regression tests for kernel widths and upstream comparison scopes."""
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks.strong_baselines import run_real_simdutf_bench as simdutf
 from pulse_opt.bench import confirm_bench_dir, render_driver_c
@@ -80,3 +83,7 @@ class BenchmarkTests(unittest.TestCase):
             fn_names = [f["fn_name"] for f in rep["findings"]]
             self.assertNotIn("scan_var", fn_names)
             self.assertIn("scan_ok", fn_names)
+
+
+if __name__ == "__main__":
+    unittest.main()

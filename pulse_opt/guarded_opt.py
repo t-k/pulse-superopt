@@ -480,7 +480,8 @@ def synthesize_buffer_fastpath(rare_set: set[int], mode: str = "copy_if_clean", 
         (root / "guarded.c").write_text(code)
         bundle = root / "bundle"
         verified, verdict = _prove_generated_pair(tc, ref, code, fn_name, w, bundle, output=copy)
-    return dict(schema="popt-guarded-buf-v1", mode=mode, width_bytes=w, verified=verified,
+    assumptions = ["disjoint output window", "out 16-byte aligned"] if copy else []
+    return dict(schema="popt-guarded-buf-v1", assumptions=assumptions, mode=mode, width_bytes=w, verified=verified,
                 c_code=code, bundle_dir=str(bundle) if verified else None, verdict=verdict,
                 assurance=make_assurance("certificate_checked", f"unconditional_{w}B",
-                                         ["disjoint output window"] if copy else []) if verified else None)
+                                         assumptions) if verified else None)

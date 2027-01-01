@@ -524,6 +524,7 @@ def verify_stateful_span_composable(kind: str, hit_set: set[int], tc: Toolchain,
     lengths = [0, 1, 15, 16, 17, 31, 32, 33, 40]
     passed = _boundary_oracle(tc, code, lengths, hit_set, check)
     return dict(schema="popt-stateful-span-v1", kind=kind, width_bytes=16, c_code=code,
-                composable_induction_verified=all(ok.values()) and passed == lengths,
+                proof_scope="fixed_width_composition_and_oracle_only", full_length_verified=False,
+                composition_lemmas_verified=all(ok.values()) and passed == lengths,
                 base_verified=ok["base"], composition_verified=ok["composition"],
                 oracle_lengths_verified=passed, bundles=bundles, verdicts=verdicts)

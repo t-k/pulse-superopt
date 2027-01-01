@@ -1154,6 +1154,8 @@ def suggest_span_index(
     from .cegis_plug import _check_no_symlinks_in_path, _run_bounded
     from .ir_pipeline import compile_kernel
 
+    if prove_composition and width_bytes not in (16, 32):
+        raise ValueError("composition proofs require width_bytes 16 or 32")
     if width_bytes not in (16, 32, 64):
         raise ValueError(f"width_bytes must be 16, 32, or 64, got {width_bytes}")
     validate_c_identifier(fn_name, "fn_name")
@@ -1754,6 +1756,8 @@ def suggest_span_count(
     from .assurance import make_assurance
     from .cegis_plug import _run_bounded
 
+    if prove_composition and width_bytes not in (16, 32):
+        raise ValueError("composition proofs require width_bytes 16 or 32")
     if width_bytes not in (16, 32):
         raise ValueError(f"suggest-span-count supports width_bytes 16 or 32, got {width_bytes}")
     validate_c_identifier(fn_name, "fn_name")
@@ -2175,8 +2179,8 @@ def prove_composable_span_induction(hit_set: set[int], reduction: str, width_byt
     lengths = sorted({0, 1, w-1, w, w+1, 2*w-1, 2*w, 2*w+1, 40, 2*w+8})
     passed = _boundary_oracle(tc, code, lengths, hit_set, check)
     return dict(schema="popt-composable-span-v1", reduction=reduction, width_bytes=w,
-                proof_scope="generated overlap scan only: W, W+W, W+1; native boundary samples",
-                composable_induction_verified=all(ok.values()) and passed == lengths,
+                proof_scope="fixed_width_composition_and_oracle_only", full_length_verified=False,
+                composition_lemmas_verified=all(ok.values()) and passed == lengths,
                 base_verified=ok["base"], composition_verified=ok["composition"],
                 tail_verified=ok["tail"] and passed == lengths, bundles=bundles,
                 oracle_lengths_verified=passed, verdicts=verdicts, c_code=code)

@@ -1411,7 +1411,7 @@ def cmd_hybrid(args: argparse.Namespace) -> int:
             tc = load_toolchain(cpu_override=args.cpu)
             report = verify_hybrid_dispatch(hits, args.reduction, tc, args.verify, cpu=tc.cpu, **params)
             print(json.dumps(report))
-            return 0 if report["proves_all_lengths_equal"] else 1
+            return 0 if report["fixed_lengths_verified"] else 1
         print(synthesize_hybrid_dispatch_c(hits, args.reduction, cpu=args.cpu or "apple-m5", **params))
         return 0
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -3130,7 +3130,7 @@ def main(argv: list[str] | None = None) -> int:
     hybrid.add_argument("--t-large", type=int, default=64)
     hybrid.add_argument("--k-large", type=int, default=4)
     mode = hybrid.add_mutually_exclusive_group()
-    mode.add_argument("--verify", type=Path, metavar="BUNDLE_DIR")
+    mode.add_argument("--verify", "--out", type=Path, metavar="BUNDLE_DIR")
     mode.add_argument("--tune", type=Path, metavar="WORK_DIR", help="Search the default threshold grid")
 
     def _add_cmd(name: str, *, help: str | None = None) -> argparse.ArgumentParser:
@@ -3566,7 +3566,7 @@ def main(argv: list[str] | None = None) -> int:
     p_scnt.add_argument("--prove-composition", action="store_true", help="Check generated 16/32B scan lemmas separately")
     p_scnt.add_argument("source", help="Path to C source or header containing `(const uint8_t *p, size_t len) -> size_t`")
     p_scnt.add_argument("--fn", required=True)
-    p_scnt.add_argument("--bytes", type=int, default=16, choices=[16, 32])
+    p_scnt.add_argument("--bytes", type=int, default=16, metavar="{16,32}")
     p_scnt.add_argument("--max-verify", type=int, default=2)
     p_scnt.add_argument(
         "--assume-additive",
@@ -3799,9 +3799,20 @@ def main(argv: list[str] | None = None) -> int:
         if handler is None:
             print(f"error: unknown command {eff_cmd!r}", file=sys.stderr)
             return 4
-        if (eff_cmd.startswith("suggest") or eff_cmd in ("prove-mutant", "fuse-scans")) and args.out:
+        if eff_cmd in ("suggest-span-index", "suggest-span-count") and args.bytes not in (16, 32):
+            if args.prove_composition or eff_cmd == "suggest-span-count":
+                print(f"error: {eff_cmd} requires --bytes 16 or 32 for this request", file=sys.stderr)
+                return EXIT_ERROR
+        out = None
+        if eff_cmd == "hybrid":
+            out = args.verify or args.tune
+        elif eff_cmd.startswith("suggest") or eff_cmd in (
+            "prove-mutant", "fuse-scans", "two-buf", "partial-eval", "vertical-fuse", "guarded-buffer"
+        ):
+            out = args.out
+        if out:
             try:
-                validate_safe_out_dir(Path(args.out), _suggest_inputs(args))
+                validate_safe_out_dir(Path(out), _suggest_inputs(args))
             except (ValueError, OSError, RuntimeError) as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_ERROR

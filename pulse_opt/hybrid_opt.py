@@ -274,7 +274,11 @@ def _verify(hits, op, code, lengths, tc, out_dir):
                 bundles.append(str(bundle))
         rows.append(dict(length=n, native_equal=native, proved=proved, verdict=verdict, footprint=mode,
                          equal=native and (n == 0 or proved)))
-    return dict(proves_all_lengths_equal=all(r["equal"] for r in rows), per_length=rows, bundle_dirs=bundles)
+    return dict(fixed_lengths_verified=all(r["equal"] for r in rows), full_length_verified=False,
+                proof_scope="fixed_lengths_only",
+                proved_lengths=[r["length"] for r in rows if r["proved"]],
+                oracle_only_lengths=[r["length"] for r in rows if r["footprint"] is None],
+                per_length=rows, bundle_dirs=bundles)
 
 
 def verify_overlap_tail_fixed_lengths(hit_set, reduction, width_bytes=16, lengths=None, tc=None,

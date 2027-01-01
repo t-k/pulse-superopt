@@ -61,10 +61,12 @@ int bytes_eq(const uint8_t *a, const uint8_t *b) { return *a == *b; }
 """)
             cache = ProofCache(root / "cache")
             cmd = tc.clang_base_flags() + ["-c", str(src), "-o", str(root / "scan.o")]
-            with patch("pulse_opt.build_driver._quick_perf_gate", measure):
+            with patch("pulse_opt.build_driver._quick_perf_gate", measure), \
+                    patch.object(ProofCache, "make_key", wraps=ProofCache.make_key) as make_key:
                 rc, report = run_build_driver(cmd, tc, objective="speed", require_perf=True,
                                               budget_sec=30, cache_dir=cache.root, target_specs=["scan_ascii16"],
                                               evidence="user-asserted", passthrough_io=False)
+            self.assertEqual(make_key.call_args.args[4], "speed-multi-v1:reject-regression")
             self.assertEqual(rc, 0, report)
             self.assertEqual([r["command"] for r in report["extended_candidates"]], ["experimental two-buf"])
             decision, = report["decisions"]
@@ -112,8 +114,12 @@ int bytes_eq(const uint8_t *a, const uint8_t *b) { return *a == *b; }
                 self.assertEqual(report["summary"]["RESELECT"], 1)
                 self.assertEqual([r["perf_status"] for r in report["entries"]], ["stale_compiler", "none"])
                 rhs = 12
-                self.assertEqual(maintain_cache(cache.root, tc, reselect_perf=True)["summary"]["RETIRE"], 1)
+                report = maintain_cache(cache.root, tc, reselect_perf=True, prune_retired=True)
+                self.assertEqual(report["summary"]["RESELECT"], 1)
+                self.assertEqual(report["summary"]["RETIRE"], 0)
+                self.assertEqual(cache.lookup(key)["perf_summary"], perf)
                 fp.return_value = "old"
+                self.assertEqual(maintain_cache(cache.root, tc)["summary"]["KEEP"], 1)
                 self.assertEqual(maintain_cache(cache.root, tc)["entries"][0]["perf_status"], "preserved")
 
     def test_pict(self):

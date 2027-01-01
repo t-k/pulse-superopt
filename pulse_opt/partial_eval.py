@@ -27,6 +27,8 @@ def _prove(ref, code, name, n, tc, out_dir, output=False):
     cost = _measure_fn_cost(code, name, tc, root, "candidate")
     ok, verdict = _prove_generated_pair(tc, ref, code, name, n, bundle, output=output)
     return dict(verified=ok, verdict=verdict, bundle_dir=str(bundle) if ok else None,
+                proof_scope="fixed_width_lrat_and_replay",
+                assumptions=["disjoint input and output windows", "out 16-byte aligned"] if output else [],
                 reference_cost=ref_cost, candidate_cost=cost, c_code=code, width_bytes=n)
 
 

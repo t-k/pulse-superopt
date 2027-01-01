@@ -40,6 +40,9 @@ class TwoBuffers(unittest.TestCase):
                 contracts = result["contracts"]
                 self.assertEqual({k: v["bytes"] for k, v in contracts.items()},
                                  dict(disjoint=32, identical=16, overlap_1=17, overlap_7=23))
+                self.assertEqual(result["proof_scope"], "fixed_width_window_only")
+                self.assertIs(result["span_verified"], False)
+                self.assertIn("NOT formally proved", result["assumptions"][0])
                 self.assertTrue(result["all_contracts_verified"], contracts)
                 for item in contracts.values():
                     self.assertTrue(item["verified"])

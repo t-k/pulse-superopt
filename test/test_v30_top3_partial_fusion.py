@@ -32,6 +32,11 @@ class PartialTests(unittest.TestCase):
 
     def checked(self, result):
         self.assertTrue(result["verified"], result["verdict"])
+        self.assertEqual(result["proof_scope"], "fixed_width_lrat_and_replay")
+        self.assertIsInstance(result["assumptions"], list)
+        if "out" in result["c_code"]:
+            self.assertIn("out 16-byte aligned", result["assumptions"])
+            self.assertIn("disjoint", " ".join(result["assumptions"]))
         self.assertIn("replayed", result["verdict"])
         self.assertTrue(Path(result["bundle_dir"]).is_dir())
 

@@ -326,6 +326,7 @@ def maintain_cache(
             reason: str
             action_taken = "none"
 
+            measured_winner = perf_status == "preserved" or reselect
             if not replayed:
                 # Attempt reprove under current checker
                 reproved_dir = e_tmp / "reproved"
@@ -337,7 +338,7 @@ def maintain_cache(
                         raise RuntimeError(f"reprove did not confirm solver-free replay: {rp_res}")
                     if _check_manifest(reproved_dir / "manifest.json", entry) != original_ir:
                         raise ValueError("IR changed during reproof")
-                    if not still_improves:
+                    if not still_improves and not measured_winner:
                         status = "RETIRE"
                         reason = "backend_undo_or_non_improving_after_reprove"
                         if prune_retired:
@@ -360,14 +361,17 @@ def maintain_cache(
                     status = "INVALID"
                     reason = f"replay_and_reprove_failed: {exc}"
             else:
-                if backend_undo:
+                if measured_winner:
+                    status = "KEEP"
+                    reason = "proof_valid_measured_winner"
+                elif backend_undo:
                     status = "RETIRE"
                     reason = "backend_undo_current_compiler_matches_candidate"
                     if prune_retired:
                         to_prune.append((key, dict(entry)))
                         action_taken = "pruned_to_retired"
                 elif not still_improves:
-                    status = "RESEARCH" if (not reselect and new_insn_delta > 0 and new_bytes_delta > 0) else "RETIRE"
+                    status = "RESEARCH" if (new_insn_delta > 0 and new_bytes_delta > 0) else "RETIRE"
                     reason = (
                         f"candidate_regressed_under_current_compiler(insns={new_insn_delta:+d}, bytes={new_bytes_delta:+d})"
                         if status == "RESEARCH"
