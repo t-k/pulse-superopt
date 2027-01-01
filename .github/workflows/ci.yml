@@ -80,7 +80,7 @@ jobs:
             echo "FAIL: CarrySpan_Broken negative model unexpectedly passed" >&2
             exit 1
           fi
-          grep -q "Invariant Matches is violated" build/tla/CarrySpan_Broken.log
+          grep -q "Invariant Consistent is violated" build/tla/CarrySpan_Broken.log
 
       - name: Build Microsoft PICT (pinned SHA) & generate/verify all PICT tables
         run: |
