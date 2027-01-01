@@ -48,6 +48,8 @@ verify-pict:
 	pict-check verification/pict/v29_crc_scan.pict verification/pict/v29_crc_scan.seed.tsv build/pict/v29_crc_scan.tsv
 	pict verification/pict/v30_top5.pict /e:verification/pict/v30_top5.seed.tsv > build/pict/v30_top5.tsv
 	pict-check verification/pict/v30_top5.pict verification/pict/v30_top5.seed.tsv build/pict/v30_top5.tsv
+	pict verification/pict/v31_ab_expansion.pict /e:verification/pict/v31_ab_expansion.seed.tsv > build/pict/v31_ab_expansion.tsv
+	pict-check verification/pict/v31_ab_expansion.pict verification/pict/v31_ab_expansion.seed.tsv build/pict/v31_ab_expansion.tsv
 
 verify-tla:
 	mkdir -p build/tla
@@ -118,6 +120,11 @@ test: doctor verify-formal
 	$(PYTHON) test/test_v30_top3_partial_fusion.py
 	$(PYTHON) test/test_v30_top4_twobuf.py
 	$(PYTHON) test/test_v30_top5_pipeline.py
+	$(PYTHON) test/test_v31_multibyte_subseq.py
+	$(PYTHON) test/test_v31_codec_compact.py
+	$(PYTHON) test/test_v31_algebra_and_precond.py
+	$(PYTHON) test/test_v31_span_multiloop.py
+	$(PYTHON) test/test_v31_build_rust_asm.py
 
 spike-prove: doctor
 	$(PYTHON) scripts/spike_prove.py --clang $(CLANG) --cpu $(CPU) --pulse-equiv $(PULSE_EQUIV_ROOT)
