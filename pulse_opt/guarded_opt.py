@@ -429,3 +429,58 @@ def synthesize_guarded_opt(
                 json.dump(result, fh, indent=2)
             _publish_generation(generation, out_dir, force)
         return result
+
+
+def _clean_condition(name, width, rare_set):
+    # LLVM 22 adds an unsupported vector range attribute to umax(ashr(...)).
+    reduction = "mask" if rare_set == set(range(128, 256)) else "any"
+    return " && ".join(f"!{name}_{reduction}({name}_load(in + {i}))" for i in range(0, width, 16))
+
+
+def synthesize_buffer_fastpath(rare_set: set[int], mode: str = "copy_if_clean", width_bytes: int = 16,
+                               fn_name: str = "pulse_opt_guarded_buf", cpu: str = "apple-m5",
+                               tc: Toolchain | None = None, out_dir: Path | None = None) -> dict:
+    """Replace rare bytes with '?' or return the first rare offset (width if clean)."""
+    from .hybrid_opt import _blocks, _validate
+    from .span_opt import _build_scalar_byte_cond, _prove_generated_pair
+
+    w = width_bytes
+    _validate(rare_set, "any", w, cpu, fn_name)
+    if mode not in ("copy_if_clean", "skip_if_clean"):
+        raise ValueError("invalid buffer mode")
+    copy = mode == "copy_if_clean"
+    sig = (f"void {fn_name}(const uint8_t *in, uint8_t *out)" if copy else
+           f"uint32_t {fn_name}(const uint8_t *in)")
+    cond = _build_scalar_byte_cond(rare_set)
+    fast = f"return {w};"
+    if copy:
+        # Explicit unaligned vector transfers avoid unsupported llvm.memcpy.
+        stores = " ".join(f"*(vec *)(out + {i}) = *(const vec *)(in + {i});" for i in range(0, w, 16))
+        fast = "typedef uint8_t vec __attribute__((vector_size(16), aligned(1), may_alias)); " + stores + " return;"
+    action = f"out[i] = ({cond}) ? 63U : b;" if copy else f"if ({cond}) return i;"
+    slow = f"""
+#pragma clang loop unroll(full)
+  for (unsigned i = 0; i < {w}; ++i) {{
+    uint8_t b = in[i];
+    {action}
+  }}
+  {'' if copy else fast}
+}}
+"""
+    ref = "#include <stdint.h>\n" + sig + " {" + slow
+    code = _blocks(rare_set, fn_name) + f"""
+/* {w} initialized input bytes. Copy mode requires a disjoint output window. */
+{sig} {{
+  if ({_clean_condition(fn_name, w, rare_set)}) {{ {fast} }}
+""" + slow
+    verified, verdict, bundle = False, "not requested", None
+    if tc is not None and out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(dir=out_dir, prefix="guarded-"))
+        (root / "guarded.c").write_text(code)
+        bundle = root / "bundle"
+        verified, verdict = _prove_generated_pair(tc, ref, code, fn_name, w, bundle, output=copy)
+    return dict(schema="popt-guarded-buf-v1", mode=mode, width_bytes=w, verified=verified,
+                c_code=code, bundle_dir=str(bundle) if verified else None, verdict=verdict,
+                assurance=make_assurance("certificate_checked", f"unconditional_{w}B",
+                                         ["disjoint output window"] if copy else []) if verified else None)

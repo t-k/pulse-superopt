@@ -429,3 +429,101 @@ def suggest_stateful_scan(
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
             publish_bundle_dir(stage, out_dir, force=force)
         return result
+
+
+def render_stateful_span_c(kind: str, hit_set: set[int], fn_name: str = "pulse_opt_stateful_span",
+                           cpu: str = "apple-m5") -> str:
+    """Emit a stream scan. Input and output cover n disjoint bytes."""
+    from .hybrid_opt import _validate
+    from .span_opt import _build_scalar_byte_cond
+
+    _validate(hit_set, "first", 16, cpu, fn_name)
+    # Host oracle and proof target can use different instruction sets.
+    def block(arch):
+        return synthesize_stateful_candidates(kind, hit_set, arch=arch, fn_name=fn_name+"_block")[0].c_code
+
+    cond = _build_scalar_byte_cond(hit_set)
+    step = (f"state ^= ({cond}); out_flags[i] = state;" if kind == "toggle_prefix_xor" else
+            f"out_flags[i] = state; state = ({cond}) ? state ^ 1U : 0U;")
+    return f"""#if defined(__ARM_NEON)
+{block("aarch64")}
+#elif defined(__SSE2__)
+{block("x86_64")}
+#else
+#error "stateful span requires NEON or SSE2"
+#endif
+#include <stddef.h>
+uint32_t {fn_name}(const uint8_t *p, size_t n, uint32_t carry_in, uint8_t *out_flags) {{
+  uint32_t state = carry_in & 1U;
+  size_t i = 0;
+  for (; n - i >= 16; i += 16) {{
+    uint32_t r = {fn_name}_block(p + i, state);
+    for (unsigned j = 0; j < 16; ++j) out_flags[i+j] = (r >> j) & 1U;
+    state = r >> 16;
+  }}
+  for (; i < n; ++i) {{
+    uint8_t b = p[i];
+    {step}
+  }}
+  return state;
+}}
+"""
+
+
+def verify_stateful_span_composable(kind: str, hit_set: set[int], tc: Toolchain, out_dir: Path,
+                                    cpu: str = "apple-m5") -> dict:
+    import ctypes
+    from .span_opt import _boundary_oracle, _build_scalar_byte_cond, _prove_generated_pair
+
+    code = render_stateful_span_c(kind, hit_set, "scan", cpu)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(dir=out_dir, prefix="state-"))
+    bundles, verdicts, ok = {}, {}, {}
+    toggle = kind == "toggle_prefix_xor"
+    cond = _build_scalar_byte_cond(hit_set)
+    for key, n in (("base", 16), ("composition", 32)):
+        sig = "uint64_t target(const uint8_t *p, uint32_t c)"
+        emit = "mask |= (uint64_t)s << i;"
+        step = f"s ^= ({cond}); {emit}" if toggle else f"{emit} s = ({cond}) ? s ^ 1U : 0U;"
+        lhs = f"""#include <stdint.h>
+{sig} {{
+  uint32_t s = c & 1U;
+  uint64_t mask = 0;
+#pragma clang loop unroll(full)
+  for (unsigned i = 0; i < {n}; ++i) {{ uint8_t b = p[i]; {step} }}
+  return mask | ((uint64_t)s << {n});
+}}"""
+        rhs = code + f"""
+{sig} {{
+  uint8_t flags[{n}];
+  uint64_t mask = (uint64_t)scan(p, {n}, c, flags) << {n};
+#pragma clang loop unroll(full)
+  for (unsigned i = 0; i < {n}; ++i) mask |= (uint64_t)flags[i] << i;
+  return mask;
+}}"""
+        bundle = root / key
+        ok[key], verdicts[key] = _prove_generated_pair(tc, lhs, rhs, "target", n, bundle)
+        if ok[key]:
+            bundles[key] = str(bundle)
+
+    def check(scan, p):
+        scan.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_void_p]
+        scan.restype = ctypes.c_uint32
+        for carry in (0, 1):
+            state = carry
+            flags = []
+            for b in p:
+                hit = int(b in hit_set)
+                flags.append(state ^ hit if toggle else state)
+                state = state ^ hit if toggle else hit & (1 ^ state)
+            out = ctypes.create_string_buffer(b"\xff" * len(p))
+            if scan(p, len(p), carry, out) != state or out.raw != bytes(flags) + b"\0":
+                return False
+        return True
+
+    lengths = [0, 1, 15, 16, 17, 31, 32, 33, 40]
+    passed = _boundary_oracle(tc, code, lengths, hit_set, check)
+    return dict(schema="popt-stateful-span-v1", kind=kind, width_bytes=16, c_code=code,
+                composable_induction_verified=all(ok.values()) and passed == lengths,
+                base_verified=ok["base"], composition_verified=ok["composition"],
+                oracle_lengths_verified=passed, bundles=bundles, verdicts=verdicts)

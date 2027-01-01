@@ -1142,6 +1142,7 @@ def suggest_span_index(
     width_bytes: int = 16,
     out_dir: Path | None = None,
     include_dirs: list[Path] | None = None,
+    prove_composition: bool = False,
     force: bool = False,
 ) -> dict:
     """Synthesize arbitrary-length `size_t fn(const uint8_t *p, size_t len)` index scan (memchr/strcspn).
@@ -1416,6 +1417,13 @@ def suggest_span_index(
             "block_verified_candidates": block_verified,
             "verifier_errors": verifier_errors,
         }
+        if prove_composition:
+            induction = prove_composable_span_induction(hit_set, "first", width_bytes, tc, stage, tc.cpu)
+            induction["bundles"] = {
+                key: str(out_dir / Path(path).relative_to(stage)) if out_dir else None
+                for key, path in induction["bundles"].items()
+            }
+            result["composable_induction"] = induction
         if out_dir is None:
             snapshot.check()
         else:
@@ -1736,6 +1744,7 @@ def suggest_span_count(
     *,
     include_dirs: list[Path] | None = None,
     out_dir: Path | None = None,
+    prove_composition: bool = False,
     force: bool = False,
     max_verify: int = 2,
     assume_additive: bool = False,
@@ -2062,9 +2071,112 @@ def suggest_span_count(
             "block_verified_candidates": verified,
             "verifier_errors": verifier_errors,
         }
+        if prove_composition:
+            induction = prove_composable_span_induction(hit_set, "count", width_bytes, tc, stage, tc.cpu)
+            induction["bundles"] = {
+                key: str(out_dir / Path(path).relative_to(stage)) if out_dir else None
+                for key, path in induction["bundles"].items()
+            }
+            result["composable_induction"] = induction
         if out_dir is None:
             snapshot.check()
         else:
             (stage / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
             _publish_directory(stage, out_dir, force, snapshot.check)
         return result
+
+
+def _prove_generated_pair(tc, lhs, rhs, symbol, n, bundle, *, output=False):
+    """Compile fixed-window specializations and bind both IR files and output contract."""
+    from .cegis_plug import _run_bounded
+
+    tool = [sys.executable, str(tc.pulse_equiv_root / "tools/pequiv-bundle.py"),
+            "--root", str(tc.pulse_equiv_root)]
+    extra = ["--out-param", "1", "--out-bytes", str(n), "--out-init", "poison"] if output else []
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b = Path(tmp) / "a.ll", Path(tmp) / "b.ll"
+        for path, src in ((a, lhs), (b, rhs)):
+            flags = ["-fno-vectorize"] if path == a else []
+            subprocess.run(tc.clang_base_flags() + flags + [
+                "-fno-slp-vectorize", "-mllvm", "-inline-threshold=10000",
+                "-S", "-emit-llvm", "-x", "c", "-", "-o", str(path)],
+                input=src, text=True, check=True, timeout=30)
+        proof = _run_bounded(tool + ["prove-pair", "--a", str(a), symbol, "--b", str(b), symbol,
+                                    "--bytes", str(n), "--fuel", str(max(1024, n * 32)),
+                                    "--footprint", "none", *extra, "--emit-bundle", str(bundle)], timeout=90)
+        if proof.timed_out or proof.returncode or "verdict: Equal (checked)" not in proof.stdout:
+            return False, (proof.stdout + proof.stderr)[-800:] or "proof failed"
+        replay = _run_bounded(tool + ["replay-pair", "--bundle", str(bundle)],
+                              env=dict(os.environ, PATH="/usr/bin:/bin"), timeout=45)
+        if replay.timed_out or replay.returncode or "verdict: Equal (replayed)" not in replay.stdout:
+            return False, "replay failed"
+        contract = dict(out_param=1, out_bytes=n, out_init="poison") if output else {}
+        _check_proof_bundle(bundle, a, b, symbol, symbol, n, "none", **contract)
+        return True, "Equal (checked+replayed)"
+
+
+def _boundary_oracle(tc, code, lengths, hits, check):
+    import ctypes
+
+    hit = bytes([min(hits, default=0)])
+    miss = bytes([min(set(range(256)) - hits, default=0)])
+    with tempfile.TemporaryDirectory() as tmp:
+        lib = Path(tmp) / "scan.so"
+        subprocess.run(tc.clang_host_flags() + ["-shared", "-fPIC", "-x", "c", "-", "-o", str(lib)],
+                       input=code, text=True, check=True, timeout=30)
+        scan = ctypes.CDLL(str(lib)).scan
+        passed = []
+        for n in lengths:
+            samples = [miss*n, hit*n, ((hit+miss)*n)[:n]]
+            samples.extend(miss*i + hit + miss*(n-i-1) for i in range(n))
+            samples.extend(hit*i + miss + hit*(n-i-1) for i in range(n))
+            if all(check(scan, p) for p in samples):
+                passed.append(n)
+        return passed
+
+
+def prove_composable_span_induction(hit_set: set[int], reduction: str, width_bytes: int,
+                                    tc: Toolchain, out_dir: Path, cpu: str = "apple-m5") -> dict:
+    """Check generated scan lemmas only. No induction hypothesis about user source."""
+    import ctypes
+    from .hybrid_opt import _reference, synthesize_overlap_tail_c
+
+    if reduction not in ("first", "count"):
+        raise ValueError("expected first or count")
+    w = width_bytes
+    code = synthesize_overlap_tail_c(hit_set, reduction, w, cpu, "scan")
+    if hit_set == set(range(128, 256)):
+        # Reuse the lane mask to avoid LLVM 22's unsupported range on vector umax.
+        code = code.replace("scan_any(h0)", "scan_mask(h0)")
+    ref = _reference(hit_set, reduction)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(dir=out_dir, prefix="span-"))
+    bundles, verdicts, ok = {}, {}, {}
+    for key, n in (("base", w), ("composition", 2*w), ("tail", w+1)):
+        body = f"return scan(p, {n});"
+        if key == "composition":
+            combine = f"x < {w} ? x : {w} + y" if reduction == "first" else "x + y"
+            body = f"size_t x = scan(p, {w}), y = scan(p + {w}, {w}); return {combine};"
+        sig = "size_t target(const uint8_t *p)"
+        lhs = ref + f"{sig} {{ return reference(p, {n}); }}"
+        rhs = code + f"{sig} {{ {body} }}"
+        bundle = root / key
+        ok[key], verdicts[key] = _prove_generated_pair(tc, lhs, rhs, "target", n, bundle)
+        if ok[key]:
+            bundles[key] = str(bundle)
+
+    def check(scan, p):
+        scan.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        scan.restype = ctypes.c_size_t
+        indices = [i for i, b in enumerate(p) if b in hit_set]
+        expected = len(indices) if reduction == "count" else next(iter(indices), len(p))
+        return scan(p, len(p)) == expected
+
+    lengths = sorted({0, 1, w-1, w, w+1, 2*w-1, 2*w, 2*w+1, 40, 2*w+8})
+    passed = _boundary_oracle(tc, code, lengths, hit_set, check)
+    return dict(schema="popt-composable-span-v1", reduction=reduction, width_bytes=w,
+                proof_scope="generated overlap scan only: W, W+W, W+1; native boundary samples",
+                composable_induction_verified=all(ok.values()) and passed == lengths,
+                base_verified=ok["base"], composition_verified=ok["composition"],
+                tail_verified=ok["tail"] and passed == lengths, bundles=bundles,
+                oracle_lengths_verified=passed, verdicts=verdicts, c_code=code)

@@ -1725,6 +1725,7 @@ def cmd_suggest_span_index(args: argparse.Namespace) -> int:
             width_bytes=args.bytes,
             out_dir=Path(args.out) if args.out else None,
             include_dirs=inc_dirs,
+            prove_composition=getattr(args, "prove_composition", False),
             force=args.force,
         )
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -1849,6 +1850,22 @@ def cmd_tv_validate(args: argparse.Namespace) -> int:
     return 0 if res.get("verified") else 2
 
 
+def cmd_guarded_buffer(args: argparse.Namespace) -> int:
+    from .guarded_opt import synthesize_buffer_fastpath
+    from .assurance import EXIT_ERROR, EXIT_UNPROVED
+
+    try:
+        presets = {"ascii": set(range(128, 256)), "json_escape": set(range(32)) | {34, 92}}
+        rare = presets[args.preset] if args.preset else {int(b, 0) for b in args.rare_bytes.split(",")}
+        tc = load_toolchain(cpu_override=args.cpu)
+        result = synthesize_buffer_fastpath(rare, args.mode, args.bytes, cpu=tc.cpu, tc=tc, out_dir=args.out)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps(result, indent=2))
+    return 0 if result["verified"] else EXIT_UNPROVED
+
+
 def cmd_guarded_opt(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     params = [p.strip() for p in args.params.split(",") if p.strip()] if args.params else None
@@ -1944,6 +1961,7 @@ def cmd_suggest_span_count(args: argparse.Namespace) -> int:
             tc=tc,
             include_dirs=inc_dirs,
             out_dir=Path(args.out) if args.out else None,
+            prove_composition=getattr(args, "prove_composition", False),
             force=args.force,
             max_verify=args.max_verify,
             assume_additive=bool(getattr(args, "assume_additive", False)),
@@ -3009,6 +3027,7 @@ EXPERIMENTAL_COMMANDS = frozenset(
         "narrow-div",
         "tv-validate",
         "guarded-opt",
+        "guarded-buffer",
         "fuse-scans",
         "maintain",
         "suggest-rust",
@@ -3034,6 +3053,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Experimental & specialized commands (supercode, k2-*, cegis, span-index/transform/count, verify-crc32c-3way, verify-dot-sdot, ...)",
     )
     exp_sub = p_exp.add_subparsers(dest="exp_cmd", required=True)
+
+    buf = exp_sub.add_parser("guarded-buffer", help="Prove a fixed-window rare-byte bypass")
+    events = buf.add_mutually_exclusive_group(required=True)
+    events.add_argument("--rare-bytes", help="Comma-separated bytes, e.g. 34,0x5c")
+    events.add_argument("--preset", choices=("ascii", "json_escape"))
+    buf.add_argument("--mode", choices=("copy_if_clean", "skip_if_clean"), default="copy_if_clean",
+                     help="Replace rare bytes with '?' or return first rare offset (width if clean)")
+    buf.add_argument("--bytes", type=int, choices=(16, 32), default=16)
+    buf.add_argument("--out", type=Path, required=True)
+    buf.add_argument("--cpu")
+    buf.add_argument("--json", action="store_true", help="Print JSON (default)")
 
     hybrid = exp_sub.add_parser("hybrid", help="Emit, verify or benchmark a hybrid byte scan")
     hybrid.add_argument("--hit-set", required=True, help="Comma-separated bytes, e.g. 0,0x80")
@@ -3378,6 +3408,7 @@ def main(argv: list[str] | None = None) -> int:
         "suggest-span-index",
         help="Synthesize arbitrary-length `size_t fn(const uint8_t *p, size_t len)` index scan with F* LRAT block proof",
     )
+    p_si.add_argument("--prove-composition", action="store_true", help="Check generated 16/32B scan lemmas separately")
     p_si.add_argument("source", help="Path to C source or header")
     p_si.add_argument("--fn", required=True)
     p_si.add_argument("--bytes", type=int, default=16, choices=[16, 32, 64])
@@ -3475,6 +3506,7 @@ def main(argv: list[str] | None = None) -> int:
         "suggest-span-count",
         help="Synthesize arbitrary-length SIMD byte-class count loop with F* LRAT block + 2-block additivity proofs (executes trusted local probe binary)",
     )
+    p_scnt.add_argument("--prove-composition", action="store_true", help="Check generated 16/32B scan lemmas separately")
     p_scnt.add_argument("source", help="Path to C source or header containing `(const uint8_t *p, size_t len) -> size_t`")
     p_scnt.add_argument("--fn", required=True)
     p_scnt.add_argument("--bytes", type=int, default=16, choices=[16, 32])
@@ -3689,6 +3721,7 @@ def main(argv: list[str] | None = None) -> int:
         "narrow-div": cmd_narrow_div,
         "tv-validate": cmd_tv_validate,
         "guarded-opt": cmd_guarded_opt,
+        "guarded-buffer": cmd_guarded_buffer,
         "fuse-scans": cmd_fuse_scans,
         "maintain": cmd_maintain,
         "scan": cmd_scan,
