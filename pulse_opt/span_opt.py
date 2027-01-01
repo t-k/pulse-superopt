@@ -559,8 +559,8 @@ def extract_span_loop_truth_table(
     return empty_ret, hit_set
 
 
-def _build_scalar_byte_cond(hit_set: set[int]) -> str:
-    """Emit compact C boolean expression for `b in hit_set` used in the 1-byte tail loop."""
+def _build_scalar_byte_cond(hit_set: set[int], *, operand: str = "b", vector: bool = False) -> str:
+    """Emit compact C boolean expression for scalar or vector membership tests."""
     if not hit_set:
         return "0"
     ordered = sorted(hit_set)
@@ -573,19 +573,20 @@ def _build_scalar_byte_cond(hit_set: set[int]) -> str:
             ivs.append((lo, hi))
             lo = hi = b
     ivs.append((lo, hi))
+    conjunction = "&" if vector else "&&"
     parts: list[str] = []
     for a, b in ivs:
         if a == b:
-            parts.append(f"(b == {a}U)")
+            parts.append(f"({operand} == {a}U)")
         elif a == 0:
-            parts.append(f"(b <= {b}U)")
+            parts.append(f"({operand} <= {b}U)")
         elif b == 255:
-            parts.append(f"(b >= {a}U)")
+            parts.append(f"({operand} >= {a}U)")
         else:
-            parts.append(f"(b >= {a}U && b <= {b}U)")
+            parts.append(f"({operand} >= {a}U {conjunction} {operand} <= {b}U)")
     if len(parts) == 1 and parts[0].startswith("(") and parts[0].endswith(")"):
         return parts[0][1:-1]
-    return " || ".join(parts)
+    return (" | " if vector else " || ").join(parts)
 
 
 def _build_scalar_1loop_ref_c(

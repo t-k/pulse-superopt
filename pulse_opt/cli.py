@@ -1075,6 +1075,23 @@ def cmd_emit_kernel(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prove_span_multiloop(args: argparse.Namespace) -> int:
+    from .span_multiloop import prove_multiloop_span_from_hit_set
+
+    try:
+        out = validate_safe_out_dir(args.out, [])
+        hits = {int(token, 0) for token in args.hit_bytes.split(",")}
+        if not all(0 <= byte <= 255 for byte in hits):
+            raise ValueError("hit bytes must be in 0..255")
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    tc = load_toolchain()
+    result = prove_multiloop_span_from_hit_set(hits, args.reduction, args.bytes, tc, out, cpu=tc.cpu)
+    print(json.dumps(result, indent=2))
+    return 0 if result["full_length_verified"] else EXIT_UNPROVED
+
+
 def cmd_suggest_span(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     inc_dirs = [Path(p) for p in args.include]
@@ -3151,6 +3168,12 @@ def main(argv: list[str] | None = None) -> int:
 
     from .codec_opt import WIDTHS
 
+    multi = exp_sub.add_parser("prove-span-multiloop", help="Check scalar vs SIMD scans for all lengths below 2^63")
+    multi.add_argument("--reduction", choices=("any", "first", "count"), required=True)
+    multi.add_argument("--bytes", type=int, choices=(16, 32), required=True)
+    multi.add_argument("--hit-bytes", required=True, help="Comma-separated byte values, e.g. 0x22,92")
+    multi.add_argument("--out", type=Path, required=True, help="Fresh directory for C, LLVM IR and certificate")
+
     codec = exp_sub.add_parser("codec", help="Prove a fixed-width codec or stable compaction")
     codec.add_argument("--op", choices=tuple(WIDTHS), required=True)
     codec.add_argument("--bytes", type=int, help="Input width in bytes (default: smallest supported)")
@@ -3836,6 +3859,7 @@ def main(argv: list[str] | None = None) -> int:
         "inspect": cmd_inspect,
         "suggest": cmd_suggest,
         "suggest-transform": cmd_suggest_transform,
+        "prove-span-multiloop": cmd_prove_span_multiloop,
         "suggest-span": cmd_suggest_span,
         "suggest-span-index": cmd_suggest_span_index,
         "suggest-span-transform": cmd_suggest_span_transform,
