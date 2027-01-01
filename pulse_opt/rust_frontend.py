@@ -867,3 +867,90 @@ def suggest_rust_kernel(
         if out_dir is not None:
             publish_bundle_dir(stage, out_dir, force=force)
         return result
+
+
+def suggest_rust_two_slice(source_path: Path, fn_name: str, op: str = "bytes_eq",
+                           width_bytes: int = 16, *, tc: Toolchain, out_dir: Path) -> dict:
+    """Check two fixed-size Rust slices under disjoint and identical mappings."""
+    from .build_driver import _replay_and_bind_bundle
+
+    validate_c_identifier(fn_name, "fn_name")
+    out = validate_safe_out_dir(out_dir, [source_path])
+    source = source_path.read_text(encoding="utf-8")
+    if op not in ("bytes_eq", "ascii_ieq", "first_diff") or width_bytes not in (8, 16):
+        raise ValueError("unsupported two-slice operation or width")
+    ret = "usize" if op == "first_diff" else "bool"
+    param = r"[A-Za-z_]\w*\s*:\s*&\s*\[\s*u8\s*\]"
+    sig = rf"\bfn\s+{fn_name}\s*\(\s*{param}\s*,\s*{param}\s*,?\s*\)\s*->\s*{ret}\s*\{{"
+    if len(re.findall(sig, source)) != 1 or re.search(r"\b(?:mod|track_caller)\b|\b\w+\s*!(?!=)", source):
+        raise ValueError(f"expected standalone fn {fn_name}(&[u8], &[u8]) -> {ret}")
+    w = width_bytes
+    word = f"u{w * 8}"
+    expr = "x == y" if ret == "bool" else "((x ^ y).trailing_zeros() / 8) as usize"
+    fold = ""
+    if op == "ascii_ieq":
+        # The two sums fit in each byte and differ in bit seven exactly for 65..90.
+        ones = int.from_bytes(b"\x01" * w, "little")
+        fold = f"""
+    fn fold(x: {word}) -> {word} {{
+        let low = x & {127 * ones:#x};
+        let upper = ((low + {63 * ones:#x}) ^ (low + {37 * ones:#x})) & !x & {128 * ones:#x};
+        x | (upper >> 2)
+    }}
+    let (x, y) = (fold(x), fold(y));"""
+    code = f"""#[inline(always)]
+pub fn pulse_opt_cand(a: &[u8], b: &[u8]) -> {ret} {{
+    let x = {word}::from_le_bytes(a.try_into().unwrap());
+    let y = {word}::from_le_bytes(b.try_into().unwrap());{fold}
+    {expr}
+}}
+"""
+    result = dict(schema="popt-rust-two-slice-v1", fn=fn_name, op=op, width_bytes=w,
+                  verified=False, proof_scope="fixed_width_rust_two_slice_lrat",
+                  full_length_verified=False, rust_code=code, bundle_dir=None,
+                  assumptions=[f"both slices exactly {w} bytes", "adjacent disjoint slices (a then b) or identical slices",
+                               "standalone Rust source, edition 2021, panic=abort, noalias-to-md conversion disabled"])
+    rustc = shutil.which("rustc")
+    if not rustc:
+        return dict(result, error="rustc unavailable")
+    flags = _rust_target_flags(rustc, tc)
+    tool = [sys.executable, str(tc.pulse_equiv_root / "tools/pequiv-bundle.py"),
+            "--root", str(tc.pulse_equiv_root)]
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp) / "proofs"
+        stage.mkdir()
+        for layout, offset in (("disjoint", w), ("identical", 0)):
+            n = w + offset
+            paths = []
+            for side, body, name in (("lhs", source, fn_name), ("rhs", code, "pulse_opt_cand")):
+                rs = Path(tmp) / f"{layout}_{side}.rs"
+                ll = rs.with_suffix(".ll")
+                rs.write_text(body + f"""
+#[no_mangle]
+pub unsafe extern "C" fn pulse_opt_target(p: *const u8) -> {('u64' if ret == 'usize' else 'u32')} {{
+    let s = ::core::slice::from_raw_parts(p, {n});
+    {name}(&s[..{w}], &s[{offset}..]) as _
+}}
+""", encoding="utf-8")
+                compiled = _run_bounded([rustc, *flags, "--edition=2021", "--crate-type=lib",
+                                         "-C", "llvm-args=-enable-noalias-to-md-conversion=false",
+                                         "-C", "opt-level=3", "-C", "panic=abort", "--emit=llvm-ir",
+                                         str(rs), "-o", str(ll)], timeout=30)
+                if compiled.timed_out or compiled.returncode:
+                    return dict(result, error=compiled.stderr[:600])
+                _check_rust_triple(ll, tc.arch)
+                _, _, transforms = _sanitize_rustc_ll(ll)
+                result["assumptions"].extend(transforms)
+                paths.append(ll)
+            bundle = stage / layout
+            proof = _run_bounded(tool + ["prove-pair", "--a", str(paths[0]), "pulse_opt_target",
+                                         "--b", str(paths[1]), "pulse_opt_target", "--bytes", str(n),
+                                         "--fuel", "1024", "--footprint", "window",
+                                         "--emit-bundle", str(bundle)], timeout=45)
+            if (proof.timed_out or proof.returncode or "verdict: Equal (checked)" not in proof.stdout
+                    or not _replay_and_bind_bundle(bundle, *paths, "window", tc, width_bytes=n)):
+                return dict(result, error=f"{layout}: proof or replay failed " + (proof.stdout + proof.stderr)[-500:])
+        if source_path.read_text(encoding="utf-8") != source:
+            raise ValueError("Rust source changed during proof")
+        publish_bundle_dir(stage, out, force=False)
+        return dict(result, verified=True, bundle_dir=str(out))

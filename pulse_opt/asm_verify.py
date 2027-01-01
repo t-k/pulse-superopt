@@ -612,9 +612,9 @@ def _split_operands(op_str: str) -> list[str]:
     cur: list[str] = []
     depth = 0
     for ch in op_str:
-        if ch == "[":
+        if ch in "[{":
             depth += 1
-        elif ch == "]":
+        elif ch in "]}":
             depth = max(0, depth - 1)
         if ch == "," and depth == 0:
             parts.append("".join(cur).strip())
@@ -1196,22 +1196,39 @@ def lift_aarch64_to_smt2(
                 va, _ = read_vreg(ops[1])
                 lanes = [f"(bvlshr {_lane_extract(va, i, 8)} (_ bv{sh} 8))" for i in range(16)]
                 write_vreg(ops[0], _concat_lanes_le(lanes), 128)
+            elif nop in ("ext", "zip1", "zip2", "uzp1", "uzp2") and arr == "16b" and len(ops) == (4 if nop == "ext" else 3):
+                if not all(re.fullmatch(r"v[0-9]+(?:\.16b)?", reg) for reg in ops[:3]):
+                    raise UnsupportedAsmInsn(f"invalid shuffle registers: {line}")
+                a, b = (read_vreg(reg)[0] for reg in ops[1:3])
+                if nop == "ext":
+                    if not re.fullmatch(r"#(?:0x[0-9a-f]+|[0-9]+)", ops[3]):
+                        raise UnsupportedAsmInsn(f"invalid ext immediate: {line}")
+                    start = _parse_imm(ops[3])
+                    if not 0 <= start < 16:
+                        raise UnsupportedAsmInsn(f"ext immediate out of range: {line}")
+                    lanes = [_lane_extract(f"(concat {b} {a})", start + i, 8) for i in range(16)]
+                else:
+                    half = int(nop[-1]) - 1
+                    if nop.startswith("zip"):
+                        lanes = [_lane_extract(v, 8 * half + i, 8) for i in range(8) for v in (a, b)]
+                    else:
+                        lanes = [_lane_extract(v, 2 * i + half, 8) for v in (a, b) for i in range(8)]
+                write_vreg(ops[0], _concat_lanes_le(lanes), 128)
             elif nop == "tbl" and arr == "16b" and len(ops) == 3:
-                _check_arr(ops[0], "16b")
-                _check_arr(ops[2], "16b")
-                # Strictly single-register table `{ vN }` or `{ vN.16b }` (reject multi-register tables!)
-                m_tbl = re.fullmatch(r"\{\s*(v\d+)(?:\.16b)?\s*\}", ops[1].strip().lower())
-                if not m_tbl:
-                    raise UnsupportedAsmInsn(f"unsupported tbl table operand (single 16B register required): {line}")
-                vtbl, _ = read_vreg(m_tbl.group(1))
+                table = re.fullmatch(r"\{\s*v([0-9]+)(?:\.16b)?(?:\s*,\s*v([0-9]+)(?:\.16b)?)?\s*\}", ops[1])
+                if not table or not all(re.fullmatch(r"v[0-9]+(?:\.16b)?", reg) for reg in ops[::2]):
+                    raise UnsupportedAsmInsn(f"unsupported tbl operands: {line}")
+                if table[2] and int(table[2]) != (int(table[1]) + 1) % 32:
+                    raise UnsupportedAsmInsn(f"nonconsecutive tbl registers: {line}")
+                vectors = [read_vreg("v" + n)[0] for n in table.groups() if n]
                 vidx, _ = read_vreg(ops[2])
-                tbl_bytes = [bind(_lane_extract(vtbl, k, 8), 8) for k in range(16)]
+                tbl_bytes = [bind(_lane_extract(v, k, 8), 8) for v in vectors for k in range(16)]
                 lanes = []
                 for i in range(16):
                     idx_b = bind(_lane_extract(vidx, i, 8), 8)
-                    # Architecturally: if index >= 16, result byte is 0
+                    # Architecturally: if index >= table length, result byte is 0
                     sel = "(_ bv0 8)"
-                    for k in range(15, -1, -1):
+                    for k in reversed(range(len(tbl_bytes))):
                         sel = f"(ite (= {idx_b} (_ bv{k} 8)) {tbl_bytes[k]} {sel})"
                     lanes.append(sel)
                 write_vreg(ops[0], _concat_lanes_le(lanes), 128)

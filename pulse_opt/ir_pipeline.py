@@ -677,3 +677,39 @@ def compare_artifacts(lhs: KernelArtifact, rhs: KernelArtifact) -> dict:
         "branch_delta": rhs.features.branch_count - lhs.features.branch_count,
         "code_bytes_delta": rhs.features.code_bytes - lhs.features.code_bytes,
     }
+
+
+def repair_backend_undo_c(c_code: str, reason: str = "") -> list[tuple[str, str]]:
+    """Propose untrusted variants. Sentinel insertion requires a fresh proof of the mask bound."""
+    variants = []
+    mask = r"(?P<mask>[A-Za-z_]\w*)"
+    call = (r"(?:\(uint32_t\)\s*)?(?P<fn>__builtin_ctz(?:ll)?)\s*\(\s*"
+            r"(?:\((?:unsigned int|unsigned long long|uint32_t|uint64_t)\)\s*)?(?P=mask)\s*\)")
+    width = r"(?P<w>[1-9][0-9]?)[Uu]?\b"
+    for pattern in (mask + r"\s*(?:!=\s*0[UuLl]*)?\s*\?\s*" + call + r"\s*:\s*" + width,
+                    mask + r"\s*==\s*0[UuLl]*\s*\?\s*" + width + r"\s*:\s*" + call):
+        match = re.search(pattern, c_code)
+        if match:
+            break
+    if match:
+        mask, fn, width = match["mask"], match["fn"], int(match["w"])
+        start, end = match.span()
+        cast = re.search(r"\(uint32_t\)\s*\(\s*$", c_code[:start])
+        if cast and (close := re.match(r"\s*\)", c_code[end:])):
+            start = cast.start()
+            end += close.end()
+
+        def propose(tag, expr):
+            code = c_code[:start] + expr + c_code[end:]
+            if code != c_code:
+                variants.append((tag, code))
+        propose("ctz_cast", f"({mask} ? (uint32_t){fn}({mask}) : {width}U)")
+        wide = fn.endswith("ll")
+        if width < (64 if wide else 32):
+            one = "1ULL" if wide else "1U"
+            propose("ctz_sentinel", f"(uint32_t){fn}({mask} | ({one} << {width}))")
+    simplified = re.sub(r"\(uint32_t\)\s*\(\s*([^?;:{}]+?)\s*\?\s*1[Uu]?\s*:\s*0[Uu]?\s*\)",
+                        r"(uint32_t)((\1) != 0)", c_code)
+    if simplified != c_code:
+        variants.append(("bool_cast", simplified))
+    return variants

@@ -44,6 +44,7 @@ from .ir_pipeline import (
     KernelArtifact,
     compare_artifacts,
     compile_kernel,
+    repair_backend_undo_c,
     validate_c_identifier,
 )
 from .k2_store import pareto_frontier
@@ -2805,6 +2806,19 @@ def run_build_driver(
                         )
                         continue
 
+                    definition = _literal_definition(src_text, fn_name)
+                    if definition is not None:
+                        # A byte-class benchmark cannot model literal equality.
+                        literal = (try_synthesize_const_memcmp_patch(src_text, fn_name, tc, fn_tmp)
+                                   if validate_tu and not require_perf and use_site == "none"
+                                   and len(definition[0]) <= width_bytes else None)
+                        if literal is None:
+                            decisions.append(BuildDecision(
+                                fn_name, use_site, "no_winner", None, 0, 0, None,
+                                source_path=str(src_path), reason="no_eligible_const_memcmp_patch",
+                            ))
+                            continue
+
                     try:
                         lhs_art = compile_kernel(
                             source_path=proof_src,
@@ -2827,41 +2841,46 @@ def run_build_driver(
                         )
                         continue
 
-                    try:
-                        kind, hit_set = _extract_truth_table_for_build(
-                            src_shadow,
-                            fn_name,
-                            use_site,
-                            tc,
-                            include_dirs=eff_includes,
-                            extra_flags=proof_flags,
-                            width_bytes=width_bytes,
-                            lhs_art=lhs_art,
-                        )
-                    except Exception as exc:
-                        err_line = str(exc).strip().splitlines()[0][:220] if str(exc).strip() else type(exc).__name__
-                        if not err_line.startswith(("probe_link_failed", "probe_run_failed")):
-                            err_line = f"probe_link_failed: {err_line}"
-                        decisions.append(
-                            BuildDecision(
-                                fn_name, use_site, "no_winner", None, 0, 0, None,
-                                source_path=str(src_path.resolve()),
-                                reason=err_line,
+                    if definition is not None:
+                        kind, hit_set = "memcmp_literal", set()
+                        cands = [CandidateSpec("const_memcmp", kind, "eq", literal["c_code"])]
+                    else:
+                        try:
+                            kind, hit_set = _extract_truth_table_for_build(
+                                src_shadow,
+                                fn_name,
+                                use_site,
+                                tc,
+                                include_dirs=eff_includes,
+                                extra_flags=proof_flags,
+                                width_bytes=width_bytes,
+                                lhs_art=lhs_art,
                             )
-                        )
-                        continue
+                        except Exception as exc:
+                            err_line = str(exc).strip().splitlines()[0][:220] if str(exc).strip() else type(exc).__name__
+                            if not err_line.startswith(("probe_link_failed", "probe_run_failed")):
+                                err_line = f"probe_link_failed: {err_line}"
+                            decisions.append(
+                                BuildDecision(
+                                    fn_name, use_site, "no_winner", None, 0, 0, None,
+                                    source_path=str(src_path.resolve()),
+                                    reason=err_line,
+                                )
+                            )
+                            continue
 
-                    cands = synthesize_candidates(
-                        kind,
-                        hit_set,
-                        fn_name="pulse_opt_cand",
-                        arch=tc.arch,
-                        cpu=tc.cpu,
-                        width_bytes=width_bytes,
-                    )
+                        cands = synthesize_candidates(
+                            kind,
+                            hit_set,
+                            fn_name="pulse_opt_cand",
+                            arch=tc.arch,
+                            cpu=tc.cpu,
+                            width_bytes=width_bytes,
+                        )
                     extras = []
                     shortlist: list[tuple[CandidateSpec, KernelArtifact, dict]] = []
-                    for c_idx, cand in enumerate(cands):
+                    queue = list(cands)
+                    for c_idx, cand in enumerate(queue):
                         c_hdr = fn_tmp / f"cand_{c_idx}_{cand.name}.h"
                         c_hdr.write_text(cand.c_code, encoding="utf-8")
                         try:
@@ -2877,6 +2896,14 @@ def run_build_driver(
                             continue
                         cmp = compare_artifacts(lhs_art, rhs_art)
                         if cmp["backend_undo"]:
+                            if c_idx < len(cands) and definition is None and validate_tu:
+                                for tag, code in repair_backend_undo_c(cand.c_code):
+                                    queue.append(replace(cand, name=f"{cand.name}_{tag}", c_code=code))
+                            continue
+                        if definition is not None and not (
+                            cmp["insn_delta"] <= 0 and cmp["code_bytes_delta"] <= 0
+                            and min(cmp["insn_delta"], cmp["code_bytes_delta"]) < 0
+                        ):
                             continue
                         if (
                             cmp["insn_delta"] < 0
@@ -3781,3 +3808,49 @@ def run_build_driver(
             raise
 
     return c_rc, report
+
+
+def _literal_definition(src_text: str, fn_name: str) -> tuple[bytes, str] | None:
+    if not re.fullmatch(r"[A-Za-z_]\w*", fn_name, re.ASCII):
+        return None
+    masked = _mask_c_comments_and_strings(src_text)
+    if len(re.findall(rf"\b{fn_name}\s*\([^;{{}}]*\)\s*{{", masked)) != 1:
+        return None
+    match = re.search(
+        rf'(?m)^[ \t]*(?:static\s+)?(?:inline\s+)?(?P<signature>int|uint32_t)\s+{fn_name}\s*'
+        r'\(\s*const\s+uint8_t\s*\*\s*(?P<param>[A-Za-z_]\w*)\s*\)\s*\{\s*return\s+'
+        r'(?P<call>memcmp)\s*\(\s*(?P=param)\s*,\s*"([^"\\\n]{1,32})"\s*,\s*'
+        r'([1-9][0-9]?)[uU]?\s*\)\s*==\s*0\s*;\s*\}', src_text)
+    if not match or not any(hit["kind"] == "memcmp_literal" and hit["offset"] == match.start("call")
+                            for hit in discover_extended_candidates(src_text)):
+        return None
+    literal = match[4]
+    if literal.isascii() and literal.isprintable() and "??" not in literal and len(literal) == int(match[5]):
+        return literal.encode("ascii"), src_text[match.start("signature"):match.end()]
+    return None
+
+
+def try_synthesize_const_memcmp_patch(src_text: str, fn_name: str, tc: Toolchain, work_dir: Path) -> dict | None:
+    """Prove specialization against the scalar reference. Actual source still requires TV."""
+    from .partial_eval import prove_const_memcmp
+
+    definition = _literal_definition(src_text, fn_name)
+    if not definition:
+        return None
+    pattern, function = definition
+    try:
+        result = prove_const_memcmp(pattern, tc, work_dir, fn_name="pulse_opt_cand", cpu=tc.cpu)
+        if result["verified"] is not True or not Path(result["bundle_dir"]).is_dir():
+            return None
+        from .guarded_opt import _measure_fn_cost
+
+        reference = "#include <stdint.h>\n#include <string.h>\n" + function
+        baseline = _measure_fn_cost(reference, fn_name, tc, Path(result["bundle_dir"]).parent, "literal")
+        result["literal_cost"] = baseline
+        costs = [(baseline[key], result["candidate_cost"][key])
+                 for key in ("insn_count", "code_bytes")]
+        if all(0 < new <= old for old, new in costs) and any(new < old for old, new in costs):
+            return result
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+    return None

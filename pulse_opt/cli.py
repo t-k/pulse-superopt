@@ -2779,6 +2779,21 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_suggest_rust_two_slice(args: argparse.Namespace) -> int:
+    from .rust_frontend import suggest_rust_two_slice
+
+    try:
+        source = Path(args.source)
+        out = validate_safe_out_dir(Path(args.out), [source])
+        result = suggest_rust_two_slice(source, args.fn, args.op, args.bytes,
+                                        tc=load_toolchain(cpu_override=args.cpu), out_dir=out)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    print(json.dumps(result, indent=2))
+    return 0 if result["verified"] else 1
+
+
 def cmd_suggest_rust(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     try:
@@ -3140,6 +3155,7 @@ EXPERIMENTAL_COMMANDS = frozenset(
         "fuse-scans",
         "maintain",
         "suggest-rust",
+        "suggest-rust-two-slice",
         "verify-asm",
         "supercode",
         "compute-verify",
@@ -3728,6 +3744,15 @@ def main(argv: list[str] | None = None) -> int:
     p_scan.add_argument("--no-compile-check", action="store_true", help="Skip Clang compile+link verification of suggested candidates")
     p_scan.add_argument("--json", action="store_true")
 
+    two = _add_cmd("suggest-rust-two-slice", help="Prove fixed-width Rust two-slice comparisons")
+    two.add_argument("source")
+    two.add_argument("--fn", required=True)
+    two.add_argument("--op", choices=["bytes_eq", "ascii_ieq", "first_diff"], default="bytes_eq")
+    two.add_argument("--bytes", type=int, choices=[8, 16], default=16)
+    two.add_argument("--out", required=True)
+    two.add_argument("--cpu")
+    two.add_argument("--json", action="store_true")
+
     p_rs = _add_cmd(
         "suggest-rust",
         help="Synthesize & F* LRAT prove Rust byte-scan kernels via rustc --emit=llvm-ir (executes trusted local probe binary)",
@@ -3899,6 +3924,7 @@ def main(argv: list[str] | None = None) -> int:
         "maintain": cmd_maintain,
         "scan": cmd_scan,
         "suggest-rust": cmd_suggest_rust,
+        "suggest-rust-two-slice": cmd_suggest_rust_two_slice,
         "verify-asm": cmd_verify_asm,
         "supercode": cmd_supercode,
         "compute-verify": cmd_compute_verify,

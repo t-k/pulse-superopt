@@ -1,0 +1,5 @@
+Instruction	Syntax	Shift
+ext	elf	0
+tbl	apple	1
+zip1	elf	0
+uzp1	apple	0
