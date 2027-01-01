@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Any
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -74,12 +75,13 @@ class ScanTests(unittest.TestCase):
             self.assertTrue(rep["fixed_lengths_verified"], rep)
 
     def test_invalid(self):
-        for opts in (dict(t_small=15), dict(t_large=63), dict(k_large=3), dict(t_small=80), dict(fn_name="x;")):
+        cases: tuple[dict[str, Any], ...] = (dict(t_small=15), dict(t_large=63), dict(k_large=3), dict(t_small=80), dict(fn_name="x;"))
+        for opts in cases:
             with self.assertRaises(ValueError):
                 h.synthesize_hybrid_dispatch_c({1}, "any", **opts)
         for hits, op, w in (({256}, "any", 16), ({True}, "first", 16), ({1}, "bad", 16), ({1}, "count", 8)):
             with self.assertRaises(ValueError):
-                h.synthesize_overlap_tail_c(hits, op, w)
+                h.synthesize_overlap_tail_c(hits, op, w)  # ty: ignore[invalid-argument-type]
 
 
 class SelectionTests(unittest.TestCase):

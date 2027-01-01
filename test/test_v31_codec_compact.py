@@ -26,14 +26,15 @@ class Codec(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.options = dict(tc=load_toolchain(), out_dir=Path(tmp.name))
+        self.tc = load_toolchain()
+        self.out_dir = Path(tmp.name)
 
     def test_output_symlink(self):
-        root = self.options["out_dir"]
+        root = self.out_dir
         link = root / "link"
         link.symlink_to(root, target_is_directory=True)
         with self.assertRaises(ValueError):
-            codec.prove_codec("hex_encode_lower", tc=self.options["tc"], out_dir=link / "proof")
+            codec.prove_codec("hex_encode_lower", tc=self.tc, out_dir=link / "proof")
 
     def test_pairs(self):
         for op, widths in {
@@ -44,7 +45,7 @@ class Codec(unittest.TestCase):
         }.items():
             for n, m in widths:
                 with self.subTest(op=op, n=n):
-                    result = codec.prove_codec(op, n, **self.options)
+                    result = codec.prove_codec(op, n, tc=self.tc, out_dir=self.out_dir)
                     self.assertTrue(result["verified"], result["verdict"])
                     self.assertEqual(result["out_bytes"], m)
                     self.assertEqual(result["verdict"], "Equal (checked+replayed)")
@@ -60,7 +61,7 @@ class Codec(unittest.TestCase):
                 code = codec.synthesize_codec_c(op)
                 self.assertIn(old, code)
                 with patch.object(codec, "synthesize_codec_c", return_value=code.replace(old, new)):
-                    result = codec.prove_codec(op, **self.options)
+                    result = codec.prove_codec(op, tc=self.tc, out_dir=self.out_dir)
                 self.assertFalse(result["verified"])
                 self.assertIn("NotEqual", result["verdict"])
 
@@ -73,7 +74,7 @@ class Codec(unittest.TestCase):
             self.assertNotEqual(main(args + ["."]), 0)
             self.assertIn("working directory", err.getvalue())
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(main(args + [str(self.options["out_dir"].resolve())]), 0)
+            self.assertEqual(main(args + [str(self.out_dir.resolve())]), 0)
         result = json.loads(out.getvalue())
         self.assertEqual(result["proof_scope"], "fixed_width_lrat_and_replay")
         self.assertIs(result["full_length_verified"], False)

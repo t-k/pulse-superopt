@@ -1896,12 +1896,11 @@ def cmd_multibyte(args: argparse.Namespace) -> int:
 
     try:
         tc = load_toolchain()
-        options = dict(tc=tc, cpu=tc.cpu, out_dir=args.out)
         if args.exp_cmd == "multibyte":
             result = prove_multibyte(args.op, args.type, args.count, lo=args.lo, hi=args.hi,
-                                     cmp_op=args.cmp_op, thresh=args.thresh, **options)
+                                     cmp_op=args.cmp_op, thresh=args.thresh, tc=tc, cpu=tc.cpu, out_dir=args.out)
         else:
-            result = prove_subseq_or_delta(args.op, args.bytes, needle=args.needle.encode(), **options)
+            result = prove_subseq_or_delta(args.op, args.bytes, needle=args.needle.encode(), tc=tc, cpu=tc.cpu, out_dir=args.out)
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR

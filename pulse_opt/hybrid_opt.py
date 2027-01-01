@@ -6,10 +6,9 @@ import math
 import subprocess
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 from .bench import DRIVER_TEMPLATE, _analyze_tsv
-from .build_driver import _prove_and_stage_candidate
+from .build_driver import _ProofInput, _prove_and_stage_candidate
 from .g1_synth import _decompose_cmp_terms, _neon_shrn_mask16_lines, _neon_term_expr, _x86_term_expr
 from .ir_pipeline import validate_c_identifier
 
@@ -264,12 +263,13 @@ def _verify(hits, op, code, lengths, tc, out_dir):
                 wrapper = f"{ret} target(const uint8_t *p) {{ return {name}(p, {n}U); }}"
                 subprocess.run(tc.clang_base_flags() + ["-mllvm", "-inline-threshold=10000", "-fno-slp-vectorize", "-S", "-emit-llvm", "-x", "c", "-", "-o", str(ll)],
                                input=src + wrapper, text=True, check=True, timeout=30)
-                artifacts.append(SimpleNamespace(ll_path=ll, wrapper_symbol="target"))
+                artifacts.append(_ProofInput(ll_path=ll, wrapper_symbol="target"))
             bundle = root / f"bundle-{n}"
             # The optional footprint precheck requires a straight-line RHS. Early exits
             # use the exact n-byte memory semantics (out-of-bounds loads are UB).
             mode = "window" if op == "count" else "none"
-            proved, verdict = _prove_and_stage_candidate(*artifacts, mode, tc, bundle, width_bytes=n)
+            lhs, rhs = artifacts
+            proved, verdict = _prove_and_stage_candidate(lhs, rhs, mode, tc, bundle, width_bytes=n)
             if proved:
                 bundles.append(str(bundle))
         rows.append(dict(length=n, native_equal=native, proved=proved, verdict=verdict, footprint=mode,
@@ -322,7 +322,7 @@ def select_hybrid_thresholds(hit_set, reduction, tc, work_dir,
     lengths = _lengths(lengths, 1)
     thresholds = _lengths(candidate_t_large, 32)
     Path(work_dir).mkdir(parents=True, exist_ok=True)
-    rows = []
+    rows: list[dict] = []
     with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
         binary = Path(tmp).resolve() / "bench"
         for large in thresholds:
@@ -334,7 +334,7 @@ def select_hybrid_thresholds(hit_set, reduction, tc, work_dir,
                     src = _benchmark_source(hit_set, reduction, code)
                     subprocess.run(tc.clang_base_flags() + ["-D_GNU_SOURCE", "-I", str(Path(__file__).parent / "data"),
                                    "-x", "c", "-", "-o", str(binary)], input=src, text=True, check=True, timeout=30)
-                    samples = []
+                    samples: list[dict] = []
                     for n in lengths:
                         for mode in ("--short-runs", "--mixed", ""):
                             cmd = [str(binary), "--len", str(n), "--blocks", "21", "--seed", "1337"]

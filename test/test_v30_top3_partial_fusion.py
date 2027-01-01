@@ -85,10 +85,10 @@ class PartialTests(unittest.TestCase):
     def test_invalid(self):
         for pattern in (b"", bytes(33), "test"):
             with self.assertRaises(ValueError):
-                pe.synthesize_const_memcmp_c(pattern)
+                pe.synthesize_const_memcmp_c(pattern)  # ty: ignore[invalid-argument-type]
         for table in ([0]*255, [8]*256, [True]*256):
             with self.assertRaises(ValueError):
-                pe.synthesize_multiclass_classifier_c(table)
+                pe.synthesize_multiclass_classifier_c(table)  # ty: ignore[invalid-argument-type]
         with self.assertRaises(ValueError):
             pe.synthesize_vertical_fusion_c("xor_mask", dict(mode="scan_and_transform", hit_set={256}))
 

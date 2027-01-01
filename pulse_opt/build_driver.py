@@ -34,6 +34,7 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import NamedTuple
 
 from .ast_usesite import patch_use_site_calls_ast
 from .bench import _analyze_tsv, render_driver_c
@@ -1314,7 +1315,13 @@ def _perf_accepted(stats: dict, policy: str, multi: bool) -> bool:
     if stats.get("status") not in ("WIN", "NO_WIN"):
         return False
     lo, hi, sp = (stats.get(k) for k in ("ci95_lo_pct", "ci95_hi_pct", "speedup_pct"))
-    if not all(type(x) in (int, float) and math.isfinite(x) for x in (lo, hi, sp)) or lo > hi or sp <= -100:
+    if type(lo) is not int and type(lo) is not float:
+        return False
+    if type(hi) is not int and type(hi) is not float:
+        return False
+    if type(sp) is not int and type(sp) is not float:
+        return False
+    if not all(math.isfinite(x) for x in (lo, hi, sp)) or lo > hi or sp <= -100:
         return False
     if policy == "win":
         return stats["status"] == "WIN" and lo > 0
@@ -1821,9 +1828,14 @@ class BuildDecision:
     perf_summary: dict | None = None
 
 
+class _ProofInput(NamedTuple):
+    ll_path: Path
+    wrapper_symbol: str
+
+
 def _prove_and_stage_candidate(
-    lhs_art: KernelArtifact,
-    rhs_art: KernelArtifact,
+    lhs_art: KernelArtifact | _ProofInput,
+    rhs_art: KernelArtifact | _ProofInput,
     fp_mode: str,
     tc: Toolchain,
     staged_bundle: Path,
@@ -3874,8 +3886,9 @@ def try_synthesize_const_memcmp_patch(src_text: str, fn_name: str, tc: Toolchain
         baseline = _measure_fn_cost(reference, fn_name, tc, Path(result["bundle_dir"]).parent, "literal")
         if time.monotonic() >= deadline:
             return None
+        candidate_cost = result["candidate_cost"]
         result = dict(result, literal_cost=baseline, c_code=_literal_candidate_code(pattern, tc))
-        costs = [(baseline[key], result["candidate_cost"][key])
+        costs = [(baseline[key], candidate_cost[key])
                  for key in ("insn_count", "code_bytes")]
         if all(0 < new <= old for old, new in costs) and any(new < old for old, new in costs):
             return result

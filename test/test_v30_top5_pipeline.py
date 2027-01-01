@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,14 +95,18 @@ int bytes_eq(const uint8_t *a, const uint8_t *b) { return *a == *b; }
                         geomean_speedup_pct=5, compiler_fingerprint="old")
             key = "a" * 24
             cache.store(key, entry, stage, perf_summary=perf, opt_family="two_buf_eq")
-            self.assertEqual(cache.lookup(key)["perf_summary"], perf)
-            self.assertEqual(cache.lookup(key)["opt_family"], "two_buf_eq")
+            stored = cache.lookup(key)
+            assert stored is not None
+            self.assertEqual(stored["perf_summary"], perf)
+            self.assertEqual(stored["opt_family"], "two_buf_eq")
             cache.store("b" * 24, entry, stage)
             index = json.loads(cache.index_path.read_text())
             index["entries"]["b" * 24].pop("opt_family")
             cache.index_path.write_text(json.dumps(index))
-            self.assertNotIn("perf_summary", cache.lookup("b" * 24))
-            tc = SimpleNamespace(cpu="cpu", arch="arch")
+            legacy = cache.lookup("b" * 24)
+            assert legacy is not None
+            self.assertNotIn("perf_summary", legacy)
+            tc: Any = SimpleNamespace(cpu="cpu", arch="arch")
             def features(*args):
                 size = 8 if args[-1] == "lhs" else rhs
                 return True, size, size, args[-1]
@@ -117,7 +122,9 @@ int bytes_eq(const uint8_t *a, const uint8_t *b) { return *a == *b; }
                 report = maintain_cache(cache.root, tc, reselect_perf=True, prune_retired=True)
                 self.assertEqual(report["summary"]["RESELECT"], 1)
                 self.assertEqual(report["summary"]["RETIRE"], 0)
-                self.assertEqual(cache.lookup(key)["perf_summary"], perf)
+                retained = cache.lookup(key)
+                assert retained is not None
+                self.assertEqual(retained["perf_summary"], perf)
                 fp.return_value = "old"
                 self.assertEqual(maintain_cache(cache.root, tc)["summary"]["KEEP"], 1)
                 self.assertEqual(maintain_cache(cache.root, tc)["entries"][0]["perf_status"], "preserved")
@@ -165,6 +172,7 @@ int bytes_eq(const uint8_t *a, const uint8_t *b) { return *a == *b; }
                 self.assertAlmostEqual(summary["geomean_speedup_pct"], 5)
             cache.store(key, entry, stage, perf_summary=summary, opt_family=kind)
             stored = cache.lookup(key)
+            assert stored is not None
             self.assertEqual(stored["opt_family"], kind)
             self.assertEqual(stored.get("perf_summary"), summary)
             for field, value in entry.items():

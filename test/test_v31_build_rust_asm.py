@@ -33,9 +33,10 @@ class Expansion(unittest.TestCase):
         flags = self.tc.clang_base_flags() + ["-mllvm", "-fast-isel", "-mllvm", "-max-loads-per-memcmp=0"]
         with patch.object(type(self.tc), "clang_base_flags", return_value=flags):
             result = try_synthesize_const_memcmp_patch(src, "is_get", self.tc, self.root)
-        self.assertTrue(result and result["verified"], result)
+        assert result is not None, result
+        self.assertTrue(result["verified"], result)
         self.assertTrue(Path(result["bundle_dir"]).is_dir())
-        entry = dict(fn_name="is_get", use_site="none", kind="memcmp_literal", cpu=self.tc.cpu,
+        entry: dict = dict(fn_name="is_get", use_site="none", kind="memcmp_literal", cpu=self.tc.cpu,
                      width_bytes=16, candidate="const_memcmp", hit_set=[], c_code=result["c_code"],
                      insn_delta=-1, bytes_delta=0)
         self.assertTrue(_validate_cached_c_code(entry["c_code"]))
@@ -106,7 +107,7 @@ uint32_t scan(const uint8_t *p) {
         self.assertIn("1U << 16", variants["ctz_sentinel"])
         from pulse_opt.build_driver import CandidateSpec
         cand = CandidateSpec("base", "first_pos", "eq", src)
-        entry = dict(fn_name="scan", use_site="none", kind="first_pos", cpu=self.tc.cpu,
+        entry: dict = dict(fn_name="scan", use_site="none", kind="first_pos", cpu=self.tc.cpu,
                      width_bytes=16, candidate="base_ctz_sentinel", hit_set=[34],
                      c_code=variants["ctz_sentinel"], insn_delta=-1, bytes_delta=0)
         with patch("pulse_opt.build_driver.synthesize_candidates", return_value=[cand]):

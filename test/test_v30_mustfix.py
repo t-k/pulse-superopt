@@ -16,11 +16,10 @@ from pulse_opt.repo_scan import scan_repository
 
 class BenchmarkTests(unittest.TestCase):
     def test_driver_width(self):
-        args = dict(lhs_expr="dummy(p)", safe_byte=65, hit_byte=128)
         for width in (32, 64):
             with self.subTest(width=width), self.assertRaisesRegex(ValueError, f"length 16 is smaller than kernel width {width}"):
-                render_driver_c(**args, step_bytes=width, length=16)
-        driver = render_driver_c(**args, step_bytes=64, length=64)
+                render_driver_c(lhs_expr="dummy(p)", safe_byte=65, hit_byte=128, step_bytes=width, length=16)
+        driver = render_driver_c(lhs_expr="dummy(p)", safe_byte=65, hit_byte=128, step_bytes=64, length=64)
         self.assertIn("size_t buf_len = 64U;", driver)
         self.assertIn("while (pos + 64U <= len)", driver)
 
@@ -32,7 +31,7 @@ class BenchmarkTests(unittest.TestCase):
             (root / "result.json").write_text(json.dumps(result))
             with patch("pulse_opt.bench._pick_probe_bytes") as probe:
                 with self.assertRaisesRegex(ValueError, "length 16 is smaller than kernel width 64"):
-                    confirm_bench_dir(root, None, lengths=[16])
+                    confirm_bench_dir(root, None, lengths=[16])  # ty: ignore[invalid-argument-type]
                 probe.assert_not_called()
 
     def test_same_spec_verdicts(self):

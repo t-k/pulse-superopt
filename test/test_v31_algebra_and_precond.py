@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Any
 from pathlib import Path
 from unittest.mock import patch
 
@@ -41,11 +42,12 @@ class Algebra(unittest.TestCase):
     def test_model_boundaries(self):
         for n in (31, True, 32.0):
             with self.assertRaises(ValueError):
-                gf.verify_crc_kway_gf2(n, k_ways=2, stripe_bytes=16)
+                gf.verify_crc_kway_gf2(n, k_ways=2, stripe_bytes=16)  # ty: ignore[invalid-argument-type]
         for n in (127, True, 128.0):
             with self.assertRaises(ValueError):
-                gf.verify_pmull_fold_gf2(n)
-        for kw in (dict(signed_a="banana"), dict(k_ways=True), dict(signed_b=1)):
+                gf.verify_pmull_fold_gf2(n)  # ty: ignore[invalid-argument-type]
+        cases: tuple[dict[str, Any], ...] = (dict(signed_a="banana"), dict(k_ways=True), dict(signed_b=1))
+        for kw in cases:
             with self.assertRaises(ValueError):
                 verify_generic_dot_poly32(8, 128, **kw)
 

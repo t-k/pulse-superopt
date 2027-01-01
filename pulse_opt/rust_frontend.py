@@ -931,7 +931,7 @@ pub fn pulse_opt_cand(a: &[u8], b: &[u8]) -> {ret} {{
     {expr}
 }}
 """
-    result = dict(schema="popt-rust-two-slice-v1", fn=fn_name, op=op, width_bytes=w,
+    result: dict = dict(schema="popt-rust-two-slice-v1", fn=fn_name, op=op, width_bytes=w,
                   verified=False, proof_scope="fixed_width_rust_two_slice_lrat",
                   full_length_verified=False, rust_code=code, bundle_dir=None,
                   assumptions=[f"both slices exactly {w} bytes", "One 16-byte aligned input region with adjacent disjoint slices (a then b) or identical slices",

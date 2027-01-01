@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Any
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,7 +30,8 @@ class Windows(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.options = dict(tc=load_toolchain(), out_dir=Path(tmp.name))
+        self.tc = load_toolchain()
+        self.out_dir = Path(tmp.name)
 
     def check(self, result):
         self.assertTrue(result["verified"], result["verdict"])
@@ -39,13 +41,13 @@ class Windows(unittest.TestCase):
         self.assertTrue(Path(result["bundle_dir"]).is_dir())
 
     def test_output_symlink(self):
-        root = self.options["out_dir"]
+        root = self.out_dir
         link = root / "link"
         link.symlink_to(root, target_is_directory=True)
         with self.assertRaises(ValueError):
-            mb.prove_multibyte("sum", tc=self.options["tc"], out_dir=link / "proof")
+            mb.prove_multibyte("sum", tc=self.tc, out_dir=link / "proof")
         with self.assertRaises(ValueError):
-            mb.prove_subseq_or_delta("delta_decode_u8", tc=self.options["tc"], out_dir=link / "proof")
+            mb.prove_subseq_or_delta("delta_decode_u8", tc=self.tc, out_dir=link / "proof")
 
     def test_typed(self):
         for op, typ, count in [
@@ -54,15 +56,15 @@ class Windows(unittest.TestCase):
             ("prefix_sum", "u32", 4), ("rgba_swap_rb", "u32", 4),
         ]:
             with self.subTest(op=op):
-                self.check(mb.prove_multibyte(op, typ, count, **self.options))
+                self.check(mb.prove_multibyte(op, typ, count, tc=self.tc, out_dir=self.out_dir))
 
     def test_bytes(self):
         for needle in (b"\r\n", b"/*", b"HTTP"):
             with self.subTest(needle=needle):
-                self.check(mb.prove_subseq_or_delta("first_subseq", needle=needle, **self.options))
+                self.check(mb.prove_subseq_or_delta("first_subseq", needle=needle, tc=self.tc, out_dir=self.out_dir))
         for op in ("delta_encode_u8", "delta_decode_u8"):
             with self.subTest(op=op):
-                result = mb.prove_subseq_or_delta(op, **self.options)
+                result = mb.prove_subseq_or_delta(op, tc=self.tc, out_dir=self.out_dir)
                 self.check(result)
                 if op == "delta_decode_u8":
                     self.assertIn("prefix sums", " ".join(result["assumptions"]))
@@ -79,7 +81,7 @@ class Windows(unittest.TestCase):
                 self.assertIn(old, code)
                 mutant = code.replace(old, new)
                 with patch.object(mb, name, return_value=mutant):
-                    result = prove(op, **self.options)
+                    result = prove(op, tc=self.tc, out_dir=self.out_dir)
                 self.assertFalse(result["verified"])
                 self.assertIn("NotEqual", result["verdict"])
 
@@ -90,8 +92,8 @@ class Windows(unittest.TestCase):
                 sources.append(mb.synthesize_subseq_or_delta_c(
                     "first_subseq", w, needle=b"HTTP"[:n], fn_name=f"scan{w}_{n}"))
             sources.append(mb.synthesize_subseq_or_delta_c("delta_decode_u8", w, fn_name=f"decode{w}"))
-        path = self.options["out_dir"] / "windows.so"
-        subprocess.run(self.options["tc"].clang_host_flags() +
+        path = self.out_dir / "windows.so"
+        subprocess.run(self.tc.clang_host_flags() +
                        ["-shared", "-fPIC", "-x", "c", "-", "-o", str(path)],
                        input="\n".join(sources), text=True, check=True)
         lib = ctypes.CDLL(str(path))
@@ -118,10 +120,12 @@ class Windows(unittest.TestCase):
             self.assertIn("working directory", err.getvalue())
 
     def test_invalid(self):
-        for kw in (dict(lo=2, hi=1), dict(elem_type="u8"), dict(count=3)):
+        clamp_cases: tuple[dict[str, Any], ...] = (dict(lo=2, hi=1), dict(elem_type="u8"), dict(count=3))
+        for kw in clamp_cases:
             with self.assertRaises(ValueError):
                 mb.synthesize_multibyte_c("clamp", **kw)
-        for kw in (dict(cmp_op="="), dict(thresh=-1), dict(fn_name="bad;name")):
+        count_cases: tuple[dict[str, Any], ...] = (dict(cmp_op="="), dict(thresh=-1), dict(fn_name="bad;name"))
+        for kw in count_cases:
             with self.assertRaises(ValueError):
                 mb.synthesize_multibyte_c("count_if", **kw)
         for needle in (b"x", b"12345"):

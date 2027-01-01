@@ -353,7 +353,7 @@ def _crc_table(width: int, poly: int) -> tuple[int, ...]:
     return tuple(table)
 
 
-def crc_serial_generic(crc: int, data: bytes, *, width: int = 32, poly: int = CRC32C_POLY) -> int:
+def crc_serial_generic(crc: int, data: bytes | bytearray, *, width: int = 32, poly: int = CRC32C_POLY) -> int:
     """Update a raw reflected register, without initial or final complements."""
     table = _crc_table(width, poly)
     crc &= (1 << width) - 1
