@@ -1,0 +1,5 @@
+KernelWidth: 16, 32, 64
+InputLenClass: below_width, exact_width, width_plus_1, two_width_minus_1, large_4096
+ReductionKind: any, first, count, transform, two_buf_eq
+TailStrategy: scalar_tail, overlap_tail, hybrid_dispatch
+SelectionMode: static_only, perf_multi_len

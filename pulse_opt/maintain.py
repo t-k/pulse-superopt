@@ -9,6 +9,7 @@ and PulseEquiv toolchain, classifying every cached optimization into one of:
 - `RETIRE`   : Current compiler now matches or beats the candidate (Backend-Undo or non-improving
                code size & instruction count). Optionally archived when `--prune-retired` is set.
 - `RESEARCH` : Candidate no longer improves under current compiler and re-synthesis is recommended.
+- `RESELECT`: Re-run measured selection after a toolchain change.
 - `INVALID`  : Missing/symlinked/corrupted bundle or proof failure.
 """
 
@@ -132,9 +133,13 @@ def maintain_cache(
     compdb_path: Path | None = None,
     apply_reprove: bool = False,
     prune_retired: bool = False,
+    reselect_perf: bool = False,
     timeout: int = 25,
 ) -> dict:
     """Audit and maintain all entries in a persistent `ProofCache` under the current toolchain."""
+    counts = {"KEEP": 0, "REPROVE": 0, "RETIRE": 0, "RESEARCH": 0, "INVALID": 0}
+    if reselect_perf:
+        counts["RESELECT"] = 0
     cache = ProofCache(cache_dir)
     compdb_files: set[str] | None = _load_compdb_files(compdb_path) if compdb_path is not None else None
 
@@ -148,7 +153,7 @@ def maintain_cache(
             "apply_reprove": apply_reprove,
             "prune_retired": prune_retired,
             "total_entries": 0,
-            "summary": {"KEEP": 0, "REPROVE": 0, "RETIRE": 0, "RESEARCH": 0, "INVALID": 0},
+            "summary": counts,
             "entries": [],
         }
 
@@ -163,13 +168,20 @@ def maintain_cache(
 
     entries_map = idx.get("entries", {})
     report_entries: list[dict] = []
-    counts = {"KEEP": 0, "REPROVE": 0, "RETIRE": 0, "RESEARCH": 0, "INVALID": 0}
+    current_fp = None
     to_reprove_publish: list[tuple[str, str, Path, dict, dict]] = []
     to_prune: list[tuple[str, dict]] = []
 
     with tempfile.TemporaryDirectory(prefix="popt-maintain-") as tmp_str:
         tmp = Path(tmp_str)
         for key, entry in sorted(entries_map.items()):
+            perf = entry.get("perf_summary") if isinstance(entry, dict) else None
+            perf_status = "none"
+            if isinstance(perf, dict) and isinstance(perf.get("compiler_fingerprint"), str) and perf["compiler_fingerprint"]:
+                if current_fp is None:
+                    current_fp = _toolchain_fingerprint(tc)
+                perf_status = "preserved" if perf["compiler_fingerprint"] == current_fp else "stale_compiler"
+            reselect = reselect_perf and perf_status == "stale_compiler"
             if not isinstance(entry, dict):
                 counts["INVALID"] += 1
                 report_entries.append(
@@ -178,6 +190,7 @@ def maintain_cache(
                         "fn_name": "",
                         "candidate": "",
                         "status": "INVALID",
+                        "perf_status": perf_status,
                         "reason": "corrupted_index_entry_not_object",
                     }
                 )
@@ -194,6 +207,7 @@ def maintain_cache(
                         "fn_name": fn_name,
                         "candidate": cand_name,
                         "status": "INVALID",
+                        "perf_status": perf_status,
                         "reason": str(exc),
                     }
                 )
@@ -219,6 +233,7 @@ def maintain_cache(
                         "fn_name": fn_name,
                         "candidate": cand_name,
                         "status": "INVALID",
+                        "perf_status": perf_status,
                         "reason": "missing_or_symlinked_bundle_files",
                     }
                 )
@@ -235,6 +250,7 @@ def maintain_cache(
                         "fn_name": fn_name,
                         "candidate": cand_name,
                         "status": "INVALID",
+                        "perf_status": perf_status,
                         "reason": f"corrupted_manifest: {exc}",
                     }
                 )
@@ -278,6 +294,7 @@ def maintain_cache(
                         "fn_name": fn_name,
                         "candidate": cand_name,
                         "status": "INVALID",
+                        "perf_status": perf_status,
                         "reason": "stored_c_code_ir_mismatch_with_bundle_b_ll",
                     }
                 )
@@ -291,6 +308,7 @@ def maintain_cache(
                         "fn_name": fn_name,
                         "candidate": cand_name,
                         "status": "INVALID",
+                        "perf_status": perf_status,
                         "reason": "failed_to_lower_ir_under_current_compiler",
                     }
                 )
@@ -349,7 +367,7 @@ def maintain_cache(
                         to_prune.append((key, dict(entry)))
                         action_taken = "pruned_to_retired"
                 elif not still_improves:
-                    status = "RESEARCH" if (new_insn_delta > 0 and new_bytes_delta > 0) else "RETIRE"
+                    status = "RESEARCH" if (not reselect and new_insn_delta > 0 and new_bytes_delta > 0) else "RETIRE"
                     reason = (
                         f"candidate_regressed_under_current_compiler(insns={new_insn_delta:+d}, bytes={new_bytes_delta:+d})"
                         if status == "RESEARCH"
@@ -362,6 +380,9 @@ def maintain_cache(
                     status = "KEEP"
                     reason = f"proof_valid_and_improving(insns={new_insn_delta:+d}, bytes={new_bytes_delta:+d})"
 
+            if reselect and status in ("KEEP", "REPROVE"):
+                status = "RESELECT"
+                reason = "compiler_changed_rerun_perf_selection: " + reason
             counts[status] += 1
             report_entries.append(
                 {
@@ -370,6 +391,7 @@ def maintain_cache(
                     "use_site": entry.get("use_site", "none"),
                     "candidate": cand_name,
                     "status": status,
+                    "perf_status": perf_status,
                     "reason": reason,
                     "action_taken": action_taken,
                     "old_insn_delta": entry.get("insn_delta"),

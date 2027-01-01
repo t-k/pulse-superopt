@@ -750,6 +750,33 @@ def parse_profile(path: Path) -> dict[str, float]:
     return out
 
 
+def discover_extended_candidates(src_text: str) -> list[dict]:
+    """Return advisory source locations only. These never authorize a patch."""
+    masked = _mask_c_comments_and_strings(src_text)
+    hits = []
+    for call in re.finditer(r"\bmemcmp\s*\(", masked):
+        if re.compile(r'\s*\w+\s*,\s*"(?:[^"\\\n]|\\.)*"\s*,\s*\d+[uUlL]*\s*\)\s*==\s*0\b').match(src_text, call.end()):
+            hits.append((call.start(), "memcmp_literal", "experimental partial-eval"))
+    byte_ptr = r"\bconst\s+uint8_t\s*\*\s*\w+"
+    for fn in re.finditer(r"\b(\w+)\s*\(([^(){};]*)\)\s*\{", masked):
+        params = fn[2]
+        if len(re.findall(byte_ptr, params)) >= 2:
+            hits.append((fn.start(), "two_buf_eq", "experimental two-buf"))
+        elif re.search(byte_ptr, params) and re.search(r"\b(?:size_t|unsigned|int|uint\d+_t)\s+\w+", params):
+            depth = 1
+            for tok in re.compile(r"[{}]|\b(?:for|while)\s*\(").finditer(masked, fn.end()):
+                if tok[0] == "{":
+                    depth += 1
+                elif tok[0] == "}":
+                    depth -= 1
+                    if not depth:
+                        break
+                else:
+                    hits.append((fn.start(), "span_scan", "suggest-span"))
+                    break
+    return [{"offset": pos, "kind": kind, "command": cmd} for pos, kind, cmd in sorted(hits)]
+
+
 def discover_ptr16_functions(src_text: str) -> list[str]:
     """Discover 32-bit/bool C functions taking `(const uint8_t *...)` (ignoring comments/strings and 64-bit `size_t`)."""
     masked = _mask_c_comments_and_strings(src_text)
@@ -1276,6 +1303,13 @@ def _select_best_by_perf(verified_rows, *, width_bytes, perf_policy="reject-regr
         row["perf_speedup_pct"] = score * 100
         if score > best_score:
             best, best_score = row, score
+    if best is not None:
+        best["perf_summary"] = {
+            "selection_mode": "perf_multi_len",
+            "measured_lengths": list(lengths),
+            "geomean_speedup_pct": best["perf_speedup_pct"],
+            "candidates_evaluated": len(verified_rows[:3]),
+        }
     return best
 
 
@@ -1616,7 +1650,12 @@ class ProofCache:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-    def store(self, key: str, entry: dict, staged_bundle: Path) -> Path:
+    def store(self, key: str, entry: dict, staged_bundle: Path, *, perf_summary: dict | None = None,
+              opt_family: str = "g1_scan") -> Path:
+        entry = dict(entry)
+        entry.setdefault("opt_family", opt_family)
+        if perf_summary is not None:
+            entry["perf_summary"] = dict(perf_summary)
         self._ensure_dirs()
         fd = _open_nofollow(self.lock_path, os.O_CREAT | os.O_RDWR)
         with os.fdopen(fd, "r+", encoding="utf-8") as lf:
@@ -1735,6 +1774,7 @@ class BuildDecision:
     bundle_dir: str | None
     source_path: str | None = None
     reason: str = ""
+    perf_summary: dict | None = None
 
 
 def _prove_and_stage_candidate(
@@ -2419,6 +2459,7 @@ def run_build_driver(
     deadline = start_t + budget_sec
     decisions: list[BuildDecision] = []
     verified_pal_contracts: dict[tuple[str, str], PalContract] = {}
+    extended_candidates: list[dict] = []
     tv_reports: list[dict] = []
     pal_hashes: dict[int, str] = {}
     patched_cmd = list(compiler_cmd)
@@ -2552,6 +2593,8 @@ def run_build_driver(
                 if entry is None:
                     raise ValueError("source missing from dependency scan")
                 src_text = Path(entry["external-contents"]).read_text(encoding="utf-8")
+                extended_candidates.extend(dict(hit, source_path=str(src_path.resolve()))
+                                           for hit in discover_extended_candidates(src_text))
                 proof_flags = [*pp_flags, *frozen_flags]
                 pp_text = _preprocessed_source_text(src_path, include_dirs, proof_flags, tv_tc, source_name=source_name)
                 pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tv_tc, source_name=source_name, frozen_flags=frozen_flags)
@@ -2709,6 +2752,7 @@ def run_build_driver(
                                     use_site=use_site,
                                     status="cache_hit_applied",
                                     candidate=cached["candidate"],
+                                    perf_summary=cached.get("perf_summary"),
                                     insn_delta=int(cached["insn_delta"]),
                                     bytes_delta=int(cached["bytes_delta"]),
                                     bundle_dir=str(b_dir),
@@ -2919,6 +2963,7 @@ def run_build_driver(
                             ))
                             continue
                         win = winner
+                        win["perf_summary"]["compiler_fingerprint"] = tc_fp
 
                     w_cand: CandidateSpec = win["cand"]
                     w_staged: Path = win["staged"]
@@ -2973,6 +3018,7 @@ def run_build_driver(
                             "bytes_delta": bytes_delta,
                         },
                         w_staged,
+                        perf_summary=win.get("perf_summary"),
                     )
                     dec_idx = len(decisions)
                     decisions.append(
@@ -2981,6 +3027,7 @@ def run_build_driver(
                             use_site=use_site,
                             status="synthesized_applied",
                             candidate=w_cand.name,
+                            perf_summary=win.get("perf_summary"),
                             insn_delta=insn_delta,
                             bytes_delta=bytes_delta,
                             bundle_dir=str(published),
@@ -3017,17 +3064,7 @@ def run_build_driver(
                             tu_cache_keys[p_ck] = f"bundles/{Path(bundle).name}"
                     except ValueError as exc:
                         old_d = decisions[p_dec_idx]
-                        decisions[p_dec_idx] = BuildDecision(
-                            fn_name=old_d.fn_name,
-                            use_site=old_d.use_site,
-                            status="verified_not_patched",
-                            candidate=old_d.candidate,
-                            insn_delta=old_d.insn_delta,
-                            bytes_delta=old_d.bytes_delta,
-                            bundle_dir=old_d.bundle_dir,
-                            source_path=old_d.source_path,
-                            reason=str(exc)[:200],
-                        )
+                        decisions[p_dec_idx] = replace(old_d, status="verified_not_patched", reason=str(exc)[:200])
 
                 if modified:
                     patched_src = tmp / f"patched_{arg_idx}_{src_path.name}"
@@ -3350,17 +3387,7 @@ def run_build_driver(
                             src_resolved = str(src_path.resolve())
                             pre_reason = pre_err.splitlines()[0][:180] if pre_err else "precompile_check_failed"
                             decisions = [
-                                BuildDecision(
-                                    fn_name=d.fn_name,
-                                    use_site=d.use_site,
-                                    status="compile_fallback_reverted",
-                                    candidate=d.candidate,
-                                    insn_delta=d.insn_delta,
-                                    bytes_delta=d.bytes_delta,
-                                    bundle_dir=d.bundle_dir,
-                                    source_path=d.source_path,
-                                    reason=pre_reason,
-                                )
+                                replace(d, status="compile_fallback_reverted", reason=pre_reason)
                                 if (d.source_path == src_resolved and d.status in ("cache_hit_applied", "synthesized_applied"))
                                 else d
                                 for d in decisions
@@ -3370,17 +3397,7 @@ def run_build_driver(
                         # so neither build reports nor derived PGS certificates claim unvalidated patches.
                         src_resolved = str(src_path.resolve())
                         decisions = [
-                            BuildDecision(
-                                fn_name=d.fn_name,
-                                use_site=d.use_site,
-                                status="tv_rejected",
-                                candidate=d.candidate,
-                                insn_delta=d.insn_delta,
-                                bytes_delta=d.bytes_delta,
-                                bundle_dir=d.bundle_dir,
-                                source_path=d.source_path,
-                                reason=tv_reason,
-                            )
+                            replace(d, status="tv_rejected", reason=tv_reason)
                             if (d.source_path == src_resolved and d.status in ("cache_hit_applied", "synthesized_applied"))
                             else d
                             for d in decisions
@@ -3474,17 +3491,7 @@ def run_build_driver(
                         "source_path" if mode in ("driver_preprocess_check", "final_preprocess_check") else "sibling_path": str(conflict),
                     })
                     decisions = [
-                        BuildDecision(
-                            fn_name=d.fn_name,
-                            use_site=d.use_site,
-                            status="tv_rejected",
-                            candidate=d.candidate,
-                            insn_delta=d.insn_delta,
-                            bytes_delta=d.bytes_delta,
-                            bundle_dir=d.bundle_dir,
-                            source_path=d.source_path,
-                            reason=reason,
-                        )
+                        replace(d, status="tv_rejected", reason=reason)
                         if d.status in ("cache_hit_applied", "synthesized_applied")
                         else d
                         for d in decisions
@@ -3697,6 +3704,7 @@ def run_build_driver(
             else all(bool(r.get("verified")) for r in tv_reports if r.get("verified") is not None)
         ),
         "tv_reports": tv_reports,
+        "extended_candidates": extended_candidates,
         "skipped_cpp_inputs": [str(p) for p in skipped_cpp_inputs],
         "output_artifact": str(output_artifact_path) if output_artifact_path else None,
         "output_sha256": output_sha256,
@@ -3714,6 +3722,7 @@ def run_build_driver(
                 "bytes_delta": d.bytes_delta,
                 "bundle_dir": d.bundle_dir,
                 "reason": d.reason,
+                **({"perf_summary": d.perf_summary} if d.perf_summary else {}),
             }
             for d in decisions
         ],

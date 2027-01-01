@@ -1,0 +1,7 @@
+KernelWidth	InputLenClass	ReductionKind	TailStrategy	SelectionMode
+16	below_width	any	scalar_tail	static_only
+16	exact_width	any	scalar_tail	static_only
+64	below_width	any	scalar_tail	static_only
+16	width_plus_1	count	overlap_tail	static_only
+16	two_width_minus_1	two_buf_eq	scalar_tail	static_only
+16	large_4096	any	hybrid_dispatch	perf_multi_len

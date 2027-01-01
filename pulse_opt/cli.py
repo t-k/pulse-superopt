@@ -2074,6 +2074,7 @@ def cmd_maintain(args: argparse.Namespace) -> int:
             compdb_path=Path(args.compdb) if args.compdb else None,
             apply_reprove=args.apply,
             prune_retired=args.prune_retired,
+            reselect_perf=args.reselect_perf,
         )
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -2085,6 +2086,7 @@ def cmd_maintain(args: argparse.Namespace) -> int:
         print(
             f"pulse-opt maintain ({res['cache_dir']}, cpu={res['cpu']}): "
             f"KEEP={s['KEEP']} REPROVE={s['REPROVE']} RETIRE={s['RETIRE']} RESEARCH={s['RESEARCH']} INVALID={s['INVALID']}"
+            + (f" RESELECT={s['RESELECT']}" if "RESELECT" in s else "")
         )
         for e in res["entries"]:
             print(f"  [{e['status']:8s}] {e['fn_name']} ({e['candidate']}): {e['reason']}")
@@ -3597,6 +3599,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mt.add_argument("--compdb", default=None, help="Optional compile_commands.json path")
     p_mt.add_argument("--apply", action="store_true", help="Atomically update bundles classified as REPROVE")
     p_mt.add_argument("--prune-retired", action="store_true", help="Move RETIRE entries out of active index into retired/")
+    p_mt.add_argument("--reselect-perf", action="store_true", help="Flag stale performance measurements for reselection")
     p_mt.add_argument("--cpu", default=None)
     p_mt.add_argument("--json", action="store_true")
 
