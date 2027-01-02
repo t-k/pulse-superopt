@@ -1,0 +1,3 @@
+Operation: f64_any_nan, f64_any_neg_sign, f64_count_gt, f64_abs_buf, f64_copysign_neg_buf
+Count: 2, 4
+Threshold: 0, -1.5

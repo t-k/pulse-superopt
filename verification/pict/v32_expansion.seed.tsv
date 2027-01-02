@@ -1,0 +1,4 @@
+Operation	Count	Threshold
+f64_count_gt	2	0
+f64_count_gt	4	-1.5
+f64_any_nan	4	0

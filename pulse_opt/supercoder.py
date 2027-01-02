@@ -812,3 +812,12 @@ def run_supercode(
         verdict=verdict,
         assurance=assurance,
     )
+
+
+def optimize_template_subexpr(expr_str: str, params: list[str], *, width: int = 32,
+                              steps: int = 500, seed: int = 42, tc: Toolchain, out_dir: Path) -> dict:
+    """Prove only the supplied expression under masked-shift bitvector semantics."""
+    from dataclasses import asdict
+
+    return asdict(run_supercode(expr_str, params, tc, width=width, engine="mcmc",
+                                steps=steps, seed=seed, out_dir=out_dir))

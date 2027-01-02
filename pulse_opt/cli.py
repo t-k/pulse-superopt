@@ -1803,6 +1803,23 @@ def cmd_suggest_span_transform(args: argparse.Namespace) -> int:
     return EXIT_BLOCK_ONLY if cands else EXIT_UNPROVED
 
 
+def cmd_fixed_kernel(args: argparse.Namespace) -> int:
+    from .ct_opt import prove_constant_time_kernel
+    from .f64_opt import prove_f64_kernel
+
+    try:
+        tc = load_toolchain()
+        if args.exp_cmd == "f64":
+            result = prove_f64_kernel(args.op, args.count, tc, args.out, thresh=args.thresh, cpu=tc.cpu)
+        else:
+            result = prove_constant_time_kernel(args.op, args.bytes, tc, args.out, cpu=tc.cpu)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps(result, indent=2))
+    return 0 if result["verified"] else EXIT_UNPROVED
+
+
 def cmd_ternlog(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     params = [p.strip() for p in args.params.split(",") if p.strip()]
@@ -3154,6 +3171,8 @@ EXPERIMENTAL_COMMANDS = frozenset(
         "suggest-span-count",
         "suggest-stateful",
         "ternlog",
+        "ct-prove",
+        "f64",
         "narrow-div",
         "tv-validate",
         "guarded-opt",
@@ -3192,6 +3211,18 @@ def main(argv: list[str] | None = None) -> int:
 
     from .codec_opt import WIDTHS
     from .two_buf_opt import _OPS as two_buf_ops
+
+    from .ct_opt import OPS as ct_ops
+    from .f64_opt import OPS as f64_ops
+
+    f64 = exp_sub.add_parser("f64", help="Prove a fixed binary64 kernel")
+    f64.add_argument("--count", type=int, choices=(2, 4), required=True)
+    f64.add_argument("--thresh", type=float, default=0.0)
+    ct = exp_sub.add_parser("ct-prove", help="Prove a kernel and audit its machine code")
+    ct.add_argument("--bytes", type=int, default=16)
+    for parser_fixed, operations in ((f64, f64_ops), (ct, ct_ops)):
+        parser_fixed.add_argument("--op", choices=operations, required=True)
+        parser_fixed.add_argument("--out", type=Path, required=True)
 
     multi = exp_sub.add_parser("prove-span-multiloop", help="Check scalar vs SIMD scans for all lengths below 2^63")
     multi.add_argument("--reduction", choices=("any", "first", "count"), required=True)
@@ -3921,6 +3952,8 @@ def main(argv: list[str] | None = None) -> int:
         "multiversion": cmd_multiversion,
         "prove-mutant": cmd_prove_mutant,
         "ternlog": cmd_ternlog,
+        "f64": cmd_fixed_kernel,
+        "ct-prove": cmd_fixed_kernel,
         "narrow-div": cmd_narrow_div,
         "tv-validate": cmd_tv_validate,
         "guarded-opt": cmd_guarded_opt,

@@ -471,6 +471,9 @@ def _publish_manifest(output: Path, doc: dict, fd: int | None = None) -> None:
         raise
 
 
+_CALL_SITES = {"ne_zero": "ne0", "eq_zero": "eq0", "lt_16": "lt16", "ne_16": "ne16"}
+
+
 def emit_llvm_manifest(
     *,
     bundle_dir: Path,
@@ -482,6 +485,7 @@ def emit_llvm_manifest(
     include_dirs: list[Path] | None = None,
     extra_cflags: list[str] | None = None,
     use_site: str = "none",
+    replace_mode: str = "body",
     allow_window: bool = False,
 ) -> dict:
     """Verify bundle + LHS binding, capture early-pipeline metadata, and write PassPlugin manifest."""
@@ -516,7 +520,11 @@ def emit_llvm_manifest(
             ):
                 raise ValueError("out_manifest aliases a bundle file")
         validate_c_identifier(fn_name, "fn_name")
-        if use_site != "none":
+        if replace_mode not in ("body", "callsite"):
+            raise ValueError("invalid replace_mode")
+        if replace_mode == "callsite" and use_site not in _CALL_SITES:
+            raise ValueError("invalid callsite use_site")
+        if replace_mode == "body" and use_site != "none":
             raise ValueError(
                 f"emit-llvm-manifest refuses use_site={use_site!r}: replacing the function body with a "
                 f"use-site-fused proof would change the return semantics of {fn_name!r}; only use_site='none' is allowed"
@@ -535,12 +543,13 @@ def emit_llvm_manifest(
             snap = Path(directory)
             snapshot_pair(bdir, snap)
             return _emit_snapshot(snap, bdir, src_p, fn_name, plug_p, output, tc,
-                                  include_dirs, extra_cflags, allow_window, parent_fd)
+                                  include_dirs, extra_cflags, allow_window, parent_fd, replace_mode, use_site)
 
 
 def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Path,
                    out_manifest: Path, tc: Toolchain, include_dirs: list[Path] | None,
-                   extra_cflags: list[str] | None, allow_window: bool, parent_fd: int) -> dict:
+                   extra_cflags: list[str] | None, allow_window: bool, parent_fd: int,
+                   replace_mode: str, use_site: str) -> dict:
     manifest_p = snap / "manifest.json"
     a_ll = snap / "a.ll"
     b_ll = snap / "b.ll"
@@ -609,6 +618,19 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
                              *(f"-I{d.resolve()}" for d in include_dirs or []), *(extra_cflags or []),
                              "-include", str(src_p), str(wrapper)], out_manifest)
         actual_a_sha = _extract_fn_ir_sha256(Path(lhs_art.ll_path), fn_a)
+        # Bind the direct function to the raw wrapper even when the bundle
+        # proves the Boolean wrapper. Raw proofs retain the original comparison.
+        raw_ll = Path(lhs_art.ll_path)
+        raw_sha = actual_a_sha
+        fused = replace_mode == "callsite" and raw_sha != expected_a_sha
+        if fused:
+            observed = compile_kernel(
+                source_path=src_p, fn_name=fn_name, use_site=_CALL_SITES[use_site],
+                out_dir=tmp / "observed", toolchain=tc, include_dirs=include_dirs or [],
+                wrapper_sym=fn_a, require_direct_target=True, extra_flags=list(extra_cflags or []),
+            )
+            assert observed.ll_path is not None
+            actual_a_sha = _extract_fn_ir_sha256(Path(observed.ll_path), fn_a)
         if actual_a_sha != expected_a_sha:
             raise ValueError(
                 f"LHS source drift: {src_p.name}:{fn_name} canonical IR ({actual_a_sha[:12]}) "
@@ -652,11 +674,11 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
         )
         if compiled.returncode:
             raise ValueError(f"direct LHS compilation failed: {compiled.stderr.strip()[:240]}")
-        if _extract_fn_ir_sha256(direct, fn_name) != expected_a_sha:
+        if _extract_fn_ir_sha256(direct, fn_name) != raw_sha:
             bridge = tmp / "direct-proof"
             tool = [sys.executable, str(bundle_tool), "--root", str(tc.pulse_equiv_root)]
             proof = subprocess.run(
-                tool + ["prove-pair", "--a", str(direct), fn_name, "--b", str(a_ll), fn_a,
+                tool + ["prove-pair", "--a", str(direct), fn_name, "--b", str(raw_ll), fn_a,
                         "--bytes", str(window_bytes), "--fuel", str(max(256, window_bytes * 8)),
                         "--footprint", footprint, "--emit-bundle", str(bridge)],
                 capture_output=True, text=True, env=prove_subprocess_env(),
@@ -680,10 +702,11 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
 
     rhs_bytes = b_ll.read_bytes()
     rhs_sha = hashlib.sha256(rhs_bytes).hexdigest()
+    binding = f"|callsite={use_site}|fused={int(fused)}" if replace_mode == "callsite" else ""
     bundle_digest = hashlib.sha256(
         (f'm={hashlib.sha256(manifest_p.read_bytes()).hexdigest()}|a={hashlib.sha256(a_ll.read_bytes()).hexdigest()}'
          f'|b={hashlib.sha256(rhs_bytes).hexdigest()}|lhs={lhs_meta["lhs_ir_sha256"]}'
-         f'|fn={fn_name}').encode("utf-8")
+         f'|fn={fn_name}{binding}').encode("utf-8")
     ).hexdigest()
 
     entry = {
@@ -697,7 +720,9 @@ def _emit_snapshot(snap: Path, bdir: Path, src_p: Path, fn_name: str, plug_p: Pa
         "calling_conv": lhs_meta["calling_conv"],
         "footprint": footprint,
         "window_bytes": window_bytes,
-        "use_site": "none",
+        "use_site": use_site,
+        "replace_mode": replace_mode,
+        "fused": fused,
         "bundle_dir": str(bdir),
         "bundle_digest": bundle_digest,
     }

@@ -59,6 +59,8 @@ using namespace llvm;
 namespace {
 
 struct ManifestEntry {
+  std::string site;
+  bool fused = false;
   std::string fn_name;
   std::string lhs_ir_sha256;
   std::string rhs_ll_path;
@@ -504,9 +506,12 @@ static bool matchesBundle(ManifestEntry &E) {
   std::string bytes = (*file)->getBuffer().str();
   E.lhs_bytes = (*lhs)->getBuffer().str();
   const auto lhsHash = sha256Hex(E.lhs_bytes);
+  std::string binding;
+  if (!E.site.empty())
+    binding = "|callsite=" + E.site + "|fused=" + (E.fused ? "1" : "0");
   if (sha256Hex("m=" + sha256Hex(bytes) + "|a=" + lhsHash +
                 "|b=" + sha256Hex(E.rhs_bytes) + "|lhs=" + E.lhs_ir_sha256 +
-                "|fn=" + E.fn_name) != E.bundle_digest)
+                "|fn=" + E.fn_name + binding) != E.bundle_digest)
     return false;
   auto parsed = json::parse(bytes);
   if (!parsed) {
@@ -618,7 +623,18 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
     e.calling_conv = static_cast<unsigned>(*cc);
     e.footprint = fp->str();
     e.window_bytes = wb;
-    if (obj->getString("use_site") != StringRef("none") || wb < 0 || rhs_fn->empty() ||
+    auto mode = obj->getString("replace_mode").value_or(obj->get("replace_mode") ? "" : "body");
+    auto site = obj->getString("use_site").value_or("");
+    if (mode == "callsite" && (site == "ne_zero" || site == "eq_zero" ||
+                               site == "lt_16" || site == "ne_16") && obj->getBoolean("fused")) {
+      e.site = site.str();
+      e.fused = *obj->getBoolean("fused");
+    } else if (mode != "body" || site != "none" || obj->getBoolean("fused").value_or(false)) {
+      errs() << "[pulse-superopt-pass] invalid bundle binding for " << e.fn_name << "\n";
+      hadInvalidEntry = true;
+      continue;
+    }
+    if (wb < 0 || rhs_fn->empty() ||
         (obj->get("out_param") && !obj->getNull("out_param")) ||
         e.bundle_dir.empty() || e.bundle_digest.size() != 64 ||
         e.bundle_digest.find_first_not_of("0123456789abcdef") != std::string::npos ||
@@ -927,6 +943,30 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     return false;
   }
 
+  SmallVector<CallInst *, 8> Sites;
+  if (!E.site.empty()) {
+    if (!TargetF.getReturnType()->isIntegerTy(32) || TargetF.isInterposable())
+      return false;
+    auto Pred = E.site == "lt_16" ? ICmpInst::ICMP_ULT :
+                E.site == "eq_zero" ? ICmpInst::ICMP_EQ : ICmpInst::ICMP_NE;
+    unsigned Limit = (E.site == "lt_16" || E.site == "ne_16") ? 16 : 0;
+    for (User *U : TargetF.users()) {
+      auto *Call = dyn_cast<CallInst>(U);
+      if (!Call || Call->getCalledFunction() != &TargetF || !Call->hasOneUse() ||
+          Call->getFunction() == &TargetF || Call->hasOperandBundles() ||
+          Call->getCallingConv() != TargetF.getCallingConv() || Call->isMustTailCall())
+        continue;
+      auto *Cmp = dyn_cast<ICmpInst>(*Call->user_begin());
+      if (!Cmp || Cmp->getPredicate() != Pred || Cmp->getOperand(0) != Call)
+        continue;
+      auto *K = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+      if (K && K->equalsInt(Limit))
+        Sites.push_back(Call);
+    }
+    if (Sites.empty())
+      return false;
+  }
+
   // 4. Commit verified staged body into TargetF while PRESERVING LHS function
   // attributes (hardening attrs like branch-target-enforcement, sign-return-address,
   // stack-protector, target-features), visibility, section, linkage, and dso_local.
@@ -950,15 +990,38 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
       }
     }
   }
+  Function *Dest = &TargetF;
+  if (!Sites.empty())
+    Dest = Function::Create(TargetF.getFunctionType(), GlobalValue::InternalLinkage,
+                            TargetF.getName() + ".pulse", &M);
   auto SArgIt = StagedF->arg_begin();
-  for (Argument &TArg : TargetF.args()) {
+  for (Argument &TArg : Dest->args()) {
     CommitMap[&*SArgIt] = &TArg;
     ++SArgIt;
   }
-  TargetF.deleteBody();
+  if (Sites.empty())
+    TargetF.deleteBody();
   SmallVector<ReturnInst *, 8> CommitReturns;
-  CloneFunctionInto(&TargetF, StagedF, CommitMap,
+  CloneFunctionInto(Dest, StagedF, CommitMap,
                     CloneFunctionChangeType::DifferentModule, CommitReturns);
+  if (!Sites.empty()) {
+    Dest->setAttributes(savedAttrs);
+    Dest->setCallingConv(TargetF.getCallingConv());
+    Dest->setLinkage(GlobalValue::InternalLinkage);
+    Dest->setDSOLocal(true);
+    for (CallInst *Call : Sites) {
+      Call->setCalledFunction(Dest);
+      if (E.fused) {
+        auto *Cmp = cast<ICmpInst>(*Call->user_begin());
+        Cmp->setPredicate(ICmpInst::ICMP_NE);
+        Cmp->setOperand(1, ConstantInt::get(Call->getType(), 0));
+        Call->removeRetAttr(Attribute::Range);
+        Call->setMetadata(LLVMContext::MD_range, nullptr);
+      }
+    }
+    errs() << "[pulse-superopt-pass] APPLIED " << Sites.size() << " verified callsite(s) for " << E.fn_name << "\n";
+    return true;
+  }
   TargetF.setAttributes(savedAttrs);
   TargetF.setLinkage(savedLinkage);
   TargetF.setVisibility(savedVis);
