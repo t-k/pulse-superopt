@@ -866,6 +866,16 @@ def lift_aarch64_to_smt2(
 
     def cond_expr(cond: str) -> str:
         c = cond.strip().lower()
+        if c in ("al", "nv"):
+            return "true"
+        if c in ("mi", "pl"):
+            if flag_n is None:
+                raise UnsupportedAsmInsn(f"condition {cond!r} reads uninitialized N flag")
+            return flag_n if c == "mi" else f"(not {flag_n})"
+        if c in ("vs", "vc"):
+            if flag_v is None:
+                raise UnsupportedAsmInsn(f"condition {cond!r} reads uninitialized V flag")
+            return flag_v if c == "vs" else f"(not {flag_v})"
         if c in ("eq", "ne"):
             if flag_z is None:
                 raise UnsupportedAsmInsn(f"condition {cond!r} reads uninitialized Z flag")
@@ -1085,33 +1095,69 @@ def lift_aarch64_to_smt2(
             flag_n = bind_bool(f"(= ((_ extract {w - 1} {w - 1}) {res}) #b1)")
             flag_c = "false"
             flag_v = "false"
-        elif op == "cmp" and len(ops) in (2, 3):
+        elif (op == "cmp" and len(ops) in (2, 3)) or (op in ("ccmp", "ccmn") and len(ops) == 4):
             a, w = read_reg(ops[0])
-            b = eval_rhs(ops[1], w, ops[2] if len(ops) == 3 else None, allow_imm_lsl12=True)
-            res = bind(f"(bvsub {a} {b})", w)
-            flag_z = bind_bool(f"(= {res} {_bv_const(0, w)})")
-            flag_n = bind_bool(f"(= ((_ extract {w - 1} {w - 1}) {res}) #b1)")
-            flag_c = bind_bool(f"(bvuge {a} {b})")
-            flag_v = bind_bool(
-                f"(and (not (= ((_ extract {w - 1} {w - 1}) {a}) ((_ extract {w - 1} {w - 1}) {b}))) "
-                f"(not (= ((_ extract {w - 1} {w - 1}) {a}) ((_ extract {w - 1} {w - 1}) {res}))))"
+            guard = None
+            nzcv = 0
+            if op == "cmp":
+                b = eval_rhs(ops[1], w, ops[2] if len(ops) == 3 else None, allow_imm_lsl12=True)
+            else:
+                guard = cond_expr(ops[3])  # Read the old flags before replacing any of them.
+                if ops[1].startswith("#") and not 0 <= _parse_imm(ops[1]) <= 31:
+                    raise UnsupportedAsmInsn(f"invalid imm5: {line}")
+                nzcv = _parse_imm(ops[2])
+                if not ops[2].startswith("#") or not 0 <= nzcv <= 15:
+                    raise UnsupportedAsmInsn(f"invalid NZCV: {line}")
+                b = eval_rhs(ops[1], w)
+
+            adding = op == "ccmn"
+            arithmetic = "bvadd" if adding else "bvsub"
+            res = bind(f"({arithmetic} {a} {b})", w)
+            msb = f"(_ extract {w - 1} {w - 1})"
+            overflow_signs = "=" if adding else "distinct"
+            computed = (
+                f"(= ({msb} {res}) #b1)",
+                f"(= {res} {_bv_const(0, w)})",
+                f"(bvult {res} {a})" if adding else f"(bvuge {a} {b})",
+                f"(and ({overflow_signs} ({msb} {a}) ({msb} {b})) (distinct ({msb} {a}) ({msb} {res})))",
             )
-        elif op == "cset" and len(ops) == 2:
+            if guard is None:
+                flag_n, flag_z, flag_c, flag_v = map(bind_bool, computed)
+            else:
+                flag_n, flag_z, flag_c, flag_v = (
+                    bind_bool(f"(ite {guard} {expr} {'true' if nzcv & mask else 'false'})")
+                    for expr, mask in zip(computed, (8, 4, 2, 1))
+                )
+        elif op in ("cset", "csetm") and len(ops) == 2:
             dst_i = _reg_info(ops[0])
-            if dst_i is None:
-                raise UnsupportedAsmInsn(f"unsupported cset: {line}")
+            if dst_i is None or ops[1].lower() in ("al", "nv"):
+                raise UnsupportedAsmInsn(f"unsupported {op}: {line}")
+            w = dst_i[1]
             c_e = cond_expr(ops[1])
-            write_reg(ops[0], f"(ite {c_e} {_bv_const(1, dst_i[1])} {_bv_const(0, dst_i[1])})", dst_i[1])
-        elif op == "csel" and len(ops) == 4:
+            value = _bv_const(1 if op == "cset" else -1, w)
+            write_reg(ops[0], f"(ite {c_e} {value} {_bv_const(0, w)})", w)
+        elif (op in ("csel", "csinc", "csinv", "csneg") and len(ops) == 4) or (
+            op in ("cinc", "cinv", "cneg") and len(ops) == 3
+        ):
+            alias = len(ops) == 3
             dst_i = _reg_info(ops[0])
-            if dst_i is None:
-                raise UnsupportedAsmInsn(f"unsupported csel: {line}")
+            if dst_i is None or (alias and ops[-1].lower() in ("al", "nv")):
+                raise UnsupportedAsmInsn(f"unsupported {op}: {line}")
+            w = dst_i[1]
             v1, w1 = read_reg(ops[1])
-            v2, w2 = read_reg(ops[2])
-            if w1 != dst_i[1] or w2 != dst_i[1]:
-                raise UnsupportedAsmInsn(f"csel width mismatch: {line}")
-            c_e = cond_expr(ops[3])
-            write_reg(ops[0], f"(ite {c_e} {v1} {v2})", dst_i[1])
+            v2, w2 = (v1, w1) if alias else read_reg(ops[2])
+            if w1 != w or w2 != w:
+                raise UnsupportedAsmInsn(f"{op} width mismatch: {line}")
+            c_e = cond_expr(ops[-1])
+            if op in ("csinc", "cinc"):
+                v2 = f"(bvadd {v2} {_bv_const(1, w)})"
+            elif op in ("csinv", "cinv"):
+                v2 = f"(bvnot {v2})"
+            elif op in ("csneg", "cneg"):
+                v2 = f"(bvneg {v2})"
+            if alias:
+                v1, v2 = v2, v1
+            write_reg(ops[0], f"(ite {c_e} {v1} {v2})", w)
         else:
             # AArch64 NEON vector instructions (supports both Apple `op.16b v0, ...` and ELF `op v0.16b, ...`)
             nop, arr = _norm_neon_op_and_arr(op, ops)
