@@ -2091,9 +2091,10 @@ def suggest_span_count(
         return result
 
 
-def _prove_generated_pair(tc, lhs, rhs, symbol, n, bundle, *, output=False):
+def _prove_generated_pair(tc, lhs, rhs, symbol, n, bundle, *, output=False, deadline=None):
     """Compile fixed-window specializations and bind both IR files and output contract."""
     from .cegis_plug import _run_bounded
+    from .codec_opt import _stage_timeout
 
     tool = [sys.executable, str(tc.pulse_equiv_root / "tools/pequiv-bundle.py"),
             "--root", str(tc.pulse_equiv_root)]
@@ -2105,14 +2106,15 @@ def _prove_generated_pair(tc, lhs, rhs, symbol, n, bundle, *, output=False):
             subprocess.run(tc.clang_base_flags() + flags + [
                 "-fno-slp-vectorize", "-mllvm", "-inline-threshold=10000",
                 "-S", "-emit-llvm", "-x", "c", "-", "-o", str(path)],
-                input=src, text=True, check=True, timeout=30)
+                input=src, text=True, check=True, timeout=_stage_timeout(deadline, 30))
         proof = _run_bounded(tool + ["prove-pair", "--a", str(a), symbol, "--b", str(b), symbol,
                                     "--bytes", str(n), "--fuel", str(max(1024, n * 32)),
-                                    "--footprint", "none", *extra, "--emit-bundle", str(bundle)], timeout=90)
+                                    "--footprint", "none", *extra, "--emit-bundle", str(bundle)], env=prove_subprocess_env(),
+                             timeout=_stage_timeout(deadline, 90))
         if proof.timed_out or proof.returncode or "verdict: Equal (checked)" not in proof.stdout:
             return False, (proof.stdout + proof.stderr)[-800:] or "proof failed"
         replay = _run_bounded(tool + ["replay-pair", "--bundle", str(bundle)],
-                              env=dict(os.environ, PATH="/usr/bin:/bin"), timeout=45)
+                              env=dict(os.environ, PATH="/usr/bin:/bin"), timeout=_stage_timeout(deadline, 45))
         if replay.timed_out or replay.returncode or "verdict: Equal (replayed)" not in replay.stdout:
             return False, "replay failed"
         contract = dict(out_param=1, out_bytes=n, out_init="poison") if output else {}

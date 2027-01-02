@@ -77,9 +77,20 @@ class PhaseThree(unittest.TestCase):
                 rc, report = build.run_build_driver(cmd, self.tc, cache_dir=self.root / "cache")
             self.assertEqual(rc, 0)
             if enabled:
+                self.assertIn(str(src.resolve()), report["skipped_cpp_inputs"])
                 self.assertEqual(report["extended_candidates"][0]["fn_name"], "sum4")
             else:
                 self.assertEqual(report["decisions"][0]["status"], "skipped_cpp")
+
+    def test_pair_advisory(self):
+        src = self.root / "pair.c"
+        src.write_text("#include <stdint.h>\n" + PAIR + "{return a[0] == b[0];}")
+        cmd = [*self.tc.clang_host_flags(), "-c", str(src), "-o", str(self.root / "pair.o")]
+        with patch.object(build, "try_synthesize_two_buf_patch") as synth:
+            rc, report = build.run_build_driver(cmd, self.tc, cache_dir=self.root / "cache")
+            synth.assert_not_called()
+        self.assertEqual(rc, 0)
+        self.assertTrue(report["extended_candidates"])
 
     def test_strict_tv(self):
         src = self.root / "window.c"
@@ -121,12 +132,18 @@ class PhaseThree(unittest.TestCase):
             self.assertTrue(r["c_execution_verified"], r)
             self.assertEqual(r["lengths_checked"], [0, 1, 7, 15, 16, 63, 64, 65, 127, 128, 129, 256, 513])
 
+    def test_vnni_lengths(self):
+        with patch.object(platform, "machine", return_value="x86_64"), patch.object(
+                gf, "_compiled_boundary_oracle") as oracle:
+            dot.verify_generic_dot_c_execution(8, arch="x86_avx512_vnni", tc=self.tc)
+            self.assertTrue({256, 257, 259} <= {case[0] for case in oracle.call_args.args[4]})
+
     def test_dot(self):
         arm = platform.machine() in ("arm64", "aarch64")
         for bits in (8, 16):
             r = dot.verify_generic_dot_c_execution(bits, tc=self.tc)
             self.assertEqual(r["c_execution_verified"], arm, r)
-            self.assertEqual(r["lengths_checked"], [0, 1, 4, 15, 16, 17, 32, 64, 128, 131] if arm else [])
+            self.assertEqual(r["lengths_checked"], [0, 1, 4, 15, 16, 17, 32, 64, 128, 131, *([65, 67] if bits == 8 else [33, 35])] if arm else [])
         r = dot.verify_generic_dot_c_execution(16, arch="x86_avx2_i16", tc=self.tc)
         self.assertTrue(r["compiled"], r)
         self.assertEqual(r["c_execution_verified"], not arm)

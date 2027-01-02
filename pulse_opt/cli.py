@@ -1088,7 +1088,8 @@ def cmd_prove_span_multiloop(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     tc = load_toolchain()
     try:
-        result = prove_multiloop_span_from_hit_set(hits, args.reduction, args.bytes, tc, out, cpu=tc.cpu)
+        result = prove_multiloop_span_from_hit_set(hits, args.reduction, args.bytes, tc, out, cpu=tc.cpu,
+                                                    opt_level=args.opt_level, verify_naive_bridge=args.verify_naive_bridge)
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -2990,6 +2991,9 @@ def cmd_compute_verify(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+_CALLSITE_ALIASES = {"ne0": "ne_zero", "eq0": "eq_zero", "lt16": "lt_16", "ne16": "ne_16"}
+
+
 def cmd_emit_llvm_manifest(args: argparse.Namespace) -> int:
     tc = load_toolchain(cpu_override=args.cpu)
     inc_dirs = [Path(p) for p in args.include]
@@ -3003,7 +3007,9 @@ def cmd_emit_llvm_manifest(args: argparse.Namespace) -> int:
             tc=tc,
             include_dirs=inc_dirs,
             extra_cflags=list(args.flag or []),
-            use_site=args.use_site,
+            use_site=(_CALLSITE_ALIASES.get(args.use_site, args.use_site)
+                      if args.replace_mode == "callsite" else args.use_site),
+            replace_mode=args.replace_mode,
             allow_window=args.allow_window,
         )
     except DirectLHSUnproved as exc:
@@ -3225,6 +3231,8 @@ def main(argv: list[str] | None = None) -> int:
         parser_fixed.add_argument("--out", type=Path, required=True)
 
     multi = exp_sub.add_parser("prove-span-multiloop", help="Check scalar vs SIMD scans for all lengths below 2^63")
+    multi.add_argument("--opt-level", choices=["-O1", "-O3"], default="-O1")
+    multi.add_argument("--verify-naive-bridge", action="store_true")
     multi.add_argument("--reduction", choices=("any", "first", "count"), required=True)
     multi.add_argument("--bytes", type=int, choices=(16, 32), required=True)
     multi.add_argument("--hit-bytes", required=True, help="Comma-separated byte values, e.g. 0x22,92")
@@ -3863,7 +3871,9 @@ def main(argv: list[str] | None = None) -> int:
     p_elm.add_argument("--fn", required=True, help="Target LHS function name")
     p_elm.add_argument("--plugin", required=True, help="Path to built libPulseSuperoptPass.dylib/.so")
     p_elm.add_argument("--out", required=True, help="Output manifest JSON path")
-    p_elm.add_argument("--use-site", default="none", choices=sorted(USE_SITE_EXPRESSIONS))
+    p_elm.add_argument("--replace-mode", choices=["body", "callsite"], default="body")
+    p_elm.add_argument("--use-site", default="none", choices=sorted(
+        set(USE_SITE_EXPRESSIONS) | set(_CALLSITE_ALIASES) | set(_CALLSITE_ALIASES.values())))
     p_elm.add_argument("--allow-window", action="store_true", help="Explicitly opt in to bundles with footprint='window' (caller-guaranteed read window)")
     p_elm.add_argument("-I", "--include", action="append", default=[])
     p_elm.add_argument("--flag", action="append", default=[], help="Extra compiler flag (repeatable)")
@@ -3911,6 +3921,12 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         raw_argv = ["experimental", *raw_argv]
+
+    # argparse otherwise treats a separate -O3 value as another option.
+    if raw_argv[:2] == ["experimental", "prove-span-multiloop"]:
+        for i in range(len(raw_argv) - 2, 1, -1):
+            if raw_argv[i] == "--opt-level" and raw_argv[i + 1] in ("-O1", "-O3"):
+                raw_argv[i:i + 2] = ["--opt-level=" + raw_argv[i + 1]]
 
     try:
         args = parser.parse_args(raw_argv)

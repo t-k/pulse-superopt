@@ -1,14 +1,18 @@
 """Fixed-ratio byte codecs and stable block compaction with checked replay."""
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from .reprove import validate_safe_out_dir
 
 from .build_driver import _check_proof_bundle
 from .cegis_plug import _run_bounded
+from .toolchain import prove_subprocess_env
 
 WIDTHS = {
     "hex_encode_lower": {8: 16, 16: 32}, "hex_encode_upper": {8: 16, 16: 32},
@@ -187,7 +191,16 @@ def synthesize_codec_c(op, width_bytes=None, remove_set=None):
     return _generate(op, *_parameters(op, width_bytes, remove_set), True)
 
 
-def _prove(tc, op, n, m, ref, code, bundle):
+def _stage_timeout(deadline: float | None, cap: int) -> int:
+    if deadline is None:
+        return cap
+    seconds = int(deadline - time.monotonic())
+    if seconds < 1:
+        raise subprocess.TimeoutExpired("window proof", 0)
+    return min(cap, seconds)
+
+
+def _prove(tc, op, n, m, ref, code, bundle, *, deadline=None):
     tool = [sys.executable, str(tc.pulse_equiv_root / "tools/pequiv-bundle.py"),
             "--root", str(tc.pulse_equiv_root)]
     with tempfile.TemporaryDirectory() as tmp:
@@ -195,15 +208,16 @@ def _prove(tc, op, n, m, ref, code, bundle):
         for path, src in ((a, ref), (b, code)):
             subprocess.run(tc.clang_base_flags() + ["-fno-vectorize", "-fno-slp-vectorize",
                            "-S", "-emit-llvm", "-x", "c", "-", "-o", str(path)],
-                           input=src, text=True, check=True, timeout=30)
+                           input=src, text=True, check=True, timeout=_stage_timeout(deadline, 30))
         proof = _run_bounded(tool + ["prove-pair", "--a", str(a), op, "--b", str(b), op,
                                     "--bytes", str(n), "--fuel", "4096", "--footprint", "none",
                                     "--out-param", "1", "--out-bytes", str(m), "--out-init", "poison",
-                                    "--emit-bundle", str(bundle)], timeout=90)
+                                    "--emit-bundle", str(bundle)], env=prove_subprocess_env(),
+                             timeout=_stage_timeout(deadline, 90))
         if proof.timed_out or proof.returncode or "verdict: Equal (checked)" not in proof.stdout:
             return False, (proof.stdout + proof.stderr)[-1000:] or "proof failed"
         replay = _run_bounded(tool + ["replay-pair", "--bundle", str(bundle)],
-                              env=dict(os.environ, PATH="/usr/bin:/bin"), timeout=45)
+                              env=dict(os.environ, PATH="/usr/bin:/bin"), timeout=_stage_timeout(deadline, 45))
         if replay.timed_out or replay.returncode or "verdict: Equal (replayed)" not in replay.stdout:
             return False, "replay failed"
         _check_proof_bundle(bundle, a, b, op, op, n, "none", out_param=1, out_bytes=m, out_init="poison")

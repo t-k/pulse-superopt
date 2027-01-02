@@ -975,6 +975,12 @@ def verify_generic_dot_poly32(elem_bits: int, n_elems: int, *, k_ways: int = 4,
             "signed_a": signed_a, "signed_b": signed_b}
 
 
+def _dot_step(arch: str, elem_bits: int) -> int:
+    if arch == "x86_avx512_vnni":
+        return 64
+    return 8 if arch.startswith("arm") and elem_bits == 16 else 16
+
+
 def emit_generic_dot_c(elem_bits: int, *, k_ways: int = 4, arch: str = "arm64_sdot",
                        fn_name: str = "pulse_opt_dot") -> str:
     """Emit a wrapping dot product. VNNI takes unsigned bytes on the left."""
@@ -987,7 +993,7 @@ def emit_generic_dot_c(elem_bits: int, *, k_ways: int = 4, arch: str = "arm64_sd
     vnni = arch == "x86_avx512_vnni"
     header = "arm_neon.h" if arm else "immintrin.h"
     left = "uint8_t" if vnni else f"int{elem_bits}_t"
-    step = 64 if vnni else 16
+    step = _dot_step(arch, elem_bits)
     if arm:
         vector, zero = "int32x4_t", "vdupq_n_s32(0)"
         intrinsic = "vmmlaq_s32" if arch == "arm64_i8mm" else "vdotq_s32"
@@ -997,7 +1003,6 @@ def emit_generic_dot_c(elem_bits: int, *, k_ways: int = 4, arch: str = "arm64_sd
                   if arch == "arm64_i8mm" else "vaddvq_u32(vreinterpretq_u32_s32(s[j]))")
         if elem_bits == 16:
             # SDOT accepts bytes only. Widen signed halfwords before adding.
-            step = 8
             update = ("vmlal_high_s16(vmlal_s16(s[j], vld1_s16(a + i), vld1_s16(b + i)), "
                       "vld1q_s16(a + i), vld1q_s16(b + i))")
     elif vnni:
@@ -1047,6 +1052,8 @@ def verify_generic_dot_c_execution(elem_bits: int, *, k_ways: int = 4, arch: str
     if host != target:
         return _compiled_boundary_oracle(tc, code, flags, "pulse_opt_dot", [], target + "-linux-gnu")
 
+    vec_min = _dot_step(arch, elem_bits) * k_ways
+    lengths = tuple(dict.fromkeys((*lengths, vec_min, vec_min + 1, vec_min + 3)))
     limit = 1 << (elem_bits - 1)
     lo, hi = (0, 255) if arch == "x86_avx512_vnni" else (-limit, limit - 1)
 

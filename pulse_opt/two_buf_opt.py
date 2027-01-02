@@ -1,5 +1,8 @@
 """Two-window operations with single-memory slice certificates."""
+from __future__ import annotations
+
 import tempfile
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -145,8 +148,10 @@ def synthesize_two_buf_span_c(op: str, width_bytes: int = 16, fn_name: str = "pu
 
 
 def prove_two_buf_contract(op: str, width_bytes: int, tc: Toolchain, out_dir: Path,
-                           cpu: str = "apple-m5", overlap_deltas: tuple[int, ...] = (1, 7)) -> dict:
+                           cpu: str = "apple-m5", overlap_deltas: tuple[int, ...] = (1, 7), *,
+                           timeout: float | None = None) -> dict:
     """Certify fixed windows only. The span driver is supplied separately."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     w = width_bytes
     code = synthesize_two_buf_c(op, w, cpu=cpu)
     span = synthesize_two_buf_span_c(op, w, cpu=cpu) if op in _COMPARISONS else None
@@ -174,7 +179,7 @@ void compare_slices(const uint8_t *buf, uint8_t *out) {{
   pulse_opt_two_buf(buf, buf + {d}, out);
 }}
 """
-            ok, verdict = _prove_output(tc, "compare_slices", w + d, w, ref + wrapper, code + wrapper, bundle)
+            ok, verdict = _prove_output(tc, "compare_slices", w + d, w, ref + wrapper, code + wrapper, bundle, deadline=deadline)
         else:
             wrapper = f"""
 uint32_t compare_slices(const uint8_t *buf) {{
@@ -182,7 +187,7 @@ uint32_t compare_slices(const uint8_t *buf) {{
 }}
 """
             ok, verdict = _prove_generated_pair(tc, ref + wrapper, code + wrapper,
-                                                 "compare_slices", w + d, bundle)
+                                                 "compare_slices", w + d, bundle, deadline=deadline)
         contracts[label] = dict(bytes=w + d, verified=ok, verdict=verdict,
                                 bundle_dir=str(bundle) if ok else None)
     assumptions = ["Fixed-width W-byte window proved for disjoint/identical/listed-overlap contracts only; arbitrary-length span_c_code is NOT formally proved."]

@@ -625,6 +625,11 @@ static bool loadManifest(StringRef path, std::vector<ManifestEntry> &entries,
     e.window_bytes = wb;
     auto mode = obj->getString("replace_mode").value_or(obj->get("replace_mode") ? "" : "body");
     auto site = obj->getString("use_site").value_or("");
+    if (obj->get("fused") && !obj->getBoolean("fused")) {
+      errs() << "[pulse-superopt-pass] invalid fused flag for " << e.fn_name << "\n";
+      hadInvalidEntry = true;
+      continue;
+    }
     if (mode == "callsite" && (site == "ne_zero" || site == "eq_zero" ||
                                site == "lt_16" || site == "ne_16") && obj->getBoolean("fused")) {
       e.site = site.str();
@@ -953,6 +958,7 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     for (User *U : TargetF.users()) {
       auto *Call = dyn_cast<CallInst>(U);
       if (!Call || Call->getCalledFunction() != &TargetF || !Call->hasOneUse() ||
+          Call->getFunctionType() != TargetF.getFunctionType() ||
           Call->getFunction() == &TargetF || Call->hasOperandBundles() ||
           Call->getCallingConv() != TargetF.getCallingConv() || Call->isMustTailCall())
         continue;
@@ -1009,16 +1015,22 @@ static bool replaceFunctionBodyVerified(Module &M, Function &TargetF,
     Dest->setCallingConv(TargetF.getCallingConv());
     Dest->setLinkage(GlobalValue::InternalLinkage);
     Dest->setDSOLocal(true);
+    SmallPtrSet<Function *, 8> Callers;
     for (CallInst *Call : Sites) {
+      Callers.insert(Call->getFunction());
       Call->setCalledFunction(Dest);
       if (E.fused) {
         auto *Cmp = cast<ICmpInst>(*Call->user_begin());
+        Cmp->setSameSign(false);
         Cmp->setPredicate(ICmpInst::ICMP_NE);
         Cmp->setOperand(1, ConstantInt::get(Call->getType(), 0));
         Call->removeRetAttr(Attribute::Range);
         Call->setMetadata(LLVMContext::MD_range, nullptr);
       }
     }
+    for (Function *Caller : Callers)
+      if (verifyFunction(*Caller, &errs()))
+        report_fatal_error(Twine("[pulse-superopt-pass] invalid rewritten caller ") + Caller->getName());
     errs() << "[pulse-superopt-pass] APPLIED " << Sites.size() << " verified callsite(s) for " << E.fn_name << "\n";
     return true;
   }

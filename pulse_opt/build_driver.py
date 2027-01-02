@@ -2524,6 +2524,7 @@ def run_build_driver(
 
     cpp_skips = []
     for cpp_p in skipped_cpp_inputs:
+        cpp_skips.append(cpp_p)
         if allow_cpp_extern_c and cpp_p.is_file():
             try:
                 subset = extract_cpp_extern_c_subset(cpp_p.read_text(encoding="utf-8"))
@@ -2536,7 +2537,6 @@ def run_build_driver(
                     decisions.append(BuildDecision(hit["fn_name"], "none", "cpp_candidate", None,
                                                    0, 0, None, str(cpp_p), "advisory only, C++ TV unavailable"))
                 continue
-        cpp_skips.append(cpp_p)
         decisions.append(
             BuildDecision(
                 fn_name=cpp_p.name,
@@ -2729,10 +2729,8 @@ def run_build_driver(
                         seconds = int(min(20, deadline - time.monotonic()))
                         if (validate_tu and not cached_only and not require_perf and seconds > 0
                                 and use_site == "none" and evidence == "lhs-implied"):
-                            if match["b"]:
-                                patch = try_synthesize_two_buf_patch(src_text, fn_name, tc, fn_tmp,
-                                                                     width_bytes=width_bytes, timeout=seconds)
-                            elif width_bytes == 16:
+                            # TU validation supports only one input pointer.
+                            if not match["b"] and width_bytes == 16:
                                 patch = try_synthesize_multibyte_patch(src_text, fn_name, tc, fn_tmp, timeout=seconds)
                         if patch is None:
                             status = "cache_miss_skipped" if cached_only else "no_winner"
@@ -4127,17 +4125,18 @@ def _window_patch(src_text, fn_name, tc, work_dir, width, timeout, pair):
         if not _isolated_c_subset(tc.clang_host_flags(), text, m):
             return None
         op = _window_probe(text, fn_name, tc, width, pair, timeout)
-        if not op or time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if not op or remaining <= 0:
             return None
         if pair:
-            result = prove_two_buf_contract(op, width, tc, work_dir, cpu=tc.cpu)
+            result = prove_two_buf_contract(op, width, tc, work_dir, cpu=tc.cpu, timeout=remaining)
             contracts = result["contracts"]
             if result["all_contracts_verified"] is not True or set(contracts) != {"disjoint", "identical", "overlap_1", "overlap_7"}:
                 return None
             proofs = contracts.values()
             result = dict(result, verified=True, bundle_dir=contracts["disjoint"]["bundle_dir"])
         else:
-            result = prove_multibyte(op, tc=tc, out_dir=work_dir, cpu=tc.cpu, fn_name="pulse_opt_cand")
+            result = prove_multibyte(op, tc=tc, out_dir=work_dir, cpu=tc.cpu, fn_name="pulse_opt_cand", timeout=remaining)
             proofs = [result]
         if any(p["verified"] is not True or p["verdict"] != "Equal (checked+replayed)"
                or not Path(p["bundle_dir"]).is_dir() for p in proofs):

@@ -1,4 +1,5 @@
 """Fixed-window proof, machine-code audit and call-site integration tests."""
+from unittest.mock import patch
 import os
 import subprocess
 import sys
@@ -72,6 +73,51 @@ class Expansion(unittest.TestCase):
                     self.assertFalse(audit["constant_time_asm_verified"], audit)
                     if name != "missing":
                         self.assertGreater(audit["insn_count"], 0)
+
+    def test_instruction_audit(self):
+        obj = self.out / "stub.o"
+        obj.touch()
+        with self.assertRaises(ValueError):
+            audit_asm_constant_time(obj, "bad,name", self.tc)
+        for arch, body, expected in (
+            ("aarch64", "add x8, x0, x1;ldrb w9, [x8]", False),
+            ("aarch64", "adrp x8, 0;ldr q1, [x8]", True),
+            ("aarch64", "adrp x8, 0;add x8, x8, x1;ldr q1, [x8]", False),
+            ("aarch64", "add x8, x0, #8;ldrb w9, [x8]", True),
+            ("aarch64", "ldr w0, [x1];ldr w9, [x0]", False),
+            ("aarch64", "fdiv d0, d1, d2", False),
+            ("aarch64", "ld1 {v0.16b}, [x0], x1", False),
+            ("x86-64", "divsd %xmm0, %xmm1", False),
+            ("x86-64", "jmpq *%rax", False),
+            ("x86-64", "nopw %cs:(%rax,%rax);leaq (%rax,%rax), %rdx", True),
+            ("x86-64", "leaq (%rdi,%rsi), %rax;movl (%rax), %eax", False),
+            ("x86-64", "movq %rdi, %rax;addq $8, %rax;movl (%rax), %eax", True),
+        ):
+            listing = f"file format elf64-{arch}\n0 <kernel>:\n" + "\n".join(
+                f"{i:x}: {insn}" for i, insn in enumerate(body.split(";") + ["ret"]))
+            with self.subTest(body=body), patch("pulse_opt.ct_opt.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0, listing, "")
+                audit = audit_asm_constant_time(obj, "kernel", self.tc)
+                self.assertEqual(audit["constant_time_asm_verified"], expected, audit)
+                if body.startswith("add x8, x0, x1"):
+                    self.assertIn("secret_derived_memory_access", audit["violations"])
+
+    def test_failed_proof(self):
+        with patch("pulse_opt.ct_opt._prove_generated_pair", return_value=(False, "failed")), patch(
+                "pulse_opt.ct_opt.audit_asm_constant_time") as audit:
+            result = prove_constant_time_kernel("ct_lookup16", 16, self.tc, self.out / "failed")
+            audit.assert_not_called()
+            self.assertEqual(result["ct_audit"]["violations"], ["lrat_proof_failed"])
+
+    def test_manifest_cli(self):
+        from pulse_opt import cli
+        for site in ("ne_zero", "ne0"):
+            with patch.object(cli, "emit_llvm_manifest", return_value={}) as emit:
+                self.assertEqual(cli.main(["emit-llvm-manifest", "--replace-mode", "callsite",
+                    "--use-site", site, "--bundle", "b", "--source", "s", "--fn", "f",
+                    "--plugin", "p", "--out", "o", "--json"]), 0)
+                self.assertEqual(emit.call_args.kwargs["use_site"], "ne_zero")
+                self.assertEqual(emit.call_args.kwargs["replace_mode"], "callsite")
 
     def test_callsite(self):
         from pulse_opt.ir_pipeline import compile_kernel

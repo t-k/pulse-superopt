@@ -283,6 +283,10 @@ def prove_multiloop_span_from_hit_set(hit_set: set[int], reduction: str, width_b
         result = _prove_snapshot(a, "scan", b, "scan", target, out_dir, width_bytes, 120, flags)
         if verify_naive_bridge:
             result["naive_bridge"] = verify_naive_to_block_bridge(hit_set, reduction, width_bytes, target, out_dir / "naive")
+            result.setdefault("assumptions", []).append(
+                "The naive bridge proves one fixed-width W-byte window only, without directly linking the arbitrary-length naive loop.")
+            if not result["naive_bridge"]["bridge_verified"]:
+                result.update(full_length_verified=False, verdict="UNPROVED")
         return result
     except subprocess.CalledProcessError as exc:
         return _failure(exc.stderr)

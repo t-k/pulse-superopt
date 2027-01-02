@@ -29,6 +29,25 @@ class CoverageBoost(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_multiloop_cli(self):
+        from pulse_opt import cli
+        with patch.object(span, "prove_multiloop_span_from_hit_set",
+                          return_value={"full_length_verified": True}) as prove:
+            self.assertEqual(cli.main(["experimental", "prove-span-multiloop", "--opt-level", "-O3",
+                                       "--verify-naive-bridge", "--reduction", "any", "--bytes", "16",
+                                       "--hit-bytes", "34", "--out", str(self.root / "cli")]), 0)
+            self.assertEqual(prove.call_args.kwargs["opt_level"], "-O3")
+            self.assertTrue(prove.call_args.kwargs["verify_naive_bridge"])
+
+    def test_bridge_failure(self):
+        with patch.object(span, "_prove_snapshot", return_value=dict(
+                full_length_verified=True, verdict="VERIFIED", assumptions=[])), patch.object(
+                span, "verify_naive_to_block_bridge", return_value={"bridge_verified": False}):
+            result = span.prove_multiloop_span_from_hit_set(
+                {34}, "any", 16, self.tc, self.root / "failed", verify_naive_bridge=True)
+        self.assertFalse(result["full_length_verified"])
+        self.assertEqual(result["verdict"], "UNPROVED")
+
     def test_bridge(self):
         with self.assertRaises(ValueError):
             span.prove_multiloop_span_from_hit_set({34}, "any", 16, self.tc, self.root, opt_level="-O2")

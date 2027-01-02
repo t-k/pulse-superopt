@@ -481,7 +481,10 @@ def render_crc_pmull_fold_c(fn_name: str, *, poly_name: str = "crc32c") -> str:
         raise ValueError("folding requires a CRC32 polynomial")
     poly = CRC_POLYS[poly_name]["poly"]
     k = compute_pmull_fold_constants(poly=poly)
-    return f"""#include <stdint.h>
+    return f"""#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "little-endian required"
+#endif
+#include <stdint.h>
 #include <stddef.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -547,6 +550,7 @@ import ctypes as c, json, sys
 fn = getattr(c.CDLL(sys.argv[1]), sys.argv[2])
 fn.restype = c.c_uint32
 for n, a, b, expected in json.load(sys.stdin):
+    fn.argtypes = [c.c_uint32 if isinstance(a, int) else c.c_void_p, c.c_void_p, c.c_size_t]
     left = c.c_uint32(a) if isinstance(a, int) else bytes.fromhex(a)
     actual = fn(left, bytes.fromhex(b), c.c_size_t(n))
     if actual != expected:

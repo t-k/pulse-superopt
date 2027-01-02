@@ -1,5 +1,8 @@
 """Fixed-window SIMD synthesis and checked scalar equivalence."""
+from __future__ import annotations
+
 import tempfile
+import time
 from pathlib import Path
 
 from .reprove import validate_safe_out_dir
@@ -161,11 +164,11 @@ def synthesize_subseq_or_delta_c(op: str, width_bytes: int = 16, *, needle: byte
     return _bytes(op, width_bytes, needle, fn_name, cpu)[0]
 
 
-def _check(tc, out_dir, name, w, output, code, ref):
+def _check(tc, out_dir, name, w, output, code, ref, deadline=None):
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
     bundle = Path(tempfile.mkdtemp(prefix="window-", dir=root)) / "bundle"
-    ok, verdict = _prove_generated_pair(tc, ref, code, name, w, bundle, output=output)
+    ok, verdict = _prove_generated_pair(tc, ref, code, name, w, bundle, output=output, deadline=deadline)
     assumptions = ["Little-endian target, one readable, naturally aligned fixed input window."]
     if output:
         assumptions.append("Disjoint writable, naturally aligned output window of the same size.")
@@ -175,13 +178,14 @@ def _check(tc, out_dir, name, w, output, code, ref):
 
 
 def prove_multibyte(op: str, elem_type: str = "u32", count: int = 4, *, tc: Toolchain,
-                    out_dir: Path, cpu: str = "apple-m5", **kwargs) -> dict:
+                    out_dir: Path, cpu: str = "apple-m5", timeout: float | None = None, **kwargs) -> dict:
+    deadline = None if timeout is None else time.monotonic() + timeout
     out_dir = validate_safe_out_dir(Path(out_dir), [])
     name = kwargs.pop("fn_name", "pulse_opt_mb")
     code = synthesize_multibyte_c(op, elem_type, count, fn_name=name, cpu=cpu, **kwargs)
     _, ref, w, output = _typed(op, elem_type, count, name, cpu, **kwargs)
     return dict(schema="popt-multibyte-v1", op=op, elem_type=elem_type, count=count,
-                **_check(tc, out_dir, name, w, output, code, ref))
+                **_check(tc, out_dir, name, w, output, code, ref, deadline))
 
 
 def prove_subseq_or_delta(op: str, width_bytes: int = 16, *, needle: bytes = b"\r\n",
