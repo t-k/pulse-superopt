@@ -1472,6 +1472,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             require_perf=args.require_perf,
             perf_select=args.perf_select,
             perf_policy=args.perf_policy,
+            allow_cpp_extern_c=args.allow_cpp_extern_c,
             validate_tu=args.validate_tu,
             objective=args.objective,
             evidence="assume-window" if args.evidence == "user-asserted" else args.evidence,
@@ -3477,6 +3478,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--budget", default="10s", help="Optimization time budget (e.g. 10s, 5m, 8h)")
     p_bld.add_argument("--cached-only", action="store_true", help="Regenerate and replay only previously proved candidates (no SAT solver). Cache I/O errors fall back to the original compiler command.")
     p_bld.add_argument("--require-proof", dest="require_proof", action="store_true", default=True, help="Require solver-free F* LRAT replay before applying")
+    p_bld.add_argument("--allow-cpp-extern-c", action="store_true",
+                       help="Report pure extern C candidates in C++ inputs without rewriting C++")
     p_bld.add_argument("--no-perf-select", dest="perf_select", action="store_false",
                        help="Use static ranking and a single-length gate with --objective speed --require-perf")
     p_bld.add_argument("--require-perf", action="store_true", help="Gate application on ABBA/BAAB non-regression benchmark check")

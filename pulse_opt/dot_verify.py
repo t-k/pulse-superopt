@@ -27,6 +27,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 
+from .toolchain import Toolchain
 from .ir_pipeline import _extract_define_symbol, strip_llvm_comments, validate_c_identifier
 
 MASK32 = 0xFFFFFFFF
@@ -980,7 +981,7 @@ def emit_generic_dot_c(elem_bits: int, *, k_ways: int = 4, arch: str = "arm64_sd
     validate_c_identifier(fn_name, "fn_name")
     if k_ways not in (1, 2, 4) or arch not in ("arm64_sdot", "arm64_i8mm", "x86_avx2_i16", "x86_avx512_vnni"):
         raise ValueError("unsupported architecture or accumulator count")
-    if elem_bits != (16 if arch == "x86_avx2_i16" else 8):
+    if not (arch == "arm64_sdot" and elem_bits == 16) and elem_bits != (16 if arch == "x86_avx2_i16" else 8):
         raise ValueError("element width incompatible with architecture")
     arm = arch.startswith("arm")
     vnni = arch == "x86_avx512_vnni"
@@ -994,6 +995,11 @@ def emit_generic_dot_c(elem_bits: int, *, k_ways: int = 4, arch: str = "arm64_sd
         # SMMLA computes a 2x2 matrix. Only its diagonal pairs matching halves.
         reduce = ("(uint32_t)vgetq_lane_s32(s[j], 0) + (uint32_t)vgetq_lane_s32(s[j], 3)"
                   if arch == "arm64_i8mm" else "vaddvq_u32(vreinterpretq_u32_s32(s[j]))")
+        if elem_bits == 16:
+            # SDOT accepts bytes only. Widen signed halfwords before adding.
+            step = 8
+            update = ("vmlal_high_s16(vmlal_s16(s[j], vld1_s16(a + i), vld1_s16(b + i)), "
+                      "vld1q_s16(a + i), vld1q_s16(b + i))")
     elif vnni:
         vector, zero = "__m512i", "_mm512_setzero_si512()"
         update = "_mm512_dpbusd_epi32(s[j], _mm512_loadu_si512(a + i), _mm512_loadu_si512(b + i))"
@@ -1020,3 +1026,38 @@ uint32_t {fn_name}(const {left} *a, const int{elem_bits}_t *b, size_t n) {{
     return total;
 }}
 """
+
+
+def verify_generic_dot_c_execution(elem_bits: int, *, k_ways: int = 4, arch: str = "arm64_sdot",
+                                   tc: Toolchain, lengths: tuple[int, ...] = (0, 1, 4, 15, 16, 17, 32, 64, 128, 131)) -> dict:
+    """Compare native vector and tail paths with scalar modular arithmetic."""
+    import platform
+    from .gf2_verify import _compiled_boundary_oracle
+
+    code = emit_generic_dot_c(elem_bits, k_ways=k_ways, arch=arch)
+    flags = {"arm64_sdot": ["-march=armv8.2-a+dotprod"] if elem_bits == 8 else [],
+             "arm64_i8mm": ["-march=armv8.6-a+i8mm"], "x86_avx2_i16": ["-mavx2"],
+             "x86_avx512_vnni": ["-mavx512vnni"]}[arch]
+    target = "aarch64" if arch.startswith("arm") else "x86_64"
+    host = platform.machine().lower()
+    if host in ("arm64", "amd64"):
+        host = {"arm64": "aarch64", "amd64": "x86_64"}[host]
+    if any(type(n) is not int or n < 0 for n in lengths):
+        raise ValueError("expected nonnegative lengths")
+    if host != target:
+        return _compiled_boundary_oracle(tc, code, flags, "pulse_opt_dot", [], target + "-linux-gnu")
+
+    limit = 1 << (elem_bits - 1)
+    lo, hi = (0, 255) if arch == "x86_avx512_vnni" else (-limit, limit - 1)
+
+    def pack(values):
+        return b"".join((x % (2 * limit)).to_bytes(elem_bits // 8, "little") for x in values).hex()
+
+    cases = []
+    for n in lengths:
+        patterns = [([x] * n, [y] * n) for x in (lo, hi) for y in (-limit, limit - 1)]
+        patterns.append(([lo + (i * 1031 + 17) % (2 * limit) for i in range(n)],
+                         [((i * 719 + 7) % (2 * limit)) - limit for i in range(n)]))
+        for a, b in patterns:
+            cases.append((n, pack(a), pack(b), sum(x*y for x, y in zip(a, b)) & MASK32))
+    return _compiled_boundary_oracle(tc, code, flags, "pulse_opt_dot", cases)

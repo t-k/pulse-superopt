@@ -2418,6 +2418,7 @@ def run_build_driver(
     profile_path: Path | None = None,
     target_specs: list[str] | None = None,
     report_path: Path | None = None,
+    allow_cpp_extern_c: bool = False,
     passthrough_io: bool = True,
 ) -> tuple[int, dict]:
     """Run drop-in verified superoptimization build wrapping `compiler_cmd`."""
@@ -2521,7 +2522,21 @@ def run_build_driver(
     patched_cmd = list(compiler_cmd)
     found_explicit_targets: set[tuple[str, str]] = set()
 
+    cpp_skips = []
     for cpp_p in skipped_cpp_inputs:
+        if allow_cpp_extern_c and cpp_p.is_file():
+            try:
+                subset = extract_cpp_extern_c_subset(cpp_p.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError):
+                subset = []
+            if subset:
+                for hit in subset:
+                    hit.pop("c_code")
+                    extended_candidates.append(dict(hit, source_path=str(cpp_p)))
+                    decisions.append(BuildDecision(hit["fn_name"], "none", "cpp_candidate", None,
+                                                   0, 0, None, str(cpp_p), "advisory only, C++ TV unavailable"))
+                continue
+        cpp_skips.append(cpp_p)
         decisions.append(
             BuildDecision(
                 fn_name=cpp_p.name,
@@ -2654,6 +2669,8 @@ def run_build_driver(
                 proof_flags = [*pp_flags, *frozen_flags]
                 pp_text = _preprocessed_source_text(src_path, include_dirs, proof_flags, tv_tc, source_name=source_name)
                 pp_sha = _preprocessed_source_hash(src_path, include_dirs, pp_flags, tv_tc, source_name=source_name, frozen_flags=frozen_flags)
+                windows = {m["name"]: (m, text) for m, text in _window_functions(src_text)
+                           if m["ret"] == "uint32_t" and (m["b"] or m["bits"] == "32")}
                 if explicit_targets:
                     targets = []
                     for fn_t, us_t in explicit_targets:
@@ -2664,6 +2681,7 @@ def run_build_driver(
                             targets.append((fn_t, us_t))
                 else:
                     targets = [(fn, "none") for fn in discover_ptr16_functions(src_text)]
+                    targets.extend((fn, "none") for fn in windows if (fn, "none") not in targets)
                 targets.sort(key=lambda t: weights.get(t[0], 0.0), reverse=True)
 
                 cur_text = src_text
@@ -2705,6 +2723,40 @@ def run_build_driver(
 
                     fn_tmp = tmp / f"work_{arg_idx}_{fn_name}"
                     fn_tmp.mkdir(parents=True, exist_ok=True)
+                    if fn_name in windows:
+                        match, original = windows[fn_name]
+                        patch = None
+                        seconds = int(min(20, deadline - time.monotonic()))
+                        if (validate_tu and not cached_only and not require_perf and seconds > 0
+                                and use_site == "none" and evidence == "lhs-implied"):
+                            if match["b"]:
+                                patch = try_synthesize_two_buf_patch(src_text, fn_name, tc, fn_tmp,
+                                                                     width_bytes=width_bytes, timeout=seconds)
+                            elif width_bytes == 16:
+                                patch = try_synthesize_multibyte_patch(src_text, fn_name, tc, fn_tmp, timeout=seconds)
+                        if patch is None:
+                            status = "cache_miss_skipped" if cached_only else "no_winner"
+                            decisions.append(BuildDecision(fn_name, use_site, status, None, 0, 0, None,
+                                                           str(src_path), "no eligible fixed-window proof"))
+                            continue
+                        from .guarded_opt import _measure_fn_cost
+
+                        code = patch["c_code"].replace("pulse_opt_two_buf(", "pulse_opt_cand(")
+                        base = _measure_fn_cost(_WINDOW_HEADERS + original, fn_name, tc, fn_tmp, "window_base")
+                        cand = _measure_fn_cost(code, "pulse_opt_cand", tc, fn_tmp, "window_cand")
+                        costs = [(base[k], cand[k]) for k in ("insn_count", "code_bytes")]
+                        if (time.monotonic() >= deadline or not all(0 < new <= old for old, new in costs)
+                                or not any(new < old for old, new in costs)):
+                            decisions.append(BuildDecision(fn_name, use_site, "no_winner", patch["op"], 0, 0,
+                                                           None, str(src_path), "no faster candidate within budget"))
+                            continue
+                        # Only strict whole-TU proof records are reusable. Slice
+                        # certificates cannot stand in for source equivalence.
+                        pending_patches.append((fn_name, use_site, code, "", len(decisions), fn_tmp))
+                        decisions.append(BuildDecision(fn_name, use_site, "synthesized_applied", patch["op"],
+                                                       cand["insn_count"] - base["insn_count"],
+                                                       cand["code_bytes"] - base["code_bytes"], None, str(src_path)))
+                        continue
                     shadow_src = re.sub(
                         rf"(static\s+(?:inline\s+)?)(?=(?:int|uint32_t|bool)\s+{re.escape(fn_name)}\s*\()",
                         r"static __attribute__((always_inline)) inline ",
@@ -3128,7 +3180,10 @@ def run_build_driver(
                 ):
                     try:
                         if p_us == "none":
-                            cur_text = _replace_c_function_body(cur_text, p_fn, p_code)
+                            if p_fn in windows:
+                                cur_text = _replace_window_body(cur_text, p_fn, p_code)
+                            else:
+                                cur_text = _replace_c_function_body(cur_text, p_fn, p_code)
                             patched_body_fns.append(p_fn)
                         else:
                             ast_src = p_fn_tmp / f"ast_cur_{src_path.name}"
@@ -3789,7 +3844,7 @@ def run_build_driver(
         ),
         "tv_reports": tv_reports,
         "extended_candidates": extended_candidates,
-        "skipped_cpp_inputs": [str(p) for p in skipped_cpp_inputs],
+        "skipped_cpp_inputs": [str(p) for p in cpp_skips],
         "output_artifact": str(output_artifact_path) if output_artifact_path else None,
         "output_sha256": output_sha256,
         "elapsed_sec": elapsed,
@@ -3895,3 +3950,234 @@ def try_synthesize_const_memcmp_patch(src_text: str, fn_name: str, tc: Toolchain
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return None
     return None
+
+
+_WINDOW_FN = re.compile(
+    r"\b(?P<ret>uint32_t|int|bool)\s+(?P<name>[A-Za-z_]\w*)\s*\("
+    r"\s*const\s+uint(?P<bits>8|32)_t\s*\*\s*(?P<a>[A-Za-z_]\w*)"
+    r"(?:\s*,\s*const\s+uint8_t\s*\*\s*(?P<b>[A-Za-z_]\w*))?\s*\)\s*\{", re.ASCII)
+_WINDOW_HEADERS = "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <string.h>\n"
+
+
+def _brace_end(masked, start):
+    depth = 1
+    for tok in re.compile("[{}]").finditer(masked, start):
+        depth += 1 if tok[0] == "{" else -1
+        if not depth:
+            return tok.end()
+    return None
+
+
+_SCALAR_FN = re.compile(
+    r"\b(?:uint32_t|int|unsigned|bool)\s+(?P<name>[A-Za-z_]\w*)\s*\("
+    r"\s*(?:(?:uint32_t|int|unsigned|uint8_t)\s+\w+"
+    r"(?:\s*,\s*(?:uint32_t|int|unsigned|uint8_t)\s+\w+)*|void)?\s*\)\s*\{", re.ASCII)
+
+
+def _window_functions(src, pattern=_WINDOW_FN):
+    masked = _mask_c_comments_and_strings(src)
+    for m in pattern.finditer(masked):
+        end = _brace_end(masked, m.end())
+        if end is None or (pattern is _WINDOW_FN and m["b"] and m["bits"] != "8"):
+            continue
+        body = masked[m.end():end]
+        # Compile only isolated definitions. No directives, persistent state,
+        # inline assembly, arbitrary calls or C++ expressions.
+        if re.search(r'[#\\"]|%:|\?\?|::|->|\[\[|\b(?:static|extern|volatile|asm|class|template|try|throw|new|delete|auto|using|namespace|this|struct|union|goto)\b', body):
+            continue
+        if any(word not in ("if", "for", "while", "return", "sizeof", "memcmp",
+                            "__builtin_memcmp", "__builtin_popcount")
+               for word in re.findall(r"\b(\w+)\s*\(", body)):
+            continue
+        if re.search(r"\b__(?!builtin_(?:memcmp|popcount)\b)", body):
+            continue
+        definition = src[m.start():end]
+        if re.search(r"\\\r?\n|\?\?|%:|#", definition) or re.search(r"\*\s*\)", body):
+            continue
+        yield m, definition
+
+
+def _isolated_c_subset(flags, definition, match):
+    """Resolve parenthesized calls and casts before recommending a C++ definition."""
+    symbol = "popt_isolated_kernel"
+    start = match.start("name") - match.start()
+    source = definition[:start] + symbol + definition[start + len(match["name"]):]
+    check = subprocess.run([*flags, "-std=c11", "-pedantic-errors", "-Werror=cast-qual",
+                            "-Werror=int-conversion", "-fsyntax-only", "-Xclang", "-ast-dump=json",
+                            "-Xclang", "-ast-dump-filter=" + symbol, "-x", "c", "-"],
+                           input=_WINDOW_HEADERS + source + "\n", text=True, capture_output=True, timeout=5)
+    if check.returncode:
+        return False
+    root = json.loads(check.stdout)
+    if root.get("kind") != "FunctionDecl" or root.get("name") != symbol:
+        return False
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.get("inner", ()))
+        if node.get("kind") == "DeclRefExpr":
+            decl = node["referencedDecl"]
+            if decl["kind"] == "FunctionDecl" and decl["name"] not in (
+                    "memcmp", "__builtin_memcmp", "__builtin_popcount"):
+                return False
+        if node.get("kind") == "CStyleCastExpr":
+            typ = node["type"]
+            if "*" in typ.get("desugaredQualType", typ["qualType"]):
+                return False
+    return True
+
+
+def extract_cpp_extern_c_subset(src_text: str) -> list[dict]:
+    """Advisory only. C translation validation cannot certify a C++ TU."""
+    masked = _mask_c_comments_and_strings(src_text)
+    if re.search(r'\\\r?\n|\?\?|R"|%:|^\s*#(?!\s*include\b)', masked, re.M):
+        return []
+    blocks = []
+    for link in re.finditer(r'\bextern\s+"C"\s*(\{)?', src_text):
+        if masked[link.start():link.start()+6] != "extern":
+            continue
+        if masked[:link.start()].count("{") != masked[:link.start()].count("}"):
+            continue
+        end = _brace_end(masked, link.end()) if link[1] else link.end()
+        if end is not None:
+            blocks.append((link.end(), end))
+    if not blocks:
+        return []
+    from .toolchain import load_toolchain
+    try:
+        flags = load_toolchain().clang_host_flags()
+    except (OSError, RuntimeError, ValueError):
+        return []
+    hits = []
+    definitions = [*_window_functions(src_text), *_window_functions(src_text, _SCALAR_FN)]
+    for m, definition in sorted(definitions, key=lambda item: item[0].start()):
+        if not any(lo <= m.start() <= hi and
+                   re.fullmatch(r"(?:\s|;|(?:static|inline)\b)*", masked[lo:m.start()].split("}")[-1])
+                   and masked[lo:m.start()].count("{") == masked[lo:m.start()].count("}")
+                   for lo, hi in blocks):
+            continue
+        if len(re.findall(rf'\b{re.escape(m["name"])}\s*\(', masked)) != 1:
+            continue
+        # Reject undeclared globals, user types, pointer writes and C++-only syntax.
+        try:
+            safe = _isolated_c_subset(flags, definition, m)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            continue
+        if safe:
+            hits.append(dict(fn_name=m["name"], offset=m.start(), kind="cpp_extern_c",
+                             command="review C-compatible kernel", c_code=definition))
+    return hits
+
+
+def _window_probe(definition, name, tc, width, pair, timeout):
+    """Constant-fold concrete calls in Clang without executing source code."""
+    src = _WINDOW_HEADERS + "static inline __attribute__((always_inline)) " + definition
+    expected = {}
+    if pair:
+        base = bytes((i * 37 + 65) % 256 for i in range(width))
+        samples = [(base, base), (b"A" * width, b"a" * width), (b"@" * width, b"`" * width),
+                   (base, base[::-1]), (bytes(width), bytes([255]) * width)]
+        for i in range(width):
+            samples.append((base, base[:i] + bytes([base[i] ^ 3]) + base[i+1:]))
+        for a, b in samples:
+            answers = dict(bytes_eq=int(a == b), ascii_ieq=int(a.lower() == b.lower()),
+                           first_diff=next((i for i in range(width) if a[i] != b[i]), width),
+                           hamming_dist=sum(bin(x ^ y).count("1") for x, y in zip(a, b)),
+                           sad_u8=sum(abs(x-y) for x, y in zip(a, b)))
+            for key, value in answers.items():
+                expected.setdefault(key, []).append(value)
+        args = samples
+    else:
+        distinct = (17, 18, 19, 20)
+        rows = [(1, 3, 2, 7), (0xffffffff, 2, 0, 11), (9, 9, 9, 9),
+                *(distinct[j:] + distinct[:j] for j in range(4))]
+        expected = dict(sum=[sum(r) & 0xffffffff for r in rows], min=list(map(min, rows)), max=list(map(max, rows)))
+        args = [(r,) for r in rows]
+    for i, row in enumerate(args):
+        src += f"\nuint32_t probe_{i}(void) {{\n"
+        for j, values in enumerate(row):
+            src += f"static const uint{8 if pair else 32}_t p{j}[] = {{" + ",".join(map(str, values)) + "};\n"
+        src += f"return {name}(" + ("p0,p1" if pair else "p0") + ");}\n"
+    ir = subprocess.run([*tc.clang_host_flags(), "-O3", "-S", "-emit-llvm", "-x", "c", "-", "-o", "-"],
+                        input=src, text=True, capture_output=True, check=True, timeout=timeout).stdout
+    actual = []
+    for i in range(len(args)):
+        ret = re.search(rf"define [^\n]*@probe_{i}\([^\n]*\n\s*ret i32 (-?\d+)\s*\}}", ir)
+        if not ret:
+            return None
+        actual.append(int(ret[1]) & 0xffffffff)
+    matches = [op for op, values in expected.items() if values == actual]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _window_patch(src_text, fn_name, tc, work_dir, width, timeout, pair):
+    from .multibyte_opt import prove_multibyte
+    from .two_buf_opt import prove_two_buf_contract
+
+    deadline = time.monotonic() + timeout
+    if timeout <= 0 or type(width) is not int or width not in (16, 32):
+        return None
+    defs = [(m, text) for m, text in _window_functions(src_text) if m["name"] == fn_name]
+    if len(defs) != 1:
+        return None
+    m, text = defs[0]
+    if m["ret"] != "uint32_t" or bool(m["b"]) != pair or m["bits"] != ("8" if pair else "32"):
+        return None
+    try:
+        if not _isolated_c_subset(tc.clang_host_flags(), text, m):
+            return None
+        op = _window_probe(text, fn_name, tc, width, pair, timeout)
+        if not op or time.monotonic() >= deadline:
+            return None
+        if pair:
+            result = prove_two_buf_contract(op, width, tc, work_dir, cpu=tc.cpu)
+            contracts = result["contracts"]
+            if result["all_contracts_verified"] is not True or set(contracts) != {"disjoint", "identical", "overlap_1", "overlap_7"}:
+                return None
+            proofs = contracts.values()
+            result = dict(result, verified=True, bundle_dir=contracts["disjoint"]["bundle_dir"])
+        else:
+            result = prove_multibyte(op, tc=tc, out_dir=work_dir, cpu=tc.cpu, fn_name="pulse_opt_cand")
+            proofs = [result]
+        if any(p["verified"] is not True or p["verdict"] != "Equal (checked+replayed)"
+               or not Path(p["bundle_dir"]).is_dir() for p in proofs):
+            return None
+        if time.monotonic() < deadline:
+            return dict(result, requires_tu_tv=True)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def try_synthesize_two_buf_patch(src_text: str, fn_name: str, tc: Toolchain, work_dir: Path, *,
+                                 width_bytes: int = 16, timeout: int = 20) -> dict | None:
+    """Only the generated fixed-window contracts are proved. Require TU TV before use."""
+    return _window_patch(src_text, fn_name, tc, work_dir, width_bytes, timeout, True)
+
+
+def try_synthesize_multibyte_patch(src_text: str, fn_name: str, tc: Toolchain, work_dir: Path, *,
+                                   timeout: int = 20) -> dict | None:
+    """Classify four unsigned words and certify the candidate against its reference."""
+    return _window_patch(src_text, fn_name, tc, work_dir, 16, timeout, False)
+
+
+def _replace_window_body(src, name, code):
+    matches = [(m, text) for m, text in _window_functions(src) if m["name"] == name]
+    if len(matches) != 1:
+        raise ValueError("ambiguous window definition")
+    m, text = matches[0]
+    inner = _extract_cand_function_body(code, strict_leading=True)
+    names = {"a": m["a"], "b": m["b"]} if m["b"] else {"p": m["a"]}
+    for param in names.values():
+        if param not in names and re.search(rf"\b{param}\b", inner):
+            raise ValueError("candidate local shadows parameter")
+    body = re.sub(r"\b(?:a|b|p)\b", lambda tok: names.get(tok[0], tok[0]), inner)
+    end = m.start() + len(text)
+    line = src[:end].count("\n") + 1
+    replaced = src[:m.end()] + body + "}\n#line " + str(line) + "\n" + src[end:]
+    for header in ("arm_neon.h", "immintrin.h"):
+        include = f"#include <{header}>"
+        if include in code and include not in _mask_c_comments_and_strings(src):
+            pos = _find_safe_include_insert_offset(replaced)
+            replaced = replaced[:pos] + include + f"\n#line {src[:pos].count(chr(10))+1}\n" + replaced[pos:]
+    return replaced

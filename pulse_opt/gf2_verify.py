@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 
+from .toolchain import Toolchain
 from .ir_pipeline import validate_c_identifier
 
 CRC32C_POLY = 0x82F63B78
@@ -529,3 +530,65 @@ uint32_t {fn_name}(uint32_t state, const uint8_t *p, size_t n) {{
     return state;
 }}
 """
+
+
+def _compiled_boundary_oracle(tc, code, flags, symbol, cases, cross_target=None):
+    """Run generated instructions in a child so unsupported ISAs fail closed."""
+    import json
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    report = dict(compiled=False, c_execution_verified=False, lengths_checked=[],
+                  proof_scope="cross_compile_only" if cross_target else "compiled_c_boundary_oracle")
+    runner = """
+import ctypes as c, json, sys
+fn = getattr(c.CDLL(sys.argv[1]), sys.argv[2])
+fn.restype = c.c_uint32
+for n, a, b, expected in json.load(sys.stdin):
+    left = c.c_uint32(a) if isinstance(a, int) else bytes.fromhex(a)
+    actual = fn(left, bytes.fromhex(b), c.c_size_t(n))
+    if actual != expected:
+        sys.exit(f'n={n}, expected={expected}, actual={actual}')
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / "kernel.so"
+        cmd = ([str(tc.clang), "-target", cross_target, "-ffreestanding", "-O3", "-c"]
+               if cross_target else [*tc.clang_host_flags(), "-O3", "-shared", "-fPIC"])
+        try:
+            subprocess.run([*cmd, *flags, "-x", "c", "-", "-o", str(output)],
+                           input=code, capture_output=True, text=True, check=True, timeout=30)
+            report["compiled"] = True
+            if cross_target:
+                return report
+            subprocess.run([sys.executable, "-I", "-c", runner, str(output), symbol],
+                           input=json.dumps(cases), capture_output=True, text=True, check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return dict(report, error=str(getattr(exc, "stderr", None) or exc)[-500:])
+    return dict(report, c_execution_verified=bool(cases),
+                lengths_checked=list(dict.fromkeys(case[0] for case in cases)))
+
+
+def verify_pmull_c_execution(*, poly_name: str = "crc32c", tc: Toolchain,
+                             lengths: tuple[int, ...] = (0, 1, 7, 15, 16, 63, 64, 65, 127, 128, 129, 256, 513)) -> dict:
+    """Check raw registers against an independent reflected bit recurrence."""
+    import platform
+
+    code = render_crc_pmull_fold_c("check_crc", poly_name=poly_name)
+    poly = CRC_POLYS[poly_name]["poly"]
+    cases = []
+    for n in lengths:
+        if type(n) is not int or n < 0:
+            raise ValueError("expected nonnegative lengths")
+        data = bytes((i * 73 + i // 7 + 19) & 255 for i in range(n))
+        for seed in (0, 0xffffffff, 0x12345678):
+            state = seed
+            for byte in data:
+                state ^= byte
+                for _ in range(8):
+                    state = (state >> 1) ^ (poly if state & 1 else 0)
+            cases.append((n, seed, data.hex(), state))
+    arm = platform.machine().lower() in ("arm64", "aarch64")
+    flags = ["-march=armv8-a+crypto"] if arm else ["-mpclmul"]
+    return _compiled_boundary_oracle(tc, code, flags, "check_crc", cases)
