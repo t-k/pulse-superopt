@@ -307,6 +307,13 @@ pulse-opt experimental subseq --op first_subseq --needle $'\r\n' --bytes 16 --ou
 pulse-opt experimental codec --op hex_decode --bytes 16 --out build/out_codec
 pulse-opt experimental verify-crc-generic --poly crc32_ieee --k-ways 3 --bytes 256 --pmull-fold
 pulse-opt experimental suggest-rust-two-slice path/to/cmp.rs --fn eq16 --op bytes_eq --bytes 16 --out build/out_rust2
+
+# 20. IEEE 754 f64 SIMD, constant-time dual verification, call-site PassPlugin, & C++ extern "C" opt-in (v3.1.0)
+pulse-opt experimental f64 --op f64_count_gt --count 4 --thresh 0.0 --out build/out_f64
+pulse-opt experimental ct-prove --op ct_memeq --bytes 16 --out build/out_ct
+pulse-opt experimental prove-span-multiloop --reduction first --bytes 16 --opt-level -O3 --verify-naive-bridge --out build/out_mlspan_o3
+pulse-opt experimental emit-llvm-manifest --bundle build/out_use/bundle_00 --source app.c --fn my_scan --replace-mode callsite --use-site ne_zero --out build/callsite_manifest.json
+pulse-opt build --allow-cpp-extern-c -- clang++ -O3 app.cpp -o app
 ```
 
 > Note: `pulse-opt build` runs post-patch Translation Validation (`--validate-tu`) **by default** (pass `--no-validate-tu` only to opt out explicitly; `--cached-only` always requires a matching persisted TV pass record), skips C++ TUs/drivers fail-closed (`extract-kernel` / `suggest` / `build` operate on C kernels; use `experimental suggest-rust` for Rust), and automatically reverts any TU to the original source if pre-compilation fails under the user's flags.
@@ -328,7 +335,7 @@ pulse-opt suggest my_kernels.h --fn my_scalar_scan \
 
 ```sh
 make doctor  # Verify pinned toolchain.lock (LLVM 22, PulseEquiv, CaDiCaL, Z3)
-make test    # doctor + PICT (17 models) + TLA+ TLC (BundlePublish + CarrySpan positive & negative cfgs) + all 48 test suites
+make test    # doctor + PICT (18 models) + TLA+ TLC (BundlePublish + CarrySpan positive & negative cfgs) + all 52 test suites
 make spike   # Pre-Phase 0 proof & M5 Max A/A + confirmation benchmark suite
 ```
 

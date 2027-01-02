@@ -5,6 +5,27 @@ All notable changes to `pulse-superopt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2027-01-02
+
+### Added
+- **IEEE 754 `f64` SIMD optimization (`pulse_opt/f64_opt.py`, `pulse_opt/cli.py`)**:
+  - Added `pulse-opt experimental f64` supporting `f64_any_nan`, `f64_any_neg_sign`, `f64_count_gt`, `f64_abs_buf`, and `f64_copysign_neg_buf` proved via F\* LRAT + solver-free replay using `PulseEquiv`'s `PEquiv.Sym.F64.fst` binary64 semantics (strict NaN and `±0.0` preservation).
+- **Constant-time (CT) dual verification & optimization (`pulse_opt/ct_opt.py`, `pulse_opt/cli.py`)**:
+  - Added `pulse-opt experimental ct-prove` (`ct_memeq`, `ct_select_u32`, `ct_lookup16`) combining F\* LRAT functional equivalence with static machine-code constant-time auditing (`audit_asm_constant_time`: rejects branches, indirect/PAC jumps, integer/FP divisions and square roots, `rep*` string ops, and secret-derived memory base addresses while permitting x86 `nop` padding and `lea`).
+- **Call-Site `use_site` LLVM 22 PassPlugin specialization & template subexpression MCMC (`llvm_plugin/PulseSuperoptPass.cpp`, `pulse_opt/llvm_manifest.py`, `pulse_opt/supercoder.py`)**:
+  - Added `emit-llvm-manifest --replace-mode callsite --use-site ne_zero|eq_zero|lt_16|ne_16` (preserving strict `use_site == "none"` enforcement in default `body` mode) with direct `CallInst` function-type checks, single `ICmpInst` user matching, `samesign` clearing, and post-rewrite `verifyFunction(*Caller)`.
+  - Added `optimize_template_subexpr()` in `pulse_opt/supercoder.py` for F\* LRAT-gated MCMC simplification of scalar template subexpressions.
+- **Expanded optimization coverage (`pulse_opt/span_multiloop.py`, `pulse_opt/two_buf_opt.py`, `pulse_opt/codec_opt.py`, `pulse_opt/build_driver.py`, `pulse_opt/gf2_verify.py`, `pulse_opt/dot_verify.py`)**:
+  - Added naive 1-byte loop bridge proof (`--verify-naive-bridge`) and `-O3` IR verification (`--opt-level -O3`) to `prove-span-multiloop`.
+  - Added two-buffer `hamming_dist`, `sad_u8`, and `xor_buf`, plus ASCII-only UTF-8↔UTF-16LE codecs (`utf8_ascii_to_utf16`, `utf16_to_utf8_ascii`) with F\* LRAT proofs.
+  - Added `try_synthesize_two_buf_patch`, `try_synthesize_multibyte_patch`, `pulse-opt build --allow-cpp-extern-c` (advisory C++ `extern "C"` subset discovery while keeping default fail-closed `skipped_cpp`), and compiled C boundary execution verifiers for PMULL CRC and generic int8/int16 dot kernels.
+
+### Fixed
+- **AArch64 `ccmp`/`ccmn` and conditional select modeling in `verify-asm` (`pulse_opt/asm_verify.py`)**:
+  - Modeled AArch64 `ccmp`, `ccmn` (register and 5-bit immediate, 32/64-bit exact NZCV flag updates), and `csinc`/`csinv`/`csneg`/`csetm`/`cinc`/`cinv`/`cneg` in QF_BV so Clang-generated multi-value scalar reference functions verify cleanly against NEON implementations.
+- **Linux CaDiCaL `< 2.0` compatibility in `codec_opt` and `span_opt`**:
+  - Propagated `prove_subprocess_env()` to `codec_opt._prove` and `span_opt._prove_generated_pair`.
+
 ## [3.0.0] - 2027-01-02
 
 ### Added
