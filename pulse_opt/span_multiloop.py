@@ -12,8 +12,8 @@ from pathlib import Path
 from .cegis_plug import _run_bounded
 from .ir_pipeline import validate_c_identifier
 from .reprove import validate_safe_out_dir
-from .span_opt import _build_scalar_byte_cond
-from .toolchain import Toolchain, prove_subprocess_env
+from .span_opt import _build_scalar_byte_cond, _prove_generated_pair
+from .toolchain import Toolchain, arch_for_cpu, prove_subprocess_env
 
 
 def _source(hits, op, width, simd):
@@ -74,8 +74,8 @@ def _source(hits, op, width, simd):
 _FLAGS = ["-O1", "-fno-vectorize", "-fno-unroll-loops", "-fno-slp-vectorize"]
 
 
-def _compile(source, path, tc):
-    cmd = tc.clang_base_flags() + [*_FLAGS,
+def _compile(source, path, tc, flags=_FLAGS):
+    cmd = tc.clang_base_flags() + [*flags,
                                    "-S", "-emit-llvm", "-x", "c", "-", "-o", str(path)]
     subprocess.run(cmd, input=source, text=True, capture_output=True, check=True, timeout=30)
 
@@ -229,8 +229,44 @@ def _prove_snapshot(file_a, fn_a, file_b, fn_b, tc, out_dir, width_override, tim
         return dict(_failure("checker timeout" if result.timed_out else result.stdout + result.stderr), **info)
 
 
+def verify_naive_to_block_bridge(hit_set: set[int], reduction: str, width_bytes: int, tc: Toolchain,
+                                 out_dir: Path) -> dict:
+    """Specialize the exact scalar Span source to one complete window."""
+    from .hybrid_opt import _validate
+
+    _validate(hit_set, reduction, width_bytes, tc.cpu, "bridge")
+    out_dir = validate_safe_out_dir(Path(out_dir), [])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bundle = Path(tempfile.mkdtemp(prefix="bridge-", dir=out_dir)) / "bundle"
+    w = width_bytes
+    action = {"any": "return 1;", "first": "return i;", "count": "++total;"}[reduction]
+    end = {"any": "0", "first": str(w), "count": "total"}[reduction]
+    cond = _build_scalar_byte_cond(hit_set, operand="p[i]")
+    lhs = f"""#include <stdint.h>
+#include <stddef.h>
+size_t bridge(const uint8_t *p) {{
+  size_t total = 0;
+  for (size_t i = 0; i < {w}; i++) {{
+    if ({cond}) {{ {action} }}
+  }}
+  return {end};
+}}
+"""
+    rhs = _source(hit_set, reduction, w, False) + f"""
+size_t bridge(const uint8_t *p) {{ return scan(p, {w}); }}
+"""
+    ok, verdict = _prove_generated_pair(tc, lhs, rhs, "bridge", w, bundle)
+    return dict(bridge_verified=ok, verdict=verdict, proof_scope="fixed_width_lrat_and_replay",
+                bundle_dir=str(bundle) if ok else None)
+
+
 def prove_multiloop_span_from_hit_set(hit_set: set[int], reduction: str, width_bytes: int, tc: Toolchain,
-                                      out_dir: Path, *, cpu: str = "apple-m5") -> dict:
+                                      out_dir: Path, *, cpu: str = "apple-m5", opt_level: str = "-O1",
+                                      verify_naive_bridge: bool = False) -> dict:
+    if opt_level not in ("-O1", "-O3"):
+        raise ValueError("expected -O1 or -O3")
+    flags = [opt_level, *_FLAGS[1:]]
+    target = replace(tc, cpu=cpu, arch=arch_for_cpu(cpu))
     out_dir = validate_safe_out_dir(out_dir, [])
     if (reduction not in ("any", "first", "count") or width_bytes not in (16, 32)
             or any(type(x) is not int or not 0 <= x <= 255 for x in hit_set)):
@@ -243,8 +279,11 @@ def prove_multiloop_span_from_hit_set(hit_set: set[int], reduction: str, width_b
             with path.with_suffix(".c").open("x") as stream:
                 stream.write(src)
             path.touch(exist_ok=False)
-            _compile(src, path, replace(tc, cpu=cpu))
-        return _prove_snapshot(a, "scan", b, "scan", tc, out_dir, width_bytes, 120, _FLAGS.copy())
+            _compile(src, path, target, flags)
+        result = _prove_snapshot(a, "scan", b, "scan", target, out_dir, width_bytes, 120, flags)
+        if verify_naive_bridge:
+            result["naive_bridge"] = verify_naive_to_block_bridge(hit_set, reduction, width_bytes, target, out_dir / "naive")
+        return result
     except subprocess.CalledProcessError as exc:
         return _failure(exc.stderr)
     except (ValueError, subprocess.SubprocessError) as exc:

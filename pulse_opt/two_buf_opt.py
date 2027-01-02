@@ -1,13 +1,46 @@
-"""Read-only two-window comparisons with single-memory slice certificates."""
+"""Two-window operations with single-memory slice certificates."""
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
+from .codec_opt import _prove as _prove_output
 from .hybrid_opt import _validate
 from .span_opt import _prove_generated_pair
 from .toolchain import Toolchain, arch_for_cpu
 
-_OPS = ("bytes_eq", "first_diff", "ascii_ieq")
+_COMPARISONS = ("bytes_eq", "first_diff", "ascii_ieq")
+_OPS = (*_COMPARISONS, "hamming_dist", "sad_u8", "xor_buf")
 _ARGS = "const uint8_t *a, const uint8_t *b"
+
+
+def _signature(op, name):
+    if op == "xor_buf":
+        return f"void {name}({_ARGS}, uint8_t *out)"
+    return f"uint32_t {name}({_ARGS})"
+
+
+def _numeric(op, width, step, lines):
+    terms = []
+    for i in range(0, width, step):
+        lines += [f"  V a{i}, b{i};", f"  __builtin_memcpy(&a{i}, a + {i}, {step});",
+                  f"  __builtin_memcpy(&b{i}, b + {i}, {step});"]
+        if op in ("xor_buf", "hamming_dist"):
+            lines.append(f"  V x{i} = a{i} ^ b{i};")
+            if op == "xor_buf":
+                lines.append(f"  __builtin_memcpy(out + {i}, &x{i}, {step});")
+            else:
+                terms.extend(f"__builtin_popcount(x{i}[{j}])" for j in range(step))
+            continue
+        # Keep unsigned absolute differences visible to the checker.
+        lines.append(f"  V mask{i} = (V)(a{i} > b{i});")
+        lines.append(f"  V x{i} = ((a{i} - b{i}) & mask{i}) | ((b{i} - a{i}) & ~mask{i});")
+        terms.extend(f"x{i}[{j}]" for j in range(step))
+    if op == "hamming_dist":
+        # Four lanes contribute at most 32. Bound reassociation in long sums.
+        terms = ["(uint8_t)(" + " + ".join(terms[i:i+4]) + ")" for i in range(0, width, 4)]
+    if terms:
+        lines.append("  return " + " + ".join(terms) + ";")
+    return "\n".join(lines + ["}", ""])
 
 
 def synthesize_two_buf_c(op: str, width_bytes: int = 16, fn_name: str = "pulse_opt_two_buf",
@@ -20,8 +53,10 @@ def synthesize_two_buf_c(op: str, width_bytes: int = 16, fn_name: str = "pulse_o
     step = 32 if wide else 16
     header = "arm_neon.h" if neon else "immintrin.h"
     lines = [f"#include <{header}>", "#include <stdint.h>",
-             f"uint32_t {fn_name}({_ARGS}) {{",
+             _signature(op, fn_name) + " {",
              f"  typedef uint8_t V __attribute__((vector_size({step})));"]
+    if op not in _COMPARISONS:
+        return _numeric(op, width_bytes, step, lines)
     parts = []
     for i in range(0, width_bytes, step):
         for p in ("a", "b"):
@@ -57,6 +92,21 @@ def synthesize_two_buf_c(op: str, width_bytes: int = 16, fn_name: str = "pulse_o
 
 
 def _scalar(op, n):
+    if op == "xor_buf":
+        return f"for (size_t i = 0; i < {n}; ++i) out[i] = a[i] ^ b[i];"
+    if op == "hamming_dist":
+        groups = []
+        for base in range(0, n, 4):
+            group = " + ".join(f"__builtin_popcount(a[{i}] ^ b[{i}])" for i in range(base, base + 4))
+            groups.append(f"(uint8_t)({group})")
+        return "return " + " + ".join(groups) + ";"
+    if op == "sad_u8":
+        return f"""uint32_t sum = 0;
+  for (size_t i = 0; i < {n}; ++i) {{
+    unsigned x = a[i], y = b[i];
+    sum += x > y ? x - y : y - x;
+  }}
+  return sum;"""
     fold = """if (x >= 65 && x <= 90) x += 32;
     if (y >= 65 && y <= 90) y += 32;""" if op == "ascii_ieq" else ""
     return f"""for (size_t i = 0; i < {n}; ++i) {{
@@ -70,6 +120,8 @@ def _scalar(op, n):
 def synthesize_two_buf_span_c(op: str, width_bytes: int = 16, fn_name: str = "pulse_opt_two_buf_span",
                               cpu: str = "apple-m5") -> str:
     _validate(set(), "any", width_bytes, cpu, fn_name)
+    if op not in _COMPARISONS:
+        raise ValueError("span driver supports comparisons only")
     w = width_bytes
     block = fn_name + "_block"
     code = synthesize_two_buf_c(op, w, block, cpu)
@@ -97,7 +149,8 @@ def prove_two_buf_contract(op: str, width_bytes: int, tc: Toolchain, out_dir: Pa
     """Certify fixed windows only. The span driver is supplied separately."""
     w = width_bytes
     code = synthesize_two_buf_c(op, w, cpu=cpu)
-    span = synthesize_two_buf_span_c(op, w, cpu=cpu)
+    span = synthesize_two_buf_span_c(op, w, cpu=cpu) if op in _COMPARISONS else None
+    tc = replace(tc, cpu=cpu, arch=arch_for_cpu(cpu))
     layouts = {"disjoint": w, "identical": 0}
     for d in overlap_deltas:
         if type(d) is not int or not 0 < d < w:
@@ -105,7 +158,7 @@ def prove_two_buf_contract(op: str, width_bytes: int, tc: Toolchain, out_dir: Pa
         layouts[f"overlap_{d}"] = d
     ref = f"""#include <stdint.h>
 #include <stddef.h>
-uint32_t pulse_opt_two_buf({_ARGS}) {{
+static inline __attribute__((always_inline)) {_signature(op, "pulse_opt_two_buf")} {{
   {_scalar(op, w)}
 }}
 """
@@ -114,18 +167,29 @@ uint32_t pulse_opt_two_buf({_ARGS}) {{
     root = Path(tempfile.mkdtemp(prefix="two-buf-", dir=out_dir))
     contracts = {}
     for label, d in layouts.items():
-        wrapper = f"""
+        bundle = root / label
+        if op == "xor_buf":
+            wrapper = f"""
+void compare_slices(const uint8_t *buf, uint8_t *out) {{
+  pulse_opt_two_buf(buf, buf + {d}, out);
+}}
+"""
+            ok, verdict = _prove_output(tc, "compare_slices", w + d, w, ref + wrapper, code + wrapper, bundle)
+        else:
+            wrapper = f"""
 uint32_t compare_slices(const uint8_t *buf) {{
   return pulse_opt_two_buf(buf, buf + {d});
 }}
 """
-        bundle = root / label
-        ok, verdict = _prove_generated_pair(tc, ref + wrapper, code + wrapper,
-                                             "compare_slices", w + d, bundle)
+            ok, verdict = _prove_generated_pair(tc, ref + wrapper, code + wrapper,
+                                                 "compare_slices", w + d, bundle)
         contracts[label] = dict(bytes=w + d, verified=ok, verdict=verdict,
                                 bundle_dir=str(bundle) if ok else None)
+    assumptions = ["Fixed-width W-byte window proved for disjoint/identical/listed-overlap contracts only; arbitrary-length span_c_code is NOT formally proved."]
+    if op == "xor_buf":
+        assumptions.append("Output must be disjoint from both inputs.")
     return dict(schema="popt-two-buf-v1", op=op, width_bytes=w, contracts=contracts,
                 proof_scope="fixed_width_window_only", span_verified=False,
-                assumptions=["Fixed-width W-byte window proved for disjoint/identical/listed-overlap contracts only; arbitrary-length span_c_code is NOT formally proved."],
+                assumptions=assumptions,
                 all_contracts_verified=all(c["verified"] for c in contracts.values()),
                 c_code=code, span_c_code=span)

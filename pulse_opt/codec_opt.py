@@ -13,6 +13,8 @@ from .cegis_plug import _run_bounded
 WIDTHS = {
     "hex_encode_lower": {8: 16, 16: 32}, "hex_encode_upper": {8: 16, 16: 32},
     "hex_decode": {16: 8}, "base64_encode": {12: 16}, "base64_decode": {16: 12},
+    "utf8_ascii_to_utf16": {8: 16, 16: 32},
+    "utf16_to_utf8_ascii": {16: 8, 32: 16},
     "compact_remove": {8: 8, 16: 16},
 }
 
@@ -133,13 +135,45 @@ def _decode(op, simd):
     return lines + ["return valid;"]
 
 
+def _ascii(n, m, simd):
+    # Write the same projection even on failure. No output lane is left undefined.
+    expand = n < m
+    lines = ["uint32_t valid = 1U;"]
+    if simd:
+        lines += ["typedef uint8_t H __attribute__((ext_vector_type(8)));",
+                  "typedef uint8_t W __attribute__((ext_vector_type(16)));"]
+        for i in range(0, min(n, m), 8):
+            if expand:
+                lanes = [x for j in range(8) for x in (j, j + 8)]
+                lines += [f"H x{i}; __builtin_memcpy(&x{i}, in + {i}, 8);",
+                          f"W y{i} = " + _shuffle(f"x{i}", "(H){0}", lanes) + ";",
+                          f"__builtin_memcpy(out + {2*i}, &y{i}, 16);"]
+            else:
+                lines += [f"W x{i}; __builtin_memcpy(&x{i}, in + {2*i}, 16);",
+                          f"H y{i} = " + _shuffle(f"x{i}", f"x{i}", range(0, 16, 2)) + ";",
+                          f"__builtin_memcpy(out + {i}, &y{i}, 8);"]
+    for i in range(min(n, m)):
+        if expand:
+            lines.append(f"valid &= in[{i}] < 128U;" if simd else f"valid &= (in[{i}] & 0x80U) == 0;")
+            if not simd:
+                lines.append(f"out[{2*i}] = in[{i}]; out[{2*i+1}] = 0;")
+        else:
+            lines.append(f"valid &= (in[{2*i}] < 128U) & (in[{2*i+1}] == 0);" if simd else
+                         f"valid &= (in[{2*i}] | (in[{2*i+1}] << 8)) <= 127;")
+            if not simd:
+                lines.append(f"out[{i}] = in[{2*i}];")
+    return lines + ["return valid;"]
+
+
 def _generate(op, n, m, remove, simd):
     ret = "void" if "encode" in op else "uint32_t"
     body = []
-    if simd:
+    if simd and not op.startswith("utf"):
         body += [f"typedef uint8_t {t} __attribute__((ext_vector_type({w})));"
                  for t, w in ((("H", 8), ("W", 16)) if ret == "void" else (("V", n),))]
-    if op == "compact_remove":
+    if op.startswith("utf"):
+        body += _ascii(n, m, simd)
+    elif op == "compact_remove":
         body += _compact(n, remove, simd)
     elif ret == "void":
         body += _encode(op, n, simd)

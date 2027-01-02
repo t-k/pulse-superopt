@@ -3190,6 +3190,7 @@ def main(argv: list[str] | None = None) -> int:
     from .multibyte_opt import BYTE_OPS, OPS, TYPES
 
     from .codec_opt import WIDTHS
+    from .two_buf_opt import _OPS as two_buf_ops
 
     multi = exp_sub.add_parser("prove-span-multiloop", help="Check scalar vs SIMD scans for all lengths below 2^63")
     multi.add_argument("--reduction", choices=("any", "first", "count"), required=True)
@@ -3220,7 +3221,7 @@ def main(argv: list[str] | None = None) -> int:
     seq.add_argument("--out", type=Path, required=True)
 
     two = exp_sub.add_parser("two-buf", help="Prove two read-only windows across alias layouts")
-    two.add_argument("--op", choices=("bytes_eq", "first_diff", "ascii_ieq"), required=True)
+    two.add_argument("--op", choices=two_buf_ops, required=True)
     two.add_argument("--bytes", type=int, choices=(16, 32), default=16)
     two.add_argument("--out", type=Path, required=True)
 
